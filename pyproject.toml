@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-trade-emotion"
+version = "0.1.0"
+description = "Point-in-time, paper-only research runtime for the BTCUSDT absorption system"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+market = ["websockets>=12,<16"]
+
+[project.scripts]
+trade-system = "trade_system.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["trade_system*"]
