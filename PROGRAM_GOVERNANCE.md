@@ -1,14 +1,15 @@
 # 自动交易系统总计划与动态治理
 
-> 版本：1.0  
-> 日期：2026-07-22  
-> 当前阶段：`S0 CONTRACT_REPAIR` 与 `S1 G1_COLLECTION` 双线并行  
-> 当前证据：E0 / `COLLECTING`；无 G1、G2、paper 或实盘有效性结论  
+> 版本：1.5
+> 更新日期：2026-07-30
+> 当前阶段：旧 Route B 仍为 E0 contract drafting；原 active G1 已进入 `TERMINAL_WAIT_DATA_PLAN_UNREACHABLE`；另有隔离的 paper-only 理论实践通道
+> 当前证据：旧研究线无 G1/G2/市场有效性结论；新通道只有本地 paper practice evidence，无实盘授权或盈利保证
+> 当前状态入口：[CURRENT_SYSTEM_STATUS.md](./CURRENT_SYSTEM_STATUS.md)
 > 理论权威：[CORE_TRADING_THEORY.md](./CORE_TRADING_THEORY.md)  
 > 架构权威：[SYSTEM_ARCHITECTURE.md](./SYSTEM_ARCHITECTURE.md)  
 > 详细路线：[SYSTEM_DESIGN_ROADMAP.md](./SYSTEM_DESIGN_ROADMAP.md)
 
-本文是项目的执行与治理权威。它规定阶段目标、优先级、Agent 分工、动态改线条件和证据升级纪律；不另行修改核心理论中的 `T-*`、`DATA-*` 或 `H-*` 定义。
+本文保存项目的执行与治理规则；当前状态必须由 [CURRENT_SYSTEM_STATUS.md](./CURRENT_SYSTEM_STATUS.md) 及其机器覆盖层解释。历史计划、阶段目标、Agent 分工、动态改线条件和证据升级纪律保留其当时语义；本文不另行修改核心理论中的 `T-*`、`DATA-*` 或 `H-*` 定义。
 
 系统目标不是保证盈利，而是用最低必要复杂度回答三个连续问题：
 
@@ -22,18 +23,15 @@
 
 ## 1. 当前事实基线
 
-### 1.1 活动采集线
+### 1.1 冻结 G1 终态
 
-- 活动 G1 计划：`btc-usdt-g1-forward-20260723-v1`。
-- 计划窗口：2026-07-23 至 2026-07-29，共 28 个 61 分钟 slot。
-- G1 最低要求：24 个合格 collection、86,400 秒时间并集、7 个 UTC 日期和 12 个 UTC 小时桶。
-- 部署采集包摘要：`c9b3d829e2fc62fb978cfdfc0af0c92e877d33f8bc0d94af1be02fcc05454240`。
-- 活动 plan、Source Registry 和部署包摘要一致；公开 REST 与实际 routed WebSocket 已预检成功。
-- 磁盘冻结门：至少 15 GiB 可用、计划最多使用 12 GiB；当前资源门通过。
-- 首个 slot：`2026-07-23T00:00:00Z`（Asia/Shanghai 08:00）。
-- 当前正式 plan evidence 为零；计划存在、LaunchAgent 已加载或预检成功都不等于首个 collection 成功。
+- 历史 active G1 计划是 `btc-usdt-g1-forward-20260723-v1`，窗口为 2026-07-23 至 2026-07-29，共 28 个 61 分钟 slot。
+- 冻结门要求 24 个合格 collection、86,400 秒时间并集、7 个 UTC 日期和 12 个 UTC 小时桶。
+- 版本化 Sol 终态已证明其上界仅为 14 个可能合格 slot、51,240 秒和最多 4 个 UTC 日期，因此该精确计划为 `TERMINAL_WAIT_DATA_PLAN_UNREACHABLE`。
+- 计划、registry、部署包和已有 evidence 只能原样保留；不得补写失败 slot、降门、改计划、用工作区包覆盖，或把新 lane 表述为旧计划恢复。
+- 如需新的 G1 evidence program，必须取得独立授权、使用新 plan identity、registry、evidence root 与重新封存的 collector bundle；当前终态不授予该权限。
 
-活动部署在计划结束前是不可变证据生产者。不得从工作区重新安装包，不得修改 Application Support 中的 package、plan、registry、plist、日志或 evidence root，不得覆盖失败 slot。
+后续 HAR source/terms 支线也没有解除数据门：HAR1R4 的封存 manifest 为 `FAILURE / WAIT_DATA_SOURCE_CONTRACT_MISMATCH / WAIT_DATA_TERMS_D0_DENIED / legal_conclusion=false`；HAR1R5 只获准静态 gate 创建，网络、activation、data、backtest 和 trading 都未授权。HAR1R5 不是对 HAR1R4 失败的自动修复，也不是新的 G1 权限。
 
 ### 1.2 工作区研发线
 
@@ -43,7 +41,7 @@
 - 修复后终态仅在转换行保留一次 episode ID/state，随后释放；cooldown 内普通行无旧 episode，期满后可创建下一 episode。
 - episode 决策语义已升级为 `episode-feature-decision-clock-v2`：raw feature 仍逐条保留，只有每个 UTC 对齐 1 秒桶的首个合格事件可以触发或推进 episode。
 - `config/episode_policy.v2.json` 摘要为 `d919eb5bd8eaf3a01e9a6e316a8d0876f00cbe9a55e14826b4c48f13440b2242`；v1 保持事件驱动兼容且摘要不变。
-- 当前工作区 229 项测试通过；当前 package 摘要为 `6d81608110d1f361b55634933fe66028d9bcc89ba693c7305115cf60c91b2eb3`，已与活动部署不同，因此只允许本地研发和只读审计，禁止部署到活动计划。
+- 最近记录存在 229 与 282 项测试通过的不同快照；尚未做统一实测，本文件不得把任一快照表述为当前完整结果。当前 package 摘要为 `6d81608110d1f361b55634933fe66028d9bcc89ba693c7305115cf60c91b2eb3`，已与活动部署不同，因此只允许本地研发和只读审计，禁止部署到活动计划。
 
 ### 1.3 尚未关闭的 P0
 
@@ -55,7 +53,24 @@
 | `S0-006` | 研究命令没有执行预注册的完整 G2 判定 | workspace evaluator/formal wrapper 已完成 | baseline、消融、校准、成本、UTC 日 bootstrap、集中度与三值裁决已可执行；尚无真实合格 DEVELOPMENT evidence 或 G2 结果 |
 | `S0-007` | 4H context 与 future role 证据链 | workspace 已完成 | closed 1 秒/4H context、role window、context artifact SHA 及 feature→action→label→state→admission binding；尚待真实未来 collection 验证 |
 | `S0-008` | 冷证据持续可读与热数据退役边界 | workspace 已完成 | receipt 验证的 compressed cold replay 与退役计划已实现；实际 hot retirement 永久 fail-closed，同盘 cold 非灾备，外部 durable target 未获授权 |
-| `G1-001` | 首个真实计划窗口尚未结束 | 等待外部时钟 | `d1-h00` 为 `QUALIFIED_SMOKE_SEALED`，绑定、封存、audit 与流覆盖全部合格 |
+| `S0-009` | one-time February fresh falsification | `FEB2025_TERMINAL_WAIT_DATA_NOT_SCORED` | [Sol A2F1](./config/sol_decision.s0-009-r1-acquisition-gap-censoring.a2f1.json) 已封存：受 guard 获取后，`2025-02-26` `bookDepth` 有 23 分钟内部空档而触发冻结 60 秒门；February 为 `SEEN`、未评分且独立角色永久消费。现为 `HOLD_BEFORE_ANY_NEW_ACQUISITION_OR_SCORING`，G2 与交易仍拒绝 |
+| `S0-010` | `RSI-MTF-DRL-PM v0.2.2` executable authority route | `REWORK_ROUTE_B / E0 / AUTHORITY_BUNDLE_CONTRACT_DRAFTING` | [Route B Decision](./config/rsi_mtf_drl_pm.route_b_decision.v0_2_2.json) 已将不完整 Direct AST 路线封存为 `HISTORICAL_REWORK_NON_AUTHORITY`；[Authority Bundle Spec](./RSI_MTF_DRL_PM_AUTHORITY_BUNDLE_SPEC_v0_2_2.md) 仅按 §0.1 替代 semantic source 的 route-only 构造条款，不改变策略语义，并只授权 B1 outcome-free canonical contract、只读 validator 与 contract tests。旧 v0.2 contract 的历史 PASS、raw/canonical digest及 tests保持不变。B2 kernel须等 B1 独立 Sol PASS；市场/历史数据、adapter、backtest、calibration、holdout、paper、OMS、交易与活动 G1/seen roles继续禁止读写 |
+| `G1-001` | 冻结 active G1 计划不可达 | `TERMINAL_WAIT_DATA_PLAN_UNREACHABLE` | [Sol v2 终态](./config/sol_decision.active-g1-plan-unreachable.v2.json) 证明合格 slot、时长与 UTC 日期上界均低于冻结门；保留原包且禁止回填、降门、覆盖或伪称恢复 |
+
+### 1.4 `S0-009` 条件式 February falsification 门
+
+[S0-009-FEB-FALSIFICATION-v1](./config/governance_amendment.s0-009-feb-falsification.v1.json) 保留为历史 amendment；其 R1/A1 执行授权已由 [SOL-S0-009-R1-ACQUISITION-GAP-CENSORING-A2 A2F1 serialization](./config/sol_decision.s0-009-r1-acquisition-gap-censoring.a2f1.json) 覆盖为 February terminal hold。原 A2 serialization 与 terminal record 已在采纳前 supersede（仅移除动态外部 provenance，裁决不变）；原 `S0-009-JAN-ONLY-v1` 规则仍保留为历史审计状态；A2F1 不放宽任何研究、证据或交易边界。
+
+- **当前门**：发布态由版本化 [A2F1 decision](./config/sol_decision.s0-009-r1-acquisition-gap-censoring.a2f1.json) 与 [A3E1 terminal guard](./config/s0_009_february_terminal_seen_guard.a3e1.json) 共同约束。两者绑定的本地 release report、R1/A1、guarded production manifest、gap diagnostic 与 terminal record 均位于被 Git 忽略的 `.runtime/`，只作为本机操作证据，不能替代版本化发布依据。获取的 84 archives/84 checksums 不是 score 资格：`2025-02-26` `bookDepth` 发现 1,380,000 ms（23 分钟）内部空档，高于冻结 60,000 ms。
+- **终态范围**：February 已为 `SEEN`，`WAIT_DATA_NOT_SCORED`，无 input receipt、fresh report 或评分；独立评价角色永久消费。禁止 February builder replay、重试、重新获取或评分，当前为 `HOLD_BEFORE_ANY_NEW_ACQUISITION_OR_SCORING`。固定 candidate、control、cohort 与 10/20 bps 成本仍不变；G2 与交易继续拒绝。
+- **模型与校准**：只可读取 Sol 绑定的 January v4 rows/model/manifest；保持 `IDENTITY_TEMPERATURE_1`。禁止 fit、refit、calibration fit、调参、候选替换、阈值/成本/状态边界重选或任何 post-hoc model rescue。
+- **唯一可研究修复**：仅可针对未来未见输入设计通用 `OBSERVED_CADENCE_GAP_CENSOR_REQUIRED` 语义，保留 schema/checksum/symbol/date/ordering/book-depth-level hard failure，且 receipt 必须记录 observed gap intervals 与 censoring facts；不得为 February 特判、修改冻结 60/300 秒阈值或伪造 coverage。该研究修复本身不授权 March 获取、验证或评分。
+- **January 事实边界**：v4 development-test 有 1,022 个有效 episode，但状态集中度 0.8620 高于 0.40，门结果为 `WAIT_DATA_COVERAGE`；candidate 在 BUY/SELL 两侧的 log loss 与 Brier 都劣于 D-only control，122 个 eligible episode 的 `selected_count` 均为 0。这是 E0-X 的负面开发信号，不是 H 支持/失败、G2 结论或市场验证。
+- **一次性状态映射**：历史规则保留供审计：未完整取得输入且未评分为 `WAIT_DATA_NOT_SCORED`；一旦开始评分，零有效样本为 `STOP_DATA_INVALID`，覆盖不足为 `INCONCLUSIVE_CONSUMED / WAIT_DATA_COVERAGE`，预测或经济门失败为 `STOP_CURRENT_V2_PROXY / STOP_PREDICTIVE|STOP_ECONOMIC`，全门通过最多为 `E0-X_COMPLETE_DESCRIPTIVE`，消费后异常为 `SCORING_FAILED_CONSUMED`。**本次实际只走 `WAIT_DATA_NOT_SCORED`**：已读取 February 但没有 input receipt、fresh score 或评分，独立评价角色仍永久消费，故不得进入任何评分后分支或重跑。
+- **最高允许声明**：即使全部冻结门通过，也只能说“固定 January 模型在一个 frozen February proxy cohort 上未被这些预注册诊断门否定”。不得宣称 H 成立/失败、市场有效、可盈利、champion、G1/G2、paper、部署或交易就绪。
+- **永久 `SCOPE_BREACH`**：其他日期、第二次 receipt/score、同月调参后重跑、fit/calibration/tuning/model rescue、改变 cohort/action/cost/gates、修改活动 G1，或产生任何 H/G2/交易声明。
+- **可持续 chronology**：每个新版本必须先把互不重叠的月份预分为 `DEVELOPMENT`、`CALIBRATION`、`HOLDOUT`；只在前两者建模与校准，冻结单一 candidate 后一次性打开更晚 holdout。任何被读取的月份永久为 `SEEN`，只能用于错误分析或后续 development，不能再次充当独立验证。
+- **职责与隔离**：活动 G1 及 `/Users/wt/Library/Application Support/agent-trade-emotion` 不得修改。Sol 只在阶段门、阻塞或边界变化时裁决；Terra 执行受限实现、测试和事实报告，不自行改变 H-ID、holdout 含义或交易权限。
 
 ---
 
@@ -101,7 +116,7 @@ Sol 不参与日常编码、普通测试失败、局部类型修复、命名或�
 负责持续执行：
 
 - 契约实现、定向回归和全套测试；
-- 首 slot 与 G1 运行事实审计；
+- G1 历史运行事实、冻结计划不可达证明与终态保全审计；
 - 数据、feature、action、label、研究和 paper artifact 的摘要与可重放验证；
 - 普通缺陷的根因定位和最小修复；
 - 每个里程碑的实际命令、退出码、摘要和剩余风险报告。
@@ -250,7 +265,9 @@ stateDiagram-v2
 
 ---
 
-## 8. 首个 G1 slot 验收
+## 8. 历史首个 G1 slot 验收规则（当前不可执行）
+
+以下清单保留为原计划当时的验收规则，不是当前行动项。该精确计划已进入 `TERMINAL_WAIT_DATA_PLAN_UNREACHABLE`，不得重跑、补验或用新证据回填旧 slot。
 
 首 slot 结束后必须核验：
 
@@ -315,3 +332,14 @@ Terra 的里程碑报告必须包含：
 - 下一项 P0、等待条件、停止条件和是否需要 Sol。
 
 “代码存在”“测试通过”“无运行错误”“paper 盈利”均不得单独写成市场可行、生产就绪或策略有效。
+
+---
+
+## 12. 变更记录
+
+| 版本 | 日期 | 变更 |
+|---|---|---|
+| 1.4-ROUTE-B | 2026-07-23 | Sol 采纳 Route B：不完整 Direct AST转为 `HISTORICAL_REWORK_NON_AUTHORITY`，active v0.2.2为 `REWORK_ROUTE_B / E0 / AUTHORITY_BUNDLE_CONTRACT_DRAFTING`；B1只允许新 outcome-free contract、只读 validator与contract tests，旧 v0.2、CORE、semantic source、Profile、活动 G1与seen roles均不改 |
+| 1.3-P0-RSI-02 | 2026-07-23 | P0-RSI-01 PASS 后状态同步为 `P0-RSI-01_PASS / E0 / SYNTHETIC_PRIMITIVES_ONLY`；contract 保持 `REVIEW_READY / E0 / REJECT_FREEZE` 与 `ABSENT_BY_DESIGN`，仅授权纯合成 primitives/manifest/tests，活动 G1 package 不可写 |
+| 1.3-P0-RSI-01 | 2026-07-23 | Sol 理论阶段门 PASS：`S0-010` 转为 `THEORY_PASS / E0 / CONTRACT_DRAFTING`；仅授权 outcome-free contract/chronology freeze candidate、canonical serialization/SHA-256、static validator 与纯合成无 outcome fixtures，活动 G1 package 不可写 |
+| 1.3-A4 | 2026-07-23 | Sol A4 将 `S0-010` 退回 `REWORK / E0`；lane clock、gate-neutral controls 与 target ACK/rounding 必须经下一次 Sol PASS，所有研究/实现/历史读取/交易动作继续未授权 |

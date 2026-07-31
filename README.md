@@ -2,16 +2,22 @@
 
 这是 [核心理论](./CORE_TRADING_THEORY.md)、[总计划与动态治理](./PROGRAM_GOVERNANCE.md)、[四层系统架构](./SYSTEM_ARCHITECTURE.md) 与 [系统路线图](./SYSTEM_DESIGN_ROADMAP.md) 的 P0-R 实现起点。
 
+当前状态的唯一读者入口是 [CURRENT_SYSTEM_STATUS.md](./CURRENT_SYSTEM_STATUS.md)，本次版本化边界与未完成事项见 [WORKSPACE_CHECKPOINT_2026-07-31.md](./WORKSPACE_CHECKPOINT_2026-07-31.md)，机器可验证覆盖层是 [current_system_status.v1.json](./config/current_system_status.v1.json)。历史 challenger、审计、gate 和终态文件保留其当时语义；若文件头与后续决策不同，以覆盖层所绑定的后续精确 gate 解释为准。
+
 当前实现默认 **paper/research only**：不包含交易所私钥、不发起真实交易、也不把模拟结果表述为盈利或实盘证据。
 
-当前 workspace 回归基线为 229 项测试通过；这只验证本地契约，不能替代 G1、G2、市场或执行验证。
+发布结论必须绑定版本化 commit、通过当前机器状态验证和完整测试套件；实时工作区或旧测试数字不能单独作为发布证据。即使全部本地测试通过，也只证明对应契约和机械路径，不能替代市场、预测、盈利或实盘验证。
+
+以下历史诊断与 RSI 说明属于旧 hash-bound 研究域；其终态守卫和权限边界继续有效，但不代表独立的新理论 paper 实践通道。当前历史诊断治理态为 `FEB2025_TERMINAL_WAIT_DATA_NOT_SCORED`，发布依据是版本化的 [Sol A2F1 裁决](./config/sol_decision.s0-009-r1-acquisition-gap-censoring.a2f1.json) 与 [A3E1 terminal guard](./config/s0_009_february_terminal_seen_guard.a3e1.json)；被 Git 忽略的 `.runtime/` 记录只是本机操作证据，不是发布链接。一次受 guard 约束的 February 获取已完成，但 `2025-02-26` 的官方 `bookDepth` 出现 23 分钟内部空档，冻结 60 秒门拒绝 builder；February 因此为 `SEEN` 且独立角色永久消费，未生成 input receipt、fresh report 或评分。当前为 `HOLD_BEFORE_ANY_NEW_ACQUISITION_OR_SCORING`；该旧治理域的 G2、paper、部署和交易仍未授权。January 的 A3 只读事实为 3 个 bookDepth gap、1 个受影响 `FIT` row；这只使旧产物不可原样复用。March 未读未授权。Sol 阶段审查与 P0-RSI-01 静态契约验收已 PASS，历史核心理论 v2.0 的 `RSI-MTF-DRL-PM v0.2` 为 `P0-RSI-01_PASS / E0 / SYNTHETIC_PRIMITIVES_ONLY`，不代表市场有效或 contract 已冻结。[contract](./config/rsi_mtf_drl_pm.research_contract.v0_2.json) 的物理历史字段仍为 `REVIEW_READY / E0 / REJECT_FREEZE`，strategy binding `ABSENT_BY_DESIGN`，digest `38d572453045016bbdc314d184f9be87a608ec8bc36aabaf92d8c0ce742201e5`；后续 [Route B](./config/rsi_mtf_drl_pm.route_b_decision.v0_2_2.json) 状态是 `SOL_ROUTE_B_ADOPTED / AUTHORITY_BUNDLE_CONTRACT_DRAFTING`，原 Direct AST 为 `HISTORICAL_REWORK_NON_AUTHORITY`。两者是历史物理字段与后续路线裁决，不能相互替代。v0.2.2 的旧 Core 绑定通过冻结 archive 在隔离 workspace 复现，不再错误指向当前 v2.1 根文档。
+
+旧证据线的后续状态也已封存：HAR1R4 聚合结果为 `FAILURE`（source contract mismatch、terms D0 denied、无法律结论）；HAR1R5 只授权静态 gate，不授权网络、activation、data、backtest 或 trading。原 active G1 冻结计划已经进入 `TERMINAL_WAIT_DATA_PLAN_UNREACHABLE`；它不能再被描述为“首 slot 尚未开始”或仍在运行，也不能通过回填、降门或工作区覆盖恢复。
 
 ## 已实现的 P0 基础
 
 - 不可变 `raw_capture` 与独立 append-only `availability_record`；
 - 冻结 Source Registry；每次前瞻 collection 绑定来源 ID、schema 版本、配置摘要和首个原始 payload 哈希；
-- 冻结 7 天/28 slot 的 G1 前瞻计划、采集代码摘要和资源预算；本机 LaunchAgent 已启用，按 UTC 计划自动选择、原子保留、采集、封存与审计；
-- 冻结 G1 v1、episode v2、状态分类器 v1；protocol v1 已由 v2 lineage guard 废止，v2 draft/role admission 与 context 证据链已实现，但真实 future plans、G1 PASS report 和 exact bindings 仍为 `REQUIRED`；证据不足统一报告 `WAIT_DATA` 和量化缺口；
+- 历史上曾冻结 7 天/28 slot 的 G1 前瞻计划、采集代码摘要和资源预算并启用 LaunchAgent；该精确计划现已数学不可达并进入 `TERMINAL_WAIT_DATA_PLAN_UNREACHABLE`，只可保留，不得回填或覆盖；
+- 冻结 G1 v1、episode v2、状态分类器 v1；protocol v1 已由 v2 lineage guard 废止，v2 draft/role admission 与 context 证据链已实现，但若要继续旧研究线，必须由新的独立权限建立真实 future plan、G1 PASS report 和 exact bindings；当前不存在可从终态旧计划继承的 G1 权限；
 - 冻结账户遥测契约；约束未来 paper/Testnet 的订单确认、逐笔成交、资金费结算、账户快照、费用字段和恢复对账，不含账户连接或下单能力；
 - `ACTUAL` / `RECONSTRUCTED` 点时可用性边界；
 - Binance 风格 snapshot + diff-depth 重建与 gap fail-closed；
@@ -30,13 +36,37 @@
 ## 快速开始
 
 ```bash
-python3 -m unittest discover -s tests -v
-python3 -m trade_system demo --data-dir .runtime/demo
-python3 -m trade_system verify --data-dir .runtime/demo
-python3 -m trade_system coverage --data-dir .runtime/demo
-python3 -m trade_system validate-protocol --protocol config/research_protocol.v2.draft.json
-python3 -m trade_system validate-account-telemetry-contract
+python3.12 -m unittest discover -s tests -v
+python3.12 -m trade_system demo --data-dir .runtime/demo
+python3.12 -m trade_system verify --data-dir .runtime/demo
+python3.12 -m trade_system coverage --data-dir .runtime/demo
+python3.12 -m trade_system validate-protocol --protocol config/research_protocol.v2.draft.json
+python3.12 -m trade_system validate-account-telemetry-contract
 ```
+
+## 已终止的新理论 V1 纸面实践与 V2 离线后继
+
+V1 曾是一条与旧 E0 治理域隔离的本地实验通道，但已由用户终止且未达到验收标准。`cycle-0025` 只有冻结分析、没有决策；automation-2 保持暂停，不得再运行 `theory-paper-cycle` 或 `theory-paper-submit`。它不包含账户连接、凭据或真实下单能力。
+
+六个分析对象是 `SNDKUSDT`、`MUUSDT`、`BTCUSDT`、`ETHUSDT`、`SOLUSDT`、`HYPEUSDT`。其中 `SNDKUSDT` 与 `MUUSDT` 按股票永续衍生品处理，不冒充 Nasdaq 现货或股票所有权。
+
+V1 历史方法、初始仓位和复盘规则见 [THEORY_PAPER_AGENT_GUIDE.md](./THEORY_PAPER_AGENT_GUIDE.md)，冻结参数见 [theory_paper_experiment.v1.json](./config/theory_paper_experiment.v1.json)。它们是只读历史输入，不是当前运行指令。
+
+```bash
+python3.12 -m trade_system.cli theory-paper-status \
+  --run-dir .runtime/theory-paper-v1/current
+```
+
+Theory Agent V2 将开放性路径生成、独立挑战和可行集选择交给三个互斥 Agent 角色，将 PIT、计算、风险、约束、状态、撮合和唯一提交保留给确定性内核。它当前仅为 `E0_OFFLINE_COUNTERFACTUAL`，`external_execution_authority=NONE_E0`，且显式拒绝 paper/live dispatch。完整实现边界和第一轮裁决见 [需求记录](./requirements/2026-07-30-theory-paper-practice.md) 与 [实现合同](./THEORY_AGENT_V2_IMPLEMENTATION_CONTRACT_v1_0.md)。
+
+第一轮只读回放只能精确识别 A 组；B–I 缺少事前 V2 状态与完整候选流，因此终局为 `INCONCLUSIVE_NO_ADVANCE`，第二轮与 101% 初始成本实验未创建。原生 Codex practical 拓扑实验已冻结但依用户要求在 `0/32` 处暂停，权威 run 与恢复规则见 [HANDOFF.md](./agent-cluster/experiments/native-codex-e0-20260731/HANDOFF.md)。若需要复验，只能创建新的显式 E0 运行 ID：
+
+```bash
+python3.12 -m trade_system.theory_paper_v2.presentation.cli \
+  --offline-run-id <new-explicit-immutable-run-id>
+```
+
+每小时历史决策、市场快照、新闻元数据、成交、组合状态和哈希链仍保存在被 Git 忽略的 `.runtime/`。连续数据缺失时，严格流动性韧性 `R` 必须保持 `UNKNOWN`，不能由单次订单簿快照补造。
 
 标签和成本压力必须以新的派生产物作为输入；`NO_FILL` 与删失样本不会被伪造成 `TIMEOUT` 参与训练。action 中若已有 `state_id` 会被保留作审计，但冻结研究以随后由预声明分类器从 label features 派生的 state-bound artifact 为准：
 
@@ -199,6 +229,33 @@ python3 -m trade_system audit-binance-aggtrade-overlap \
 
 审计器会拒绝未封存/摘要漂移的 collection、registry 不符、archive 与官方 `.CHECKSUM` 不符、CSV schema 不符、日期越界及同 ID 的 price/quantity/maker/time 不一致；只有至少一条 exact aggregate trade ID 一致才报告 `complete=true`。这不是全日漏数率、更不能修复断线或证明官方归档完整，仍不构成 L2 验证、G1/G2/G3、成本证据或交易授权。
 
+## 隔离的 Binance COIN-M 历史机制实验
+
+`run-binance-cm-historical-mechanism` 是一个与 G1/G2 证据链隔离的、只读官方 COIN-M 日归档实验。它要求 `BTCUSD_PERP` 每日 `aggTrades`、`bookDepth`、`metrics` ZIP 及各自官方 `.CHECKSUM`，逐文件验证 checksum、严格 CSV schema、日期与 symbol；任一缺失或不符即失败且不降级为部分结果。报告分别记录 archive SHA-256、CHECKSUM 文件 SHA-256、CHECKSUM 声明的 archive SHA-256、两类官方 URL，以及实验/模型源文件 SHA-256。1m K 线明确不参与特征或结果路径。
+
+冻结 v1 固定使用 2025-01-01..28：01..21 为 development、22..28 为不调参的 locked evaluation。每五分钟的点时 row 只能使用此前成交、此前 1% 深度快照与此前 OI；D 为五分钟净主动成交量相对可见 +/-1% 深度的百分点，阈值固定为 `abs(D)>=1.5`。输出只是 H-001..003 的分方向描述性模型比较、固定 H-004 不可测、以及 10/20bps 反事实成本描述，不能声称正式 H 支持、G1/G2/G3、可成交性或交易授权：
+
+```bash
+python3 -m trade_system run-binance-cm-historical-mechanism \
+  --plan config/binance_cm_historical_mechanism.v1.json \
+  --input-root .runtime/historical-experiments/binance-cm-2025-01 \
+  --output .runtime/historical-experiments/binance-cm-2025-01-report.v1.json
+```
+
+v1 的结论边界可由冻结 ledger 重验；它会重新绑定计划、报告、输入清单和软件摘要，并固定为 `E0-X / STOP_CURRENT_V1_ACTION`，不裁决 H-001/H-002、不开放 G2 或交易：
+
+```bash
+python3 -m trade_system verify-binance-cm-historical-ledger \
+  --ledger config/binance_cm_historical_evidence_ledger.v1.json \
+  --workspace-root .
+```
+
+January v4 development-test 的冻结事实是：1,022 个有效 episode 的状态集中度 0.8620 超过 0.40 上限，故为 `WAIT_DATA_COVERAGE`；candidate 两侧 log loss/Brier 均差于 D-only control，122 个 eligible episode 的 `selected_count=0`。这只是一项 E0-X 负面开发信号，不是 H/G2/市场或盈利结论。
+
+[binance_cm_historical_diagnostic.v2.frozen_before_download.json](./config/binance_cm_historical_diagnostic.v2.frozen_before_download.json) 仅是 2025-02 诊断的事前时序/标签/选择契约。R1 的七项 P0 曾使唯一一次受 guard 获取达到 READY；该历史授权已由 [Sol A2F1](./config/sol_decision.s0-009-r1-acquisition-gap-censoring.a2f1.json) 终结：`2025-02-26` `bookDepth` 的 23 分钟内部空档触发冻结门，February 为 `SEEN`、`WAIT_DATA_NOT_SCORED` 且不得执行 builder 或 score。其他日期、重跑、fit/calibration/tuning/model rescue、G2 或交易声明均为 `SCOPE_BREACH`。
+
+后续历史研究必须先把不重叠日期冻结为 `DEVELOPMENT`、`CALIBRATION`、`HOLDOUT`，在前两者完成建模与校准后只冻结一个 candidate，再一次性打开更晚 holdout。任何被读取的月份永久为 `SEEN`，不得调参后再次作为独立验证集。
+
 ## 前瞻公开数据采集
 
 公开行情采集是可选依赖，且只有在明确启动命令后才会连接市场数据；它不使用账户凭据：
@@ -328,7 +385,7 @@ python3 -m trade_system describe-sealed-features --data-root .runtime
 python3 -m trade_system research-readiness --data-root .runtime
 ```
 
-默认命令现在读取冻结 G1 v1 和预注册协议，实际执行**只读** G1 验收并输出 collection、时间并集、UTC 日期/小时桶四类缺口及 collection rejection reason 计数。当前状态是 `COLLECTING/WAIT_DATA`；既有短窗口因不属于新计划或每窗不足 61 分钟而不合格。该命令不保存 PASS report、不定稿协议、不构建 feature/label，也不产生研究或交易许可。新计划数据在 Application Support，完整盘点时同时传入第二个 root：
+默认命令读取冻结 G1 v1 和预注册协议，执行**只读** G1 验收并输出 collection、时间并集、UTC 日期/小时桶四类缺口及 collection rejection reason 计数。对旧 evidence root 的历史输出可能仍显示 `COLLECTING/WAIT_DATA`，但这只是该工具对已有文件的盘点，不能覆盖后续 `TERMINAL_WAIT_DATA_PLAN_UNREACHABLE` 决策。该命令不保存 PASS report、不定稿协议、不构建 feature/label，也不产生恢复旧计划、研究或交易许可。历史完整盘点可同时传入 Application Support root：
 
 ```bash
 python3 -m trade_system research-readiness \
@@ -431,10 +488,16 @@ python3 -m trade_system verify --data-dir .runtime/forward
 
 ## 边界
 
-- 当前证据仍为 E0 / `COLLECTING`：活动 G1 的首个 slot 尚未开始。历史盘点有 16 份 terminal manifest、14 个 `SEALED_CURRENT` collection，描述性时长 3,900 秒；冻结 G1 v1 对它们的合格数为 0，因为它们未绑定新计划或未达到每窗质量/时长门。当前量化缺口仍是 24 个合格窗口、86,400 秒、7 个 UTC 日期和 12 个小时桶，状态为 `COLLECTING/WAIT_DATA`，不是失败理论、更不是 G1 PASS。
-- `com.agent-trade-emotion.capture-supervisor` LaunchAgent 已运行，首个正式窗口为 2026-07-23 00:00 UTC，之后按 7 天/28 slot 计划持续采集。它只读公开 REST/WS，不含凭据、账户和订单能力；源码摘要、Source Registry、计划摘要不一致或磁盘资源门触发时会在创建证据前停止。
+- 旧研究证据仍为 E0 且没有 G1 PASS。历史盘点曾有 16 份 terminal manifest、14 个 `SEALED_CURRENT` collection、3,900 秒描述性时长，冻结 G1 v1 对它们的合格数为 0；这些是旧快照。后续终态证明原计划最多只能达到 14 个合格 slot、51,240 秒和 4 个 UTC 日期，低于全部冻结门，因此当前是 `TERMINAL_WAIT_DATA_PLAN_UNREACHABLE`，不是 `COLLECTING`，也不是理论失败或 G1 PASS。
+- `com.agent-trade-emotion.capture-supervisor` LaunchAgent 与 2026-07-23 首窗是历史部署记录；其曾只读公开 REST/WS，不含凭据、账户和订单能力。当前不得使用其存在、旧 `PENDING` 快照或磁盘状态声称计划仍在采集、可以恢复或可能通过。
 - outcome-free 的 episode/状态 artifact 与历史 protocol v1 均保留；其中 protocol v1 已废止且不可 finalise。v2 的 collection-role provenance 代码链已经贯通，但协议仍为 DRAFT：真实 future plan、accepted collection、context/action policy、软件摘要和 exact PASS G1 binding 尚不存在，故不能由 finalizer 冻结。存在文件不表示研究样本、G2、paper 或执行有效性已经通过。
 - 既有 60 秒 live-shadow smoke 的 1,058 条 raw/availability 与 1,050 条实时 feature 已与确定性回放逐 event 一致；这只是一段本地重放证据。账户 REST/User Stream、testnet 与实盘均未启用。`account_telemetry_contract.v1.json` 只是未来 paper/Testnet 的字段、权限与对账契约，不请求凭据，也不能交易或提款。
 - OKX 历史 L2 审计器已具备，但尚未下载并审计官方 BTC 文件；不能把模板或合成测试写成 OKX 覆盖证据。
 - `RECONSTRUCTED` 数据只能用于预注册的离线研究，不能被标记为当时实际可用。
 - 只有通过路线图中的 G1、G2、G3 与后续人工授权，才可讨论下一阶段。
+
+## 文档变更记录
+
+- 2026-07-23 P0-RSI-01：Sol 理论阶段门 PASS，`RSI-MTF-DRL-PM v0.2` 转为 `THEORY_PASS / E0 / CONTRACT_DRAFTING`；仅授权 outcome-free contract/chronology freeze candidate、canonical serialization/SHA-256、static validator 与纯合成无 outcome fixtures。其独立验收前禁止 strategy primitives、数据读取、回测、calibration/holdout、paper 或交易，活动 G1 package 不可写。
+- 2026-07-23 P0-RSI-02：P0-RSI-01 静态 contract 验收与 Sol 阶段审查 PASS；状态同步为 `P0-RSI-01_PASS / E0 / SYNTHETIC_PRIMITIVES_ONLY`。contract 保持 `REVIEW_READY / E0 / REJECT_FREEZE`、strategy binding `ABSENT_BY_DESIGN`；仅授权纯合成 primitives/manifest/tests，活动 G1 package 不可写。
+- 2026-07-23 Sol A4：`RSI-MTF-DRL-PM v0.2` 由 `REVIEW_READY` 退回 `DRAFT / E0 / REWORK`；等待 lane clock、gate-neutral control universe 与退出 ACK/rounding 语义的下一次 Sol PASS。未授权实现、历史读取、回测、paper 或交易。

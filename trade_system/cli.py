@@ -79,6 +79,16 @@ from .action_bundle import build_action_bundle
 from .action_policy import ResearchActionPolicy
 from .historical_audit import HistoricalAuditPlan, audit_plan, write_audit_report
 from .binance_archive_overlap import BinanceArchiveOverlapPlan, audit_binance_aggtrade_overlap
+from .binance_cm_historical_mechanism import (
+    HistoricalMechanismError,
+    HistoricalMechanismPlan,
+    run_historical_mechanism_experiment,
+    write_historical_mechanism_report,
+)
+from .historical_evidence_ledger import HistoricalEvidenceLedgerError, verify_historical_evidence_ledger
+from .binance_cm_historical_diagnostic import HistoricalDiagnosticError, HistoricalDiagnosticPlan, execute_frozen_before_download
+from .historical_diagnostic_development import HistoricalDevelopmentError, build_january_development_artifacts, finalize_january_development_artifacts
+from .historical_diagnostic_application import HistoricalDiagnosticApplicationError, execute_authorized_fresh_diagnostic, verify_receipt_bound_application
 from .decision import ConservativePolicy, ExecutionForecast, OutcomeForecast
 from .research import (
     LabeledObservation,
@@ -106,6 +116,15 @@ from .types import (
     iso_utc,
     utc_now,
 )
+from .theory_paper import (
+    finalize_experiment as finalize_theory_paper_experiment,
+    initialize_experiment as initialize_theory_paper_experiment,
+    run_hourly_cycle as run_theory_paper_hourly_cycle,
+    run_review as run_theory_paper_review,
+    status_report as theory_paper_status_report,
+    submit_agent_decision as submit_theory_paper_agent_decision,
+)
+from .theory_paper.experiment import inject_manual_emotion_trade
 
 
 DEFAULT_SOURCE_REGISTRY_PATH = Path(__file__).resolve().parents[1] / "config" / "source_registry.v3.json"
@@ -113,6 +132,10 @@ DEFAULT_ACCOUNT_TELEMETRY_CONTRACT_PATH = Path(__file__).resolve().parents[1] / 
 DEFAULT_RISK_GATE_PROFILE_PATH = Path(__file__).resolve().parents[1] / "config" / "risk_gate_profile.paper.v1.json"
 DEFAULT_OKX_AUDIT_PLAN_PATH = Path(__file__).resolve().parents[1] / "config" / "okx_historical_audit.template.json"
 DEFAULT_BINANCE_ARCHIVE_OVERLAP_PLAN_PATH = Path(__file__).resolve().parents[1] / "config" / "binance_aggtrade_overlap.frozen.template.json"
+DEFAULT_BINANCE_CM_HISTORICAL_MECHANISM_PLAN_PATH = Path(__file__).resolve().parents[1] / "config" / "binance_cm_historical_mechanism.v1.json"
+DEFAULT_BINANCE_CM_HISTORICAL_LEDGER_PATH = Path(__file__).resolve().parents[1] / "config" / "binance_cm_historical_evidence_ledger.v1.json"
+DEFAULT_BINANCE_CM_HISTORICAL_DIAGNOSTIC_PATH = Path(__file__).resolve().parents[1] / "config" / "binance_cm_historical_diagnostic.v2.frozen_before_download.json"
+DEFAULT_BINANCE_CM_HISTORICAL_JAN_DIAGNOSTIC_PATH = Path(__file__).resolve().parents[1] / "config" / "binance_cm_historical_diagnostic.v2.jan_development.json"
 DEFAULT_G1_POLICY_PATH = Path(__file__).resolve().parents[1] / "config" / "g1_data_acceptance.v1.json"
 DEFAULT_RESEARCH_PROTOCOL_PATH = Path(__file__).resolve().parents[1] / "config" / "research_protocol.v2.draft.json"
 
@@ -1699,6 +1722,158 @@ def command_audit_binance_aggtrade_overlap(args: argparse.Namespace) -> int:
     return 0 if report["complete"] else 1
 
 
+def command_run_binance_cm_historical_mechanism(args: argparse.Namespace) -> int:
+    output_path = Path(args.output)
+    if output_path.exists():
+        print("error: historical mechanism output already exists; reports are write-once", file=sys.stderr)
+        return 2
+    try:
+        plan = HistoricalMechanismPlan.load(Path(args.plan))
+        report = run_historical_mechanism_experiment(plan, input_root=Path(args.input_root))
+        report_path = write_historical_mechanism_report(output_path, report)
+    except (HistoricalMechanismError, FileExistsError) as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 2
+    print(json.dumps({"report": str(report_path), **report}, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
+def command_verify_binance_cm_historical_ledger(args: argparse.Namespace) -> int:
+    try:
+        report = verify_historical_evidence_ledger(Path(args.ledger), workspace_root=Path(args.workspace_root))
+    except HistoricalEvidenceLedgerError as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 2
+    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
+def command_run_binance_cm_historical_diagnostic(args: argparse.Namespace) -> int:
+    try:
+        plan = HistoricalDiagnosticPlan.load(Path(args.plan))
+        execute_frozen_before_download(plan)
+    except HistoricalDiagnosticError as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 2
+    return 2
+
+
+def command_build_binance_cm_january_diagnostic(args: argparse.Namespace) -> int:
+    try:
+        plan = HistoricalDiagnosticPlan.load(Path(args.plan))
+        report = build_january_development_artifacts(
+            plan=plan, input_root=Path(args.input_root), workspace_root=Path(args.workspace_root),
+            rows_path=Path(args.rows), manifest_path=Path(args.manifest), model_path=Path(args.model),
+        )
+    except (HistoricalDiagnosticError, HistoricalDevelopmentError, HistoricalEvidenceLedgerError, FileExistsError) as exc:
+        print("error: %s" % exc, file=sys.stderr); return 2
+    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True)); return 0
+
+
+def command_finalize_binance_cm_january_diagnostic(args: argparse.Namespace) -> int:
+    try:
+        plan = HistoricalDiagnosticPlan.load(Path(args.plan))
+        report = finalize_january_development_artifacts(
+            plan=plan, workspace_root=Path(args.workspace_root), rows_path=Path(args.rows),
+            manifest_path=Path(args.manifest), model_path=Path(args.model),
+        )
+    except (HistoricalDiagnosticError, HistoricalDevelopmentError, HistoricalEvidenceLedgerError, FileExistsError) as exc:
+        print("error: %s" % exc, file=sys.stderr); return 2
+    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True)); return 0
+
+
+def command_verify_binance_cm_diagnostic_application(args: argparse.Namespace) -> int:
+    try:
+        report = verify_receipt_bound_application(
+            plan_path=Path(args.plan), contract_path=Path(args.contract) if args.contract else None,
+            receipt_path=Path(args.receipt) if args.receipt else None, workspace_root=Path(args.workspace_root),
+        )
+    except HistoricalDiagnosticApplicationError as exc:
+        print("error: %s" % exc, file=sys.stderr); return 2
+    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True)); return 0
+
+
+def command_execute_binance_cm_fresh_diagnostic(args: argparse.Namespace) -> int:
+    try:
+        report = execute_authorized_fresh_diagnostic(plan_path=Path(args.plan), contract_path=Path(args.contract), receipt_path=Path(args.receipt), acquisition_path=Path(args.acquisition), registry_path=Path(args.registry), workspace_root=Path(args.workspace_root), report_path=Path(args.output), scoring_attempt_id=args.scoring_attempt_id)
+    except HistoricalDiagnosticApplicationError as exc:
+        print("error: %s" % exc, file=sys.stderr); return 2
+    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True)); return 0
+
+
+def command_theory_paper_init(args: argparse.Namespace) -> int:
+    report = initialize_theory_paper_experiment(
+        Path(args.config),
+        Path(args.run_dir),
+        started_at=parse_utc(args.at) if args.at else None,
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
+def command_theory_paper_cycle(args: argparse.Namespace) -> int:
+    report = run_theory_paper_hourly_cycle(
+        Path(args.run_dir),
+        decision_at=parse_utc(args.at) if args.at else None,
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
+def command_theory_paper_submit(args: argparse.Namespace) -> int:
+    report = submit_theory_paper_agent_decision(
+        Path(args.run_dir),
+        Path(args.decision) if args.decision else None,
+        decided_at=parse_utc(args.at) if args.at else None,
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
+def command_theory_paper_review(args: argparse.Namespace) -> int:
+    report = run_theory_paper_review(
+        Path(args.run_dir),
+        reviewed_at=parse_utc(args.at) if args.at else None,
+        force=args.force,
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
+def command_theory_paper_status(args: argparse.Namespace) -> int:
+    print(json.dumps(
+        theory_paper_status_report(Path(args.run_dir)),
+        ensure_ascii=False,
+        indent=2,
+        sort_keys=True,
+    ))
+    return 0
+
+
+def command_theory_paper_manual_chaos(args: argparse.Namespace) -> int:
+    report = inject_manual_emotion_trade(
+        Path(args.run_dir),
+        idempotency_key=args.idempotency_key,
+        symbol=args.symbol,
+        side=args.side,
+        notional_usdt=args.notional_usdt,
+        reason=args.reason,
+        injected_at=parse_utc(args.at) if args.at else None,
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
+def command_theory_paper_finalize(args: argparse.Namespace) -> int:
+    report = finalize_theory_paper_experiment(
+        Path(args.run_dir),
+        finalized_at=parse_utc(args.at) if args.at else None,
+        force=args.force,
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="trade-system", description="Local, paper-only trading research runtime")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -1937,6 +2112,43 @@ def build_parser() -> argparse.ArgumentParser:
     binance_archive.add_argument("--source-registry", default=str(DEFAULT_SOURCE_REGISTRY_PATH), help="exact frozen source registry bound by the overlap plan")
     binance_archive.add_argument("--output", required=True, help="new write-once JSON audit report path")
     binance_archive.set_defaults(handler=command_audit_binance_aggtrade_overlap)
+    historical_mechanism = subparsers.add_parser("run-binance-cm-historical-mechanism", help="run a frozen, isolated Binance COIN-M historical mechanism experiment")
+    historical_mechanism.add_argument("--plan", default=str(DEFAULT_BINANCE_CM_HISTORICAL_MECHANISM_PLAN_PATH))
+    historical_mechanism.add_argument("--input-root", required=True, help="directory containing official daily ZIP and .CHECKSUM files")
+    historical_mechanism.add_argument("--output", required=True, help="new write-once JSON report path")
+    historical_mechanism.set_defaults(handler=command_run_binance_cm_historical_mechanism)
+    historical_ledger = subparsers.add_parser("verify-binance-cm-historical-ledger", help="reverify the bounded historical v1 evidence ledger without adjudicating hypotheses")
+    historical_ledger.add_argument("--ledger", default=str(DEFAULT_BINANCE_CM_HISTORICAL_LEDGER_PATH))
+    historical_ledger.add_argument("--workspace-root", default=str(Path(__file__).resolve().parents[1]))
+    historical_ledger.set_defaults(handler=command_verify_binance_cm_historical_ledger)
+    historical_diagnostic = subparsers.add_parser("run-binance-cm-historical-diagnostic", help="refuse execution of the frozen-before-download v2 historical diagnostic")
+    historical_diagnostic.add_argument("--plan", default=str(DEFAULT_BINANCE_CM_HISTORICAL_DIAGNOSTIC_PATH))
+    historical_diagnostic.set_defaults(handler=command_run_binance_cm_historical_diagnostic)
+    january_diagnostic = subparsers.add_parser("build-binance-cm-january-diagnostic", help="build immutable January-only seen-development v2 rows, model, and evaluation")
+    january_diagnostic.add_argument("--plan", default=str(DEFAULT_BINANCE_CM_HISTORICAL_JAN_DIAGNOSTIC_PATH))
+    january_diagnostic.add_argument("--input-root", required=True)
+    january_diagnostic.add_argument("--workspace-root", default=str(Path(__file__).resolve().parents[1]))
+    january_diagnostic.add_argument("--rows", required=True)
+    january_diagnostic.add_argument("--manifest", required=True)
+    january_diagnostic.add_argument("--model", required=True)
+    january_diagnostic.set_defaults(handler=command_build_binance_cm_january_diagnostic)
+    january_finalize = subparsers.add_parser("finalize-binance-cm-january-diagnostic", help="finish models/manifest from an existing immutable January v2 row artifact")
+    january_finalize.add_argument("--plan", default=str(DEFAULT_BINANCE_CM_HISTORICAL_JAN_DIAGNOSTIC_PATH))
+    january_finalize.add_argument("--workspace-root", default=str(Path(__file__).resolve().parents[1]))
+    january_finalize.add_argument("--rows", required=True)
+    january_finalize.add_argument("--manifest", required=True)
+    january_finalize.add_argument("--model", required=True)
+    january_finalize.set_defaults(handler=command_finalize_binance_cm_january_diagnostic)
+    application = subparsers.add_parser("verify-binance-cm-diagnostic-application", help="verify an explicit receipt-bound February application contract without reading fresh data")
+    application.add_argument("--plan", default=str(DEFAULT_BINANCE_CM_HISTORICAL_DIAGNOSTIC_PATH))
+    application.add_argument("--workspace-root", default=str(Path(__file__).resolve().parents[1]))
+    application.add_argument("--contract", default="")
+    application.add_argument("--receipt", default="")
+    application.set_defaults(handler=command_verify_binance_cm_diagnostic_application)
+    fresh_application = subparsers.add_parser("execute-authorized-binance-cm-fresh-diagnostic", help="execute only a receipt-bound, acquisition-validated February fresh-score handoff")
+    fresh_application.add_argument("--plan", default=str(DEFAULT_BINANCE_CM_HISTORICAL_DIAGNOSTIC_PATH)); fresh_application.add_argument("--workspace-root", default=str(Path(__file__).resolve().parents[1]))
+    fresh_application.add_argument("--contract", required=True); fresh_application.add_argument("--receipt", required=True); fresh_application.add_argument("--acquisition", required=True); fresh_application.add_argument("--registry", required=True); fresh_application.add_argument("--output", required=True); fresh_application.add_argument("--scoring-attempt-id", required=True)
+    fresh_application.set_defaults(handler=command_execute_binance_cm_fresh_diagnostic)
     features = subparsers.add_parser("build-features", help="derive append-only feature artifact from replay evidence")
     features.add_argument("--data-dir", required=True)
     features.add_argument("--output", required=True)
@@ -2086,6 +2298,71 @@ def build_parser() -> argparse.ArgumentParser:
     verify_paper_recovery.add_argument("--input", required=True, help="paper recovery report")
     verify_paper_recovery.add_argument("--audit", required=True, help="the exact interrupted paper audit trail")
     verify_paper_recovery.set_defaults(handler=command_verify_paper_recovery)
+    theory_init = subparsers.add_parser(
+        "theory-paper-init",
+        help="initialize the credential-free 72-hour new-theory paper experiment",
+    )
+    theory_init.add_argument("--config", required=True)
+    theory_init.add_argument("--run-dir", required=True)
+    theory_init.add_argument("--at", default="", help="optional deterministic UTC timestamp")
+    theory_init.set_defaults(handler=command_theory_paper_init)
+    theory_cycle = subparsers.add_parser(
+        "theory-paper-cycle",
+        help="freeze one hourly six-market observation and experimental theory analysis",
+    )
+    theory_cycle.add_argument("--run-dir", required=True)
+    theory_cycle.add_argument("--at", default="", help="optional deterministic UTC timestamp")
+    theory_cycle.set_defaults(handler=command_theory_paper_cycle)
+    theory_submit = subparsers.add_parser(
+        "theory-paper-submit",
+        help="validate and apply one agent-authored decision to the local paper account",
+    )
+    theory_submit.add_argument("--run-dir", required=True)
+    theory_submit.add_argument(
+        "--decision",
+        default="",
+        help="decision JSON; omitted to use the deterministic decision template",
+    )
+    theory_submit.add_argument("--at", default="", help="optional deterministic UTC timestamp")
+    theory_submit.set_defaults(handler=command_theory_paper_submit)
+    theory_review = subparsers.add_parser(
+        "theory-paper-review",
+        help="freeze the due eight-hour theory, method, and paper-performance review",
+    )
+    theory_review.add_argument("--run-dir", required=True)
+    theory_review.add_argument("--at", default="", help="optional deterministic UTC timestamp")
+    theory_review.add_argument("--force", action="store_true", help="test or recovery use only")
+    theory_review.set_defaults(handler=command_theory_paper_review)
+    theory_status = subparsers.add_parser(
+        "theory-paper-status",
+        help="verify the local experiment ledger and show portfolio status",
+    )
+    theory_status.add_argument("--run-dir", required=True)
+    theory_status.set_defaults(handler=command_theory_paper_status)
+    theory_chaos = subparsers.add_parser(
+        "theory-paper-manual-chaos",
+        help="inject a separately attributed manual emotion trade into the paper account",
+    )
+    theory_chaos.add_argument("--run-dir", required=True)
+    theory_chaos.add_argument(
+        "--idempotency-key",
+        required=True,
+        help="caller-stable retry key; reused keys must carry the same payload",
+    )
+    theory_chaos.add_argument("--symbol", required=True)
+    theory_chaos.add_argument("--side", choices=("BUY", "SELL"), required=True)
+    theory_chaos.add_argument("--notional-usdt", type=float, required=True)
+    theory_chaos.add_argument("--reason", required=True)
+    theory_chaos.add_argument("--at", default="", help="optional deterministic UTC timestamp")
+    theory_chaos.set_defaults(handler=command_theory_paper_manual_chaos)
+    theory_finalize = subparsers.add_parser(
+        "theory-paper-finalize",
+        help="stop new risk and seal the descriptive 72-hour paper report",
+    )
+    theory_finalize.add_argument("--run-dir", required=True)
+    theory_finalize.add_argument("--at", default="", help="optional deterministic UTC timestamp")
+    theory_finalize.add_argument("--force", action="store_true", help="test or recovery use only")
+    theory_finalize.set_defaults(handler=command_theory_paper_finalize)
     return parser
 
 

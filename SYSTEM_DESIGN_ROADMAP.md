@@ -1,11 +1,12 @@
 # 自动交易系统设计与优先级路线图
 
-> 版本：1.1
-> 状态：可实施设计基线
-> 日期：2026-07-22
+> 版本：1.5
+> 状态：受限设计基线；旧 active G1 为 `TERMINAL_WAIT_DATA_PLAN_UNREACHABLE`；RSI 后续 Route B 为 E0 contract drafting
+> 更新日期：2026-07-30
 > 理论权威：[CORE_TRADING_THEORY.md](./CORE_TRADING_THEORY.md)
 > 架构权威：[SYSTEM_ARCHITECTURE.md](./SYSTEM_ARCHITECTURE.md)
-> 当前准备度：E0 / COLLECTING；本文件不代表已完成 G1、回测、paper 或实盘系统
+> 当前状态入口：[CURRENT_SYSTEM_STATUS.md](./CURRENT_SYSTEM_STATUS.md)
+> 当前准备度：旧研究线无 G1/G2；新通道仅有隔离 paper practice authority；本文件不代表市场有效、72 小时实践完成或实盘系统
 
 本文件把核心理论转换为一个低复杂度、可重放、可审计、可逐级晋升的自动交易系统。所有理论含义以核心理论中的 `T-*`、`DATA-*`、`H-*` 为准；本文件只规定系统如何实现和验证，不复制或另行发明理论。
 
@@ -569,6 +570,7 @@ flowchart TD
 | 顺序 | 里程碑 | 核心产物 | 验收闸门 | 相对工作量 |
 |---|---|---|---|---|
 | 0A | `M0A` 理论与设计基线 | 本文件、核心理论、Claim/Data/Hypothesis ID | 文档一致；未知与非主张明确 | 已完成本轮基线 |
+| 0A.1 | `M0A-RSI` synthetic primitive implementation | P0-RSI-01 contract、P0-RSI-02 pure synthetic strategy primitives、implementation manifest 与 synthetic tests | `P0-RSI-01_PASS / E0 / SYNTHETIC_PRIMITIVES_ONLY`：Sol 阶段审查与静态 contract 验收 PASS；contract 仍为 `REVIEW_READY / E0 / REJECT_FREEZE`，strategy binding `ABSENT_BY_DESIGN`，digest `38d572453045016bbdc314d184f9be87a608ec8bc36aabaf92d8c0ce742201e5`。禁止市场/历史数据、reader/network/exchange adapter、backtest、calibration、holdout、paper 或 trading；A3/January/February/March/G1 与活动 package 保持隔离不可写 | P0 合成原语优先 |
 | 1 | `M1` 数据基础 | Binance live 核心 raw、私有费率/账户遥测契约、OKX BTC 历史 L2 覆盖样本、Source Registry | 有 sequence 的流可检测 message gap；无 sequence 的流记录连接/轮询 coverage 与 censored/unknown；原始日志有 checksum；OKX 深度经试点选择 | L |
 | 0B | `M0B` 研究协议预注册 | `research_protocol`：episode、动作、标签、成本、切分和通过门槛 | 在生成最终特征/标签和查看锁定结果前版本冻结 | M |
 | 2 | `M2` Replay 与特征 | venue 适配、book builder、Q、Z/D/L/C/F/R/K、episode | 同版本重放 hash 一致；无 unresolved gap 的数据段才 eligible；无未来输入 | L |
@@ -613,12 +615,12 @@ flowchart TD
 
 新增 `describe-sealed-features` 把上述完整性门作为只读前置，并以 collection 边界独立回放 feature；它只报告观测数、min/max、1/5/50/95/99 分位数和质量标记计数，不写 artifact，不读取标签/收益，也不会给出阈值或方向建议。2026-07-22 的真实本地盘点有 14 个 `SEALED_CURRENT` collection（描述性时长相加 3,900 秒，未去重）；在这些集合上得到 82,219 条 feature row。`liquidation_unobserved` 为 72,144 行、`liquidation_censored` 为 10,075 行、`crowding_unavailable` 为 79 行。因此该报告只能说明当前样本中强平观测大量为空或受截断，绝不能把零值、任何分位数或 3,900 秒描述性时长解释为真实强平为零、充分覆盖、G1 通过或阈值依据。
 
-`research-readiness` 把只读 inventory、冻结 G1 policy 和 v2 protocol guard 汇总为操作导航；冻结 policy 存在时会执行 G1 只读验收并输出 collection/观测秒数/UTC 日期/小时桶缺口和 rejection reason 计数，但不持久化 PASS report、不创建 bundle，也不给出交易许可。当前真实运行显示 14 个 `SEALED_CURRENT` collection，G1 v1 合格数为 0，缺口为 24 个、86,400 秒、7 个 UTC 日期与 12 个小时桶；状态为 `COLLECTING/WAIT_DATA`。v1 protocol 已由 v2 guard 废止；v2 draft 的 role admission 已实现，但真实 future plans、G1 PASS report 与 exact bindings 仍为 `REQUIRED`，故尚不能 preregister/finalise。该摘要不能替代不可覆盖 G1 报告、bundle provenance、G2 结果或冻结研究。
+`research-readiness` 把只读 inventory、冻结 G1 policy 和 v2 protocol guard 汇总为操作导航；冻结 policy 存在时会执行 G1 只读验收并输出 collection/观测秒数/UTC 日期/小时桶缺口和 rejection reason 计数，但不持久化 PASS report、不创建 bundle，也不给出交易许可。2026-07-22 当时的运行显示 14 个 `SEALED_CURRENT` collection，G1 v1 合格数为 0，缺口为 24 个、86,400 秒、7 个 UTC 日期与 12 个小时桶；当时状态为 `COLLECTING/WAIT_DATA`。后续该精确 active G1 计划已进入 `TERMINAL_WAIT_DATA_PLAN_UNREACHABLE`，所以这段旧读数不能再作为当前采集状态。v1 protocol 已由 v2 guard 废止；v2 draft 的 role admission 已实现，但任何后续研究都需要独立授权的新 future plans、G1 PASS report 与 exact bindings，故尚不能 preregister/finalise。该摘要不能替代不可覆盖 G1 报告、bundle provenance、G2 结果或冻结研究。
 
-因此下一轮严格按以下 P0 次序推进：
+原计划的 P0 次序已被终态覆盖；当前只允许按以下边界解释：
 
-1. 保持活动部署不可变，完成 2026-07-23 至 07-29 的 G1 计划；首 slot 先验收 terminal、plan/registry/software binding、封存与 audit，最终达到至少 24/28、86,400 秒、7 日和 12 小时桶才写 PASS。
-2. 在任何 DEVELOPMENT/HOLDOUT outcome 打开前，冻结各自 future capture plan、equal-or-stricter acceptance、4H role window/context policy、PROBE-only action policy、软件摘要与一次性 holdout 资格；v2 中的 `REQUIRED` 未全部替换前不得 finalise。
+1. 保持终态 active G1 部署、plan、registry 与 evidence 不变；禁止补 slot、重跑、降门或覆盖，且不得再尝试让该精确计划达到 PASS。
+2. 只有新的独立权限建立新 plan identity、registry、evidence root 与 collector bundle 后，才可在任何 DEVELOPMENT/HOLDOUT outcome 打开前冻结 future capture plan、equal-or-stricter acceptance、4H role window/context policy、PROBE-only action policy、软件摘要与一次性 holdout 资格；v2 中的 `REQUIRED` 未全部替换前不得 finalise。
 3. 仅对 admitted、ACTUAL-only、逐 collection 归档可验证的窗口生成 feature/action/label/state artifact，执行正式 G2 基线、H-001–H-004 消融、校准、10/20 bps 成本代理、UTC 日 bootstrap 和集中度门；样本不足时输出 `INCONCLUSIVE/WAIT_DATA`。
 4. 只有 PROBE 获得明确锁定样本外增量，才另行预注册 ADD；只有完整 G2 通过，才扩展长期 shadow、paper 对账和故障演练。账户/Testnet/真实资金仍需独立授权。
 
@@ -626,7 +628,23 @@ flowchart TD
 
 ETF 与不可回补的 liquidation/ADL/保险流属于可取消的并行 archival sidecar：只有不影响 M1 核心路径且落在预先时间预算内才做；失败不阻塞 P0-R。G2/E2 后才扩接和评估，独立晋级后才允许成为 champion/risk-policy 依赖。
 
-### 9.2.2 采集证据更新（2026-07-22，最新）
+### 9.2.1A 有上限的 external historical diagnostic（E0-X）
+
+该支线的历史 v1 规则只允许 Jan `SEEN` 数据；它保留为审计记录。February 的 R1/A1 一次受 guard 获取已结束，现由 [Sol A2F1 acquisition-gap censoring 裁决](./config/sol_decision.s0-009-r1-acquisition-gap-censoring.a2f1.json) 封存为 `FEB2025_TERMINAL_WAIT_DATA_NOT_SCORED`：`2025-02-26` 官方 `bookDepth` 有 23 分钟内部空档，超过冻结 60 秒门。执行态为 `HOLD_BEFORE_ANY_NEW_ACQUISITION_OR_SCORING`；February 已 `SEEN`、未评分且独立角色永久消费。
+
+不得为 February 建立 input receipt、fresh report 或 score；禁止同月 builder replay、重试、重新获取、评分、fit、calibration fit、调参、阈值/状态重选或模型救援。唯一可研究路径是为未来未见输入设计通用 `OBSERVED_CADENCE_GAP_CENSOR_REQUIRED` 语义：schema、checksum、symbol、date、ordering 与 book-depth-level 仍 hard fail，receipt 必须记录 observed gap interval/censoring facts；不得设置 February 特例、修改冻结 60/300 秒阈值或伪造 coverage。这不授权 March 获取、验证或评分；其他日期仍须单独裁决。
+
+January v4 只能形成负面 E0-X development signal：development-test 1,022 个有效 episode 的 `max_state_concentration=0.8620`，因此冻结门为 `WAIT_DATA_COVERAGE`；两侧 candidate 的 log loss/Brier 都差于 D-only control，合计 122 个 eligible episode 仍 `selected_count=0`。这支持“进行一次低成本 falsification 是否复现失败”的优先级，不支持 H 失败、模型市场无效或任何晋级结论。
+
+February 一经读取即永久为 `SEEN`；本次因 cadence gap 终结为 `WAIT_DATA_NOT_SCORED`，不表示评分已经发生，也不允许以任何方式重开同月。A2 后不得对 February 作结果、coverage、H、G2、paper、部署或交易声明；G2 eligibility 与 trading authorization 始终为 false/denied。
+
+### 9.2.1B 可持续历史研究 chronology
+
+后续历史研究按版本而不是按“不断重跑同一月份”推进。每个新版本在任何 outcome 可见前必须冻结互不重叠的 `DEVELOPMENT`、`CALIBRATION`、`HOLDOUT` 日期角色；只在 DEVELOPMENT 建模、只在 CALIBRATION 校准，在两者结束后冻结唯一 candidate，再用一次性 receipt 打开更晚 HOLDOUT。任何被读取的数据窗口永久登记为 `SEEN`；失败后应退役或建立新 candidate version 并移向更晚数据，不得通过放宽覆盖/集中度门、改变成本或加入特征来救回已消费 holdout。
+
+该 chronology 是 E0-X 历史诊断与 G1/G2 的共同防泄漏原则，但两者资格链仍完全分离。external diagnostic 不能替代 G1、future DEVELOPMENT/CALIBRATION/HOLDOUT 或真实执行证据。原 active G1 已终态不可达；若要继续该研究路线，优先级是先取得独立的新 evidence-program 权限，再冻结新的 future plan，并在独立 future cohort 上验证。
+
+### 9.2.2 采集证据历史快照（2026-07-22）
 
 第六段独立 Binance BTCUSDT 正常前瞻窗口已完成：留存 19,073 条 `ACTUAL` raw/availability，持续 917.625 秒，其中 depth 8,992、aggTrade 8,962、mark 917、OI 169、`exchangeInfo` 30、snapshot 1、`forceOrder` 2。它从 00:50 延续至 01:05 UTC，零解析错误、零 book gap、零重连；raw 已封存，audit/replay digest 分别为 `1ad6c21…b63ee` 与 `12b6493…9b3e7`，并生成 11,313 条 feature row。六个独立正常窗口 bundle 的实际观测时长为 3,354.906 秒，6 条 collection 均逐项合格、所有库 audit valid，覆盖 2 个 UTC 日期和 3 个小时桶（23、00、01）；当时的不可覆盖草稿报告 SHA-256 为 `374a240…77774`。该历史报告状态为 `DRAFT_POLICY`，不能被新 G1 v1 追溯升级、绑定研究或证明市场状态/模型/执行有效性。
 
@@ -642,7 +660,9 @@ ETF 与不可回补的 liquidation/ADL/保险流属于可取消的并行 archiva
 
 `forward_capture_plan.g1.v1.json` 已在所有窗口前冻结，覆盖 2026-07-23 至 07-29 的 28 个 61 分钟 slot，并轮转 12 个 UTC 起始小时；`g1_data_acceptance.v1.json` 只接受该 plan 与 `source-registry.v3`，要求至少 24 个合格 collection、86,400 秒时间并集、7 个 UTC 日期和 12 个小时桶。每窗另有 stream count/gap、metadata、ACTUAL-only、零错误/重连及封存门。计划将整个 `trade_system` package 源码摘要纳入启动校验，并冻结 15 GiB 最低可用空间与 12 GiB 本计划最大占用。`supervise-capture-once` 只在完整 3,660 秒仍能放入窗口且目录不存在时返回 `RUN_SLOT`；迟到、已保留或资源不足均不连接网络。
 
-本机 `com.agent-trade-emotion.capture-supervisor` LaunchAgent 已部署，使用用户级安装包和 `~/Library/Application Support/agent-trade-emotion` 的只读配置/evidence 路径，避免 macOS 后台进程无法访问 `Documents`。首次直接从工作区启动确实因该隐私边界出现 `No module named trade_system`，没有创建 evidence；改为部署包后，离开工作区导入、plan/package 摘要匹配与 LaunchAgent `WAIT` 退出码 0 均已验证。当前 28 个 slot 全部 `PENDING`，第一个为 2026-07-23 00:00 UTC。该“已启用”只表示调度链在运行，不表示任何未来 slot 会成功、G1 会通过或交易能力存在。
+本机 `com.agent-trade-emotion.capture-supervisor` LaunchAgent 曾部署，使用用户级安装包和 `~/Library/Application Support/agent-trade-emotion` 的只读配置/evidence 路径，避免 macOS 后台进程无法访问 `Documents`。首次直接从工作区启动确实因该隐私边界出现 `No module named trade_system`，没有创建 evidence；改为部署包后，离开工作区导入、plan/package 摘要匹配与 LaunchAgent `WAIT` 退出码 0 均曾验证。“28 个 slot 全部 `PENDING`、第一个为 2026-07-23 00:00 UTC”只是启动前快照，已被后续 [active G1 v2 终态](./config/sol_decision.active-g1-plan-unreachable.v2.json) 覆盖：冻结计划可达到的 slot、时长和日期上界均不足，现为 `TERMINAL_WAIT_DATA_PLAN_UNREACHABLE`。不得把旧“已启用”或 `PENDING` 快照解释为计划仍在运行、可恢复或可能通过。
+
+HAR 后续 source/terms 支线也没有恢复该 G1：HAR1R4 的封存 manifest 是 `FAILURE / WAIT_DATA_SOURCE_CONTRACT_MISMATCH / WAIT_DATA_TERMS_D0_DENIED / legal_conclusion=false`；HAR1R5 只获准静态 gate 创建，尚无网络 activation 或 evidence manifest，且 data、backtest、trading 均为 false。
 
 G1 通过后，`build-features-g1-bundle` 只能读取 PASS 报告列出的合格 collection：它先核验报告内容摘要、每 collection 的 audit/replay 摘要和封存状态，再按 collection 独立重放，给 feature event/episode 加来源命名空间，并写出不可覆盖的 feature-bundle manifest。它不复制 raw，也不允许簿、滚动因子或 episode 状态跨 collection 延续；任何报告/目录/摘要错配均停止构建。该产物是 M2/M3 的输入证据边界，不是模型评价、G2 通过或自动交易许可。
 
@@ -890,5 +910,10 @@ G1 通过后，`build-features-g1-bundle` 只能读取 PASS 报告列出的合�
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| 1.4-P0-RSI-02 | 2026-07-23 | P0-RSI-01 静态契约验收与 Sol 阶段审查 PASS：`M0A-RSI` 状态同步为 `P0-RSI-01_PASS / E0 / SYNTHETIC_PRIMITIVES_ONLY`；仅授权纯合成 primitives/manifest/tests，contract 仍 `REVIEW_READY / E0 / REJECT_FREEZE`、binding `ABSENT_BY_DESIGN`，活动 G1 package 不可写 |
+| 1.4-P0-RSI-01 | 2026-07-23 | Sol 理论阶段门 PASS：`M0A-RSI` 转为 `THEORY_PASS / E0 / CONTRACT_DRAFTING`；仅授权 outcome-free contract/chronology freeze candidate、canonical serialization/SHA-256、static validator 与纯合成无 outcome fixtures，活动 G1 package 不可写 |
+| 1.4-A4 | 2026-07-23 | Sol A4 将 `M0A-RSI` 退回 `REWORK / E0`：等待 lane clock、gate-neutral controls、target ACK/rounding 语义经下一次 Sol PASS；不授权实现、历史读取、回测或交易 |
+| 1.4 | 2026-07-23 | 对齐核心理论 v2.0：`RSI-MTF-DRL-PM v0.2` 为 `DRAFT / E0 / REVIEW_READY`，v0.1 已 supersede；固定 Sol 审查→contract/chronology→Terra 合成原语→DEVELOPMENT→单层校准→freeze→one-time HOLDOUT 的未授权顺序，维持 A3/January/February/March/G1 隔离 |
+| 1.3 | 2026-07-23 | 对齐核心理论 v1.6：RSI-MTF-DLR-PM 仅为 future-only 理论 DRAFT，优先于任何实现/市场测试；A3/January/February/March/G1 继续隔离，当前 E0 |
 | 1.1 | 2026-07-22 | 落地四层目标架构、冻结 G1/episode/state/预注册协议、部署带代码/磁盘门的 LaunchAgent，当前状态更新为 COLLECTING/WAIT_DATA |
 | 1.0 | 2026-07-22 | 建立单标的最小架构、数据契约、三状态机、风险/OMS、P0–P2 路线和 E0–E5 发布闸门 |

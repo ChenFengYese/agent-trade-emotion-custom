@@ -1,4 +1,14 @@
 .runtime/
+.env
+.env.*
+!.env.example
+.venv/
+.DS_Store
+build/
+dist/
+coverage/
+htmlcov/
+.coverage
 *.egg-info/
 __pycache__/
 *.pyc
