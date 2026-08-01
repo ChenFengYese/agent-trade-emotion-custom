@@ -13,7 +13,11 @@ EXPECTED_ROLE_SKILLS = {
     "trade-bounded-selector",
 }
 CONTROLLER_SKILL = "run-theory-agent-e0-experiment"
-EXPECTED_SKILL_SOURCES = EXPECTED_ROLE_SKILLS | {CONTROLLER_SKILL}
+ACTION_CONTROLLER_SKILL = "run-theory-agent-action-discrimination-experiment"
+EXPECTED_SKILL_SOURCES = EXPECTED_ROLE_SKILLS | {
+    CONTROLLER_SKILL,
+    ACTION_CONTROLLER_SKILL,
+}
 
 
 def _frontmatter(text: str) -> dict[str, str]:
@@ -47,7 +51,7 @@ class TheoryPaperV2SkillPackageTests(unittest.TestCase):
             for name in EXPECTED_ROLE_SKILLS
         }
 
-    def test_exact_three_role_packages_and_one_controller_package_exist(self) -> None:
+    def test_exact_three_role_packages_and_two_controller_packages_exist(self) -> None:
         actual = {
             path.name
             for path in SKILL_ROOT.iterdir()
@@ -70,29 +74,53 @@ class TheoryPaperV2SkillPackageTests(unittest.TestCase):
                 },
             )
 
-        controller = SKILL_ROOT / CONTROLLER_SKILL
         controller_files = {
-            path.relative_to(controller).as_posix()
-            for path in controller.rglob("*")
-            if path.is_file()
-        }
-        self.assertEqual(
-            controller_files,
-            {
+            CONTROLLER_SKILL: {
                 "SKILL.md",
                 "agents/openai.yaml",
                 "references/experiment-protocol.md",
                 "references/recovery-contract.md",
                 "scripts/native_experiment_state.py",
             },
-        )
+            ACTION_CONTROLLER_SKILL: {
+                "SKILL.md",
+                "agents/openai.yaml",
+                "references/experiment-protocol.md",
+                "references/recovery-contract.md",
+                "scripts/native_action_state.py",
+            },
+        }
+        for name, expected_files in controller_files.items():
+            controller = SKILL_ROOT / name
+            actual_files = {
+                path.relative_to(controller).as_posix()
+                for path in controller.rglob("*")
+                if path.is_file()
+            }
+            self.assertEqual(actual_files, expected_files)
+            frontmatter = _frontmatter(
+                (controller / "SKILL.md").read_text(encoding="utf-8")
+            )
+            self.assertEqual(set(frontmatter), {"name", "description"})
+            self.assertEqual(frontmatter["name"], name)
+            self.assertLessEqual(len(frontmatter["description"]), 1024)
 
-        controller_frontmatter = _frontmatter(
-            (controller / "SKILL.md").read_text(encoding="utf-8")
+    def test_action_controller_is_frozen_offline_and_hindsight_safe(self) -> None:
+        package = SKILL_ROOT / ACTION_CONTROLLER_SKILL
+        text = (package / "SKILL.md").read_text(encoding="utf-8")
+        for fragment in (
+            "E0_OFFLINE_COUNTERFACTUAL",
+            "NONE_E0",
+            "all 192 role outputs",
+            "Challenger must not receive or see the Proposer output",
+            "Do not rewrite invalid JSON",
+            "Do not tune and rerun the same outcome window",
+        ):
+            self.assertIn(fragment, text)
+        metadata = _simple_openai_yaml(
+            (package / "agents" / "openai.yaml").read_text(encoding="utf-8")
         )
-        self.assertEqual(set(controller_frontmatter), {"name", "description"})
-        self.assertEqual(controller_frontmatter["name"], CONTROLLER_SKILL)
-        self.assertLessEqual(len(controller_frontmatter["description"]), 1024)
+        self.assertIn(f"${ACTION_CONTROLLER_SKILL}", metadata["default_prompt"])
 
     def test_skill_frontmatter_is_closed_and_trigger_descriptions_are_bounded(self) -> None:
         required_trigger_fragments = {

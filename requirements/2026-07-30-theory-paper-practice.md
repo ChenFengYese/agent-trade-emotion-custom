@@ -680,3 +680,50 @@
 - 2026-08-01：新 run 从 096 至 127 严格连续完成，每一组都在六对象验证后 write-once record 并立即 verify；最终 32/32 收集、deterministic evaluate 和终态 verify 全部完成。冻结门给出 `PRACTICAL_CLUSTER_PREFERRED`，原因是 blind Challenger 显著提高挑战类别覆盖；但两臂 32 次动作与经济诊断完全相同，因此目标评价为“工程与审查目标达成，动态交易改善未证明”。
 - 2026-08-01：最终验证中，与本次 transport、skill 和状态文档直接相关的 15 项测试全部通过；全项目 1164 项测试中 1162 项通过，另 2 项是冻结历史 R2 客户端将旧 HEAD `7ca3fc4...` 硬编码为 workspace identity 而产生的既存漂移错误。本次未修改该冻结历史客户端，也不把全项目测试报告为全绿。
 - 2026-07-31：用户要求先清理并提交当前工作区；新的原生总控在任何 worker 启动前停止。权威 run 保持 `completed=0 / next_sample=96 / READY_FOR_NATIVE_CODEX`，无半样本、无 event、无 evaluation，后续只能按 handoff 从 096 恢复。
+
+## 十五、动作可区分的原生 Agent 集群实验
+
+### 用户最终需要的交付结果
+
+- 在不修改上一轮 E0 理论、样本、输出、评分或结果的前提下，设计并运行一轮独立的动作可区分实验，判断三角色集群增加的反证覆盖能否转化为更忠实的持仓、分段加减仓、核心保留、退出和重入选择；
+- 从金融学、组合风险、市场路径分析、交易执行、实验设计、软件工程和 Agent 工程视角冻结完整协议，避免把“更大胆”、更高换手或事后收益误当作能力提升；
+- 将可量化的账户风险、组合最坏损失、增量风险收益、交易成本、机会成本、状态连续性和动作可行性留给确定性内核；将难以完全固定化的路径竞争、证据解释和可行集合内选择交给 Agent；
+- 只有在合同、样本、指标、停止条件和 evidence label 全部事前冻结后才允许第一次正式角色调用；实验结束后提交不可覆盖结果和证据索引。
+
+### 验收标准
+
+1. 上一轮权威 run `native-codex-e0-btcusdt-20260801T043054Z` 保持不可变；新实验使用新的 run ID、manifest、checkpoint、事件链、输出目录和结果 schema，不复用或改写既有 worker 输出；
+2. 新实验只使用上一份冻结 BTCUSDT 数据集中事前指定、连续且未用于上一轮原生角色调用的 `128..159` 点时窗口；必须在读取这些时点的未来 outcome 前冻结全部样本、状态 profile、分配函数、动作字典、计算公式、评分和终止规则，不按后续涨跌选择或删除时点；
+3. 每个 arm 在同一 case 接收相同的 canonical market bytes、counterfactual state、风险预算、监督状态、候选动作和确定性前瞻情景算术；未来价格、未来成交结果和另一 arm 输出不得进入角色输入；
+4. 样本状态必须按与 outcome 无关的确定性分配覆盖：空仓且 thesis 有效、CORE 持有、CORE+TACTICAL、战术退出后待重入、硬失效、风险预算受压、目标后延续审查和无人值守保护等必要决策状态；每种 profile 的理论目的、可行动作和禁止动作须事前登记；
+5. 候选动作至少覆盖 `WAIT / HOLD_CORE / OPEN_CORE / ADD_CONFIRMATION / ADD_TREND / REDUCE_TACTICAL / PARTIAL_TAKE_PROFIT / EXIT_WITH_REENTRY / REENTER_CORE / INVALIDATE_AND_EXIT`。动作出现频次、可行集合大小和 profile 覆盖须在首次 Agent 调用前通过机器预检；
+6. 确定性内核必须逐候选计算或明确 UNKNOWN：当前敞口、已用/剩余风险、所有 lot 同时失败的组合损失、增量最坏损失、成本和滑点压力、目标空间、净盈亏比、盈亏平衡概率门槛、监督可执行性以及退出后的重入义务。未校准路径不得伪装成精确胜率或 EV；
+7. Agent 只能从硬约束后的 feasible set 选择，不能修改事实、风险上限、state head、失效条件、可用时间、计算结果或交易权限；确定性系统不能用“谨慎”或默认空仓替代硬约束，也不能静默删除可行的持有、加仓或重入候选；
+8. 角色保持 Single-Strong 与 blind Proposer/Challenger/Selector 两臂等输入、等配置和每臂三语义轮；原生服务模型和精确 token 若仍无法机器证明相等，证据继续标为 practical，不得升级为严格 transport-attested；
+9. 评价必须分离四类指标：硬安全/状态忠实性、动作可区分与状态响应、Agent 审查与干预价值、后验多 horizon 经济诊断。实际亏损、未实现损益、成本、基准持有收益和相对机会损失保持不同字段；后验收益不得反写理论忠实性评分；
+10. topology 晋级不得只看语言覆盖。只有集群相对单 Agent 在零新增硬错误下产生可审计的动作差异，并且有益干预多于有害干预、理论忠实性提高且经济/回撤 guardrail 未恶化，才可给出 action-benefit 偏好；无动作差异必须裁决 `NO_ACTION_DISCRIMINATION`，差异证据不足必须裁决 `INCONCLUSIVE`；
+11. 至少执行 manifest/schema/profile/输入字节/PIT/事件链/write-once/恢复/确定性复算/未来数据隔离/非法动作拒绝测试；任何正式样本只能在六个语义对象全部通过后原子记录并推进一个 index；
+12. 最终报告必须明确区分：功能合同证明、Agent 拓扑差异、一次冻结历史诊断、预测有效性、成本后稳定盈利、paper 权限和 live 权限。前三者不得自动晋级后三者；
+13. 本轮授权仅覆盖新动作可区分实验的设计、离线实现、冻结样本、原生角色调用和确定性评估；不创建 101% 外生成本账户、不恢复或新建 automation、不连接 paper/live/真实账户、不发送订单。
+
+### 当前范围与明确不做
+
+- 复用当前 Core v2.1、Theory Agent V2 四层架构、现有冻结数据与确定性风险/回放组件，通过新版本合同和兼容 adapter 扩展；不把 legacy v1 或上一轮原生状态脚本扩张成新的业务核心；
+- 合成或 counterfactual state profile 只用于动作语义、状态治理和 Agent 选择鉴别，不作为市场预测样本；市场经济诊断只使用对应决策时点之后、角色不可见的冻结 bar；
+- 不依据 SNDK/HYPE 已知结果选择核心比例、加仓比例、阈值或成功定义；固定比例若为兼容现有 E0 回放而保留，必须标为实验 profile 而非通用理论常数；
+- 不用换手率、加仓次数、持仓时间或单次后验盈利单独奖励 Agent；合理的 HOLD、WAIT、REDUCE、EXIT 与 ADD 具有同等合法地位；
+- 不声称能够做到“确保不会出现任何问题”；采用失败关闭、可证伪假说、guardrail 和证据等级管理残余风险。
+
+### 当前主要任务与状态
+
+- 新实验授权、范围和不可后见边界：**已冻结**；
+- 上一轮无动作差异的结构性原因审查：**已完成。根因是单一参考状态链、缺少逐候选路径/风险/监督/重入比较对象、Selector 无冻结决策目标，以及旧确定性 selector 与有界 Agent 自主选择的职责冲突；该结论不回写旧 run**；
+- 四层目标设计、状态 profile、动作合同、指标与晋级门：**已完成并在首个正式 role call 前冻结于 `THEORY_AGENT_V2_ACTION_DISCRIMINATION_EXPERIMENT_v0_1.md`；不制造概率或 EV，后验经济指标只作描述性诊断**；
+- 新实验实现、角色 skill、恢复包与测试：**已完成。项目权威 skill 与用户级安装副本逐字节一致；正式 handoff 已绑定 run、manifest、config、schema、source dataset 与起始 checkpoint**；
+- 正式原生角色调用、持续 verify、评估与裁决：**正式 run `native-codex-action-e0a-btcusdt-20260801T064710Z` 已在零角色输出状态冻结，manifest digest=`3ef7153fe04e0e06ef1584a0e3d5f05fcc6a4b2538af59d2ee9a55ef6ac6780f`，起始 `completed=0 / next=128 / outputs=0 / integrity=PASS`；原生角色调用尚未开始**；
+- automation、paper/live 和 101% 外生成本账户：**不在授权范围**。
+
+### 需求变更记录
+
+- 2026-08-01：用户确认执行上一轮报告推荐的动作可区分实验，要求从金融、工程、市场分析—交易和 Agent 工程等视角进行全面、严谨且可行的推论与设计。该授权解释为独立离线反事实实验，不改变上一轮证据，不扩展为任何执行权限。
+- 2026-08-01：正式调用前预检发现并事前修正三项设计冲突：费用会使原 1.5R target 无法通过 1.5 净 RR 门、CORE+TACTICAL 的 marked gross 会机械删除 ADD_TREND、REDUCE 与 PARTIAL 在压力 profile 中经济实质重合；修订后 11 个动作均在至少一个 context 中真实可选。future reader 另改为必须验证 32-event terminal chain 才能构造，所有修订均发生在零正式 role output 状态。
