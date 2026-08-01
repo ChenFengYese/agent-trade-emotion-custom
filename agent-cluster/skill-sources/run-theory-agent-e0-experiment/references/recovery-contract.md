@@ -20,6 +20,7 @@ python3.12 agent-cluster/skill-sources/run-theory-agent-e0-experiment/scripts/na
 Continue only the exact `next_sample_index`. If it is null and status is
 `COLLECTION_COMPLETE_PENDING_EVALUATION`, run `evaluate`. If status is
 `EXPERIMENT_COMPLETE_PRACTICAL`, report the stored result and do not rerun.
+Use only the `native_input_transport.mode` frozen in that run's manifest.
 
 ## Interruption rule
 

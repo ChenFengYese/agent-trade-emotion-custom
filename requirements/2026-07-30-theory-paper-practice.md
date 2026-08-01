@@ -660,10 +660,10 @@
 - 新实验需求、权限与非后见边界：**已冻结**；
 - 新鲜 PIT 数据采集、冻结与数据质量门：**已完成第一份历史反事实 bundle；质量门 PASS，但其历史决策时同步输入状态保持 UNKNOWN**；
 - 正式生成 transport 预检：**原 `CODEX_EXEC_CHATGPT_LOGIN` v1.0 运行保持 NO-GO，原因是 JSONL 不提供有效服务模型证明且误用 `token_budget`；不得作为正式证据。app-server adapter 已作为可选技术资产完成专用验证，但按用户最新决定，不再作为原生 Codex 集群实验的阻断前置或主线**；
-- 原生 Codex 集群启动与跨窗口恢复包：**已完成并可恢复。总控 skill=`run-theory-agent-e0-experiment` 已建立并安装；根 `AGENTS.md` 已登记启动入口；本次唯一权威 practical run=`native-codex-e0-btcusdt-20260731T112457Z` 已冻结 32 个逐字节配对上下文、统一配置 `gpt-5.6-sol / medium / 每臂3轮`，manifest digest=`70144e3f597fca992c60bc6ccfcfc4afb07cb41ca24eea53a0edcc80ead874ff`，checkpoint=`READY_FOR_NATIVE_CODEX / next_sample=96 / completed=0`。`...T110012Z` 是零输出 pre-call superseded run；`...T111022Z` 仅含两组违反最终字节注入协议的工程诊断输出；二者均不进入样本分母**；
-- 32 组等条件 Agent 拓扑配对运行与 write-once 归档：**已暂停、未完成。唯一权威 run=`native-codex-e0-btcusdt-20260731T112457Z` 在用户要求版本化当前工作区后安全停于首样本前，verify PASS，checkpoint 为 `completed=0 / next_sample=96`；没有半样本、event 或 evaluation。恢复时必须由干净总控从 096 开始，旧 run 输出明确排除，不复制、不计入分母**；
-- 正式 E0 实验、双重评估与报告：**未开始**；
-- 第二轮 101% 外生成本实验：**等待本次前置闸门，不得提前实例化**。
+- 原生 Codex 集群启动与跨窗口恢复包：**已完成。总控 skill=`run-theory-agent-e0-experiment` 、根 `AGENTS.md` 入口、manifest/checkpoint/event 链和 handoff 均已实际使用。唯一权威 practical run 为 `native-codex-e0-btcusdt-20260801T043054Z`，manifest digest=`d1bb654f4a4dfa4a64eb2aeac2c903d56ca5cbcd0d4cded7a53aa9fdcd0495c2`，transport=`CLEAN_SINGLE_TURN_FORK_V1`。旧 T110012Z/T111022Z/T112457Z 继续排除**；
+- 32 组等条件 Agent 拓扑配对运行与 write-once 归档：**已完成。096..127 连续 32/32 组、192 份 schema-valid 输出和 32 个 digest-chained event 已归档；每组都在 record 后 verify，终态为 `EXPERIMENT_COMPLETE_PRACTICAL / completed=32 / next_sample=null`，context integrity 与 event chain 均 PASS**；
+- 正式 practical E0 实验、确定性评估与报告：**已完成。result digest=`b2fa08eb9dac647c6949c8c405a6ecb2eae55a7e654ed286fb8a7239c8b2d28d`，冻结结论=`PRACTICAL_CLUSTER_PREFERRED`。集群/单 Agent 平均挑战覆盖率为 `0.984375 / 0.6354167`，综合分为 `0.9895833 / 0.8706597`，硬错误均为 0。但两臂动作分布与逐样本选择完全相同，一小时诊断收益/成本/路径捕获也相同；故只支持“集群提高审查覆盖”，不支持“已改善动态交易行为或收益”**；
+- 第二轮 101% 外生成本实验：**未授权、未实例化；本次 practical 偏好不自动授予创建或运行权限**。
 
 ### 需求变更记录
 
@@ -675,4 +675,8 @@
 - 2026-07-31：用户明确指定新的合规运行 `native-codex-e0-btcusdt-20260731T112457Z`（manifest digest=`70144e3f597fca992c60bc6ccfcfc4afb07cb41ca24eea53a0edcc80ead874ff`）为本次唯一权威，要求从 `next_sample=96 / completed=0` 连续完成 96..127 的 32 组原生配对样本后执行 deterministic evaluate 与 verify。每样本严格使用同一 canonical context bytes；总控为唯一 writer；保持 `PRACTICAL_CODEX_CLUSTER_EXPERIMENT / E0_OFFLINE_COUNTERFACTUAL / NONE_E0`，不恢复 automation，不连接 paper/live/真实账户。
 - 2026-07-31：新 run 初始 `verify` 通过（context integrity 与 event chain 均 PASS），但当前 Agent 树的唯一额外槽位被只读样本编排器占用后，其创建 fresh role worker 返回 `collab spawn failed: agent thread limit reached`；中断已完成/旧分支未从树中释放。为避免违反“worker 无继承、不得读文件、context bytes 必须由 controller 直接内嵌”的冻结规则，本轮未降级为复用旧 worker、worker 自读文件或同一 worker 模拟多角色；sample 096 保持 0/6、未 record。
 - 2026-07-31：用户指定 `native-codex-e0-btcusdt-20260731T112457Z` 为唯一权威实际 run，并在新的原生总控窗口恢复。总控已在开始采样前完成 root `AGENTS.md`、项目 skill/职责合同、协议、恢复合同、manifest/checkpoint 的读取；`verify` 返回 context integrity 与 event chain 均为 PASS，严格从 096 开始，不读取或复用 T110012Z/T111022Z 的任何 worker 输出。
+- 2026-08-01：用户要求从已提交的干净版本继续原生 Codex 集群 E0 实验，并持续观察、核验其是否完成 32 组配对样本、确定性评估与最终 verify。恢复不授权修改理论、样本、阈值或评分标准，也不授权 automation、paper/live 或真实账户连接。
+- 2026-08-01：原生恢复连续验证了三种输入方式的边界：单条手工内嵌未完整，空启动后分段投递和首段随启动再续送都因 worker 在 `CONTEXT_END` 前结束而失败，并且 app 层向 multi-agent v2 子 Agent 直接输入返回 `direct app-server input is not allowed for multi-agent v2 sub-agents`。所有诊断 worker 均作废，无正式工件。随后的干净单轮继承诊断成功传递完整 096 上下文并返回 `PROPOSAL / SELF_REVIEW / SELECTION`，但明确不计入样本。据此授权范围内的最小工程调整是新建事前冻结的 practical run，只将 transport 改为 `CLEAN_SINGLE_TURN_FORK_V1`，不改市场输入、理论、输出 schema、评分或权限。
+- 2026-08-01：新 run 从 096 至 127 严格连续完成，每一组都在六对象验证后 write-once record 并立即 verify；最终 32/32 收集、deterministic evaluate 和终态 verify 全部完成。冻结门给出 `PRACTICAL_CLUSTER_PREFERRED`，原因是 blind Challenger 显著提高挑战类别覆盖；但两臂 32 次动作与经济诊断完全相同，因此目标评价为“工程与审查目标达成，动态交易改善未证明”。
+- 2026-08-01：最终验证中，与本次 transport、skill 和状态文档直接相关的 15 项测试全部通过；全项目 1164 项测试中 1162 项通过，另 2 项是冻结历史 R2 客户端将旧 HEAD `7ca3fc4...` 硬编码为 workspace identity 而产生的既存漂移错误。本次未修改该冻结历史客户端，也不把全项目测试报告为全绿。
 - 2026-07-31：用户要求先清理并提交当前工作区；新的原生总控在任何 worker 启动前停止。权威 run 保持 `completed=0 / next_sample=96 / READY_FOR_NATIVE_CODEX`，无半样本、无 event、无 evaluation，后续只能按 handoff 从 096 恢复。

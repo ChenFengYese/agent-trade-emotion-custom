@@ -1,6 +1,6 @@
 # 当前系统状态
 
-状态日期：2026-07-31
+状态日期：2026-08-01
 机器可验证覆盖层：[`config/current_system_status.v1.json`](./config/current_system_status.v1.json)
 验证器：[`trade_system/current_system_status.py`](./trade_system/current_system_status.py)
 
@@ -19,13 +19,14 @@
 - 第一轮只读回放严格使用 V1 cycle-0001 至 cycle-0024；A 组账本、动作和成交可精确复算，V1 源树摘要未变化。
 - 32 个 canonical 功能场景全部通过；这只证明注册的不变量实现闭合。
 - B–I 所需的事前持久战略状态、CORE/TACTICAL 角色、重入合同、动态几何和完整统一候选流在 V1 中不存在，不能用后续上涨或事后提案补造。因此第一轮终局为 `INCONCLUSIVE_NO_ADVANCE`。
-- 严格 transport-attested 的 32 组等预算 Agent 拓扑配对输出仍不存在，选择状态为 `INCONCLUSIVE_USE_SINGLE_AGENT`；这不证明集群较弱。当前唯一权威原生 Codex practical 实验是 `native-codex-e0-btcusdt-20260731T112457Z`：32 个逐字节配对上下文、`gpt-5.6-sol / medium / 每臂3轮` 配置和可恢复 checkpoint 已冻结，manifest digest=`70144e3f597fca992c60bc6ccfcfc4afb07cb41ca24eea53a0edcc80ead874ff`。实验依用户要求在首个样本前暂停，状态为 `completed=0 / next_sample=96`；该运行必须保留 `PRACTICAL_CODEX_CLUSTER_EXPERIMENT` 标签，不能冒充严格服务模型/token 预算证明。
+- 严格 transport-attested 的等服务模型/等 token 预算证据仍不存在。但原生 Codex practical 拓扑实验已在权威 run `native-codex-e0-btcusdt-20260801T043054Z` 完成 32/32 组、192 份语义输出、32 个链式事件与确定性评估；manifest digest=`d1bb654f4a4dfa4a64eb2aeac2c903d56ca5cbcd0d4cded7a53aa9fdcd0495c2`，result digest=`b2fa08eb9dac647c6949c8c405a6ecb2eae55a7e654ed286fb8a7239c8b2d28d`，最终 verify 为 context/event 双 PASS。冻结选择状态是 `PRACTICAL_CLUSTER_PREFERRED`：集群的平均挑战覆盖率为 0.984375，单 Agent 为 0.6354167，平均综合分分别为 0.9895833 和 0.8706597，两臂硬动作错误均为 0。
+- 该 practical 偏好只证明盲挑战与独立选择提高了结构化审查覆盖，没有证明动态交易行为或经济结果改善：两臂的 32 次选择完全相同（`HOLD_STATE` 31、`WAIT_FLAT` 1），一小时诊断净收益、交易成本和主路径捕获也完全相同。因此实验完成目标已达成，但“集群已改善持仓/加仓/重入/收益”的目标未被建立。
 - 第二轮与 `ceil_to_tick(1.01 × genesis_mark)` 外生初始成本设置均未创建，也没有新自动任务。完整状态与冻结进入合同见 [`requirements/2026-07-30-theory-paper-practice.md`](./requirements/2026-07-30-theory-paper-practice.md)。
 
 ## 尚未完成或未获授权
 
-- 原生 Agent 拓扑实验尚未产生 32 对输出，也未运行 practical E0 evaluation；恢复入口见 [`HANDOFF.md`](./agent-cluster/experiments/native-codex-e0-20260731/HANDOFF.md)。
-- 严格服务模型身份与精确 token 预算的 transport-attested 实验证据仍不存在；本机原生协作结果即使完成也不能提升为该证据等级。
+- 原生 Agent practical 拓扑实验已完成；结果与不可重跑的本地状态入口见 [`HANDOFF.md`](./agent-cluster/experiments/native-codex-e0-20260731/HANDOFF.md)。尚未完成的是能够识别动作与经济差异的后续冻结实验，不得用本次挑战覆盖提升代替。
+- 严格服务模型身份与精确 token 预算的 transport-attested 实验证据仍不存在；本次本机原生协作结果不能提升为该证据等级。
 - Theory Agent V2 第二轮本地 paper 实验、101% 外生成本实例、自动任务和任何账户连接均未创建或授权。
 - HAR1R5 仍只有静态 gate；真实数据许可、D0、合格数据集、样本外预测增量、成本后正期望和生产/实盘许可均未建立。
 - `.runtime/` 只保存本机可恢复状态且不进入 Git；当前提交用于版本化代码、合同、设计和恢复说明，不把本地运行记录转化为发布证据。

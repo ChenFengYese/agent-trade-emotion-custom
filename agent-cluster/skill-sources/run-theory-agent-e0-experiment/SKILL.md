@@ -34,16 +34,23 @@ authority.
 ## Native orchestration
 
 For one sample, read the exact canonical context bytes once and inject those
-same bytes into both arms.
+same bytes into both arms. Follow the immutable run manifest's
+`native_input_transport.mode`; do not silently substitute another transport.
+
+For `CLEAN_SINGLE_TURN_FORK_V1`, the controller creates a purpose-built current
+turn containing the exact context bytes and semantic schema. A fresh worker is
+spawned with `fork_turns="1"`, so it inherits that transport turn and no older
+controller history. The worker must not read the repository or use tools. This
+is a practical native transport boundary, not machine-attested byte transport.
 
 Use native Codex collaboration:
 
-1. Spawn one `SINGLE_STRONG_NATIVE` worker with no inherited conversation. Ask
-   it to perform Proposal, self-review, and bounded selection in sequence and
-   return the three schema-valid semantic objects.
-2. In parallel, spawn one Proposer and one blind Challenger with no inherited
-   conversation. Give each the same canonical context. Do not show the
-   proposal to the blind Challenger.
+1. Spawn one `SINGLE_STRONG_NATIVE` worker under the frozen transport mode.
+   Keep the same worker identity for Proposal, self-review, and bounded
+   selection, and return the three schema-valid semantic objects.
+2. In parallel, spawn one fresh Proposer and one fresh blind Challenger under
+   the same transport mode. Give each the same canonical context. Do not show
+   the proposal to the blind Challenger.
 3. After both cluster outputs return, spawn one Selector with the same context,
    proposal, and blind challenge. It must choose one exact `action_id` from
    `feasible_actions`.
@@ -60,7 +67,8 @@ smaller semantic output used for this comparison.
 ## Context and budget boundary
 
 - Pass the canonical context as task input; do not let a worker discover
-  additional repository or market data.
+  additional repository or market data. A clean single inherited transport
+  turn is task input, not authority to inherit older conversation history.
 - Use the same Codex model family and reasoning setting for all workers in one
   window when the product permits it.
 - Record observed differences honestly. Native subagent served-model identity

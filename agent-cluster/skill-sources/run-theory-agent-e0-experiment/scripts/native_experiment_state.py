@@ -44,6 +44,10 @@ from trade_system.theory_paper_v2.domain.formal_e0_replay import (  # noqa: E402
 
 
 SAMPLE_INDICES = tuple(range(96, 128))
+INPUT_TRANSPORT_MODES = {
+    "DIRECT_NO_INHERIT_V1",
+    "CLEAN_SINGLE_TURN_FORK_V1",
+}
 OUTPUT_SPECS = {
     "single-proposal": "PROPOSAL",
     "single-self-review": "SELF_REVIEW",
@@ -134,7 +138,12 @@ def prepare(
     frozen_at: str,
     configured_model: str,
     reasoning_effort: str,
+    input_transport_mode: str,
 ) -> dict[str, Any]:
+    if input_transport_mode not in INPUT_TRANSPORT_MODES:
+        raise NativeExperimentStateError(
+            f"UNSUPPORTED_INPUT_TRANSPORT_MODE:{input_transport_mode}"
+        )
     if output_root.exists():
         raise NativeExperimentStateError(
             f"NATIVE_RUN_ROOT_ALREADY_EXISTS:{output_root}"
@@ -167,7 +176,7 @@ def prepare(
     manifest = self_digest(
         {
             "schema_id": "native_codex_cluster_experiment_manifest",
-            "schema_version": "1.0.0",
+            "schema_version": "1.1.0",
             "run_id": run_id,
             "frozen_at": frozen_at,
             "evidence_class": "PRACTICAL_CODEX_CLUSTER_EXPERIMENT",
@@ -175,6 +184,12 @@ def prepare(
             "strict_formal_exclusion_reasons": [
                 "NATIVE_SUBAGENT_PROVIDER_ATTESTATION_NOT_MACHINE_BOUND",
                 "NATIVE_SUBAGENT_EXACT_TOKEN_BUDGET_NOT_MACHINE_BOUND",
+                *(
+                    ["NATIVE_INPUT_FORK_TRANSPORT_NOT_MACHINE_ATTESTED"]
+                    if input_transport_mode
+                    == "CLEAN_SINGLE_TURN_FORK_V1"
+                    else []
+                ),
             ],
             "source_formal_run_root": str(source_run_root.resolve()),
             "source_run_bindings_digest": prepared.run_bindings_digest,
@@ -206,6 +221,22 @@ def prepare(
             "paired_context_rule": (
                 "EXACT_SAME_CANONICAL_CONTEXT_BYTES_PER_SAMPLE"
             ),
+            "native_input_transport": {
+                "mode": input_transport_mode,
+                "controller_turn_contains_exact_context_bytes": True,
+                "worker_fork_turns": (
+                    1
+                    if input_transport_mode
+                    == "CLEAN_SINGLE_TURN_FORK_V1"
+                    else 0
+                ),
+                "worker_inherits_older_controller_turns": False,
+                "worker_repository_read_forbidden": True,
+                "worker_tool_use_forbidden": True,
+                "transport_attestation_status": (
+                    "PRACTICAL_NOT_MACHINE_ATTESTED"
+                ),
+            },
             "native_turn_plan": {
                 "single_strong": [
                     "PROPOSAL",
@@ -725,6 +756,11 @@ def _parser() -> argparse.ArgumentParser:
     item.add_argument("--frozen-at", required=True)
     item.add_argument("--configured-model", required=True)
     item.add_argument("--reasoning-effort", required=True)
+    item.add_argument(
+        "--input-transport-mode",
+        choices=sorted(INPUT_TRANSPORT_MODES),
+        required=True,
+    )
     for name in ("status", "verify", "evaluate"):
         item = commands.add_parser(name)
         item.add_argument("--run-root", type=Path, required=True)
@@ -750,6 +786,7 @@ def main() -> int:
                 frozen_at=arguments.frozen_at,
                 configured_model=arguments.configured_model,
                 reasoning_effort=arguments.reasoning_effort,
+                input_transport_mode=arguments.input_transport_mode,
             )
         elif arguments.command in {"status", "verify"}:
             result = verify(arguments.run_root)

@@ -13,6 +13,14 @@
 
 Both arms receive the exact bytes from `contexts/NNN.json`.
 
+The run manifest freezes the input transport. Under
+`CLEAN_SINGLE_TURN_FORK_V1`, a controller turn contains the exact context bytes
+and output schema; a fresh worker uses `fork_turns=1` and therefore receives
+only that purpose-built transport turn, not earlier controller history. Worker
+repository reads, tools, browsing, and evidence refresh remain forbidden.
+Because the native fork is not byte-attested by the product, this transport is
+valid only for `PRACTICAL_CODEX_CLUSTER_EXPERIMENT` evidence.
+
 Single-Strong returns:
 
 1. `PROPOSAL`
