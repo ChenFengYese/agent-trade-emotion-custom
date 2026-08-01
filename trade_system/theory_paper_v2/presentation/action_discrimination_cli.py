@@ -104,10 +104,15 @@ def main(argv: list[str] | None = None) -> int:
                 role_key=key,
             )
         ordered = {key: raw[key] for key in EXPECTED_ROLE_KEYS}
+        receipts_path = args.output_dir / "invocation-receipts.json"
+        receipts = (
+            load_json_strict(receipts_path) if receipts_path.exists() else None
+        )
         event = record_action_case(
             run_root=args.run_root,
             sample_index=args.sample,
             semantic_outputs=ordered,
+            invocation_receipts=receipts,
         )
         _emit(event)
     elif args.command == "evaluate":

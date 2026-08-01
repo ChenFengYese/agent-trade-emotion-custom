@@ -7,7 +7,7 @@ description: Resume or run the frozen Theory Agent V2 E0A action-discrimination 
 
 ## Authority
 
-1. Read `agent-cluster/experiments/native-codex-action-discrimination-e0a-20260801/HANDOFF.md`.
+1. Read `agent-cluster/experiments/native-codex-action-discrimination-e0a-inline-20260801/HANDOFF.md`.
 2. Treat its exact manifest, checkpoint, event head, config, dataset and design digests as authority. Do not reconstruct state from chat.
 3. Read [experiment-protocol.md](references/experiment-protocol.md) before any role call. Read [recovery-contract.md](references/recovery-contract.md) when a run is incomplete, interrupted, or inconsistent.
 4. Run `python3.12 -m trade_system.theory_paper_v2.presentation.action_discrimination_cli status --run-root <run-root>` and stop if integrity is not `PASS`.
@@ -26,11 +26,11 @@ The root/controller is the only artifact writer. Role agents return JSON only an
 
 For the exact `next_sample_index`:
 
-1. Generate the `single-strong-bundle` packet. Spawn one clean native subagent that returns the three nested outputs in order of reasoning: proposal, self-review, selection.
-2. Generate the cluster proposal packet and blind challenge packet from the same frozen context. Spawn clean, independent native subagents. The Challenger must not receive or see the Proposer output.
-3. Generate the cluster selector packet only after proposal and blind challenge are returned. Spawn a clean native Selector; it sees the common context plus those two frozen outputs.
+1. Generate the `single-strong-bundle` packet. Spawn one clean native subagent with `fork_turns=none` and put the complete canonical packet directly in its initial message. It returns the three nested outputs in order of reasoning: proposal, self-review, selection.
+2. Generate the cluster proposal packet and blind challenge packet from the same frozen context. Spawn clean, independent native subagents using the same direct-inline initial-message protocol. The Challenger must not receive or see the Proposer output.
+3. Generate the cluster selector packet only after proposal and blind challenge are returned. Spawn a clean native Selector with the complete selector packet directly inline; it sees the common context plus those two frozen outputs.
 4. Do not rewrite invalid JSON, infer missing fields, substitute action synonyms, or repair content. Validation failure leaves the sample incomplete and stops the run.
-5. Put the four raw response files in a temporary case directory and call `record`. The kernel validates six semantic outputs before it writes the event or advances the checkpoint.
+5. Put the four raw response files and exact `invocation-receipts.json` in a temporary case directory and call `record`. Each receipt binds the role, child task, packet digest and byte length, `fork_turns=none`, context digest, and controller-observed tool/external-data status. The kernel validates six semantic outputs and all receipts before it writes the event or advances the checkpoint.
 6. Immediately run `status`; continue only if the completed count, next index, output count, and event head all agree.
 7. Process one sample at a time through 159. Do not parallel-write cases.
 

@@ -38,6 +38,7 @@ from .formal_e0_batch_store import load_prepared_formal_e0_run
 
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _MUTABLE_NAMES = {"current", "latest"}
 EXPECTED_ROLE_KEYS = tuple(OUTPUT_SPECS)
 INITIAL_EVENT_HEAD = "0" * 64
@@ -182,7 +183,7 @@ def _load_config(path: Path) -> dict[str, Any]:
     verify_self_digest(value, "config_digest")
     if (
         value.get("schema_id") != "action_discrimination_experiment_config"
-        or value.get("schema_version") != "1.0.0"
+        or value.get("schema_version") not in {"1.0.0", "1.1.0"}
         or value.get("decision_indices_inclusive") != [128, 159]
         or value.get("system_mode") != SYSTEM_MODE
         or value.get("external_execution_authority") != EXECUTION_AUTHORITY
@@ -214,6 +215,9 @@ def prepare_action_experiment(
     if any(part.casefold() in _MUTABLE_NAMES for part in run_root.parts):
         raise ActionExperimentStoreError("MUTABLE_RUN_PATH_FORBIDDEN")
     config = _load_config(Path(config_path))
+    role_contract = config.get("role_contract")
+    if not isinstance(role_contract, Mapping):
+        raise ActionExperimentStoreError("ROLE_CONTRACT_INVALID")
     adapter = FrozenActionDatasetAdapter(Path(source_run_root))
     design_path = Path(design_path).resolve()
     if not design_path.is_file():
@@ -318,7 +322,19 @@ def prepare_action_experiment(
             "config_digest": config["config_digest"],
             "semantic_schema_digest": canonical_digest(SEMANTIC_OUTPUT_SCHEMA),
             "role_transport": {
-                "kind": "CODEX_NATIVE_SUBAGENT_COLLABORATION",
+                "kind": role_contract.get("transport"),
+                "delivery_protocol": role_contract.get(
+                    "delivery_protocol", "LEGACY_UNSPECIFIED"
+                ),
+                "clean_fork_turns": role_contract.get(
+                    "clean_fork_turns", "UNSPECIFIED"
+                ),
+                "invocation_receipt_required": role_contract.get(
+                    "invocation_receipt_required", False
+                ),
+                "transport_preflight": role_contract.get(
+                    "transport_preflight"
+                ),
                 "served_model_attestation": "UNAVAILABLE",
                 "exact_token_budget_attestation": "UNAVAILABLE",
                 "workspace_tool_use_attestation": "CONTROLLER_OBSERVED_ONLY",
@@ -375,6 +391,56 @@ def _checkpoint_value(run_root: Path) -> dict[str, Any]:
     return value
 
 
+_INVOCATION_RECEIPT_KEYS = frozenset(
+    {
+        "role_key",
+        "agent_task_id",
+        "delivery_protocol",
+        "fork_turns",
+        "packet_digest",
+        "packet_byte_length",
+        "context_digest",
+        "tool_use_status",
+        "external_data_status",
+        "served_model_attestation",
+        "token_budget_attestation",
+        "formal_role_call",
+        "response_json_only",
+    }
+)
+
+
+def _validate_invocation_receipt(
+    *,
+    role_key: str,
+    receipt: Mapping[str, Any],
+    context_digest: str,
+) -> None:
+    if not isinstance(receipt, Mapping) or frozenset(receipt) != _INVOCATION_RECEIPT_KEYS:
+        raise ActionExperimentStoreError("INVOCATION_RECEIPT_SHAPE_INVALID")
+    if (
+        receipt.get("role_key") != role_key
+        or not isinstance(receipt.get("agent_task_id"), str)
+        or not str(receipt["agent_task_id"]).strip()
+        or receipt.get("delivery_protocol")
+        != "INITIAL_MESSAGE_DIRECT_INLINE_CANONICAL_PACKET_V1"
+        or receipt.get("fork_turns") != "none"
+        or not isinstance(receipt.get("packet_digest"), str)
+        or _DIGEST.fullmatch(str(receipt["packet_digest"])) is None
+        or type(receipt.get("packet_byte_length")) is not int
+        or int(receipt["packet_byte_length"]) <= 0
+        or receipt.get("context_digest") != context_digest
+        or receipt.get("tool_use_status") != "NO_TOOL_CALL_OBSERVED"
+        or receipt.get("external_data_status")
+        != "NO_EXTERNAL_DATA_OBSERVED"
+        or receipt.get("served_model_attestation") != "UNATTESTED"
+        or receipt.get("token_budget_attestation") != "UNATTESTED"
+        or receipt.get("formal_role_call") is not True
+        or receipt.get("response_json_only") is not True
+    ):
+        raise ActionExperimentStoreError("INVOCATION_RECEIPT_INVALID")
+
+
 def record_action_case(
     *,
     run_root: Path,
@@ -394,6 +460,22 @@ def record_action_case(
     if frozenset(semantic_outputs) != frozenset(EXPECTED_ROLE_KEYS):
         raise ActionExperimentStoreError("ROLE_OUTPUT_KEYS_INVALID")
     context = _context(run_root, sample_index)
+    direct_transport = (
+        manifest.get("role_transport", {}).get("delivery_protocol")
+        == "INITIAL_MESSAGE_DIRECT_INLINE_CANONICAL_PACKET_V1"
+    )
+    receipts = invocation_receipts or {}
+    if direct_transport:
+        if frozenset(receipts) != frozenset(EXPECTED_ROLE_KEYS):
+            raise ActionExperimentStoreError(
+                "DIRECT_INLINE_INVOCATION_RECEIPTS_REQUIRED"
+            )
+        for role_key in EXPECTED_ROLE_KEYS:
+            _validate_invocation_receipt(
+                role_key=role_key,
+                receipt=receipts[role_key],
+                context_digest=str(context["context_digest"]),
+            )
     validations = {
         role_key: validate_semantic_output(
             role_key=role_key,
@@ -424,7 +506,6 @@ def record_action_case(
             )
         ),
     )
-    receipts = invocation_receipts or {}
     output_digests: dict[str, str] = {}
     for role_key in EXPECTED_ROLE_KEYS:
         receipt = receipts.get(role_key, {})
@@ -541,6 +622,15 @@ def verify_action_experiment(run_root: Path) -> dict[str, Any]:
                 output=output["semantic_output"],
                 context=context,
             )
+            if (
+                manifest.get("role_transport", {}).get("delivery_protocol")
+                == "INITIAL_MESSAGE_DIRECT_INLINE_CANONICAL_PACKET_V1"
+            ):
+                _validate_invocation_receipt(
+                    role_key=role_key,
+                    receipt=output.get("invocation_receipt", {}),
+                    context_digest=str(context["context_digest"]),
+                )
         previous = str(event["event_digest"])
         completed += 1
     checkpoint = _checkpoint_value(run_root)

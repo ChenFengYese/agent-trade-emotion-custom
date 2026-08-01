@@ -46,7 +46,14 @@ SOURCE_RUN = (
     / "formal-e0-btcusdt-20260731T103131Z"
 )
 CONFIG = ROOT / "config" / "theory_agent_v2.action_discrimination_e0a.v1.json"
+CONFIG_V11 = (
+    ROOT / "config" / "theory_agent_v2.action_discrimination_e0a.v1_1.json"
+)
 DESIGN = ROOT / "THEORY_AGENT_V2_ACTION_DISCRIMINATION_EXPERIMENT_v0_1.md"
+TRANSPORT_ADDENDUM = (
+    ROOT
+    / "THEORY_AGENT_V2_ACTION_DISCRIMINATION_TRANSPORT_ADDENDUM_v0_1.md"
+)
 
 
 def _semantic(role_key: str, context: dict, *, selected_offset: int = 0) -> dict:
@@ -113,6 +120,27 @@ def _semantic(role_key: str, context: dict, *, selected_offset: int = 0) -> dict
         "system_mode": "E0_OFFLINE_COUNTERFACTUAL",
         "external_execution_authority": "NONE_E0",
         "executable": False,
+    }
+
+
+def _invocation_receipts(context: dict) -> dict[str, dict]:
+    return {
+        role_key: {
+            "role_key": role_key,
+            "agent_task_id": f"test-{role_key}",
+            "delivery_protocol": "INITIAL_MESSAGE_DIRECT_INLINE_CANONICAL_PACKET_V1",
+            "fork_turns": "none",
+            "packet_digest": "a" * 64,
+            "packet_byte_length": 100,
+            "context_digest": context["context_digest"],
+            "tool_use_status": "NO_TOOL_CALL_OBSERVED",
+            "external_data_status": "NO_EXTERNAL_DATA_OBSERVED",
+            "served_model_attestation": "UNATTESTED",
+            "token_budget_attestation": "UNATTESTED",
+            "formal_role_call": True,
+            "response_json_only": True,
+        }
+        for role_key in EXPECTED_ROLE_KEYS
     }
 
 
@@ -228,6 +256,47 @@ class ActionDiscriminationTests(unittest.TestCase):
                 sample_index=128,
                 semantic_outputs=outputs,
             )
+
+    def test_v11_direct_inline_successor_binds_same_contexts_and_receipts(self) -> None:
+        successor = prepare_action_experiment(
+            runtime_root=self.runtime,
+            run_id="action-e0a-v11-test",
+            source_run_root=SOURCE_RUN,
+            config_path=CONFIG_V11,
+            design_path=TRANSPORT_ADDENDUM,
+            frozen_at="2026-08-01T08:00:00Z",
+        )
+        old_manifest = load_json_strict(
+            self.run_root / "frozen" / "manifest.json"
+        )
+        new_manifest = load_json_strict(successor / "frozen" / "manifest.json")
+        self.assertEqual(
+            [row["context_digest"] for row in old_manifest["context_rows"]],
+            [row["context_digest"] for row in new_manifest["context_rows"]],
+        )
+        self.assertEqual(
+            new_manifest["role_transport"]["delivery_protocol"],
+            "INITIAL_MESSAGE_DIRECT_INLINE_CANONICAL_PACKET_V1",
+        )
+        context = load_json_strict(
+            successor / "frozen" / "contexts" / "sample-128.json"
+        )
+        outputs = {key: _semantic(key, context) for key in EXPECTED_ROLE_KEYS}
+        with self.assertRaises(ActionExperimentStoreError):
+            record_action_case(
+                run_root=successor,
+                sample_index=128,
+                semantic_outputs=outputs,
+            )
+        record_action_case(
+            run_root=successor,
+            sample_index=128,
+            semantic_outputs=outputs,
+            invocation_receipts=_invocation_receipts(context),
+        )
+        self.assertEqual(
+            verify_action_experiment(successor)["completed_count"], 1
+        )
 
     def test_outcome_evaluation_is_blocked_before_all_outputs(self) -> None:
         with self.assertRaises(ActionDiscriminationError):

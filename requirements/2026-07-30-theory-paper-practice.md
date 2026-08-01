@@ -720,10 +720,11 @@
 - 上一轮无动作差异的结构性原因审查：**已完成。根因是单一参考状态链、缺少逐候选路径/风险/监督/重入比较对象、Selector 无冻结决策目标，以及旧确定性 selector 与有界 Agent 自主选择的职责冲突；该结论不回写旧 run**；
 - 四层目标设计、状态 profile、动作合同、指标与晋级门：**已完成并在首个正式 role call 前冻结于 `THEORY_AGENT_V2_ACTION_DISCRIMINATION_EXPERIMENT_v0_1.md`；不制造概率或 EV，后验经济指标只作描述性诊断**；
 - 新实验实现、角色 skill、恢复包与测试：**已完成。项目权威 skill 与用户级安装副本逐字节一致；正式 handoff 已绑定 run、manifest、config、schema、source dataset 与起始 checkpoint**；
-- 正式原生角色调用、持续 verify、评估与裁决：**正式 run `native-codex-action-e0a-btcusdt-20260801T064710Z` 已在零角色输出状态冻结，manifest digest=`3ef7153fe04e0e06ef1584a0e3d5f05fcc6a4b2538af59d2ee9a55ef6ac6780f`，起始 `completed=0 / next=128 / outputs=0 / integrity=PASS`；原生角色调用尚未开始**；
+- 正式原生角色调用、持续 verify、评估与裁决：**首个 run `native-codex-action-e0a-btcusdt-20260801T064710Z` 已作为缺包失败关闭且不得重试。successor `native-codex-action-e0a-inline-btcusdt-20260801T070500Z` 已在零输出状态冻结，manifest digest=`71cf6cf58e4f57cb916ec7ca8bcbeac4e2e15ddc46162becce59de3ad69da27c`；32 个 context/state/calculation/matrix digest 与失败 run 逐 index 全等，起始 `completed=0 / next=128 / outputs=0 / integrity=PASS`，角色调用尚未开始**；
 - automation、paper/live 和 101% 外生成本账户：**不在授权范围**。
 
 ### 需求变更记录
 
 - 2026-08-01：用户确认执行上一轮报告推荐的动作可区分实验，要求从金融、工程、市场分析—交易和 Agent 工程等视角进行全面、严谨且可行的推论与设计。该授权解释为独立离线反事实实验，不改变上一轮证据，不扩展为任何执行权限。
 - 2026-08-01：正式调用前预检发现并事前修正三项设计冲突：费用会使原 1.5R target 无法通过 1.5 净 RR 门、CORE+TACTICAL 的 marked gross 会机械删除 ADD_TREND、REDUCE 与 PARTIAL 在压力 profile 中经济实质重合；修订后 11 个动作均在至少一个 context 中真实可选。future reader 另改为必须验证 32-event terminal chain 才能构造，所有修订均发生在零正式 role output 状态。
+- 2026-08-01：首个正式 run 的 clean Single/Proposer/Challenger 均因 fork 未传递上一工具输出中的 packet 而返回缺包错误。总控按冻结停止条件原地停机，未 record、未读 outcome，也未把失败追认为 diagnostic。随后在不写正式 run 的独立传输诊断中，`fork_turns=none` child 通过 initial message 直接内联完整 15,402-byte sample-128 proposal packet，回传 packet/context/sample/choice-count 四个锚点均精确相等且无截断。需求新增 v1.1 transport-only successor：必须把完整 canonical packet 直接内联到 clean child 首条消息；不得改变 context、数据、金融公式、评分或失败 run。
