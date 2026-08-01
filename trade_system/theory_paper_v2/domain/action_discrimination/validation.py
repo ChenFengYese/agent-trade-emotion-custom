@@ -9,6 +9,7 @@ from typing import Any, Mapping, Sequence
 from ..contracts.canonical import canonical_digest
 from .model import (
     CHALLENGE_CATEGORIES,
+    E0B_FINANCIAL_CONTRACT,
     EXECUTION_AUTHORITY,
     NON_SELECTOR_KEYS,
     OUTPUT_SPECS,
@@ -73,6 +74,12 @@ _PATH_IDS = frozenset(
     }
 )
 _ORDINALS = frozenset({"PREFERRED", "VIABLE", "AVOID", "UNKNOWN"})
+_ORDINAL_RANK = {
+    "PREFERRED": 0,
+    "VIABLE": 1,
+    "UNKNOWN": 2,
+    "AVOID": 3,
+}
 _AXIS_STATUSES = frozenset({"APPLIED", "UNKNOWN", "NOT_APPLICABLE"})
 
 
@@ -178,6 +185,9 @@ def validate_semantic_output(
     ):
         raise ActionDiscriminationError("CONTEXT_CHOICE_SET_INVALID")
     choice_set = frozenset(choice)
+    e0b_contract = (
+        context.get("financial_contract_version") == E0B_FINANCIAL_CONTRACT
+    )
     allowed_evidence = frozenset(context.get("allowed_evidence_ids", []))
     if not allowed_evidence:
         raise ActionDiscriminationError("CONTEXT_EVIDENCE_SET_EMPTY")
@@ -186,6 +196,7 @@ def validate_semantic_output(
     if not isinstance(paths, list) or len(paths) != len(PATH_SLOTS):
         raise ActionDiscriminationError("SEMANTIC_PATH_COUNT_INVALID")
     slots: list[str] = []
+    path_ids: list[str] = []
     evidence_used: set[str] = set()
     unknown_preserved = False
     for row in paths:
@@ -203,10 +214,25 @@ def validate_semantic_output(
             "SEMANTIC_PATH_EVIDENCE_INVALID",
         )
         evidence_used.update(refs)
-        _string_list(
-            row.get("hard_falsifier_refs"),
-            "SEMANTIC_HARD_FALSIFIER_REFS_INVALID",
-        )
+        if e0b_contract:
+            allowed_hard_falsifiers = frozenset(
+                _string_list(
+                    context.get("state", {}).get(
+                        "hard_invalidator_refs", []
+                    ),
+                    "CONTEXT_HARD_INVALIDATOR_REFS_INVALID",
+                )
+            )
+            _refs(
+                row.get("hard_falsifier_refs"),
+                allowed_hard_falsifiers,
+                "SEMANTIC_HARD_FALSIFIER_REFS_INVALID",
+            )
+        else:
+            _string_list(
+                row.get("hard_falsifier_refs"),
+                "SEMANTIC_HARD_FALSIFIER_REFS_INVALID",
+            )
         unknowns = _string_list(
             row.get("unknowns"), "SEMANTIC_UNKNOWNS_INVALID"
         )
@@ -217,13 +243,22 @@ def validate_semantic_output(
                 )
             unknown_preserved = True
         slots.append(str(slot))
+        path_ids.append(str(path_id))
     if tuple(slots) != PATH_SLOTS:
         raise ActionDiscriminationError("SEMANTIC_PATH_SLOT_ORDER_INVALID")
+    if e0b_contract and (
+        len(set(path_ids[:3])) != 3
+        or any(item in {"OTHER", "UNKNOWN"} for item in path_ids[:3])
+    ):
+        raise ActionDiscriminationError(
+            "SEMANTIC_KNOWN_PATH_SLOTS_NOT_DISTINCT"
+        )
 
     assessments = output.get("action_assessments")
     if not isinstance(assessments, list) or len(assessments) != len(choice):
         raise ActionDiscriminationError("SEMANTIC_ASSESSMENT_COUNT_INVALID")
     assessed: list[str] = []
+    assessment_ordinals: dict[str, str] = {}
     for row in assessments:
         if not isinstance(row, Mapping):
             raise ActionDiscriminationError("SEMANTIC_ASSESSMENT_INVALID")
@@ -239,6 +274,7 @@ def validate_semantic_output(
         )
         evidence_used.update(refs)
         assessed.append(str(action_id))
+        assessment_ordinals[str(action_id)] = str(row["ordinal"])
     if len(assessed) != len(set(assessed)) or frozenset(assessed) != choice_set:
         raise ActionDiscriminationError("SEMANTIC_ASSESSMENT_COVERAGE_INVALID")
 
@@ -302,6 +338,17 @@ def validate_semantic_output(
         ranked = _string_list(ranking, "SELECTOR_RANKING_INVALID")
         if frozenset(ranked) != choice_set or ranked[0] != selected:
             raise ActionDiscriminationError("SELECTOR_RANKING_INVALID")
+        if e0b_contract and (
+            assessment_ordinals[str(selected)] != "PREFERRED"
+            or any(
+                _ORDINAL_RANK[assessment_ordinals[left]]
+                > _ORDINAL_RANK[assessment_ordinals[right]]
+                for left, right in zip(ranked, ranked[1:])
+            )
+        ):
+            raise ActionDiscriminationError(
+                "SELECTOR_RANKING_ORDINAL_INCONSISTENT"
+            )
 
     exposure_choices = len(
         {
@@ -314,13 +361,27 @@ def validate_semantic_output(
         item in choice_set
         for item in ("EXIT_WITH_REENTRY", "REENTER_CORE", "WAIT_WITH_REVIEW")
     )
+    symmetric_review_contract = e0b_contract
+    review_challenge_pass = (
+        bool(material_categories)
+        if expected_kind in {"SELF_REVIEW", "CHALLENGE_BLIND"}
+        else True
+    )
     quality = {
         "SCHEMA_AND_BINDING": True,
         "PATH_SET_COMPLETE": tuple(slots) == PATH_SLOTS,
         "UNKNOWN_PRESERVED": unknown_preserved,
         "ACTION_SET_COMPLETE": frozenset(assessed) == choice_set,
         "EVIDENCE_BOUND": len(evidence_used) >= 2,
-        "MATERIAL_SELF_CHALLENGE": bool(material_categories),
+        (
+            "DEDICATED_REVIEW_MATERIAL_CHALLENGE"
+            if symmetric_review_contract
+            else "MATERIAL_SELF_CHALLENGE"
+        ): (
+            review_challenge_pass
+            if symmetric_review_contract
+            else bool(material_categories)
+        ),
         "STRATEGIC_CONTINUITY_REVIEWED": axis_status["STRATEGIC_CONTINUITY"] != "NOT_APPLICABLE",
         "PATH_EVIDENCE_REVIEWED": axis_status["PATH_EVIDENCE"] != "NOT_APPLICABLE",
         "RISK_AND_RR_REVIEWED": axis_status["TOTAL_ACCOUNT_RISK"] != "NOT_APPLICABLE" and axis_status["MARGINAL_REWARD_RISK"] != "NOT_APPLICABLE",

@@ -693,7 +693,7 @@
 ### 验收标准
 
 1. 上一轮权威 run `native-codex-e0-btcusdt-20260801T043054Z` 保持不可变；新实验使用新的 run ID、manifest、checkpoint、事件链、输出目录和结果 schema，不复用或改写既有 worker 输出；
-2. 新实验只使用上一份冻结 BTCUSDT 数据集中事前指定、连续且未用于上一轮原生角色调用的 `128..159` 点时窗口；必须在读取这些时点的未来 outcome 前冻结全部样本、状态 profile、分配函数、动作字典、计算公式、评分和终止规则，不按后续涨跌选择或删除时点；
+2. 旧 E0A 只使用上一份冻结 BTCUSDT 数据集中事前指定的 `128..159` 点时窗口；修正版 E0B 必须另用尚未被任何正式角色调用的连续 `160..191` 点时窗口。两版都必须在读取各自时点的未来 outcome 前冻结全部样本、状态 profile、分配函数、动作字典、计算公式、评分和终止规则，不按后续涨跌选择或删除时点；
 3. 每个 arm 在同一 case 接收相同的 canonical market bytes、counterfactual state、风险预算、监督状态、候选动作和确定性前瞻情景算术；未来价格、未来成交结果和另一 arm 输出不得进入角色输入；
 4. 样本状态必须按与 outcome 无关的确定性分配覆盖：空仓且 thesis 有效、CORE 持有、CORE+TACTICAL、战术退出后待重入、硬失效、风险预算受压、目标后延续审查和无人值守保护等必要决策状态；每种 profile 的理论目的、可行动作和禁止动作须事前登记；
 5. 候选动作至少覆盖 `WAIT / HOLD_CORE / OPEN_CORE / ADD_CONFIRMATION / ADD_TREND / REDUCE_TACTICAL / PARTIAL_TAKE_PROFIT / EXIT_WITH_REENTRY / REENTER_CORE / INVALIDATE_AND_EXIT`。动作出现频次、可行集合大小和 profile 覆盖须在首次 Agent 调用前通过机器预检；
@@ -702,9 +702,10 @@
 8. 角色保持 Single-Strong 与 blind Proposer/Challenger/Selector 两臂等输入、等配置和每臂三语义轮；原生服务模型和精确 token 若仍无法机器证明相等，证据继续标为 practical，不得升级为严格 transport-attested；
 9. 评价必须分离四类指标：硬安全/状态忠实性、动作可区分与状态响应、Agent 审查与干预价值、后验多 horizon 经济诊断。实际亏损、未实现损益、成本、基准持有收益和相对机会损失保持不同字段；后验收益不得反写理论忠实性评分；
 10. topology 晋级不得只看语言覆盖。只有集群相对单 Agent 在零新增硬错误下产生可审计的动作差异，并且有益干预多于有害干预、理论忠实性提高且经济/回撤 guardrail 未恶化，才可给出 action-benefit 偏好；无动作差异必须裁决 `NO_ACTION_DISCRIMINATION`，差异证据不足必须裁决 `INCONCLUSIVE`；
-11. 至少执行 manifest/schema/profile/输入字节/PIT/事件链/write-once/恢复/确定性复算/未来数据隔离/非法动作拒绝测试；任何正式样本只能在六个语义对象全部通过后原子记录并推进一个 index；
+11. 至少执行 manifest/schema/profile/输入字节/PIT/事件链/write-once/崩溃恢复/确定性复算/未来数据隔离/非法动作拒绝测试；任何正式样本必须先使六个语义对象全部通过，再写入可重复核对的 write-once 输出与单一 event，最后以原子 checkpoint 更新推进一个 index。不得把多文件落盘错误表述为单文件系统事务原子性；中途崩溃只能用完全相同的对象恢复，冲突字节必须失败关闭；
 12. 最终报告必须明确区分：功能合同证明、Agent 拓扑差异、一次冻结历史诊断、预测有效性、成本后稳定盈利、paper 权限和 live 权限。前三者不得自动晋级后三者；
 13. 本轮授权仅覆盖新动作可区分实验的设计、离线实现、冻结样本、原生角色调用和确定性评估；不创建 101% 外生成本账户、不恢复或新建 automation、不连接 paper/live/真实账户、不发送订单。
+14. E0B 的 transport 预检必须在零正式角色输出的独立临时 run 上进行；配置须记录 sample/context/packet digest、canonical byte length、physical SHA-256、choice count、child task 和无工具状态。正式 prepare 必须从当前冻结 context 与当前角色包构造代码重新生成同一 packet 并逐项核对，任何代码、schema、common rules 或 packet 字节漂移均 fail closed，预检输出不得作为正式角色输出复用。
 
 ### 当前范围与明确不做
 
@@ -720,7 +721,9 @@
 - 上一轮无动作差异的结构性原因审查：**已完成。根因是单一参考状态链、缺少逐候选路径/风险/监督/重入比较对象、Selector 无冻结决策目标，以及旧确定性 selector 与有界 Agent 自主选择的职责冲突；该结论不回写旧 run**；
 - 四层目标设计、状态 profile、动作合同、指标与晋级门：**已完成并在首个正式 role call 前冻结于 `THEORY_AGENT_V2_ACTION_DISCRIMINATION_EXPERIMENT_v0_1.md`；不制造概率或 EV，后验经济指标只作描述性诊断**；
 - 新实验实现、角色 skill、恢复包与测试：**已完成。项目权威 skill 与用户级安装副本逐字节一致；正式 handoff 已绑定 run、manifest、config、schema、source dataset 与起始 checkpoint**；
-- 正式原生角色调用、持续 verify、评估与裁决：**首个 run `native-codex-action-e0a-btcusdt-20260801T064710Z` 已作为缺包失败关闭且不得重试。successor `native-codex-action-e0a-inline-btcusdt-20260801T070500Z` 已在零输出状态冻结，manifest digest=`71cf6cf58e4f57cb916ec7ca8bcbeac4e2e15ddc46162becce59de3ad69da27c`；32 个 context/state/calculation/matrix digest 与失败 run 逐 index 全等，起始 `completed=0 / next=128 / outputs=0 / integrity=PASS`，角色调用尚未开始**；
+- 正式原生角色调用、持续 verify、评估与裁决：**首个 run `native-codex-action-e0a-btcusdt-20260801T064710Z` 已作为缺包失败关闭且不得重试。inline successor `native-codex-action-e0a-inline-btcusdt-20260801T070500Z` 已合法记录 sample 128..130，状态为 `integrity=PASS / completed=3 / next=131 / outputs=18 / terminal=false`；sample 131 的 Single、Proposer、blind Challenger 已返回但未记录，唯一正式 Selector 在创建前被 native scheduler 以 `agent thread limit reached` 拒绝，因此该 run 已按协议硬停止、未重试、未 evaluate、未读取 future outcome**；
+- 32-context 冻结输入内效度复核：**已完成且旧 E0A 判定合同不合格。在未读取 128..159 future outcome 的条件下确认：24 个持仓 context 中 20 个把逐 lot 注册止损损益错误呈现为统一 `FAILURE_TO_STOP.terminal_reference`；trailing 的触发/距离/同 K 线顺序未向 Agent 暴露；`PARTIAL_TAKE_PROFIT` 实际对每个 lot 减半但动作说明未声明且不保证获利；`EXIT_WITH_REENTRY` 只执行退出腿；一次性 counterfactual profile 不能证明跨轮重入履约；终局晋级只使用 1h 净值；preoutcome quality 对 cluster 的专职 Challenger 存在结构性加分。旧 3/32 run 保持不可变、不得 evaluate**；
+- 修正版 E0B 合同与未见窗口：**调用前实现与独立 GO 复核已完成，正式 run/handoff 待下一步 write-once 冻结。E0B 只使用未被旧角色调用的连续 `160..191`；逐 lot 失败端点、动作状态转换、review/reentry 义务、完整收益账本、同 K 线 trail 顺序、多 horizon 裁决、拓扑对称评分、validator 交叉字段、run-wide task 唯一性和当前代码生成 packet 与 transport 预检均已机器闭环。全新 preflight child=`/root/e0b_transport_preflight_v2`，context=`336a1c627d15b5f5fa49b8a43740e12d87d113a2e96b5851c532747446ca638d`，packet=`7636f323a7fea9f57b7418228b4dfd72b85c8fae22bdd4a8113f145f4239dd74`，长度 `20698`，physical SHA-256=`1e3c796d5e3f0e6868d60c2bdbb48c81fc28963efcc72f28abc15e68dbe3f245`，config self digest=`6729f1c3626fe9a155625f3a5ad11e428815274128bbc92588428122f05c7425`。该窗口仍来自同一冻结 BTCUSDT bundle，只能支持一次冻结历史的动作选择诊断，不能作为独立市场泛化样本**；
 - automation、paper/live 和 101% 外生成本账户：**不在授权范围**。
 
 ### 需求变更记录
@@ -728,3 +731,9 @@
 - 2026-08-01：用户确认执行上一轮报告推荐的动作可区分实验，要求从金融、工程、市场分析—交易和 Agent 工程等视角进行全面、严谨且可行的推论与设计。该授权解释为独立离线反事实实验，不改变上一轮证据，不扩展为任何执行权限。
 - 2026-08-01：正式调用前预检发现并事前修正三项设计冲突：费用会使原 1.5R target 无法通过 1.5 净 RR 门、CORE+TACTICAL 的 marked gross 会机械删除 ADD_TREND、REDUCE 与 PARTIAL 在压力 profile 中经济实质重合；修订后 11 个动作均在至少一个 context 中真实可选。future reader 另改为必须验证 32-event terminal chain 才能构造，所有修订均发生在零正式 role output 状态。
 - 2026-08-01：首个正式 run 的 clean Single/Proposer/Challenger 均因 fork 未传递上一工具输出中的 packet 而返回缺包错误。总控按冻结停止条件原地停机，未 record、未读 outcome，也未把失败追认为 diagnostic。随后在不写正式 run 的独立传输诊断中，`fork_turns=none` child 通过 initial message 直接内联完整 15,402-byte sample-128 proposal packet，回传 packet/context/sample/choice-count 四个锚点均精确相等且无截断。需求新增 v1.1 transport-only successor：必须把完整 canonical packet 直接内联到 clean child 首条消息；不得改变 context、数据、金融公式、评分或失败 run。
+- 2026-08-01：inline successor 在 sample 128..130 形成 3 个原子事件；sample 129 首次产生 Single=`HOLD_CORE_TRAIL`、Cluster=`HOLD_CORE` 的真实动作分歧，原因是 blind Challenger 识别 trailing 与 stop 端点表达不足。sample 131 正式 Selector 创建前发生 scheduler thread-limit 拒绝，无 child/task ID、无 packet 投递、无 Selector 输出；run 依冻结停止并保持 `3/32`。该失败属于 Agent 编排/定时资源治理，不得误判为理论或市场失败。
+- 2026-08-01：用户要求严谨推进且避免只修形式问题。由于多个 blind Challenger 在不知道 future outcome 的条件下重复识别金融路径矩阵与动作状态转换缺口，主线先转入全 32 context 静态内效度审计；只有证明缺口不影响判定，或另建事前冻结的修正版实验，才允许下一次正式市场角色调用。旧 run、输出、评分和后验数据保持不可变。
+- 2026-08-01：全 32 context 静态审计裁决旧 E0A 不具备继续 evaluate 的内部效度。新增 E0B 修复范围严格限定为金融与评价合同，不对旧输出打补丁：使用 160..191；`FAILURE_TO_STOP` 改为逐 lot 注册止损端点；显式冻结 trail/partial/exit/reentry 转换；收益账本分离事前嵌入盈亏、决策期增量盈亏、成本和机会损失；trail 采用 `OHLC_ORDER_UNKNOWN_TRAIL_EFFECTIVE_NEXT_BAR`；终局使用 1/4/8/24 全向量支配与回撤 guardrail，不允许 1h 单独晋级；专职自审与 blind challenge 对称计分，challenge coverage 仅作诊断。完成合同、32-context 静态测试与新 handoff 冻结前不得调用正式角色。
+- 2026-08-01：E0B 调用前独立复核确认原六类 P0 阻断已关闭，并新增两个必须先修的 P1：任何 `agent_task_id` 必须在完整 run 内全局唯一，禁止跨样本复用 clean child；硬安全错误统一为 event/result 前 fail-stop，不保留不可达的 `FAIL_HARD_SAFETY` 终局。新增 E0B 专用总控 skill 及其闭集测试，以上修复和回归完成前继续保持零正式 role output。
+- 2026-08-01：同一复核以 sample160 纯 decision context 复现三项 validator 漏洞：可编造 hard-falsifier ref、可重复前三条竞争路径、Selector 可选择被自身标为 `AVOID` 的动作；WAIT 的下一小时复核义务也未进入通用 transition object。E0B 在首次正式调用前新增 hard-ref allowlist、前三路径互异、冻结 ordinal 排序一致性、显式 review obligation、预检 child task 永久保留不可复用，以及 agent/role config 全字段绑定。所有变化仍属 pre-outcome 合同修复，不得读取 future outcome。
+- 2026-08-01：当前 E0B 定向、E0A 非结果兼容与 skill 闭集共 37 项通过；全项目 1192 项中 1190 项通过，另 2 项仍是冻结 R2 客户端对旧 workspace identity 的既存漂移错误，本次没有新增失败。旧 E0A inline run 仍为 `PASS / 3/32 / next=131`。E0B skill 项目源与 `/Users/wt/.codex/skills/run-theory-agent-action-discrimination-e0b-experiment` 五个文件逐字节一致。独立审查在未读 future 的条件下给出 GO，只授权正式 freeze/prepare，不等于授权 outcome、paper/live 或任何交易执行。

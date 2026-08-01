@@ -147,3 +147,24 @@
 若原生运行无法机器证明服务模型与精确 token 预算相等，必须保留
 `PRACTICAL_CODEX_CLUSTER_EXPERIMENT` 证据标签，不得改称严格
 transport-attested paired evidence。
+
+## 八、Theory Agent V2 动作判别 E0B 入口
+
+当用户要求继续、恢复或运行修正版动作判别实验时：
+
+1. 使用 `$run-theory-agent-action-discrimination-e0b-experiment`；
+2. 完整读取
+   `agent-cluster/experiments/native-codex-action-discrimination-e0b-20260801/HANDOFF.md`；
+3. 只以 handoff 指向的 E0B `manifest.json`、`checkpoint.json`、事件链、
+   source receipt 和 digest 为跨窗口状态，不使用旧 E0A 或聊天摘要补齐；
+4. 仅处理 status 返回的精确 `next_sample_index`，每个样本使用一个 clean
+   Single-Strong、独立 Proposer、blind Challenger 和后置 Selector；完整
+   canonical packet 必须直接位于各 child 的 initial message；
+5. 六对象和调用收据全部验证后才能 record，随后立即 status；只允许在已验证
+   event 边界切换新窗口；
+6. `completed=32 / outputs=192 / terminal=true` 前严禁读取 future outcome；
+7. 始终保持 `E0_OFFLINE_COUNTERFACTUAL`、`NONE_E0`、不可执行，不恢复或创建
+   automation，不连接 paper/live/账户/订单/凭据/资金。
+
+本实验只能形成 `PRACTICAL_CODEX_ACTION_DISCRIMINATION_EXPERIMENT` 的一次
+同源冻结历史诊断；不能证明跨轮重入履约、预测有效性、稳定盈利或生产就绪。

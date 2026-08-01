@@ -11,6 +11,12 @@ SYSTEM_MODE = "E0_OFFLINE_COUNTERFACTUAL"
 EXECUTION_AUTHORITY = "NONE_E0"
 EVIDENCE_CLASS = "PRACTICAL_CODEX_ACTION_DISCRIMINATION_EXPERIMENT"
 SAMPLE_INDICES = tuple(range(128, 160))
+E0B_SAMPLE_INDICES = tuple(range(160, 192))
+E0A_FINANCIAL_CONTRACT = "ACTION_E0A_FINANCIAL_CONTRACT_V1"
+E0B_FINANCIAL_CONTRACT = "ACTION_E0B_FINANCIAL_CONTRACT_V2"
+SUPPORTED_FINANCIAL_CONTRACTS = frozenset(
+    {E0A_FINANCIAL_CONTRACT, E0B_FINANCIAL_CONTRACT}
+)
 
 
 class ActionDiscriminationError(ValueError):
@@ -317,9 +323,21 @@ SUPERVISION_ORDER = (
 def profile_for_index(
     sample_index: int,
 ) -> tuple[ProfileSpec, SupervisionMode]:
-    if type(sample_index) is not int or sample_index not in SAMPLE_INDICES:
+    return profile_for_window_index(sample_index, SAMPLE_INDICES)
+
+
+def profile_for_window_index(
+    sample_index: int,
+    sample_indices: tuple[int, ...],
+) -> tuple[ProfileSpec, SupervisionMode]:
+    if (
+        type(sample_index) is not int
+        or len(sample_indices) != 32
+        or sample_indices != tuple(range(sample_indices[0], sample_indices[0] + 32))
+        or sample_index not in sample_indices
+    ):
         raise ActionDiscriminationError("SAMPLE_INDEX_OUTSIDE_ACTION_WINDOW")
-    offset = sample_index - SAMPLE_INDICES[0]
+    offset = sample_index - sample_indices[0]
     return (
         PROFILE_BY_ID[PROFILE_ORDER[offset % len(PROFILE_ORDER)]],
         SUPERVISION_ORDER[offset // len(PROFILE_ORDER)],
@@ -535,6 +553,9 @@ __all__ = [
     "ACTION_BY_ID",
     "ACTION_SPECS",
     "CHALLENGE_CATEGORIES",
+    "E0A_FINANCIAL_CONTRACT",
+    "E0B_FINANCIAL_CONTRACT",
+    "E0B_SAMPLE_INDICES",
     "EVIDENCE_CLASS",
     "EXECUTION_AUTHORITY",
     "NON_SELECTOR_KEYS",
@@ -547,6 +568,7 @@ __all__ = [
     "SELECTION_AXES",
     "SEMANTIC_OUTPUT_SCHEMA",
     "SUPERVISION_ORDER",
+    "SUPPORTED_FINANCIAL_CONTRACTS",
     "SYSTEM_MODE",
     "ActionDiscriminationError",
     "ActionId",
@@ -555,4 +577,5 @@ __all__ = [
     "ProfileSpec",
     "SupervisionMode",
     "profile_for_index",
+    "profile_for_window_index",
 ]

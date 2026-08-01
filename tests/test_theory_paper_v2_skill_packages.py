@@ -14,9 +14,13 @@ EXPECTED_ROLE_SKILLS = {
 }
 CONTROLLER_SKILL = "run-theory-agent-e0-experiment"
 ACTION_CONTROLLER_SKILL = "run-theory-agent-action-discrimination-experiment"
+ACTION_E0B_CONTROLLER_SKILL = (
+    "run-theory-agent-action-discrimination-e0b-experiment"
+)
 EXPECTED_SKILL_SOURCES = EXPECTED_ROLE_SKILLS | {
     CONTROLLER_SKILL,
     ACTION_CONTROLLER_SKILL,
+    ACTION_E0B_CONTROLLER_SKILL,
 }
 
 
@@ -51,7 +55,7 @@ class TheoryPaperV2SkillPackageTests(unittest.TestCase):
             for name in EXPECTED_ROLE_SKILLS
         }
 
-    def test_exact_three_role_packages_and_two_controller_packages_exist(self) -> None:
+    def test_exact_three_role_packages_and_three_controller_packages_exist(self) -> None:
         actual = {
             path.name
             for path in SKILL_ROOT.iterdir()
@@ -83,6 +87,13 @@ class TheoryPaperV2SkillPackageTests(unittest.TestCase):
                 "scripts/native_experiment_state.py",
             },
             ACTION_CONTROLLER_SKILL: {
+                "SKILL.md",
+                "agents/openai.yaml",
+                "references/experiment-protocol.md",
+                "references/recovery-contract.md",
+                "scripts/native_action_state.py",
+            },
+            ACTION_E0B_CONTROLLER_SKILL: {
                 "SKILL.md",
                 "agents/openai.yaml",
                 "references/experiment-protocol.md",
@@ -121,6 +132,27 @@ class TheoryPaperV2SkillPackageTests(unittest.TestCase):
             (package / "agents" / "openai.yaml").read_text(encoding="utf-8")
         )
         self.assertIn(f"${ACTION_CONTROLLER_SKILL}", metadata["default_prompt"])
+
+        e0b_package = SKILL_ROOT / ACTION_E0B_CONTROLLER_SKILL
+        e0b_text = (e0b_package / "SKILL.md").read_text(encoding="utf-8")
+        for fragment in (
+            "E0_OFFLINE_COUNTERFACTUAL",
+            "NONE_E0",
+            "all 192 role outputs",
+            "blind Challenger must not receive or see the Proposer output",
+            "Every task ID is globally unique for the full run",
+            "Do not tune and rerun the same outcome window",
+        ):
+            self.assertIn(fragment, e0b_text)
+        e0b_metadata = _simple_openai_yaml(
+            (e0b_package / "agents" / "openai.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertIn(
+            f"${ACTION_E0B_CONTROLLER_SKILL}",
+            e0b_metadata["default_prompt"],
+        )
 
     def test_skill_frontmatter_is_closed_and_trigger_descriptions_are_bounded(self) -> None:
         required_trigger_fragments = {

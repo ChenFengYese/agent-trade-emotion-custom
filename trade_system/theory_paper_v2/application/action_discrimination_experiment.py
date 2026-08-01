@@ -10,9 +10,9 @@ from ..domain.action_discrimination.evaluation import (
     terminal_result,
 )
 from ..domain.action_discrimination.model import (
+    E0B_FINANCIAL_CONTRACT,
     EXECUTION_AUTHORITY,
     OUTPUT_SPECS,
-    SAMPLE_INDICES,
     SEMANTIC_OUTPUT_SCHEMA,
     SYSTEM_MODE,
     ActionDiscriminationError,
@@ -26,6 +26,7 @@ from ..domain.contracts.canonical import (
 from ..infrastructure.action_discrimination_store import (
     EXPECTED_ROLE_KEYS,
     FrozenOutcomeDatasetAdapter,
+    load_frozen_action_context,
     verify_action_experiment,
 )
 
@@ -37,13 +38,33 @@ SINGLE_BUNDLE_KEYS = (
 )
 
 
-_COMMON_ROLE_RULES = (
+_COMMON_ROLE_RULES_E0A = (
     "Use only the supplied frozen point-in-time context. Do not use tools, "
     "files, network, memory, later prices or outside facts. The objects are "
     "offline research candidates, never orders. Do not invent numeric "
     "probabilities, expected value or Kelly sizing. Preserve typed UNKNOWN. "
     "Assess every action in selector_choice_set exactly once. Evidence refs "
-    "must come from allowed_evidence_ids. Return JSON only, with no markdown."
+    "must come from allowed_evidence_ids. Treat action_transition_contract, "
+    "terminal_policy, accounting_scope, review deadlines and typed UNKNOWN as "
+    "binding; never infer an unmodeled same-bar trail fill or future reentry. "
+    "Return JSON only, with no markdown."
+)
+
+
+_COMMON_ROLE_RULES_E0B = (
+    "Use only the supplied frozen point-in-time context. Do not use tools, "
+    "files, network, memory, later prices or outside facts. The objects are "
+    "offline research candidates, never orders. Do not invent numeric "
+    "probabilities, expected value or Kelly sizing. Preserve typed UNKNOWN. "
+    "Assess every action in selector_choice_set exactly once. Evidence refs "
+    "must come from allowed_evidence_ids. Treat action_transition_contract, "
+    "terminal_policy, accounting_scope, review deadlines and typed UNKNOWN as "
+    "binding. PRIMARY, ALTERNATIVE and NULL must use three distinct known "
+    "path_ids; hard_falsifier_refs may only use state.hard_invalidator_refs. "
+    "Use ordinal order PREFERRED, VIABLE, UNKNOWN, AVOID. A Selector must rank "
+    "actions in that order and select a PREFERRED action. Never infer an "
+    "unmodeled same-bar trail fill or future reentry. "
+    "Return JSON only, with no markdown."
 )
 
 
@@ -69,14 +90,7 @@ _ROLE_RULES = {
 
 
 def load_context(run_root: Path, sample_index: int) -> dict[str, Any]:
-    if sample_index not in SAMPLE_INDICES:
-        raise ActionDiscriminationError("SAMPLE_OUTSIDE_FROZEN_WINDOW")
-    return load_json_strict(
-        Path(run_root)
-        / "frozen"
-        / "contexts"
-        / f"sample-{sample_index:03d}.json"
-    )
+    return load_frozen_action_context(Path(run_root), sample_index)
 
 
 def role_packet(
@@ -90,6 +104,26 @@ def role_packet(
     """Build an allowlisted native-subagent packet without outcome access."""
 
     context = load_context(run_root, sample_index)
+    return build_role_packet_from_context(
+        context=context,
+        role=role,
+        proposal=proposal,
+        challenge=challenge,
+    )
+
+
+def build_role_packet_from_context(
+    *,
+    context: Mapping[str, Any],
+    role: str,
+    proposal: Mapping[str, Any] | None = None,
+    challenge: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a role packet from one already manifest-bound context."""
+
+    sample_index = context.get("sample_index")
+    if type(sample_index) is not int:
+        raise ActionDiscriminationError("ROLE_PACKET_SAMPLE_INVALID")
     if role == "single-strong-bundle":
         task = (
             "Act as one Single-Strong identity. First produce single-proposal, "
@@ -122,7 +156,12 @@ def role_packet(
         "schema_version": "1.0.0",
         "sample_index": sample_index,
         "role": role,
-        "common_rules": _COMMON_ROLE_RULES,
+        "common_rules": (
+            _COMMON_ROLE_RULES_E0B
+            if context.get("financial_contract_version")
+            == E0B_FINANCIAL_CONTRACT
+            else _COMMON_ROLE_RULES_E0A
+        ),
         "role_task": task,
         "context": context,
         "upstream_outputs": upstream,
@@ -159,13 +198,22 @@ def evaluate_completed_action_experiment(
 
     run_root = Path(run_root).resolve()
     status = verify_action_experiment(run_root)
-    if status["completed_count"] != len(SAMPLE_INDICES) or not status["terminal"]:
-        raise ActionDiscriminationError("OUTCOME_EVALUATION_BEFORE_OUTPUT_FREEZE")
     manifest = load_json_strict(run_root / "frozen" / "manifest.json")
+    bounds = manifest.get("decision_indices_inclusive")
+    if (
+        not isinstance(bounds, list)
+        or len(bounds) != 2
+        or any(type(item) is not int for item in bounds)
+        or bounds[1] - bounds[0] != 31
+    ):
+        raise ActionDiscriminationError("FROZEN_SAMPLE_WINDOW_INVALID")
+    sample_indices = tuple(range(bounds[0], bounds[1] + 1))
+    if status["completed_count"] != len(sample_indices) or not status["terminal"]:
+        raise ActionDiscriminationError("OUTCOME_EVALUATION_BEFORE_OUTPUT_FREEZE")
     adapter = FrozenOutcomeDatasetAdapter(source_run_root, run_root)
     events: list[dict[str, Any]] = []
     diagnostics: list[dict[str, Any]] = []
-    for sample_index in SAMPLE_INDICES:
+    for sample_index in sample_indices:
         event = load_json_strict(
             run_root / "events" / f"sample-{sample_index:03d}.json"
         )
@@ -199,6 +247,7 @@ def evaluate_completed_action_experiment(
 
 __all__ = [
     "SINGLE_BUNDLE_KEYS",
+    "build_role_packet_from_context",
     "evaluate_completed_action_experiment",
     "load_context",
     "parse_role_output",

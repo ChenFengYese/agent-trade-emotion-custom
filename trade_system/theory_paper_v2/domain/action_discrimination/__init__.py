@@ -9,6 +9,9 @@ or grants execution authority.
 from .model import (
     ACTION_SPECS,
     CHALLENGE_CATEGORIES,
+    E0A_FINANCIAL_CONTRACT,
+    E0B_FINANCIAL_CONTRACT,
+    E0B_SAMPLE_INDICES,
     OUTPUT_SPECS,
     PROFILE_ORDER,
     SAMPLE_INDICES,
@@ -21,11 +24,15 @@ from .model import (
     ProfileSpec,
     SupervisionMode,
     profile_for_index,
+    profile_for_window_index,
 )
 
 __all__ = [
     "ACTION_SPECS",
     "CHALLENGE_CATEGORIES",
+    "E0A_FINANCIAL_CONTRACT",
+    "E0B_FINANCIAL_CONTRACT",
+    "E0B_SAMPLE_INDICES",
     "OUTPUT_SPECS",
     "PROFILE_ORDER",
     "SAMPLE_INDICES",
@@ -38,4 +45,5 @@ __all__ = [
     "ProfileSpec",
     "SupervisionMode",
     "profile_for_index",
+    "profile_for_window_index",
 ]

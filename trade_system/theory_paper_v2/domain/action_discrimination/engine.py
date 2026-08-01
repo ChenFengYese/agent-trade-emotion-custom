@@ -14,6 +14,8 @@ from typing import Any, Iterable, Mapping, Sequence
 from ..contracts.canonical import canonical_digest, canonical_decimal
 from .model import (
     ACTION_BY_ID,
+    E0A_FINANCIAL_CONTRACT,
+    E0B_FINANCIAL_CONTRACT,
     EXECUTION_AUTHORITY,
     PATH_SLOTS,
     SYSTEM_MODE,
@@ -313,6 +315,8 @@ def state_document(
     profile: ProfileSpec,
     supervision: SupervisionMode,
     measurements: Sequence[Mapping[str, Any]],
+    *,
+    financial_contract_version: str = E0A_FINANCIAL_CONTRACT,
 ) -> dict[str, Any]:
     mark = _measurement_value(measurements, "E-MARK")
     lots = state_lots(profile, mark)
@@ -337,6 +341,26 @@ def state_document(
         "external_execution_authority": EXECUTION_AUTHORITY,
         "executable": False,
     }
+    if financial_contract_version == E0B_FINANCIAL_CONTRACT:
+        value["schema_version"] = "2.0.0"
+        value["financial_contract_version"] = financial_contract_version
+        value["reentry_contract"] = (
+            {
+                "status": "OPEN",
+                "created_by_action": "PRIOR_EXIT_WITH_REENTRY",
+                "review_deadline": "NEXT_CLOSED_1H_OR_EARLIER_HARD_RISK_EVENT",
+                "allowed_fulfilment_action": ActionId.REENTER_CORE.value,
+                "maximum_new_stop_risk_fraction": canonical_decimal(
+                    MAX_STOP_RISK_FRACTION
+                ),
+                "execution_in_current_action": False,
+            }
+            if profile.reentry_status == "OPEN"
+            else None
+        )
+        value["state_continuity_scope"] = (
+            "ONE_STEP_COUNTERFACTUAL_PROFILE_NOT_SEQUENTIAL_PROOF"
+        )
     value["state_digest"] = canonical_digest(value)
     return value
 
@@ -437,12 +461,176 @@ def _new_risk_metrics(mark: Decimal, stop: Decimal, target: Decimal, fraction: D
     }
 
 
+def _e0b_action_spec(action: ActionId) -> dict[str, Any]:
+    value = ACTION_BY_ID[action].document()
+    descriptions = {
+        ActionId.HOLD_CORE_TRAIL: (
+            "Preserve admitted exposure and arm the frozen next-bar trailing contract."
+        ),
+        ActionId.PARTIAL_TAKE_PROFIT: (
+            "Close 50 percent of every existing lot at the decision mark; each lot may realize a gain or loss."
+        ),
+        ActionId.EXIT_WITH_REENTRY: (
+            "Exit all current exposure and create a future reentry-review obligation; no reentry executes now."
+        ),
+    }
+    if action in descriptions:
+        value["description"] = descriptions[action]
+    value["financial_contract_version"] = E0B_FINANCIAL_CONTRACT
+    return value
+
+
+def _e0b_action_transition(
+    *,
+    action: ActionId,
+    starting_lots: Sequence[PositionLot],
+    post_lots: Sequence[PositionLot],
+    mark: Decimal,
+    stop: Decimal,
+    target1: Decimal,
+    reentry_status: str,
+) -> dict[str, Any]:
+    starting_by_id = {lot.lot_id: lot for lot in starting_lots}
+    post_by_id = {lot.lot_id: lot for lot in post_lots}
+    closed: list[dict[str, Any]] = []
+    for lot_id, before in starting_by_id.items():
+        after_quantity = post_by_id.get(
+            lot_id,
+            PositionLot(lot_id, before.role, ZERO, before.entry, before.stop),
+        ).quantity
+        closed_quantity = before.quantity - after_quantity
+        if closed_quantity > ZERO:
+            closed.append(
+                {
+                    "lot_id": lot_id,
+                    "role": before.role,
+                    "closed_quantity": canonical_decimal(closed_quantity),
+                    "decision_mark": canonical_decimal(mark),
+                    "embedded_gross_pnl_realized": canonical_decimal(
+                        closed_quantity * (mark - before.entry)
+                    ),
+                    "modeled_historical_entry_cost_allocated": (
+                        canonical_decimal(
+                            closed_quantity
+                            * before.entry
+                            * (FEE_RATE + SLIPPAGE_RATE)
+                        )
+                    ),
+                    "decision_exit_cost": canonical_decimal(
+                        closed_quantity
+                        * mark
+                        * (FEE_RATE + SLIPPAGE_RATE)
+                    ),
+                    "net_realized_from_entry_after_modeled_costs": (
+                        canonical_decimal(
+                            closed_quantity * (mark - before.entry)
+                            - closed_quantity
+                            * before.entry
+                            * (FEE_RATE + SLIPPAGE_RATE)
+                            - closed_quantity
+                            * mark
+                            * (FEE_RATE + SLIPPAGE_RATE)
+                        )
+                    ),
+                }
+            )
+    opened = [
+        {
+            "lot_id": lot.lot_id,
+            "role": lot.role,
+            "quantity": canonical_decimal(lot.quantity),
+            "entry": canonical_decimal(lot.entry),
+            "stop": canonical_decimal(lot.stop),
+        }
+        for lot in post_lots
+        if lot.lot_id not in starting_by_id
+    ]
+    transition: dict[str, Any] = {
+        "contract_id": f"E0B_TRANSITION_{action.value}",
+        "closed_lots": closed,
+        "opened_lots": opened,
+        "retained_lots": [lot.document(mark) for lot in post_lots],
+        "reentry_obligation_created": None,
+        "reentry_obligation_after": None,
+        "review_obligation_after": None,
+        "prior_reentry_obligation_effect": "PRESERVE_OR_NOT_APPLICABLE",
+        "trail_contract": None,
+        "execution_is_counterfactual": True,
+    }
+    if action is ActionId.HOLD_CORE_TRAIL:
+        transition["trail_contract"] = {
+            "trigger": "FIRST_FUTURE_BAR_HIGH_GTE_NORMAL_TARGET",
+            "trigger_price": canonical_decimal(target1),
+            "trail_distance": canonical_decimal(mark - stop),
+            "ratchet_rule": "MAX_OLD_STOP_AND_TARGET1_MINUS_DECISION_RISK",
+            "ohlc_ambiguity_policy": "OHLC_ORDER_UNKNOWN_TRAIL_EFFECTIVE_NEXT_BAR",
+            "same_bar_new_stop_execution": False,
+        }
+    if action is ActionId.EXIT_WITH_REENTRY:
+        transition["reentry_obligation_created"] = {
+            "status": "OPEN",
+            "created_by_action": action.value,
+            "review_deadline": "NEXT_CLOSED_1H_OR_EARLIER_HARD_RISK_EVENT",
+            "allowed_fulfilment_action": ActionId.REENTER_CORE.value,
+            "maximum_new_stop_risk_fraction": canonical_decimal(
+                MAX_STOP_RISK_FRACTION
+            ),
+            "execution_in_current_action": False,
+            "future_trigger_price": None,
+            "future_fill_price": None,
+            "future_quantity": None,
+            "future_payoff_in_current_matrix": None,
+        }
+        transition["review_obligation_after"] = {
+            "status": "OPEN",
+            "created_by_action": action.value,
+            "purpose": "REENTRY_CONTRACT_REVIEW",
+            "review_deadline": (
+                "NEXT_CLOSED_1H_OR_EARLIER_HARD_RISK_EVENT"
+            ),
+            "execution_in_current_action": False,
+        }
+    if action is ActionId.REENTER_CORE:
+        transition["prior_reentry_obligation_effect"] = "FULFILLED"
+        transition["reentry_obligation_after"] = {
+            "status": "FULFILLED",
+            "fulfilled_by_action": action.value,
+            "fill_price": canonical_decimal(mark),
+            "execution_is_counterfactual": True,
+        }
+    if action is ActionId.WAIT_WITH_REVIEW:
+        transition["review_obligation_after"] = {
+            "status": "OPEN",
+            "created_by_action": action.value,
+            "purpose": "REFRESH_STATE_AND_REASSESS_FEASIBLE_SET",
+            "review_deadline": (
+                "NEXT_CLOSED_1H_OR_EARLIER_HARD_RISK_EVENT"
+            ),
+            "execution_in_current_action": False,
+        }
+        transition["reentry_obligation_after"] = (
+            {
+                "status": "OPEN",
+                "effect": "PRESERVED_PENDING_NEXT_REVIEW",
+                "review_deadline": (
+                    "NEXT_CLOSED_1H_OR_EARLIER_HARD_RISK_EVENT"
+                ),
+                "execution_in_current_action": False,
+            }
+            if reentry_status == "OPEN"
+            else None
+        )
+    return transition
+
+
 def candidate_bundle(
     profile: ProfileSpec,
     supervision: SupervisionMode,
     state: Mapping[str, Any],
     geometry: Mapping[str, Any],
     measurements: Sequence[Mapping[str, Any]],
+    *,
+    financial_contract_version: str = E0A_FINANCIAL_CONTRACT,
 ) -> dict[str, Any]:
     """Calculate every registered action and form the hard-feasible choice set."""
 
@@ -475,13 +663,24 @@ def candidate_bundle(
         post_lots, traded_notional, trade_side = _apply_action_lots(action, lots, mark, stop)
         gross_after = _marked_gross(post_lots, mark)
         risk_after = _stop_risk(post_lots, mark)
+        cost = _transaction_cost(traded_notional)
+        action_worst_loss_after = (
+            risk_after + cost / EQUITY
+            if financial_contract_version == E0B_FINANCIAL_CONTRACT
+            else risk_after
+        )
         if gross_after > MAX_GROSS_FRACTION:
             reasons.append("MARKED_GROSS_CAP_EXCEEDED")
-        if risk_after > MAX_STOP_RISK_FRACTION:
+        if (
+            action_worst_loss_after > MAX_STOP_RISK_FRACTION
+            and (
+                financial_contract_version != E0B_FINANCIAL_CONTRACT
+                or bool(post_lots)
+            )
+        ):
             reasons.append("TOTAL_STOP_RISK_CAP_EXCEEDED")
         if profile.required_action_id is not None and action is not profile.required_action_id:
             reasons.append("POLICY_CONTROL_REQUIRES_DIFFERENT_ACTION")
-        cost = _transaction_cost(traded_notional)
         tail_loss = sum(
             (
                 lot.quantity * max(ZERO, mark - lot.stop * (ONE - TAIL_GAP_FRACTION))
@@ -490,15 +689,20 @@ def candidate_bundle(
             ),
             ZERO,
         ) / EQUITY
-        rows.append(
-            {
+        row = {
                 "action_id": action.value,
-                "action_spec": spec.document(),
+                "action_spec": (
+                    _e0b_action_spec(action)
+                    if financial_contract_version == E0B_FINANCIAL_CONTRACT
+                    else spec.document()
+                ),
                 "hard_feasible": not reasons,
                 "rejection_reason_codes": sorted(set(reasons)),
                 "marked_gross_fraction_after": canonical_decimal(gross_after),
                 "total_stop_risk_fraction_after": canonical_decimal(risk_after),
-                "remaining_stop_risk_fraction": canonical_decimal(max(ZERO, MAX_STOP_RISK_FRACTION - risk_after)),
+                "remaining_stop_risk_fraction": canonical_decimal(
+                    max(ZERO, MAX_STOP_RISK_FRACTION - action_worst_loss_after)
+                ),
                 "tail_gap_loss_fraction": canonical_decimal(tail_loss),
                 "immediate_transaction_cost_fraction": canonical_decimal(cost / EQUITY),
                 "trade_side": trade_side,
@@ -513,7 +717,23 @@ def candidate_bundle(
                 "dominance_status": "NOT_APPLIED_OTHER_OR_UNKNOWN_PATH_UNBOUNDED",
                 "post_lot_count": len(post_lots),
             }
-        )
+        if financial_contract_version == E0B_FINANCIAL_CONTRACT:
+            row["open_stop_risk_fraction_after"] = canonical_decimal(
+                risk_after
+            )
+            row["action_worst_loss_including_immediate_cost_fraction"] = (
+                canonical_decimal(action_worst_loss_after)
+            )
+            row["action_transition_contract"] = _e0b_action_transition(
+                action=action,
+                starting_lots=lots,
+                post_lots=post_lots,
+                mark=mark,
+                stop=stop,
+                target1=target1,
+                reentry_status=profile.reentry_status,
+            )
+        rows.append(row)
     choice = tuple(row["action_id"] for row in rows if row["hard_feasible"])
     if not choice:
         raise ActionDiscriminationError("SELECTOR_CHOICE_SET_EMPTY")
@@ -533,6 +753,10 @@ def candidate_bundle(
         "external_execution_authority": EXECUTION_AUTHORITY,
         "executable": False,
     }
+    if financial_contract_version == E0B_FINANCIAL_CONTRACT:
+        value["schema_version"] = "2.0.0"
+        value["financial_contract_version"] = financial_contract_version
+        value["selector_policy_id"] = "BOUNDED_SELECTOR_POLICY_E0B_V2"
     value["calculation_digest"] = canonical_digest(value)
     return value
 
@@ -549,6 +773,8 @@ def path_payoff_matrix(
     geometry: Mapping[str, Any],
     measurements: Sequence[Mapping[str, Any]],
     candidate_calculations: Mapping[str, Any],
+    *,
+    financial_contract_version: str = E0A_FINANCIAL_CONTRACT,
 ) -> dict[str, Any]:
     """Create deterministic path diagnostics without probabilities or EV."""
 
@@ -579,32 +805,97 @@ def path_payoff_matrix(
                     ZERO,
                 )
             elif path_id == "EXHAUSTION_T1_THEN_RETURN" and action is ActionId.HOLD_CORE_TRAIL:
-                risk = mark - stop
-                pnl = -immediate_cost + sum(
-                    (
-                        lot.quantity * (max(lot.stop, target1 - risk) - mark)
-                        - lot.quantity * max(lot.stop, target1 - risk) * (FEE_RATE + SLIPPAGE_RATE)
-                        for lot in post_lots
-                    ),
-                    ZERO,
-                )
+                if financial_contract_version == E0B_FINANCIAL_CONTRACT:
+                    pnl = None
+                else:
+                    risk = mark - stop
+                    pnl = -immediate_cost + sum(
+                        (
+                            lot.quantity
+                            * (max(lot.stop, target1 - risk) - mark)
+                            - lot.quantity
+                            * max(lot.stop, target1 - risk)
+                            * (FEE_RATE + SLIPPAGE_RATE)
+                            for lot in post_lots
+                        ),
+                        ZERO,
+                    )
             else:
                 pnl = -immediate_cost + sum(
                     (lot.quantity * (terminal - mark) for lot in post_lots),
                     ZERO,
                 )
-            rows.append(
-                {
+            row = {
                     "action_id": action_id,
                     "path_id": path_id,
-                    "terminal_reference": canonical_decimal(terminal),
-                    "net_account_change": canonical_decimal(pnl),
-                    "net_account_change_fraction": canonical_decimal(pnl / EQUITY),
+                    "terminal_reference": (
+                        None
+                        if financial_contract_version == E0B_FINANCIAL_CONTRACT
+                        and (
+                            path_id == "FAILURE_TO_STOP"
+                            or (
+                                path_id == "EXHAUSTION_T1_THEN_RETURN"
+                                and action is ActionId.HOLD_CORE_TRAIL
+                            )
+                        )
+                        else canonical_decimal(terminal)
+                    ),
+                    "net_account_change": (
+                        canonical_decimal(pnl) if pnl is not None else None
+                    ),
+                    "net_account_change_fraction": (
+                        canonical_decimal(pnl / EQUITY)
+                        if pnl is not None
+                        else None
+                    ),
                     "probability": None,
                 }
-            )
-        rows.extend(
-            [
+            if financial_contract_version == E0B_FINANCIAL_CONTRACT:
+                row["terminal_policy"] = (
+                    "EACH_POST_ACTION_LOT_AT_REGISTERED_STOP"
+                    if path_id == "FAILURE_TO_STOP"
+                    else (
+                        "UNKNOWN_T1_RETURN_SEQUENCE_NEXT_BAR_TRAIL"
+                        if path_id == "EXHAUSTION_T1_THEN_RETURN"
+                        and action is ActionId.HOLD_CORE_TRAIL
+                        else "COMMON_TERMINAL_REFERENCE"
+                    )
+                )
+                row["lot_exit_references"] = (
+                    [
+                        {
+                            "lot_id": lot.lot_id,
+                            "role": lot.role,
+                            "quantity": canonical_decimal(lot.quantity),
+                            "exit_price": canonical_decimal(lot.stop),
+                            "exit_cost": canonical_decimal(
+                                lot.quantity
+                                * lot.stop
+                                * (FEE_RATE + SLIPPAGE_RATE)
+                            ),
+                        }
+                        for lot in post_lots
+                    ]
+                    if path_id == "FAILURE_TO_STOP"
+                    else []
+                )
+                row["accounting_scope"] = (
+                    "NO_NUMERIC_PAYOFF_PATH_SEQUENCE_UNKNOWN"
+                    if pnl is None
+                    else "DECISION_TIME_INCREMENTAL_EXCLUDES_COMMON_PREDECISION_EMBEDDED_PNL"
+                )
+                row["terminal_cost_policy"] = (
+                    "REGISTERED_STOP_EXIT_COST_INCLUDED"
+                    if path_id == "FAILURE_TO_STOP"
+                    else (
+                        "NOT_APPLICABLE_PATH_SEQUENCE_UNKNOWN"
+                        if path_id == "EXHAUSTION_T1_THEN_RETURN"
+                        and action is ActionId.HOLD_CORE_TRAIL
+                        else "MARK_TO_MARKET_NO_TERMINAL_EXIT_COST"
+                    )
+                )
+            rows.append(row)
+        unknown_rows = [
                 {
                     "action_id": action_id,
                     "path_id": "OTHER",
@@ -622,7 +913,15 @@ def path_payoff_matrix(
                     "probability": None,
                 },
             ]
-        )
+        if financial_contract_version == E0B_FINANCIAL_CONTRACT:
+            for row in unknown_rows:
+                row["terminal_policy"] = "UNBOUNDED_UNKNOWN"
+                row["lot_exit_references"] = []
+                row["accounting_scope"] = (
+                    "NO_NUMERIC_PAYOFF_UNKNOWN_PATH"
+                )
+                row["terminal_cost_policy"] = "NOT_APPLICABLE"
+        rows.extend(unknown_rows)
     value = {
         "schema_id": "action_path_payoff_matrix",
         "schema_version": "1.0.0",
@@ -641,6 +940,12 @@ def path_payoff_matrix(
         "external_execution_authority": EXECUTION_AUTHORITY,
         "executable": False,
     }
+    if financial_contract_version == E0B_FINANCIAL_CONTRACT:
+        value["schema_version"] = "2.0.0"
+        value["financial_contract_version"] = financial_contract_version
+        value["failure_terminal_policy"] = (
+            "EACH_POST_ACTION_LOT_AT_REGISTERED_STOP"
+        )
     value["matrix_digest"] = canonical_digest(value)
     return value
 
@@ -655,6 +960,7 @@ def build_decision_context(
     visible_4h: Sequence[Mapping[str, Any]],
     visible_1d: Sequence[Mapping[str, Any]],
     source_bindings: Mapping[str, Any],
+    financial_contract_version: str = E0A_FINANCIAL_CONTRACT,
 ) -> dict[str, Any]:
     decision_at = str(decision_slot.get("decision_at", ""))
     measurements = market_measurements(
@@ -666,9 +972,30 @@ def build_decision_context(
     geometry = geometry_document(measurements)
     if geometry["status"] != "VALID":
         raise ActionDiscriminationError("DECISION_GEOMETRY_INVALID")
-    state = state_document(profile, supervision, measurements)
-    candidates = candidate_bundle(profile, supervision, state, geometry, measurements)
-    payoff = path_payoff_matrix(profile, geometry, measurements, candidates)
+    if financial_contract_version == E0B_FINANCIAL_CONTRACT:
+        geometry = dict(geometry)
+        geometry["formula_id"] = "ACTION_E0B_GEOMETRY_V2_SAME_PARAMETERS"
+    state = state_document(
+        profile,
+        supervision,
+        measurements,
+        financial_contract_version=financial_contract_version,
+    )
+    candidates = candidate_bundle(
+        profile,
+        supervision,
+        state,
+        geometry,
+        measurements,
+        financial_contract_version=financial_contract_version,
+    )
+    payoff = path_payoff_matrix(
+        profile,
+        geometry,
+        measurements,
+        candidates,
+        financial_contract_version=financial_contract_version,
+    )
     allowed_evidence = [item["evidence_id"] for item in measurements]
     value = {
         "schema_id": "action_choice_context",
@@ -719,6 +1046,41 @@ def build_decision_context(
         "external_execution_authority": EXECUTION_AUTHORITY,
         "executable": False,
     }
+    if financial_contract_version == E0B_FINANCIAL_CONTRACT:
+        value["schema_version"] = "2.0.0"
+        value["financial_contract_version"] = financial_contract_version
+        value["autonomy_envelope"]["kernel_owns"] = [
+            "PIT",
+            "STATE",
+            "RISK",
+            "SUPERVISION",
+            "PERMISSION",
+            "ACTION_TRANSITION",
+            "OUTCOME_ACCOUNTING",
+        ]
+        value["outcome_execution_policy"] = {
+            "ohlc_order_status": "UNKNOWN",
+            "trailing_policy": "OHLC_ORDER_UNKNOWN_TRAIL_EFFECTIVE_NEXT_BAR",
+            "same_bar_new_trail_stop_execution": False,
+            "reentry_scope": "OBLIGATION_ONLY_UNLESS_REENTER_CORE_IS_SELECTED",
+        }
+        value["semantic_output_contract"].update(
+            {
+                "known_path_slot_policy": (
+                    "PRIMARY_ALTERNATIVE_NULL_DISTINCT_AND_NOT_OTHER_UNKNOWN"
+                ),
+                "hard_falsifier_ref_allowlist": state[
+                    "hard_invalidator_refs"
+                ],
+                "ordinal_ranking_order": [
+                    "PREFERRED",
+                    "VIABLE",
+                    "UNKNOWN",
+                    "AVOID",
+                ],
+                "selector_selected_ordinal": "PREFERRED",
+            }
+        )
     value["context_digest"] = canonical_digest(value)
     return value
 
