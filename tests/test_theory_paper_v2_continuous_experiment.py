@@ -619,6 +619,18 @@ class ContinuousExperimentTests(unittest.TestCase):
             self.assertIsNone(dataset["bars"][0]["taker_buy_base_volume"])
             self.assertEqual(dataset["instrument_rules"]["quantity_step"], "0.01")
             self.assertTrue(dataset["funding_events"])
+            first_decision_ms = (
+                dataset["bars"][dataset["selected_decision_indices"][0]][
+                    "close_time_ms"
+                ]
+                + 1
+            )
+            self.assertTrue(
+                all(
+                    row["funding_time_ms"] >= first_decision_ms
+                    for row in dataset["funding_events"]
+                )
+            )
             self.assertTrue(
                 all(
                     row["mark_price_basis"]

@@ -480,18 +480,21 @@ def freeze_continuous_experiment(
     bars = prepared.bars
     indices = _selected_indices(bars, config)
     maximum_horizon = max(int(value) for value in config["dataset"]["outcome_horizons_hours"])
-    first_raw_ms = bars[0].open_time_ms
+    first_decision = bars[indices[0]].available_at
+    # All arms are flat before genesis. Funding before the first decision has
+    # exactly zero portfolio effect and may lack an in-bundle preceding mark.
+    first_funding_ms = int(first_decision.timestamp() * 1000)
     last_raw_ms = bars[indices[-1] + maximum_horizon].close_time_ms
     try:
         funding_capture, funding_raw = source.collect_funding_history(
-            start_time_ms=first_raw_ms,
+            start_time_ms=first_funding_ms,
             end_time_ms=last_raw_ms,
         )
     except (BinanceUsdmCollectionError, OkxPublicCollectionError) as exc:
         raise ContinuousExperimentError(str(exc)) from exc
     funding = _funding_events(
         funding_raw,
-        first_ms=first_raw_ms,
+        first_ms=first_funding_ms,
         last_ms=last_raw_ms,
         provider_id=prepared.provider_id,
         bars=bars,
@@ -516,7 +519,6 @@ def freeze_continuous_experiment(
         and configured_funding_quality != funding_cost_quality
     ):
         raise ContinuousExperimentError("FUNDING_COST_QUALITY_MISMATCH")
-    first_decision = bars[indices[0]].available_at
     last_decision = bars[indices[-1]].available_at
     run_id = (
         "continuous-p0-btcusdt-"
