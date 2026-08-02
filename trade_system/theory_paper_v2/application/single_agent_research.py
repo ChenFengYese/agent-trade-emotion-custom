@@ -66,12 +66,42 @@ SYMBOLS = (
     "SOLUSDT",
     "HYPEUSDT",
 )
-PATH_CLASSES = frozenset(
+REQUIRED_PATH_CLASSES = frozenset(
     {
         "TREND_CONTINUATION",
         "NORMAL_PULLBACK",
         "EXHAUSTION_OR_FAILURE",
         "RANGE_REFORMATION",
+    }
+)
+OPTIONAL_PATH_CLASSES = frozenset(
+    {
+        "LIQUIDITY_STRESS",
+        "EVENT_REPRICING",
+        "DATA_ARTIFACT",
+        "OTHER_OR_UNKNOWN",
+    }
+)
+PATH_CLASSES = REQUIRED_PATH_CLASSES | OPTIONAL_PATH_CLASSES
+PATH_CLASS_ORDER = (
+    "TREND_CONTINUATION",
+    "NORMAL_PULLBACK",
+    "EXHAUSTION_OR_FAILURE",
+    "RANGE_REFORMATION",
+    "LIQUIDITY_STRESS",
+    "EVENT_REPRICING",
+    "DATA_ARTIFACT",
+    "OTHER_OR_UNKNOWN",
+)
+MECHANISM_IDS = frozenset(
+    {
+        "CONTINUATION",
+        "ABSORPTION_REVERSAL",
+        "RANGE",
+        "LIQUIDATION_CASCADE_OR_LIQUIDITY_VACUUM",
+        "EVENT_REPRICING",
+        "ARTIFACT",
+        "OTHER",
     }
 )
 SUPPORT_LEVELS = frozenset(
@@ -117,7 +147,28 @@ REDUCTION_ACTIONS = frozenset(
     }
 )
 COMPARISON_CLASSES = frozenset(
-    {"HOLD", "OPEN_OR_ADD", "REDUCE", "EXIT", "REENTER", "WAIT"}
+    {
+        "HOLD",
+        "OPEN",
+        "ADD",
+        "REDUCE",
+        "PARTIAL_TAKE_PROFIT",
+        "EXIT",
+        "REENTER",
+        "WAIT",
+    }
+)
+OBSERVATION_REQUEST_STATUSES = frozenset(
+    {"PENDING", "FULFILLED", "UNAVAILABLE", "DROPPED_NO_INCREMENTAL_VALUE"}
+)
+OBSERVATION_SOURCE_PREFERENCES = frozenset(
+    {
+        "CURRENT_CONTEXT",
+        "FROZEN_RAW_DERIVATION",
+        "PUBLIC_PRIMARY_SOURCE",
+        "PUBLIC_ALTERNATIVE_SOURCE",
+        "LABELED_PROXY",
+    }
 )
 ZERO = Decimal("0")
 ONE = Decimal("1")
@@ -826,6 +877,22 @@ def prepare_seen_v1_research(
         path = project / str(row.get("path") or "")
         if not path.is_file() or sha256_file(path) != str(row.get("physical_sha256")):
             raise SingleAgentResearchError(f"IMPLEMENTATION_BINDING_DRIFT:{path}")
+    playbook_binding = contract.get("strategy_playbook")
+    if not isinstance(playbook_binding, Mapping):
+        raise SingleAgentResearchError("STRATEGY_PLAYBOOK_BINDING_MISSING")
+    playbook_relative_path = str(playbook_binding.get("path") or "")
+    try:
+        playbook_path = (project / playbook_relative_path).resolve(strict=True)
+        playbook_path.relative_to(project)
+        playbook_text = playbook_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise SingleAgentResearchError("STRATEGY_PLAYBOOK_INVALID") from exc
+    playbook_sha256 = sha256_file(playbook_path)
+    if (
+        not playbook_text.strip()
+        or playbook_sha256 != str(playbook_binding.get("physical_sha256") or "")
+    ):
+        raise SingleAgentResearchError("STRATEGY_PLAYBOOK_BINDING_DRIFT")
     before = legacy_tree_digest(source)
     if before != str(contract.get("source_tree_digest")):
         raise SingleAgentResearchError("SOURCE_TREE_DIGEST_MISMATCH")
@@ -899,6 +966,11 @@ def prepare_seen_v1_research(
             "evidence_class": EVIDENCE_CLASS,
             "contract_digest": canonical_digest(contract),
             "research_contract": contract,
+            "strategy_playbook": {
+                "path": playbook_relative_path,
+                "physical_sha256": playbook_sha256,
+                "content": playbook_text,
+            },
             "source_run_id": contract["source_run_id"],
             "source_root": str(source),
             "source_tree_digest_before": before,
@@ -1414,6 +1486,23 @@ def _risk_summary(
 
 def _agent_decision_contract() -> dict[str, Any]:
     return {
+        "top_level": {
+            "required_fields": [
+                "schema_id",
+                "schema_version",
+                "run_id",
+                "cycle_index",
+                "decision_at",
+                "agent_context_digest",
+                "pre_decision_state_digest",
+                "strategy_playbook_sha256",
+                "symbol_decisions",
+                "portfolio_rationale",
+                "agent_attestation",
+            ],
+            "schema_id": "single_strategy_agent_decision",
+            "schema_version": "1.1.0",
+        },
         "episode_transition": {
             "allowed_operations": [
                 "OPEN",
@@ -1441,6 +1530,82 @@ def _agent_decision_contract() -> dict[str, Any]:
                 "REPLACE": ["ACTIVE", "CHALLENGED"],
             },
             "literal_boundary": "CREATE_IS_NOT_A_VALID_OPERATION_LITERAL",
+        },
+        "path_card": {
+            "required_fields": [
+                "path_id",
+                "path_class",
+                "mechanism_ids",
+                "support_level",
+                "thesis",
+                "horizon",
+                "observed_prefix",
+                "evidence_for_refs",
+                "evidence_against_refs",
+                "next_support_observations",
+                "soft_contradictions",
+                "hard_falsifiers",
+                "expiry_at",
+                "favorable_path",
+                "adverse_path",
+                "normal_path_variation",
+                "data_gaps",
+                "what_changed",
+                "limitations",
+            ],
+            "required_classes": [
+                item for item in PATH_CLASS_ORDER if item in REQUIRED_PATH_CLASSES
+            ],
+            "optional_classes": [
+                item for item in PATH_CLASS_ORDER if item in OPTIONAL_PATH_CLASSES
+            ],
+            "allowed_mechanism_ids": sorted(MECHANISM_IDS),
+            "identity_rule": "Retain the prior path_id for every surviving path_class.",
+        },
+        "strategic_selection": {
+            "required_fields": [
+                "primary_path_id",
+                "runner_up_path_id",
+                "path_selection_rationale",
+                "ranking_uncertainty",
+                "switch_conditions",
+            ],
+            "invalidation_rule": "INVALIDATE additionally requires invalidation_basis.matched_prior_hard_invalidator, invalidated_prior_premise, and current evidence_refs.",
+            "genesis_rule": "An undeclared exogenous thesis is a governance gap, not a hard falsifier.",
+        },
+        "observation_request": {
+            "location": "symbol_decision.evidence_update.observation_requests",
+            "required_fields": [
+                "request_id",
+                "observation",
+                "purpose_path_ids",
+                "timeframe",
+                "premise",
+                "source_preference",
+                "cost_tier",
+                "status",
+                "evidence_refs",
+                "resolution_note",
+                "limitation",
+            ],
+            "statuses": sorted(OBSERVATION_REQUEST_STATUSES),
+            "source_preferences": sorted(OBSERVATION_SOURCE_PREFERENCES),
+            "pending_rule": "Every prior PENDING request must be carried forward until fulfilled, unavailable, or explicitly dropped for no incremental value.",
+        },
+        "action_comparison": {
+            "required_classes": sorted(COMPARISON_CLASSES),
+            "required_fields": [
+                "action_class",
+                "feasible",
+                "relative_utility",
+                "reason",
+                "applicable_path_ids",
+                "best_case",
+                "failure_case",
+                "opportunity_cost",
+                "risk_and_cost",
+                "hard_vetoes",
+            ],
         },
         "allowed_action_types": sorted(ACTION_TYPES),
         "boundary": "OUTPUT_INTERFACE_ONLY_DOES_NOT_PRESELECT_ANALYSIS_PATH_OR_ACTION",
@@ -1486,7 +1651,7 @@ def open_research_cycle(*, run_root: Path, cycle_index: int) -> dict[str, Any]:
     agent_context = self_digest(
         {
             "schema_id": "single_strategy_agent_context",
-            "schema_version": "1.0.0",
+            "schema_version": "1.1.0",
             "run_id": manifest["run_id"],
             "cycle_index": cycle_index,
             "decision_at": context["decision_at"],
@@ -1503,9 +1668,16 @@ def open_research_cycle(*, run_root: Path, cycle_index: int) -> dict[str, Any]:
                 "bar_replay_events": events,
                 "risk": risk,
             },
+            "strategy_playbook": manifest["strategy_playbook"],
             "agent_task": {
                 "objective": "Update the prior strategic state using only new point-in-time evidence, analyze market emotion and all competing paths, compare all feasible position actions, then choose actions without treating flat exposure as free.",
-                "required_path_classes": sorted(PATH_CLASSES),
+                "required_path_classes": [
+                    item for item in PATH_CLASS_ORDER if item in REQUIRED_PATH_CLASSES
+                ],
+                "optional_path_classes": [
+                    item for item in PATH_CLASS_ORDER if item in OPTIONAL_PATH_CLASSES
+                ],
+                "allowed_mechanism_ids": sorted(MECHANISM_IDS),
                 "required_action_comparison_classes": sorted(COMPARISON_CLASSES),
                 "required_sentiment_dimensions": [
                     "price_and_flow_emotion",
@@ -1517,6 +1689,7 @@ def open_research_cycle(*, run_root: Path, cycle_index: int) -> dict[str, Any]:
                 "wait_rule": "WAIT requires a specific evidence gap, risk veto, or relative-utility reason plus a review obligation.",
                 "core_rule": "A CORE management checkpoint is an Agent review event, never an automatic full exit.",
                 "reentry_rule": "Flat exposure with a valid strategic thesis must preserve or resolve an explicit reentry contract.",
+                "diagnostic_learning_boundary": "Known V1 failure classes and the frozen playbook are authorized diagnostic guidance; current-cycle future prices, recorded V1 decisions, fills, and outcomes remain sealed until terminal.",
             },
             "decision_contract": _agent_decision_contract(),
             "hard_boundaries": {
@@ -1573,8 +1746,13 @@ def _validate_path_set(
     *,
     valid_evidence: set[str],
     previous_episode: Mapping[str, Any] | None,
+    decision_at: str,
 ) -> list[dict[str, Any]]:
-    if not isinstance(paths, list) or len(paths) != len(PATH_CLASSES):
+    if (
+        not isinstance(paths, list)
+        or len(paths) < len(REQUIRED_PATH_CLASSES)
+        or len(paths) > len(PATH_CLASSES)
+    ):
         raise SingleAgentResearchError("COMPETING_PATH_SET_INCOMPLETE")
     output: list[dict[str, Any]] = []
     classes: set[str] = set()
@@ -1594,34 +1772,163 @@ def _validate_path_set(
             raise SingleAgentResearchError("COMPETING_PATH_SET_INCOMPLETE")
         if not path_id or path_id in identifiers or support not in SUPPORT_LEVELS:
             raise SingleAgentResearchError("COMPETING_PATH_INVALID")
-        if old_by_class and old_by_class.get(path_class) != path_id:
+        if path_class in old_by_class and old_by_class[path_class] != path_id:
             raise SingleAgentResearchError("PATH_ID_CONTINUITY_VIOLATION")
         thesis = str(row.get("thesis") or "").strip()
         horizon = str(row.get("horizon") or "").strip()
-        if not thesis or not horizon:
+        observed_prefix = str(row.get("observed_prefix") or "").strip()
+        favorable_path = str(row.get("favorable_path") or "").strip()
+        adverse_path = str(row.get("adverse_path") or "").strip()
+        normal_path_variation = str(row.get("normal_path_variation") or "").strip()
+        what_changed = str(row.get("what_changed") or "").strip()
+        mechanism_ids = _string_list(
+            row.get("mechanism_ids", []), "PATH_MECHANISM_INVALID", allow_empty=False
+        )
+        if (
+            not thesis
+            or not horizon
+            or not observed_prefix
+            or not favorable_path
+            or not adverse_path
+            or not normal_path_variation
+            or not what_changed
+            or len(set(mechanism_ids)) != len(mechanism_ids)
+            or any(item not in MECHANISM_IDS for item in mechanism_ids)
+        ):
             raise SingleAgentResearchError("COMPETING_PATH_INVALID")
+        if path_class == "DATA_ARTIFACT":
+            if "ARTIFACT" not in mechanism_ids:
+                raise SingleAgentResearchError("PATH_MECHANISM_INVALID")
+        elif "ARTIFACT" in mechanism_ids:
+            raise SingleAgentResearchError("PATH_MECHANISM_INVALID")
+        if path_class == "OTHER_OR_UNKNOWN":
+            if "OTHER" not in mechanism_ids:
+                raise SingleAgentResearchError("PATH_MECHANISM_INVALID")
+        elif "OTHER" in mechanism_ids:
+            raise SingleAgentResearchError("PATH_MECHANISM_INVALID")
         normalized = {
             "path_id": path_id,
             "path_class": path_class,
+            "mechanism_ids": mechanism_ids,
             "support_level": support,
             "thesis": thesis,
             "horizon": horizon,
+            "observed_prefix": observed_prefix,
             "evidence_for_refs": _validate_evidence_refs(
                 row.get("evidence_for_refs", []), valid_evidence, "PATH_EVIDENCE_REF_INVALID"
             ),
             "evidence_against_refs": _validate_evidence_refs(
                 row.get("evidence_against_refs", []), valid_evidence, "PATH_EVIDENCE_REF_INVALID"
             ),
-            "invalidators": _string_list(row.get("invalidators", []), "PATH_INVALIDATOR_INVALID"),
-            "what_changed": str(row.get("what_changed") or "NO_MATERIAL_CHANGE"),
-            "limitations": _string_list(row.get("limitations", []), "PATH_LIMITATION_INVALID"),
+            "next_support_observations": _string_list(
+                row.get("next_support_observations", []),
+                "PATH_NEXT_SUPPORT_INVALID",
+                allow_empty=False,
+            ),
+            "soft_contradictions": _string_list(
+                row.get("soft_contradictions", []),
+                "PATH_SOFT_CONTRADICTION_INVALID",
+                allow_empty=False,
+            ),
+            "hard_falsifiers": _string_list(
+                row.get("hard_falsifiers", []),
+                "PATH_INVALIDATOR_INVALID",
+                allow_empty=False,
+            ),
+            "expiry_at": _review_time(row.get("expiry_at"), decision_at),
+            "favorable_path": favorable_path,
+            "adverse_path": adverse_path,
+            "normal_path_variation": normal_path_variation,
+            "data_gaps": _string_list(row.get("data_gaps", []), "PATH_DATA_GAP_INVALID"),
+            "what_changed": what_changed,
+            "limitations": _string_list(
+                row.get("limitations", []), "PATH_LIMITATION_INVALID", allow_empty=False
+            ),
         }
         classes.add(path_class)
         identifiers.add(path_id)
         output.append(normalized)
-    if classes != PATH_CLASSES:
+    if not REQUIRED_PATH_CLASSES.issubset(classes):
         raise SingleAgentResearchError("COMPETING_PATH_SET_INCOMPLETE")
-    return sorted(output, key=lambda row: row["path_class"])
+    if old_by_class and not set(old_by_class).issubset(classes):
+        raise SingleAgentResearchError("PATH_ID_CONTINUITY_VIOLATION")
+    return sorted(output, key=lambda row: PATH_CLASS_ORDER.index(row["path_class"]))
+
+
+def _validate_observation_requests(
+    requests: Any,
+    *,
+    valid_evidence: set[str],
+    valid_path_ids: set[str],
+    previous_episode: Mapping[str, Any] | None,
+) -> list[dict[str, Any]]:
+    if not isinstance(requests, list):
+        raise SingleAgentResearchError("OBSERVATION_REQUESTS_INVALID")
+    output: list[dict[str, Any]] = []
+    identifiers: set[str] = set()
+    for row in requests:
+        if not isinstance(row, Mapping):
+            raise SingleAgentResearchError("OBSERVATION_REQUEST_INVALID")
+        request_id = str(row.get("request_id") or "").strip()
+        observation = str(row.get("observation") or "").strip()
+        timeframe = str(row.get("timeframe") or "").strip()
+        premise = str(row.get("premise") or "").strip()
+        limitation = str(row.get("limitation") or "").strip()
+        resolution_note = str(row.get("resolution_note") or "").strip()
+        status = str(row.get("status") or "")
+        source_preference = str(row.get("source_preference") or "")
+        cost_tier = str(row.get("cost_tier") or "")
+        if (
+            not request_id
+            or request_id in identifiers
+            or not observation
+            or not timeframe
+            or not premise
+            or not limitation
+            or not resolution_note
+            or status not in OBSERVATION_REQUEST_STATUSES
+            or source_preference not in OBSERVATION_SOURCE_PREFERENCES
+            or cost_tier not in {"LOW", "MEDIUM", "HIGH"}
+        ):
+            raise SingleAgentResearchError("OBSERVATION_REQUEST_INVALID")
+        purpose_path_ids = _string_list(
+            row.get("purpose_path_ids", []),
+            "OBSERVATION_REQUEST_PATH_INVALID",
+            allow_empty=False,
+        )
+        if any(item not in valid_path_ids for item in purpose_path_ids):
+            raise SingleAgentResearchError("OBSERVATION_REQUEST_PATH_INVALID")
+        evidence_refs = _validate_evidence_refs(
+            row.get("evidence_refs", []),
+            valid_evidence,
+            "OBSERVATION_REQUEST_EVIDENCE_INVALID",
+        )
+        if status == "FULFILLED" and not evidence_refs:
+            raise SingleAgentResearchError("OBSERVATION_REQUEST_EVIDENCE_INVALID")
+        identifiers.add(request_id)
+        output.append(
+            {
+                "request_id": request_id,
+                "observation": observation,
+                "purpose_path_ids": purpose_path_ids,
+                "timeframe": timeframe,
+                "premise": premise,
+                "source_preference": source_preference,
+                "cost_tier": cost_tier,
+                "status": status,
+                "evidence_refs": evidence_refs,
+                "resolution_note": resolution_note,
+                "limitation": limitation,
+            }
+        )
+    prior_pending = {
+        str(row.get("request_id"))
+        for row in (previous_episode or {}).get("observation_requests", [])
+        if isinstance(row, Mapping) and row.get("status") == "PENDING"
+    }
+    if not prior_pending.issubset(identifiers):
+        raise SingleAgentResearchError("PENDING_OBSERVATION_REQUEST_DROPPED")
+    return sorted(output, key=lambda row: row["request_id"])
 
 
 def _validate_symbol_decision(
@@ -1688,12 +1995,18 @@ def _validate_symbol_decision(
             raise SingleAgentResearchError("EPISODE_ID_CONTINUITY_VIOLATION")
         if operation == "REPLACE" and previous_status not in {"INVALIDATED", "CLOSED"}:
             raise SingleAgentResearchError("EPISODE_REPLACE_BEFORE_CLOSE")
+        if (
+            operation == "INVALIDATE"
+            and previous_episode.get("origin_hypothesis")
+            == "EXOGENOUS_INITIAL_POSITION_THESIS_UNDECLARED"
+        ):
+            raise SingleAgentResearchError("GENESIS_UNDECLARED_THESIS_NOT_HARD_FALSIFIER")
     status_by_operation = {
         "CHALLENGE": {"CHALLENGED"},
         "INVALIDATE": {"INVALIDATED"},
         "CLOSE": {"CLOSED"},
         "OPEN": {"ACTIVE", "CHALLENGED"},
-        "UPDATE": {"ACTIVE", "CHALLENGED", "INVALIDATED", "CLOSED"},
+        "UPDATE": {"ACTIVE", "CHALLENGED"},
         "REPLACE": {"ACTIVE", "CHALLENGED"},
         "NONE": set(),
     }
@@ -1703,14 +2016,56 @@ def _validate_symbol_decision(
         assessment.get("paths"),
         valid_evidence=valid_evidence,
         previous_episode=(None if operation == "REPLACE" else previous_episode),
+        decision_at=str(agent_context["decision_at"]),
     )
+    valid_path_ids = {item["path_id"] for item in paths}
     primary_path_id = str(assessment.get("primary_path_id") or "")
-    if primary_path_id not in {item["path_id"] for item in paths}:
+    runner_up_path_id = str(assessment.get("runner_up_path_id") or "")
+    if (
+        primary_path_id not in valid_path_ids
+        or runner_up_path_id not in valid_path_ids
+        or runner_up_path_id == primary_path_id
+    ):
         raise SingleAgentResearchError("PRIMARY_PATH_INVALID")
+    path_selection_rationale = str(assessment.get("path_selection_rationale") or "").strip()
+    ranking_uncertainty = str(assessment.get("ranking_uncertainty") or "").strip()
+    switch_conditions = _string_list(
+        assessment.get("switch_conditions", []),
+        "PATH_SWITCH_CONDITION_INVALID",
+        allow_empty=False,
+    )
+    if not path_selection_rationale or not ranking_uncertainty:
+        raise SingleAgentResearchError("PATH_SELECTION_RATIONALE_MISSING")
     primary_direction = str(assessment.get("primary_direction") or "")
     if primary_direction not in {"LONG", "SHORT", "NEUTRAL"}:
         raise SingleAgentResearchError("PRIMARY_DIRECTION_INVALID")
     review_by = _review_time(assessment.get("review_by"), str(agent_context["decision_at"]))
+    invalidation_basis = None
+    if operation == "INVALIDATE":
+        value = assessment.get("invalidation_basis")
+        if not isinstance(value, Mapping) or previous_episode is None:
+            raise SingleAgentResearchError("STRATEGIC_INVALIDATION_BASIS_INVALID")
+        matched = str(value.get("matched_prior_hard_invalidator") or "").strip()
+        prior_premise = str(value.get("invalidated_prior_premise") or "").strip()
+        evidence_refs = _validate_evidence_refs(
+            value.get("evidence_refs", []),
+            valid_evidence,
+            "STRATEGIC_INVALIDATION_EVIDENCE_INVALID",
+        )
+        if (
+            not matched
+            or matched not in set(previous_episode.get("hard_invalidators", []))
+            or not prior_premise
+            or not evidence_refs
+        ):
+            raise SingleAgentResearchError("STRATEGIC_INVALIDATION_BASIS_INVALID")
+        invalidation_basis = {
+            "matched_prior_hard_invalidator": matched,
+            "invalidated_prior_premise": prior_premise,
+            "evidence_refs": evidence_refs,
+        }
+    elif assessment.get("invalidation_basis") is not None:
+        raise SingleAgentResearchError("STRATEGIC_INVALIDATION_BASIS_INVALID")
     geometry = assessment.get("geometry")
     if geometry is not None:
         if not isinstance(geometry, Mapping) or not str(geometry.get("geometry_id") or ""):
@@ -1744,6 +2099,12 @@ def _validate_symbol_decision(
             evidence_update.get("removed_or_weakened_premises", []), "EVIDENCE_PREMISE_INVALID"
         ),
         "unknowns": _string_list(evidence_update.get("unknowns", []), "EVIDENCE_UNKNOWN_INVALID"),
+        "observation_requests": _validate_observation_requests(
+            evidence_update.get("observation_requests", []),
+            valid_evidence=valid_evidence,
+            valid_path_ids=valid_path_ids,
+            previous_episode=previous_episode,
+        ),
     }
 
     comparisons = row.get("action_comparison")
@@ -1757,14 +2118,43 @@ def _validate_symbol_decision(
         action_class = str(item.get("action_class") or "")
         reason = str(item.get("reason") or "").strip()
         relative_utility = str(item.get("relative_utility") or "").strip()
-        if action_class not in COMPARISON_CLASSES or action_class in seen_classes or not reason or not relative_utility:
+        best_case = str(item.get("best_case") or "").strip()
+        failure_case = str(item.get("failure_case") or "").strip()
+        opportunity_cost = str(item.get("opportunity_cost") or "").strip()
+        risk_and_cost = str(item.get("risk_and_cost") or "").strip()
+        feasible = item.get("feasible")
+        applicable_path_ids = _string_list(
+            item.get("applicable_path_ids", []),
+            "ACTION_COMPARISON_PATH_INVALID",
+            allow_empty=False,
+        )
+        if (
+            action_class not in COMPARISON_CLASSES
+            or action_class in seen_classes
+            or not isinstance(feasible, bool)
+            or not reason
+            or not relative_utility
+            or not best_case
+            or not failure_case
+            or not opportunity_cost
+            or not risk_and_cost
+            or any(path_id not in valid_path_ids for path_id in applicable_path_ids)
+        ):
             raise SingleAgentResearchError("ACTION_COMPARISON_INVALID")
         comparison_rows.append(
             {
                 "action_class": action_class,
-                "feasible": bool(item.get("feasible")),
+                "feasible": feasible,
                 "relative_utility": relative_utility,
                 "reason": reason,
+                "applicable_path_ids": applicable_path_ids,
+                "best_case": best_case,
+                "failure_case": failure_case,
+                "opportunity_cost": opportunity_cost,
+                "risk_and_cost": risk_and_cost,
+                "hard_vetoes": _string_list(
+                    item.get("hard_vetoes", []), "ACTION_COMPARISON_VETO_INVALID"
+                ),
             }
         )
         seen_classes.add(action_class)
@@ -1776,6 +2166,7 @@ def _validate_symbol_decision(
         raise SingleAgentResearchError("SELECTED_ACTION_MISSING")
     actions: list[dict[str, Any]] = []
     action_ids: set[str] = set()
+    path_class_by_id = {item["path_id"]: item["path_class"] for item in paths}
     for item in selected:
         if not isinstance(item, Mapping):
             raise SingleAgentResearchError("ACTION_INVALID")
@@ -1792,6 +2183,11 @@ def _validate_symbol_decision(
             or not reason
         ):
             raise SingleAgentResearchError("ACTION_INVALID")
+        if (
+            action_type in NEW_RISK_ACTIONS
+            and path_class_by_id[path_id] in {"DATA_ARTIFACT", "OTHER_OR_UNKNOWN"}
+        ):
+            raise SingleAgentResearchError("NEW_RISK_REQUIRES_MARKET_PATH")
         action["evidence_refs"] = _validate_evidence_refs(
             action.get("evidence_refs", []), valid_evidence, "ACTION_EVIDENCE_REF_INVALID"
         )
@@ -1826,6 +2222,10 @@ def _validate_symbol_decision(
             "origin_hypothesis": str(assessment.get("origin_hypothesis") or "UNSPECIFIED"),
             "paths": paths,
             "primary_path_id": primary_path_id,
+            "runner_up_path_id": runner_up_path_id,
+            "path_selection_rationale": path_selection_rationale,
+            "ranking_uncertainty": ranking_uncertainty,
+            "switch_conditions": switch_conditions,
             "hard_invalidators": _string_list(assessment.get("hard_invalidators", []), "EPISODE_INVALIDATOR_INVALID"),
             "soft_challenges": _string_list(assessment.get("soft_challenges", []), "EPISODE_CHALLENGE_INVALID"),
             "pending_observations": _string_list(assessment.get("pending_observations", []), "EPISODE_PENDING_INVALID"),
@@ -1833,6 +2233,7 @@ def _validate_symbol_decision(
             "geometry": geometry,
             "exit_reason": assessment.get("exit_reason"),
             "reentry_contract_update": assessment.get("reentry_contract_update"),
+            "invalidation_basis": invalidation_basis,
         },
         "action_comparison": sorted(comparison_rows, key=lambda item: item["action_class"]),
         "selected_actions": actions,
@@ -1853,6 +2254,10 @@ def _normalize_agent_decision(
         ("decision_at", agent_context["decision_at"]),
         ("agent_context_digest", agent_context["agent_context_digest"]),
         ("pre_decision_state_digest", pre_state["state_digest"]),
+        (
+            "strategy_playbook_sha256",
+            agent_context["strategy_playbook"]["physical_sha256"],
+        ),
     ):
         if decision.get(key) != expected:
             raise SingleAgentResearchError(f"DECISION_BINDING_INVALID:{key}")
@@ -1861,12 +2266,15 @@ def _normalize_agent_decision(
         raise SingleAgentResearchError("DECISION_SYMBOL_SET_INVALID")
     normalized = {
         "schema_id": "single_strategy_agent_decision",
-        "schema_version": "1.0.0",
+        "schema_version": "1.1.0",
         "run_id": agent_context["run_id"],
         "cycle_index": agent_context["cycle_index"],
         "decision_at": agent_context["decision_at"],
         "agent_context_digest": agent_context["agent_context_digest"],
         "pre_decision_state_digest": pre_state["state_digest"],
+        "strategy_playbook_sha256": agent_context["strategy_playbook"][
+            "physical_sha256"
+        ],
         "symbol_decisions": {
             symbol: _validate_symbol_decision(
                 rows[symbol],
@@ -1910,13 +2318,19 @@ def _episode_from_assessment(
         "origin_hypothesis": assessment["origin_hypothesis"],
         "paths": assessment["paths"],
         "primary_path_id": assessment["primary_path_id"],
+        "runner_up_path_id": assessment["runner_up_path_id"],
+        "path_selection_rationale": assessment["path_selection_rationale"],
+        "ranking_uncertainty": assessment["ranking_uncertainty"],
+        "switch_conditions": assessment["switch_conditions"],
         "hard_invalidators": assessment["hard_invalidators"],
         "soft_challenges": assessment["soft_challenges"],
         "pending_observations": assessment["pending_observations"],
         "review_by": assessment["review_by"],
         "geometry": assessment["geometry"],
         "exit_reason": assessment["exit_reason"],
+        "invalidation_basis": assessment["invalidation_basis"],
         "reentry_contract": reentry,
+        "observation_requests": evidence_update["observation_requests"],
         "sentiment_assessment": sentiment,
         "last_evidence_update": evidence_update,
     }
@@ -3446,6 +3860,19 @@ def evaluate_seen_v1_research(
         item["status"] == "APPLIED" and item["action_type"] in NEW_RISK_ACTIONS
         for item in action_results
     )
+    competing_path_assessments = sum(
+        len(symbol_decision["strategic_assessment"]["paths"])
+        for decision in decisions
+        for symbol_decision in decision["symbol_decisions"].values()
+    )
+    observation_request_status_counts: dict[str, int] = {}
+    for decision in decisions:
+        for symbol_decision in decision["symbol_decisions"].values():
+            for request in symbol_decision["evidence_update"]["observation_requests"]:
+                status = str(request["status"])
+                observation_request_status_counts[status] = (
+                    observation_request_status_counts.get(status, 0) + 1
+                )
     portfolio = _portfolio_from_document(terminal_state["portfolio"])
     terminal_context = contexts[-1]
     terminal_marks = _marks(terminal_context)
@@ -3570,7 +3997,10 @@ def evaluate_seen_v1_research(
             "decision_counts": {
                 "symbols_analyzed": len(decisions) * len(SYMBOLS),
                 "sentiment_assessments": len(decisions) * len(SYMBOLS),
-                "competing_path_assessments": len(decisions) * len(SYMBOLS) * len(PATH_CLASSES),
+                "competing_path_assessments": competing_path_assessments,
+                "observation_request_status_counts": dict(
+                    sorted(observation_request_status_counts.items())
+                ),
             },
             "claims_boundary": {
                 "market_validity": "SEEN_HISTORICAL_DIAGNOSTIC_ONLY",

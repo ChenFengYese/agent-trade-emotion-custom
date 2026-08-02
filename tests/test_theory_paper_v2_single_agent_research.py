@@ -6,7 +6,7 @@ from decimal import Decimal
 
 from trade_system.theory_paper_v2.application.single_agent_research import (
     COMPARISON_CLASSES,
-    PATH_CLASSES,
+    REQUIRED_PATH_CLASSES,
     SYMBOLS,
     SingleAgentResearchError,
     _agent_decision_contract,
@@ -185,15 +185,31 @@ class SingleAgentResearchTests(unittest.TestCase):
             {
                 "path_id": f"episode-1:{path_class.lower()}",
                 "path_class": path_class,
+                "mechanism_ids": (
+                    ["RANGE"]
+                    if path_class == "RANGE_REFORMATION"
+                    else ["ABSORPTION_REVERSAL"]
+                    if path_class in {"NORMAL_PULLBACK", "EXHAUSTION_OR_FAILURE"}
+                    else ["CONTINUATION"]
+                ),
                 "support_level": "PLAUSIBLE",
                 "thesis": f"Assess {path_class}.",
                 "horizon": "1H_TO_1D",
+                "observed_prefix": "Current mark and closed-bar state are observed.",
                 "evidence_for_refs": [evidence_ref],
                 "evidence_against_refs": [],
-                "invalidators": ["closed-bar invalidation"],
+                "next_support_observations": ["Next closed-bar confirmation."],
+                "soft_contradictions": ["A mixed response would weaken this path."],
+                "hard_falsifiers": ["Closed-bar structural invalidation."],
+                "expiry_at": self.iso(self.now + timedelta(hours=4)),
+                "favorable_path": "Price follows the stated thesis with controlled variance.",
+                "adverse_path": "Price violates the structural premise.",
+                "normal_path_variation": "A one-bar counter move remains normal noise.",
+                "data_gaps": ["liquidations"],
+                "what_changed": "Genesis path set created from current evidence.",
                 "limitations": ["short window"],
             }
-            for path_class in sorted(PATH_CLASSES)
+            for path_class in sorted(REQUIRED_PATH_CLASSES)
         ]
         row = {
             "sentiment_assessment": {
@@ -206,6 +222,7 @@ class SingleAgentResearchTests(unittest.TestCase):
                 "changed_premises": [],
                 "removed_or_weakened_premises": [],
                 "unknowns": ["liquidations"],
+                "observation_requests": [],
             },
             "strategic_assessment": {
                 "episode_operation": "OPEN",
@@ -217,10 +234,15 @@ class SingleAgentResearchTests(unittest.TestCase):
                 "origin_hypothesis": "Genesis watch",
                 "paths": paths,
                 "primary_path_id": paths[0]["path_id"],
+                "runner_up_path_id": paths[1]["path_id"],
+                "path_selection_rationale": "The primary path has the best current evidence balance.",
+                "ranking_uncertainty": "Evidence remains ordinal and uncalibrated.",
+                "switch_conditions": ["Independent closed-bar evidence favors the runner-up."],
                 "hard_invalidators": [],
                 "soft_challenges": ["mixed evidence"],
                 "pending_observations": ["next closed bar"],
                 "review_by": self.iso(self.now + timedelta(hours=1)),
+                "invalidation_basis": None,
             },
             "action_comparison": [
                 {
@@ -228,6 +250,12 @@ class SingleAgentResearchTests(unittest.TestCase):
                     "feasible": action_class in {"HOLD", "WAIT"},
                     "relative_utility": "LOW" if action_class != "WAIT" else "HIGHEST",
                     "reason": "Compared under current evidence.",
+                    "applicable_path_ids": [paths[0]["path_id"]],
+                    "best_case": "The action captures its supporting path.",
+                    "failure_case": "The competing path dominates.",
+                    "opportunity_cost": "Foregone exposure or avoided loss is explicit.",
+                    "risk_and_cost": "Fees, slippage, and stop loss are considered.",
+                    "hard_vetoes": [],
                 }
                 for action_class in sorted(COMPARISON_CLASSES)
             ],
@@ -323,6 +351,111 @@ class SingleAgentResearchTests(unittest.TestCase):
             ["ACTIVE", "CHALLENGED"],
             transition["operation_status_pairs"]["OPEN"],
         )
+        self.assertEqual(
+            sorted(COMPARISON_CLASSES),
+            contract["action_comparison"]["required_classes"],
+        )
+
+    def test_required_paths_cannot_be_replaced_by_optional_story(self) -> None:
+        context, row = self.valid_symbol_decision()
+        row["strategic_assessment"]["paths"] = row["strategic_assessment"]["paths"][1:]
+        with self.assertRaisesRegex(SingleAgentResearchError, "COMPETING_PATH_SET_INCOMPLETE"):
+            _validate_symbol_decision(
+                row,
+                symbol="SNDKUSDT",
+                agent_context=context,
+                previous_episode=None,
+            )
+
+    def test_undeclared_genesis_thesis_cannot_self_prove_invalidation(self) -> None:
+        context, row = self.valid_symbol_decision()
+        row["strategic_assessment"]["episode_operation"] = "INVALIDATE"
+        row["strategic_assessment"]["strategic_status"] = "INVALIDATED"
+        previous = {
+            "episode_id": "episode-1",
+            "strategic_status": "CHALLENGED",
+            "origin_hypothesis": "EXOGENOUS_INITIAL_POSITION_THESIS_UNDECLARED",
+            "hard_invalidators": ["GENESIS_THESIS_UNDECLARED"],
+            "paths": [],
+        }
+        with self.assertRaisesRegex(
+            SingleAgentResearchError,
+            "GENESIS_UNDECLARED_THESIS_NOT_HARD_FALSIFIER",
+        ):
+            _validate_symbol_decision(
+                row,
+                symbol="SNDKUSDT",
+                agent_context=context,
+                previous_episode=previous,
+            )
+
+    def test_optional_liquidity_path_is_allowed_without_replacing_core_paths(self) -> None:
+        context, row = self.valid_symbol_decision()
+        extra = dict(row["strategic_assessment"]["paths"][0])
+        extra.update(
+            {
+                "path_id": "episode-1:liquidity_stress",
+                "path_class": "LIQUIDITY_STRESS",
+                "mechanism_ids": ["LIQUIDATION_CASCADE_OR_LIQUIDITY_VACUUM"],
+                "thesis": "A liquidity stress path remains separately testable.",
+            }
+        )
+        row["strategic_assessment"]["paths"].append(extra)
+        result = _validate_symbol_decision(
+            row,
+            symbol="SNDKUSDT",
+            agent_context=context,
+            previous_episode=None,
+        )
+        self.assertIn(
+            "LIQUIDITY_STRESS",
+            {item["path_class"] for item in result["strategic_assessment"]["paths"]},
+        )
+
+    def test_pending_observation_request_must_be_resolved_or_carried(self) -> None:
+        context, row = self.valid_symbol_decision()
+        primary = row["strategic_assessment"]["primary_path_id"]
+        row["evidence_update"]["observation_requests"] = [
+            {
+                "request_id": "request-1",
+                "observation": "Independent liquidation proxy",
+                "purpose_path_ids": [primary],
+                "timeframe": "1h",
+                "premise": "Distinguish continuation from forced deleveraging.",
+                "source_preference": "PUBLIC_PRIMARY_SOURCE",
+                "cost_tier": "LOW",
+                "status": "PENDING",
+                "evidence_refs": [],
+                "resolution_note": "Not present in the current frozen context.",
+                "limitation": "Public coverage may remain incomplete.",
+            }
+        ]
+        first = _validate_symbol_decision(
+            row,
+            symbol="SNDKUSDT",
+            agent_context=context,
+            previous_episode=None,
+        )
+        previous = {
+            "episode_id": "episode-1",
+            "strategic_status": "CHALLENGED",
+            "origin_hypothesis": "Genesis watch",
+            "hard_invalidators": [],
+            "paths": first["strategic_assessment"]["paths"],
+            "observation_requests": first["evidence_update"]["observation_requests"],
+        }
+        row["strategic_assessment"]["episode_operation"] = "UPDATE"
+        row["evidence_update"]["observation_requests"] = []
+        with self.assertRaisesRegex(
+            SingleAgentResearchError,
+            "PENDING_OBSERVATION_REQUEST_DROPPED",
+        ):
+            _validate_symbol_decision(
+                row,
+                symbol="SNDKUSDT",
+                agent_context=context,
+                previous_episode=previous,
+            )
 
 
 if __name__ == "__main__":
