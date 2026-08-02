@@ -12,6 +12,7 @@ from trade_system.theory_paper_v2.application.continuous_experiment import (
     ContinuousExperimentError,
     _agent_schema,
     _candidate_set,
+    _descriptive_net_leadership,
     _drawdown,
     _feature_observations,
     _feature_requests_for_state,
@@ -414,6 +415,20 @@ class ContinuousExperimentTests(unittest.TestCase):
         )
         self.assertEqual(requested["status"], "UNKNOWN")
         self.assertEqual(requested["request_source"], "PRIOR_AGENT_REQUEST")
+
+    def test_descriptive_net_leadership_preserves_ties(self) -> None:
+        leader, leaders = _descriptive_net_leadership(
+            [
+                {"arm_id": "STATIC_V1", "net_pnl": "-5.39253428"},
+                {"arm_id": "DETERMINISTIC_CONTINUOUS", "net_pnl": "0"},
+                {"arm_id": "SINGLE_STRATEGY_AGENT", "net_pnl": "0"},
+            ]
+        )
+        self.assertEqual(leader, "TIE")
+        self.assertEqual(
+            leaders,
+            ["DETERMINISTIC_CONTINUOUS", "SINGLE_STRATEGY_AGENT"],
+        )
 
     def test_open_core_after_invalidation_starts_new_episode(self) -> None:
         prior = _initial_arm_state("DETERMINISTIC_CONTINUOUS", self.config)

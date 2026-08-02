@@ -3464,6 +3464,32 @@ def _aggregate_decision_metrics(
     }
 
 
+def _descriptive_net_leadership(
+    sequential_metrics: Sequence[Mapping[str, Any]],
+) -> tuple[str, list[str]]:
+    if not sequential_metrics:
+        raise ContinuousExperimentError("SEQUENTIAL_METRICS_EMPTY")
+    by_arm = {
+        str(row["arm_id"]): row for row in sequential_metrics
+    }
+    best_net = max(
+        _decimal(row["net_pnl"], "RESULT_VALUE_INVALID")
+        for row in sequential_metrics
+    )
+    leaders = [
+        arm_id
+        for arm_id in ARM_IDS
+        if arm_id in by_arm
+        and _decimal(
+            by_arm[arm_id]["net_pnl"], "RESULT_VALUE_INVALID"
+        )
+        == best_net
+    ]
+    if not leaders:
+        raise ContinuousExperimentError("SEQUENTIAL_METRICS_INVALID")
+    return (leaders[0] if len(leaders) == 1 else "TIE"), leaders
+
+
 def _verify_decision_terminal(
     *,
     runtime_root: Path,
@@ -3543,6 +3569,16 @@ def _report_markdown(result: Mapping[str, Any]) -> bytes:
         if not result.get("claims", {}).get("cost_complete", False)
         else "费用、滑点和公开 funding 已分开记录；净值只扣一次滑点（滑点已进入成交价）。"
     )
+    leadership_line = (
+        "描述性净结果并列策略："
+        + "、".join(
+            f"`{arm_id}`"
+            for arm_id in result["descriptive_net_leaders"]
+        )
+        + "。"
+        if result["descriptive_net_leader"] == "TIE"
+        else f"描述性净结果领先策略：`{result['descriptive_net_leader']}`。"
+    )
     lines.extend(
         [
             "",
@@ -3553,7 +3589,7 @@ def _report_markdown(result: Mapping[str, Any]) -> bytes:
             "",
             "## 结论",
             "",
-            f"描述性净结果领先策略：`{result['descriptive_net_leader']}`。",
+            leadership_line,
             "单窗口结果只支持保留、裁剪或重做下一次事前冻结研究，不支持交易授权。",
             "",
         ]
@@ -3738,14 +3774,7 @@ def evaluate_continuous_experiment(
         _aggregate_decision_metrics(decision_outcomes[arm_id], arm_id=arm_id)
         for arm_id in ARM_IDS
     ]
-    leader = max(
-        sequential,
-        key=lambda row: (
-            _decimal(row["net_pnl"], "RESULT_VALUE_INVALID"),
-            -_decimal(row["maximum_drawdown_fraction"], "RESULT_VALUE_INVALID"),
-            str(row["arm_id"]),
-        ),
-    )["arm_id"]
+    leader, leaders = _descriptive_net_leadership(sequential)
     funding_cost_quality = str(dataset.get("funding_cost_quality", "UNKNOWN"))
     cost_complete = funding_cost_quality == "OBSERVED_RATE_AND_PROVIDER_MARK_PRICE"
     limitations = [
@@ -3763,7 +3792,7 @@ def evaluate_continuous_experiment(
     result = self_digest(
         {
             "schema_id": "continuous_p0_result",
-            "schema_version": "1.1.0",
+            "schema_version": "1.2.0",
             "run_id": run_id,
             "manifest_digest": manifest["manifest_digest"],
             "decision_terminal_receipt_digest": terminal[
@@ -3776,6 +3805,7 @@ def evaluate_continuous_experiment(
             "benchmark_core_hold": benchmark,
             "funding_cost_quality": funding_cost_quality,
             "descriptive_net_leader": leader,
+            "descriptive_net_leaders": leaders,
             "terminal_verdict": "RAW_RESULT_COMPLETE_DESCRIPTIVE_ONLY",
             "acceptance": {
                 "genesis_to_terminal_continuous": True,
