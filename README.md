@@ -1,8 +1,10 @@
 # Agent Trade Emotion
 
+> **2026-08-02 当前研究入口：**先读 [项目核心目标重载](./PROJECT_CORE_GOAL_RELOAD_2026-08-02.md)，新窗口按 [研究总控提示词](./NEXT_WINDOW_RESEARCH_AGENT_PROMPT.md) 工作。`CURRENT_SYSTEM_STATUS.md` 只代表 2026-08-01 的机器与证据快照，不再是研究优先级的唯一入口。冻结理论、实验和事故证据仍保持原始语义。
+
 这是 [核心理论](./CORE_TRADING_THEORY.md)、[总计划与动态治理](./PROGRAM_GOVERNANCE.md)、[四层系统架构](./SYSTEM_ARCHITECTURE.md) 与 [系统路线图](./SYSTEM_DESIGN_ROADMAP.md) 的 P0-R 实现起点。
 
-当前状态的唯一读者入口是 [CURRENT_SYSTEM_STATUS.md](./CURRENT_SYSTEM_STATUS.md)，本次版本化边界与未完成事项见 [WORKSPACE_CHECKPOINT_2026-07-31.md](./WORKSPACE_CHECKPOINT_2026-07-31.md)，机器可验证覆盖层是 [current_system_status.v1.json](./config/current_system_status.v1.json)。历史 challenger、审计、gate 和终态文件保留其当时语义；若文件头与后续决策不同，以覆盖层所绑定的后续精确 gate 解释为准。
+2026-08-01 的机械状态快照见 [CURRENT_SYSTEM_STATUS.md](./CURRENT_SYSTEM_STATUS.md)，此前版本化边界见 [WORKSPACE_CHECKPOINT_2026-07-31.md](./WORKSPACE_CHECKPOINT_2026-07-31.md)，机器可验证覆盖层是 [current_system_status.v1.json](./config/current_system_status.v1.json)。历史 challenger、审计、gate 和终态文件保留其当时语义；若文件头与后续决策不同，以覆盖层所绑定的后续精确 gate 解释为准。
 
 当前实现默认 **paper/research only**：不包含交易所私钥、不发起真实交易、也不把模拟结果表述为盈利或实盘证据。
 

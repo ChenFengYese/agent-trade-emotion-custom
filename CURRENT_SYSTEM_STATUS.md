@@ -1,10 +1,12 @@
 # 当前系统状态
 
+> **2026-08-02 读取说明：**本文保留为 2026-08-01 的机器能力和证据快照，不再承担当前研究优先级入口。当前目标、V1 事故后的研究问题、停止方向和最小后继实验，以 [`PROJECT_CORE_GOAL_RELOAD_2026-08-02.md`](./PROJECT_CORE_GOAL_RELOAD_2026-08-02.md) 为准；新窗口按 [`NEXT_WINDOW_RESEARCH_AGENT_PROMPT.md`](./NEXT_WINDOW_RESEARCH_AGENT_PROMPT.md) 恢复。此说明不修改本文绑定的历史事实或冻结工件。
+
 状态日期：2026-08-01
 机器可验证覆盖层：[`config/current_system_status.v1.json`](./config/current_system_status.v1.json)
 验证器：[`trade_system/current_system_status.py`](./trade_system/current_system_status.py)
 
-本文是当前读者入口。历史 challenger、审计、gate、终态记录和冻结 contract 保留其原始字节与当时语义；本文只依据后续精确决策解释“现在应如何读取”，不回写历史证据。
+本文是 2026-08-01 机械状态快照。历史 challenger、审计、gate、终态记录和冻结 contract 保留其原始字节与当时语义；本文只依据截至该日的精确决策解释其机器状态，不回写历史证据。
 
 ## 结论
 
