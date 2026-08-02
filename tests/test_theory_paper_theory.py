@@ -5,6 +5,7 @@ import unittest
 
 from trade_system.theory_paper.theory import (
     PHI_IDS,
+    _measurement_snapshot,
     build_cycle_analysis,
     build_decision_template,
     build_method_candidates,
@@ -38,8 +39,11 @@ def technical_frame(
         "adx14": 27.0,
         "efficiency_ratio10": 0.6,
         "macd_histogram": 0.4,
+        "bollinger_middle": 99.0,
         "bollinger_upper": 104.0,
         "bollinger_lower": 94.0,
+        "bollinger_bandwidth": 0.1010101,
+        "bollinger_percent_b": 0.6,
         "relative_volume20": 1.1,
         "trend_state": trend,
         "supports": [support, support - 5.0],
@@ -64,6 +68,7 @@ def market_snapshot(*, sparse: bool = False) -> dict:
                 "recent_trades": {
                     "status": "OBSERVED_RECENT_WINDOW",
                     "signed_taker_imbalance": 0.22,
+                    "vwap": 99.5,
                 },
                 "hourly_taker_buy_sell_ratio": 1.3,
             },
@@ -257,6 +262,17 @@ def configure_open_long(
 
 
 class TheoryPaperTheoryTests(unittest.TestCase):
+    def test_existing_bollinger_and_recent_vwap_are_visible_to_analysis(self) -> None:
+        snapshot = _measurement_snapshot(market_snapshot()["symbols"][0])
+        self.assertEqual(
+            snapshot["axes"]["D"]["observations"]["recent_window_vwap"],
+            99.5,
+        )
+        technical = snapshot["axes"]["K"]["timeframes"]["1h"]["observations"]
+        self.assertEqual(technical["bollinger_middle"], 99.0)
+        self.assertEqual(technical["bollinger_bandwidth"], 0.1010101)
+        self.assertEqual(technical["bollinger_percent_b"], 0.6)
+
     def test_complete_chain_is_experimental_paper_only_and_non_probability(self) -> None:
         analysis = build_cycle_analysis(
             market_snapshot(),

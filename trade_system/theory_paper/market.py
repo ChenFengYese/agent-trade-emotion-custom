@@ -338,6 +338,13 @@ def _timeframe_measures(bars: Sequence[Mapping[str, float]]) -> dict[str, Any]:
     mean20 = sma(closes, 20)
     std20 = statistics.pstdev(closes[-20:]) if len(closes) >= 20 else None
     price = closes[-1]
+    bollinger_upper = None if mean20 is None or std20 is None else mean20 + 2.0 * std20
+    bollinger_lower = None if mean20 is None or std20 is None else mean20 - 2.0 * std20
+    bollinger_width = (
+        None
+        if bollinger_upper is None or bollinger_lower is None
+        else bollinger_upper - bollinger_lower
+    )
     if ema20 is not None and ema50 is not None and price > ema20 > ema50 and (adx14 or 0) >= 20:
         trend = "UP"
     elif ema20 is not None and ema50 is not None and price < ema20 < ema50 and (adx14 or 0) >= 20:
@@ -375,8 +382,19 @@ def _timeframe_measures(bars: Sequence[Mapping[str, float]]) -> dict[str, Any]:
         "macd": _round(macd_line),
         "macd_signal": _round(macd_signal),
         "macd_histogram": _round(macd_hist),
-        "bollinger_upper": _round(None if mean20 is None or std20 is None else mean20 + 2.0 * std20),
-        "bollinger_lower": _round(None if mean20 is None or std20 is None else mean20 - 2.0 * std20),
+        "bollinger_middle": _round(mean20),
+        "bollinger_upper": _round(bollinger_upper),
+        "bollinger_lower": _round(bollinger_lower),
+        "bollinger_bandwidth": _round(
+            None if not mean20 or bollinger_width is None else bollinger_width / mean20,
+            8,
+        ),
+        "bollinger_percent_b": _round(
+            None
+            if bollinger_lower is None or not bollinger_width
+            else (price - bollinger_lower) / bollinger_width,
+            8,
+        ),
         "relative_volume20": _round(rvol, 4),
         "trend_state": trend,
         "supports": supports,

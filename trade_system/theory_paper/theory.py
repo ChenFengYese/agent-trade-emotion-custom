@@ -276,8 +276,11 @@ def _measurement_snapshot(symbol_snapshot: Mapping[str, Any]) -> dict[str, Any]:
         "adx14",
         "efficiency_ratio10",
         "macd_histogram",
+        "bollinger_middle",
         "bollinger_upper",
         "bollinger_lower",
+        "bollinger_bandwidth",
+        "bollinger_percent_b",
         "relative_volume20",
         "trend_state",
         "supports",
@@ -306,6 +309,7 @@ def _measurement_snapshot(symbol_snapshot: Mapping[str, Any]) -> dict[str, Any]:
             "D_DIRECTIONAL_PRESSURE",
             {
                 "signed_taker_imbalance": recent.get("signed_taker_imbalance"),
+                "recent_window_vwap": recent.get("vwap"),
                 "hourly_taker_buy_sell_ratio": directional.get(
                     "hourly_taker_buy_sell_ratio"
                 ),

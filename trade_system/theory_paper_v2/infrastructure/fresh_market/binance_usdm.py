@@ -26,7 +26,12 @@ from .model import (
 
 BINANCE_USDM_BASE_URL = "https://fapi.binance.com"
 _ALLOWED_PATHS = frozenset(
-    {"/fapi/v1/time", "/fapi/v1/exchangeInfo", "/fapi/v1/klines"}
+    {
+        "/fapi/v1/time",
+        "/fapi/v1/exchangeInfo",
+        "/fapi/v1/klines",
+        "/fapi/v1/fundingRate",
+    }
 )
 _MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 _HOUR_MS = 3_600_000
@@ -376,6 +381,44 @@ class BinanceUsdmFreshCollector:
                 server_capture.request_id: server_raw,
                 exchange_capture.request_id: exchange_raw,
                 klines_capture.request_id: klines_raw,
+            },
+        )
+
+    def collect_funding_history(
+        self,
+        *,
+        start_time_ms: int,
+        end_time_ms: int,
+        limit: int = 1000,
+    ) -> tuple[PublicRequestCapture, bytes]:
+        """Collect bounded, public BTCUSDT funding settlements.
+
+        This remains separate from ``collect`` so the existing three-response
+        bundle stays byte-compatible.  The method accepts neither credentials
+        nor account/order parameters.
+        """
+
+        if (
+            not isinstance(start_time_ms, int)
+            or isinstance(start_time_ms, bool)
+            or not isinstance(end_time_ms, int)
+            or isinstance(end_time_ms, bool)
+            or start_time_ms < 0
+            or end_time_ms < start_time_ms
+            or not isinstance(limit, int)
+            or isinstance(limit, bool)
+            or limit < 1
+            or limit > 1000
+        ):
+            raise BinanceUsdmCollectionError("EVIDENCE_LINEAGE_INVALID")
+        return self._get(
+            request_id="binance-usdm-btcusdt-funding-history",
+            path="/fapi/v1/fundingRate",
+            query_items={
+                "endTime": end_time_ms,
+                "limit": limit,
+                "startTime": start_time_ms,
+                "symbol": "BTCUSDT",
             },
         )
 
