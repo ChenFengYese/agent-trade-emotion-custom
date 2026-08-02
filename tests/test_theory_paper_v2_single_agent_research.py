@@ -261,6 +261,25 @@ class SingleAgentResearchTests(unittest.TestCase):
                 previous_episode=None,
             )
 
+    def test_hold_uses_episode_review_obligation_without_fake_wait(self) -> None:
+        context, row = self.valid_symbol_decision()
+        row["selected_actions"] = [
+            {
+                "action_id": "hold-1",
+                "action_type": "HOLD",
+                "path_id": row["strategic_assessment"]["primary_path_id"],
+                "reason": "Keep protected exposure while the episode remains active.",
+                "evidence_refs": ["SNDKUSDT:mark"],
+            }
+        ]
+        result = _validate_symbol_decision(
+            row,
+            symbol="SNDKUSDT",
+            agent_context=context,
+            previous_episode=None,
+        )
+        self.assertEqual("HOLD", result["selected_actions"][0]["action_type"])
+
 
 if __name__ == "__main__":
     unittest.main()

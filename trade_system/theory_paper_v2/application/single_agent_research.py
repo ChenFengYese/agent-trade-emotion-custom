@@ -1757,15 +1757,11 @@ def _validate_symbol_decision(
         action["reason"] = reason
         action_ids.add(action_id)
         actions.append(action)
-    if all(item["action_type"] in {"HOLD", "WAIT"} for item in actions):
-        wait_rows = [item for item in actions if item["action_type"] == "WAIT"]
-        if not wait_rows:
-            raise SingleAgentResearchError("INACTIVITY_REQUIRES_WAIT_OBLIGATION")
-        for item in wait_rows:
-            _review_time(item.get("review_by"), str(agent_context["decision_at"]))
-            if not str(item.get("wait_basis") or "") in {"DATA_GAP", "RISK_VETO", "RELATIVE_UTILITY"}:
-                raise SingleAgentResearchError("WAIT_BASIS_INVALID")
-            _string_list(item.get("required_observations", []), "WAIT_OBLIGATION_INVALID", allow_empty=False)
+    for item in (row for row in actions if row["action_type"] == "WAIT"):
+        _review_time(item.get("review_by"), str(agent_context["decision_at"]))
+        if not str(item.get("wait_basis") or "") in {"DATA_GAP", "RISK_VETO", "RELATIVE_UTILITY"}:
+            raise SingleAgentResearchError("WAIT_BASIS_INVALID")
+        _string_list(item.get("required_observations", []), "WAIT_OBLIGATION_INVALID", allow_empty=False)
 
     return {
         "symbol": symbol,
