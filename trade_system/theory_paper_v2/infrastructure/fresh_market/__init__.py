@@ -13,6 +13,12 @@ from .freeze import (
     freeze_binance_btcusdt_hourly,
     verify_fresh_market_bundle,
 )
+from .okx_public import (
+    OKX_INSTRUMENT_ID,
+    OKX_PUBLIC_BASE_URL,
+    OkxPublicFreshCollector,
+    OkxUrllibPublicHttpTransport,
+)
 
 __all__ = [
     "BINANCE_USDM_BASE_URL",
@@ -20,6 +26,10 @@ __all__ = [
     "FreshMarketFreezeError",
     "FreshMarketFreezeResult",
     "HttpCapture",
+    "OKX_INSTRUMENT_ID",
+    "OKX_PUBLIC_BASE_URL",
+    "OkxPublicFreshCollector",
+    "OkxUrllibPublicHttpTransport",
     "PublicHttpTransport",
     "UrllibPublicHttpTransport",
     "freeze_binance_btcusdt_hourly",

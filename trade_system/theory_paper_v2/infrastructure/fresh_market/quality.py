@@ -39,6 +39,10 @@ FORMAL_WARMUP_BAR_COUNT = 96
 FORMAL_DECISION_INDEX_START = 96
 FORMAL_DECISION_INDEX_END = 191
 FORMAL_OUTCOME_HORIZONS = (1, 4, 8, 24)
+BINANCE_PROVIDER_ID = "BINANCE_USDM_OFFICIAL_PUBLIC_API"
+OKX_PROVIDER_ID = "OKX_OFFICIAL_PUBLIC_API"
+_BINANCE_BASE_URL = "https://fapi.binance.com"
+_OKX_BASE_URL = "https://www.okx.com"
 
 
 class FreshMarketQualityError(ValueError):
@@ -134,9 +138,9 @@ def _bar_content_payload(
     close_value: str,
     volume: str,
     quote_volume: str,
-    trade_count: int,
-    taker_base: str,
-    taker_quote: str,
+    trade_count: int | None,
+    taker_base: str | None,
+    taker_quote: str | None,
     ignored: str,
 ) -> dict[str, object]:
     return {
@@ -161,38 +165,89 @@ def _normalize_bar(
     row: object,
     *,
     capture: PublicRequestCapture,
+    provider_id: str,
 ) -> NormalizedHourlyBar:
-    if not isinstance(row, list) or len(row) != 12:
-        raise FreshMarketQualityError("EVIDENCE_LINEAGE_INVALID")
-    open_time_ms, close_time_ms = row[0], row[6]
-    trade_count = row[8]
+    if provider_id == BINANCE_PROVIDER_ID:
+        if not isinstance(row, list) or len(row) != 12:
+            raise FreshMarketQualityError("EVIDENCE_LINEAGE_INVALID")
+        open_time_ms, close_time_ms = row[0], row[6]
+        trade_count = row[8]
+        if (
+            not isinstance(open_time_ms, int)
+            or isinstance(open_time_ms, bool)
+            or not isinstance(close_time_ms, int)
+            or isinstance(close_time_ms, bool)
+            or not isinstance(trade_count, int)
+            or isinstance(trade_count, bool)
+            or trade_count < 0
+        ):
+            raise FreshMarketQualityError("EVIDENCE_LINEAGE_INVALID")
+        volume_raw = row[5]
+        quote_volume_raw = row[7]
+        taker_base_raw = row[9]
+        taker_quote_raw = row[10]
+        _, ignored = _decimal(row[11])
+    elif provider_id == OKX_PROVIDER_ID:
+        if (
+            not isinstance(row, list)
+            or len(row) != 9
+            or not all(isinstance(value, str) for value in row)
+            or row[8] != "1"
+        ):
+            raise FreshMarketQualityError("EVIDENCE_LINEAGE_INVALID")
+        try:
+            open_time_ms = int(row[0])
+        except ValueError as exc:
+            raise FreshMarketQualityError("EVIDENCE_LINEAGE_INVALID") from exc
+        close_time_ms = open_time_ms + _HOUR_MS - 1
+        trade_count = None
+        # For OKX derivatives, volCcy is base-currency volume and
+        # volCcyQuote is quote-currency volume. Raw ``vol`` is contracts.
+        _decimal(row[5], nonnegative=True)
+        volume_raw = row[6]
+        quote_volume_raw = row[7]
+        taker_base_raw = None
+        taker_quote_raw = None
+        ignored = row[8]
+    else:
+        raise FreshMarketQualityError("EVIDENCE_SOURCE_UNREGISTERED")
     if (
-        not isinstance(open_time_ms, int)
-        or isinstance(open_time_ms, bool)
-        or not isinstance(close_time_ms, int)
-        or isinstance(close_time_ms, bool)
-        or close_time_ms - open_time_ms != _HOUR_MS - 1
+        close_time_ms - open_time_ms != _HOUR_MS - 1
         or open_time_ms % _HOUR_MS != 0
-        or not isinstance(trade_count, int)
-        or isinstance(trade_count, bool)
-        or trade_count < 0
     ):
         raise FreshMarketQualityError("EVIDENCE_LINEAGE_INVALID")
     open_decimal, open_value = _decimal(row[1], nonnegative=True)
     high_decimal, high_value = _decimal(row[2], nonnegative=True)
     low_decimal, low_value = _decimal(row[3], nonnegative=True)
     close_decimal, close_value = _decimal(row[4], nonnegative=True)
-    volume_decimal, volume = _decimal(row[5], nonnegative=True)
-    quote_decimal, quote_volume = _decimal(row[7], nonnegative=True)
-    taker_base_decimal, taker_base = _decimal(row[9], nonnegative=True)
-    taker_quote_decimal, taker_quote = _decimal(row[10], nonnegative=True)
-    _, ignored = _decimal(row[11])
+    volume_decimal, volume = _decimal(volume_raw, nonnegative=True)
+    quote_decimal, quote_volume = _decimal(
+        quote_volume_raw, nonnegative=True
+    )
+    if taker_base_raw is None or taker_quote_raw is None:
+        taker_base_decimal = None
+        taker_quote_decimal = None
+        taker_base = None
+        taker_quote = None
+    else:
+        taker_base_decimal, taker_base = _decimal(
+            taker_base_raw, nonnegative=True
+        )
+        taker_quote_decimal, taker_quote = _decimal(
+            taker_quote_raw, nonnegative=True
+        )
     if (
         min(open_decimal, high_decimal, low_decimal, close_decimal) <= 0
         or high_decimal < max(open_decimal, close_decimal, low_decimal)
         or low_decimal > min(open_decimal, close_decimal, high_decimal)
-        or taker_base_decimal > volume_decimal
-        or taker_quote_decimal > quote_decimal
+        or (
+            taker_base_decimal is not None
+            and taker_base_decimal > volume_decimal
+        )
+        or (
+            taker_quote_decimal is not None
+            and taker_quote_decimal > quote_decimal
+        )
     ):
         raise FreshMarketQualityError("EVIDENCE_LINEAGE_INVALID")
     observed_at = _utc_from_ms(close_time_ms)
@@ -282,7 +337,7 @@ def _unknown_fields() -> tuple[InterfaceField, ...]:
 
 
 def _slot_fields(bar: NormalizedHourlyBar) -> tuple[InterfaceField, ...]:
-    observed = (
+    observed: tuple[InterfaceField, ...] = (
         InterfaceField(
             field_name="close",
             status=FieldStatus.OBSERVED,
@@ -297,15 +352,25 @@ def _slot_fields(bar: NormalizedHourlyBar) -> tuple[InterfaceField, ...]:
             unit="BTC",
             reason_code=None,
         ),
+    )
+    trade_count = (
         InterfaceField(
+            field_name="trade_count",
+            status=FieldStatus.UNKNOWN,
+            value=None,
+            unit="trades",
+            reason_code="UNKNOWN_NOT_PROVIDED_BY_SOURCE",
+        )
+        if bar.trade_count is None
+        else InterfaceField(
             field_name="trade_count",
             status=FieldStatus.OBSERVED,
             value=str(bar.trade_count),
             unit="trades",
             reason_code=None,
-        ),
+        )
     )
-    return observed + _unknown_fields()
+    return observed + (trade_count,) + _unknown_fields()
 
 
 def _build_slots(
@@ -489,9 +554,52 @@ def _derive_bars(
     return tuple(result)
 
 
-def _instrument_legality(exchange_payload: object) -> tuple[bool, tuple[str, ...]]:
+def _instrument_legality(
+    exchange_payload: object, *, provider_id: str
+) -> tuple[bool, tuple[str, ...]]:
     if not isinstance(exchange_payload, dict):
         return False, ("EXCHANGE_INFO_ROOT_INVALID",)
+    if provider_id == OKX_PROVIDER_ID:
+        if (
+            exchange_payload.get("code") != "0"
+            or exchange_payload.get("msg") != ""
+            or not isinstance(exchange_payload.get("data"), list)
+        ):
+            return False, ("OKX_INSTRUMENT_ROOT_INVALID",)
+        matches = [
+            item
+            for item in exchange_payload["data"]
+            if isinstance(item, dict)
+            and item.get("instId") == "BTC-USDT-SWAP"
+        ]
+        if len(matches) != 1:
+            return False, ("BTC_USDT_SWAP_INSTRUMENT_NOT_UNIQUE",)
+        instrument = matches[0]
+        failures: list[str] = []
+        expected = {
+            "instType": "SWAP",
+            "state": "live",
+            "ctType": "linear",
+            "settleCcy": "USDT",
+            "ctValCcy": "BTC",
+        }
+        for field, expected_value in expected.items():
+            if instrument.get(field) != expected_value:
+                failures.append(f"BTC_USDT_SWAP_{field.upper()}_INVALID")
+        for field in ("tickSz", "lotSz", "ctVal"):
+            try:
+                value, _ = _decimal(
+                    instrument.get(field), nonnegative=True
+                )
+            except FreshMarketQualityError:
+                value = Decimal(0)
+            if value <= 0:
+                failures.append(
+                    f"BTC_USDT_SWAP_{field.upper()}_INVALID"
+                )
+        return not failures, tuple(failures or ["PASS"])
+    if provider_id != BINANCE_PROVIDER_ID:
+        return False, ("EVIDENCE_SOURCE_UNREGISTERED",)
     symbols = exchange_payload.get("symbols")
     if not isinstance(symbols, list):
         return False, ("EXCHANGE_INFO_SYMBOLS_MISSING",)
@@ -640,13 +748,87 @@ class PreparedFreshMarketDataset:
         }
 
 
+def _response_provider_id(
+    responses: CollectedPublicResponses,
+) -> str:
+    base_urls = {
+        responses.server_time.base_url,
+        responses.exchange_info.base_url,
+        responses.klines.base_url,
+    }
+    if base_urls == {_BINANCE_BASE_URL}:
+        return BINANCE_PROVIDER_ID
+    if base_urls == {_OKX_BASE_URL}:
+        return OKX_PROVIDER_ID
+    raise FreshMarketQualityError("EVIDENCE_SOURCE_UNREGISTERED")
+
+
+def _server_time_ms(payload: object, *, provider_id: str) -> int:
+    if provider_id == BINANCE_PROVIDER_ID:
+        if (
+            not isinstance(payload, dict)
+            or set(payload) != {"serverTime"}
+            or not isinstance(payload["serverTime"], int)
+            or isinstance(payload["serverTime"], bool)
+        ):
+            raise FreshMarketQualityError("EVIDENCE_LINEAGE_INVALID")
+        result = payload["serverTime"]
+    elif provider_id == OKX_PROVIDER_ID:
+        if (
+            not isinstance(payload, dict)
+            or payload.get("code") != "0"
+            or payload.get("msg") != ""
+            or not isinstance(payload.get("data"), list)
+            or len(payload["data"]) != 1
+            or not isinstance(payload["data"][0], dict)
+            or not isinstance(payload["data"][0].get("ts"), str)
+        ):
+            raise FreshMarketQualityError("EVIDENCE_LINEAGE_INVALID")
+        try:
+            result = int(payload["data"][0]["ts"])
+        except ValueError as exc:
+            raise FreshMarketQualityError("EVIDENCE_LINEAGE_INVALID") from exc
+    else:  # pragma: no cover - guarded by _response_provider_id
+        raise FreshMarketQualityError("EVIDENCE_SOURCE_UNREGISTERED")
+    if result <= 0:
+        raise FreshMarketQualityError("EVIDENCE_LINEAGE_INVALID")
+    return result
+
+
+def _kline_rows(payload: object, *, provider_id: str) -> list[object]:
+    if provider_id == BINANCE_PROVIDER_ID:
+        if not isinstance(payload, list):
+            raise FreshMarketQualityError("EVIDENCE_LINEAGE_INVALID")
+        return payload
+    if provider_id == OKX_PROVIDER_ID:
+        if (
+            not isinstance(payload, dict)
+            or payload.get("code") != "0"
+            or payload.get("msg") != ""
+            or not isinstance(payload.get("data"), list)
+        ):
+            raise FreshMarketQualityError("EVIDENCE_LINEAGE_INVALID")
+        return payload["data"]
+    raise FreshMarketQualityError("EVIDENCE_SOURCE_UNREGISTERED")
+
+
 def prepare_fresh_market_dataset(
     responses: CollectedPublicResponses,
     *,
     prior_bar_digests: Mapping[str, str] | None = None,
+    experiment_contract_digest: str = FORMAL_EXPERIMENT_CONTRACT_DIGEST,
 ) -> PreparedFreshMarketDataset:
     """Normalize one capture and produce all fail-closed quality checks."""
 
+    if (
+        not isinstance(experiment_contract_digest, str)
+        or len(experiment_contract_digest) != 64
+        or any(
+            character not in "0123456789abcdef"
+            for character in experiment_contract_digest
+        )
+    ):
+        raise FreshMarketQualityError("EVIDENCE_LINEAGE_INVALID")
     request_tuple = (
         responses.server_time,
         responses.exchange_info,
@@ -654,6 +836,7 @@ def prepare_fresh_market_dataset(
     )
     if len({item.request_id for item in request_tuple}) != 3:
         raise FreshMarketQualityError("EVIDENCE_LINEAGE_INVALID")
+    provider_id = _response_provider_id(responses)
     server_payload = _decode_json_any(
         responses.raw_body_by_request_id.get(
             responses.server_time.request_id, b""
@@ -669,19 +852,22 @@ def prepare_fresh_market_dataset(
             responses.klines.request_id, b""
         )
     )
-    if (
-        not isinstance(server_payload, dict)
-        or set(server_payload) != {"serverTime"}
-        or not isinstance(server_payload["serverTime"], int)
-        or isinstance(server_payload["serverTime"], bool)
-        or not isinstance(kline_payload, list)
-    ):
-        raise FreshMarketQualityError("EVIDENCE_LINEAGE_INVALID")
-    server_time_ms = server_payload["serverTime"]
-    normalized_rows = [
-        _normalize_bar(row, capture=responses.klines)
-        for row in kline_payload
-    ]
+    server_time_ms = _server_time_ms(
+        server_payload, provider_id=provider_id
+    )
+    normalized_rows = sorted(
+        (
+            _normalize_bar(
+                row,
+                capture=responses.klines,
+                provider_id=provider_id,
+            )
+            for row in _kline_rows(
+                kline_payload, provider_id=provider_id
+            )
+        ),
+        key=lambda item: item.open_time_ms,
+    )
     closed_bars = tuple(
         row
         for row in normalized_rows
@@ -734,7 +920,9 @@ def prepare_fresh_market_dataset(
             required=required_bar_count,
         )
     )
-    legal, legal_reasons = _instrument_legality(exchange_payload)
+    legal, legal_reasons = _instrument_legality(
+        exchange_payload, provider_id=provider_id
+    )
     checks.append(
         _check(
             check_id="instrument_legality",
@@ -830,24 +1018,41 @@ def prepare_fresh_market_dataset(
     expected_start = (
         expected_hour_open - FORMAL_CLOSED_BAR_COUNT * _HOUR_MS
     )
-    expected_kline_query = (
+    expected_binance_kline_query = (
         ("endTime", str(expected_end)),
         ("interval", "1h"),
         ("limit", str(FORMAL_CLOSED_BAR_COUNT)),
         ("startTime", str(expected_start)),
         ("symbol", "BTCUSDT"),
     )
+    expected_okx_kline_query = (
+        ("after", str(expected_hour_open)),
+        ("bar", "1H"),
+        ("instId", "BTC-USDT-SWAP"),
+        ("limit", str(FORMAL_CLOSED_BAR_COUNT)),
+    )
+    if provider_id == BINANCE_PROVIDER_ID:
+        request_window_contract = (
+            responses.server_time.path == "/fapi/v1/time"
+            and responses.server_time.query == ()
+            and responses.exchange_info.path == "/fapi/v1/exchangeInfo"
+            and responses.exchange_info.query == ()
+            and responses.klines.path == "/fapi/v1/klines"
+            and responses.klines.query == expected_binance_kline_query
+        )
+    else:
+        request_window_contract = (
+            responses.server_time.path == "/api/v5/public/time"
+            and responses.server_time.query == ()
+            and responses.exchange_info.path
+            == "/api/v5/public/instruments"
+            and responses.exchange_info.query
+            == (("instId", "BTC-USDT-SWAP"), ("instType", "SWAP"))
+            and responses.klines.path == "/api/v5/market/history-candles"
+            and responses.klines.query == expected_okx_kline_query
+        )
     request_window_contract = (
-        responses.server_time.base_url == "https://fapi.binance.com"
-        and responses.server_time.path == "/fapi/v1/time"
-        and responses.server_time.query == ()
-        and responses.exchange_info.base_url
-        == "https://fapi.binance.com"
-        and responses.exchange_info.path == "/fapi/v1/exchangeInfo"
-        and responses.exchange_info.query == ()
-        and responses.klines.base_url == "https://fapi.binance.com"
-        and responses.klines.path == "/fapi/v1/klines"
-        and responses.klines.query == expected_kline_query
+        request_window_contract
         and bool(closed_bars)
         and closed_bars[0].open_time_ms == expected_start
         and closed_bars[-1].close_time_ms == expected_end
@@ -996,8 +1201,13 @@ def prepare_fresh_market_dataset(
         overall = QualityStatus.UNKNOWN
     else:
         overall = QualityStatus.PASS
+    receipt_prefix = (
+        "binance-usdm-btcusdt"
+        if provider_id == BINANCE_PROVIDER_ID
+        else "okx-btc-usdt-swap"
+    )
     receipt = DatasetQualityReceipt(
-        receipt_id="binance-usdm-btcusdt-1h-quality",
+        receipt_id=f"{receipt_prefix}-1h-quality",
         checks=tuple(checks),
         overall_status=overall,
         hard_failures=hard_failures,
@@ -1013,7 +1223,7 @@ def prepare_fresh_market_dataset(
         receipt, receipt_digest=canonical_digest(payload)
     )
     admissibility = HistoricalReplayAdmissibilityReceipt(
-        receipt_id="binance-usdm-btcusdt-1h-replay-admissibility",
+        receipt_id=f"{receipt_prefix}-1h-replay-admissibility",
         status=QualityStatus.PASS,
         permitted_usage_scope="HISTORICAL_COUNTERFACTUAL_REPLAY",
         availability_status=AvailabilityStatus.DERIVED,
@@ -1036,8 +1246,8 @@ def prepare_fresh_market_dataset(
         receipt_digest=canonical_digest(admissibility_payload),
     )
     return PreparedFreshMarketDataset(
-        experiment_contract_digest=FORMAL_EXPERIMENT_CONTRACT_DIGEST,
-        provider_id="BINANCE_USDM_OFFICIAL_PUBLIC_API",
+        experiment_contract_digest=experiment_contract_digest,
+        provider_id=provider_id,
         symbol="BTCUSDT",
         interval="1h",
         server_time_ms=server_time_ms,

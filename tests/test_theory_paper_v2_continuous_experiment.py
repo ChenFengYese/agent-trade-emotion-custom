@@ -25,6 +25,9 @@ from trade_system.theory_paper_v2.application.continuous_experiment import (
     run_continuous_decisions,
 )
 from trade_system.theory_paper_v2.domain.action_discrimination.model import ActionId
+from trade_system.theory_paper_v2.domain.action_discrimination.engine import (
+    market_measurements,
+)
 from trade_system.theory_paper_v2.domain.contracts.canonical import (
     load_json_strict,
     self_digest,
@@ -34,6 +37,9 @@ from trade_system.theory_paper_v2.infrastructure.fresh_market.binance_usdm impor
     BinanceUsdmCollectionError,
     BinanceUsdmFreshCollector,
     HttpCapture,
+)
+from trade_system.theory_paper_v2.infrastructure.fresh_market.okx_public import (
+    OkxPublicFreshCollector,
 )
 from trade_system.theory_paper_v2.application.generative_topology_run import (
     ModelAttemptResult,
@@ -165,6 +171,98 @@ class _OfflinePublicTransport:
                 }
                 for timestamp in range(first, end + 1, 28_800_000)
             ]
+        else:  # pragma: no cover - exact allowlist fixture
+            raise AssertionError(parsed.path)
+        return HttpCapture(
+            status=200,
+            headers={"Content-Type": "application/json"},
+            body=self._bytes(value),
+            received_at=self.server_time + timedelta(seconds=1),
+            final_url=url,
+        )
+
+
+class _OfflineOkxTransport:
+    def __init__(self) -> None:
+        self.server_time = datetime(2026, 8, 2, 4, 30, tzinfo=UTC)
+        self.server_time_ms = int(self.server_time.timestamp() * 1000)
+        self.requested_urls: list[str] = []
+
+    @staticmethod
+    def _bytes(value: object) -> bytes:
+        return json.dumps(value, separators=(",", ":"), sort_keys=True).encode()
+
+    def get(self, url: str, timeout: float) -> HttpCapture:
+        self.requested_urls.append(url)
+        self.timeout = timeout
+        parsed = urlsplit(url)
+        query = parse_qs(parsed.query)
+        if parsed.path == "/api/v5/public/time":
+            value: object = {
+                "code": "0",
+                "msg": "",
+                "data": [{"ts": str(self.server_time_ms)}],
+            }
+        elif parsed.path == "/api/v5/public/instruments":
+            value = {
+                "code": "0",
+                "msg": "",
+                "data": [
+                    {
+                        "instType": "SWAP",
+                        "instId": "BTC-USDT-SWAP",
+                        "state": "live",
+                        "ctType": "linear",
+                        "settleCcy": "USDT",
+                        "ctValCcy": "BTC",
+                        "tickSz": "0.1",
+                        "lotSz": "1",
+                        "ctVal": "0.01",
+                    }
+                ],
+            }
+        elif parsed.path == "/api/v5/market/history-candles":
+            current_hour = int(query["after"][0])
+            limit = int(query["limit"][0])
+            start = current_hour - limit * 3_600_000
+            rows: list[list[str]] = []
+            for index in range(limit):
+                open_time = start + index * 3_600_000
+                opening = Decimal("100000") + Decimal(index * 10)
+                close = opening + Decimal("20")
+                base_volume = Decimal("100")
+                rows.append(
+                    [
+                        str(open_time),
+                        str(opening),
+                        str(opening + Decimal("100")),
+                        str(opening - Decimal("100")),
+                        str(close),
+                        "10000",
+                        str(base_volume),
+                        str(close * base_volume),
+                        "1",
+                    ]
+                )
+            value = {"code": "0", "msg": "", "data": list(reversed(rows))}
+        elif parsed.path == "/api/v5/public/funding-rate-history":
+            after = int(query["after"][0])
+            latest = ((after - 1) // 28_800_000) * 28_800_000
+            value = {
+                "code": "0",
+                "msg": "",
+                "data": [
+                    {
+                        "instType": "SWAP",
+                        "instId": "BTC-USDT-SWAP",
+                        "fundingTime": str(timestamp),
+                        "realizedRate": "0.0001",
+                    }
+                    for timestamp in range(
+                        latest, latest - 40 * 28_800_000, -28_800_000
+                    )
+                ],
+            }
         else:  # pragma: no cover - exact allowlist fixture
             raise AssertionError(parsed.path)
         return HttpCapture(
@@ -478,6 +576,89 @@ class ContinuousExperimentTests(unittest.TestCase):
             self.assertTrue((artifact / "decision_terminal_receipt.json").is_file())
             self.assertTrue((artifact / "raw_decision_outcomes.json").is_file())
             self.assertFalse(result["claims"]["predictive_validity_proven"])
+
+    def test_okx_public_shape_reaches_terminal_without_imputing_missing_data(
+        self,
+    ) -> None:
+        public = _OfflineOkxTransport()
+        collector = OkxPublicFreshCollector(
+            transport=public,
+            clock=lambda: public.server_time,
+            timeout=2,
+        )
+        config = dict(self.config)
+        config["experiment_id"] = "THEORY_AGENT_V2_CONTINUOUS_P0_OKX_FIXTURE"
+        config["dataset"] = dict(config["dataset"])
+        config["dataset"]["provider"] = "OKX_OFFICIAL_PUBLIC"
+        config["financial_contract"] = dict(config["financial_contract"])
+        config["financial_contract"]["funding_source"] = (
+            "OKX_PUBLIC_REALIZED_FUNDING_HISTORY"
+        )
+        config["financial_contract"]["funding_cost_quality"] = (
+            "OBSERVED_REALIZED_RATE_WITH_TRADE_CANDLE_CLOSE_MARK_PROXY_"
+            "NOT_COST_COMPLETE"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config_path = root / "okx-config.json"
+            config_path.write_text(
+                json.dumps(config, separators=(",", ":"), sort_keys=True),
+                encoding="utf-8",
+            )
+            frozen = freeze_continuous_experiment(
+                config_path=config_path,
+                runtime_root=root / "runtime",
+                collector=collector,
+            )
+            dataset = load_json_strict(
+                frozen.run_root / "frozen" / "market_dataset.json"
+            )
+            self.assertEqual(dataset["provider"], "OKX_OFFICIAL_PUBLIC_API")
+            self.assertEqual(len(dataset["bars"]), 256)
+            self.assertIsNone(dataset["bars"][0]["trade_count"])
+            self.assertIsNone(dataset["bars"][0]["taker_buy_base_volume"])
+            self.assertEqual(dataset["instrument_rules"]["quantity_step"], "0.01")
+            self.assertTrue(dataset["funding_events"])
+            self.assertTrue(
+                all(
+                    row["mark_price_basis"]
+                    == "TRADE_CANDLE_CLOSE_IMMEDIATELY_BEFORE_SETTLEMENT_PROXY"
+                    for row in dataset["funding_events"]
+                )
+            )
+            decision_index = dataset["selected_decision_indices"][0]
+            decision_at = dataset["bars"][decision_index]["available_at"]
+            measurements = market_measurements(
+                dataset["bars"][: decision_index + 1],
+                dataset["derived_4h_bars"],
+                dataset["derived_1d_bars"],
+                decision_at=decision_at,
+            )
+            taker = next(
+                row for row in measurements if row["evidence_id"] == "E-TAKER"
+            )
+            self.assertEqual(taker["status"], "UNKNOWN")
+            self.assertIsNone(taker["value"])
+            self.assertEqual(
+                taker["reason_code"], "UNKNOWN_NOT_PROVIDED_BY_SOURCE"
+            )
+            terminal = run_continuous_decisions(
+                runtime_root=root / "runtime",
+                run_id=frozen.run_id,
+                transport=_WaitStrategyTransport(),  # type: ignore[arg-type]
+            )
+            self.assertTrue(terminal["terminal"])
+            result = evaluate_continuous_experiment(
+                runtime_root=root / "runtime",
+                run_id=frozen.run_id,
+                artifact_root=root / "artifacts",
+            )
+            self.assertFalse(result["claims"]["cost_complete"])
+            self.assertIn(
+                "FUNDING_SETTLEMENT_MARK_USES_PRECEDING_TRADE_CANDLE_CLOSE_PROXY_"
+                "NOT_COST_COMPLETE",
+                result["limitations"],
+            )
 
 
 if __name__ == "__main__":

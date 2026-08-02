@@ -168,9 +168,9 @@ class NormalizedHourlyBar:
     close: str
     volume: str
     quote_asset_volume: str
-    trade_count: int
-    taker_buy_base_volume: str
-    taker_buy_quote_volume: str
+    trade_count: int | None
+    taker_buy_base_volume: str | None
+    taker_buy_quote_volume: str | None
     provider_ignored_field: str
     observed_at: datetime
     available_at: datetime
@@ -200,6 +200,25 @@ class NormalizedHourlyBar:
             or self.decision_contemporaneous_status
             is not QualityStatus.UNKNOWN
             or not self.decision_contemporaneous_reason
+        ):
+            raise FreshMarketModelError("EVIDENCE_LINEAGE_INVALID")
+        if self.trade_count is not None and (
+            not isinstance(self.trade_count, int)
+            or isinstance(self.trade_count, bool)
+            or self.trade_count < 0
+        ):
+            raise FreshMarketModelError("EVIDENCE_LINEAGE_INVALID")
+        taker_values = (
+            self.taker_buy_base_volume,
+            self.taker_buy_quote_volume,
+        )
+        if any(value is None for value in taker_values) and not all(
+            value is None for value in taker_values
+        ):
+            raise FreshMarketModelError("EVIDENCE_LINEAGE_INVALID")
+        if any(
+            value is not None and (not isinstance(value, str) or not value)
+            for value in taker_values
         ):
             raise FreshMarketModelError("EVIDENCE_LINEAGE_INVALID")
 

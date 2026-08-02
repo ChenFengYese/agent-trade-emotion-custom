@@ -158,8 +158,9 @@ def _evidence(
     *,
     unit: str,
     timeframe: str,
+    unknown_reason: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    result = {
         "evidence_id": evidence_id,
         "name": name,
         "status": "OBSERVED" if value is not None else "UNKNOWN",
@@ -168,6 +169,9 @@ def _evidence(
         "timeframe": timeframe,
         "authority": "FROZEN_PIT_DERIVATION",
     }
+    if value is None and unknown_reason is not None:
+        result["reason_code"] = unknown_reason
+    return result
 
 
 def market_measurements(
@@ -199,11 +203,17 @@ def market_measurements(
             )
         )
     atr14 = _mean(true_ranges[-14:]) if len(true_ranges) >= 14 else None
-    taker = _decimal(
-        visible_1h[-1].get("taker_buy_base_volume"),
-        "TAKER_BUY_VOLUME_INVALID",
+    taker_raw = visible_1h[-1].get("taker_buy_base_volume")
+    taker = (
+        None
+        if taker_raw is None
+        else _decimal(taker_raw, "TAKER_BUY_VOLUME_INVALID")
     )
-    taker_share = None if volumes[-1] == ZERO else taker / volumes[-1]
+    if taker is not None and (taker < ZERO or taker > volumes[-1]):
+        raise ActionDiscriminationError("TAKER_BUY_VOLUME_INVALID")
+    taker_share = (
+        None if taker is None or volumes[-1] == ZERO else taker / volumes[-1]
+    )
     rows = (
         _evidence("E-MARK", "decision_close", closes[-1], unit="USDT", timeframe="1h"),
         _evidence("E-R1", "return_1h", _return(closes, 1), unit="fraction", timeframe="1h"),
@@ -219,7 +229,18 @@ def market_measurements(
         _evidence("E-ER6", "efficiency_6h", _efficiency(closes, 6), unit="ratio", timeframe="1h"),
         _evidence("E-ER24", "efficiency_24h", _efficiency(closes, 24), unit="ratio", timeframe="1h"),
         _evidence("E-VOLZ", "volume_zscore_24h", _volume_zscore(volumes), unit="zscore", timeframe="1h"),
-        _evidence("E-TAKER", "taker_buy_share", taker_share, unit="ratio", timeframe="1h"),
+        _evidence(
+            "E-TAKER",
+            "taker_buy_share",
+            taker_share,
+            unit="ratio",
+            timeframe="1h",
+            unknown_reason=(
+                "UNKNOWN_NOT_PROVIDED_BY_SOURCE"
+                if taker_raw is None
+                else None
+            ),
+        ),
         _evidence("E-EMA20", "ema20_slope_5h", _ema_slope(closes, 20), unit="fraction", timeframe="1h"),
         _evidence("E-EMA50", "ema50_slope_5h", _ema_slope(closes, 50), unit="fraction", timeframe="1h"),
     )

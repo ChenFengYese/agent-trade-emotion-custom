@@ -54,8 +54,16 @@ from ..infrastructure.fresh_market.binance_usdm import (
     BinanceUsdmCollectionError,
     BinanceUsdmFreshCollector,
 )
+from ..infrastructure.fresh_market.okx_public import (
+    OkxPublicCollectionError,
+    OkxPublicFreshCollector,
+)
 from ..infrastructure.fresh_market.model import NormalizedHourlyBar, QualityStatus
-from ..infrastructure.fresh_market.quality import prepare_fresh_market_dataset
+from ..infrastructure.fresh_market.quality import (
+    BINANCE_PROVIDER_ID,
+    OKX_PROVIDER_ID,
+    prepare_fresh_market_dataset,
+)
 from ..infrastructure.generative_topology import CodexExecGenerativeTransport
 from ..infrastructure.offline_portfolio import (
     Attribution,
@@ -207,9 +215,50 @@ def _bar_document(bar: NormalizedHourlyBar) -> dict[str, Any]:
     return bar.to_dict()
 
 
-def _instrument_rules(exchange_raw: bytes) -> dict[str, str]:
+def _instrument_rules(
+    exchange_raw: bytes, *, provider_id: str
+) -> dict[str, str]:
     root = _json_value(exchange_raw)
-    if not isinstance(root, dict) or not isinstance(root.get("symbols"), list):
+    if not isinstance(root, dict):
+        raise ContinuousExperimentError("INSTRUMENT_RULES_INVALID")
+    if provider_id == OKX_PROVIDER_ID:
+        if (
+            root.get("code") != "0"
+            or root.get("msg") != ""
+            or not isinstance(root.get("data"), list)
+        ):
+            raise ContinuousExperimentError("INSTRUMENT_RULES_INVALID")
+        matches = [
+            row
+            for row in root["data"]
+            if isinstance(row, dict)
+            and row.get("instId") == "BTC-USDT-SWAP"
+        ]
+        if len(matches) != 1:
+            raise ContinuousExperimentError("INSTRUMENT_RULES_INVALID")
+        tick = _decimal(
+            matches[0].get("tickSz"), "INSTRUMENT_TICK_INVALID"
+        )
+        lot_step = _decimal(
+            matches[0].get("lotSz"), "INSTRUMENT_STEP_INVALID"
+        )
+        contract_value = _decimal(
+            matches[0].get("ctVal"), "INSTRUMENT_CONTRACT_INVALID"
+        )
+        if tick <= ZERO or lot_step <= ZERO or contract_value <= ZERO:
+            raise ContinuousExperimentError("INSTRUMENT_RULES_INVALID")
+        return {
+            "price_tick": canonical_decimal(tick),
+            # OfflineLot stores BTC base quantity; OKX lotSz is contracts.
+            "quantity_step": canonical_decimal(lot_step * contract_value),
+            "contract_multiplier": "1",
+            "source_quantity_unit": "CONTRACTS",
+            "source_lot_step_contracts": canonical_decimal(lot_step),
+            "source_contract_value_btc": canonical_decimal(contract_value),
+        }
+    if provider_id != BINANCE_PROVIDER_ID or not isinstance(
+        root.get("symbols"), list
+    ):
         raise ContinuousExperimentError("INSTRUMENT_RULES_INVALID")
     matches = [
         row
@@ -238,25 +287,81 @@ def _instrument_rules(exchange_raw: bytes) -> dict[str, str]:
     }
 
 
-def _funding_events(raw: bytes, *, first_ms: int, last_ms: int) -> list[dict[str, Any]]:
+def _funding_events(
+    raw: bytes,
+    *,
+    first_ms: int,
+    last_ms: int,
+    provider_id: str,
+    bars: Sequence[NormalizedHourlyBar],
+) -> list[dict[str, Any]]:
     root = _json_value(raw)
-    if not isinstance(root, list):
+    if provider_id == BINANCE_PROVIDER_ID:
+        if not isinstance(root, list):
+            raise ContinuousExperimentError("FUNDING_HISTORY_INVALID")
+        rows = root
+    elif provider_id == OKX_PROVIDER_ID:
+        if (
+            not isinstance(root, dict)
+            or root.get("code") != "0"
+            or root.get("msg") != ""
+            or not isinstance(root.get("data"), list)
+        ):
+            raise ContinuousExperimentError("FUNDING_HISTORY_INVALID")
+        rows = root["data"]
+    else:
         raise ContinuousExperimentError("FUNDING_HISTORY_INVALID")
     events: list[dict[str, Any]] = []
     seen: set[int] = set()
-    for row in root:
-        if not isinstance(row, dict) or row.get("symbol") != "BTCUSDT":
+    for row in rows:
+        expected_instrument = (
+            row.get("symbol") == "BTCUSDT"
+            if isinstance(row, dict) and provider_id == BINANCE_PROVIDER_ID
+            else isinstance(row, dict)
+            and row.get("instId") == "BTC-USDT-SWAP"
+        )
+        if not isinstance(row, dict) or not expected_instrument:
             raise ContinuousExperimentError("FUNDING_HISTORY_INVALID")
-        funding_time = row.get("fundingTime")
-        if not isinstance(funding_time, int) or isinstance(funding_time, bool):
-            raise ContinuousExperimentError("FUNDING_HISTORY_INVALID")
+        raw_funding_time = row.get("fundingTime")
+        if provider_id == OKX_PROVIDER_ID:
+            if not isinstance(raw_funding_time, str):
+                raise ContinuousExperimentError("FUNDING_HISTORY_INVALID")
+            try:
+                funding_time = int(raw_funding_time)
+            except ValueError as exc:
+                raise ContinuousExperimentError(
+                    "FUNDING_HISTORY_INVALID"
+                ) from exc
+        else:
+            funding_time = raw_funding_time
+            if not isinstance(funding_time, int) or isinstance(
+                funding_time, bool
+            ):
+                raise ContinuousExperimentError("FUNDING_HISTORY_INVALID")
         if funding_time in seen:
             raise ContinuousExperimentError("FUNDING_HISTORY_DUPLICATE")
         seen.add(funding_time)
         if funding_time < first_ms or funding_time > last_ms:
             continue
-        rate = _decimal(row.get("fundingRate"), "FUNDING_RATE_INVALID")
-        mark = _decimal(row.get("markPrice"), "FUNDING_MARK_INVALID")
+        if provider_id == BINANCE_PROVIDER_ID:
+            rate = _decimal(row.get("fundingRate"), "FUNDING_RATE_INVALID")
+            mark = _decimal(row.get("markPrice"), "FUNDING_MARK_INVALID")
+            rate_basis = "PROVIDER_FUNDING_RATE"
+            mark_basis = "PROVIDER_SETTLEMENT_MARK_PRICE"
+        else:
+            rate = _decimal(row.get("realizedRate"), "FUNDING_RATE_INVALID")
+            preceding = [
+                bar for bar in bars if bar.close_time_ms < funding_time
+            ]
+            if not preceding:
+                raise ContinuousExperimentError("FUNDING_MARK_PROXY_MISSING")
+            mark = _decimal(
+                preceding[-1].close, "FUNDING_MARK_INVALID"
+            )
+            rate_basis = "PROVIDER_REALIZED_RATE"
+            mark_basis = (
+                "TRADE_CANDLE_CLOSE_IMMEDIATELY_BEFORE_SETTLEMENT_PROXY"
+            )
         if mark <= ZERO:
             raise ContinuousExperimentError("FUNDING_MARK_INVALID")
         payload = {
@@ -268,6 +373,8 @@ def _funding_events(raw: bytes, *, first_ms: int, last_ms: int) -> list[dict[str
             ),
             "funding_rate": canonical_decimal(rate),
             "mark_price": canonical_decimal(mark),
+            "funding_rate_basis": rate_basis,
+            "mark_price_basis": mark_basis,
             "availability_basis": "DERIVED_PROVIDER_SETTLEMENT_PROTOCOL",
             "decision_contemporaneous_status": "UNKNOWN",
         }
@@ -317,7 +424,7 @@ def freeze_continuous_experiment(
     *,
     config_path: Path,
     runtime_root: Path,
-    collector: BinanceUsdmFreshCollector | None = None,
+    collector: BinanceUsdmFreshCollector | OkxPublicFreshCollector | None = None,
 ) -> FrozenContinuousRun:
     """Freeze public data and a post-prior-freeze decision window.
 
@@ -337,18 +444,36 @@ def freeze_continuous_experiment(
         raise ContinuousExperimentError("CONTINUOUS_CONTRACT_INVALID")
     if tuple(item.get("arm_id") for item in config.get("arms", [])) != ARM_IDS:
         raise ContinuousExperimentError("CONTINUOUS_ARMS_INVALID")
-    source = collector or BinanceUsdmFreshCollector()
+    configured_provider = config["dataset"].get("provider")
+    expected_provider_ids = {
+        "BINANCE_USDM_PUBLIC": BINANCE_PROVIDER_ID,
+        "OKX_OFFICIAL_PUBLIC": OKX_PROVIDER_ID,
+    }
+    expected_provider_id = expected_provider_ids.get(configured_provider)
+    if expected_provider_id is None:
+        raise ContinuousExperimentError("PUBLIC_DATA_PROVIDER_INVALID")
+    if collector is not None:
+        source = collector
+    elif configured_provider == "BINANCE_USDM_PUBLIC":
+        source = BinanceUsdmFreshCollector()
+    else:
+        source = OkxPublicFreshCollector()
+    config_digest = canonical_digest(config)
     try:
         responses = source.collect(
             requested_closed_bar_count=int(
                 config["dataset"]["requested_closed_bar_count"]
             )
         )
-    except BinanceUsdmCollectionError as exc:
+    except (BinanceUsdmCollectionError, OkxPublicCollectionError) as exc:
         raise ContinuousExperimentError(str(exc)) from exc
-    prepared = prepare_fresh_market_dataset(responses)
+    prepared = prepare_fresh_market_dataset(
+        responses, experiment_contract_digest=config_digest
+    )
     if (
-        prepared.quality.overall_status is not QualityStatus.PASS
+        prepared.provider_id != expected_provider_id
+        or prepared.experiment_contract_digest != config_digest
+        or prepared.quality.overall_status is not QualityStatus.PASS
         or prepared.replay_admissibility.status is not QualityStatus.PASS
     ):
         raise ContinuousExperimentError("PUBLIC_DATA_QUALITY_HARD_FAIL")
@@ -362,13 +487,35 @@ def freeze_continuous_experiment(
             start_time_ms=first_raw_ms,
             end_time_ms=last_raw_ms,
         )
-    except BinanceUsdmCollectionError as exc:
+    except (BinanceUsdmCollectionError, OkxPublicCollectionError) as exc:
         raise ContinuousExperimentError(str(exc)) from exc
     funding = _funding_events(
-        funding_raw, first_ms=first_raw_ms, last_ms=last_raw_ms
+        funding_raw,
+        first_ms=first_raw_ms,
+        last_ms=last_raw_ms,
+        provider_id=prepared.provider_id,
+        bars=bars,
     )
     exchange_raw = responses.raw_body_by_request_id[responses.exchange_info.request_id]
-    rules = _instrument_rules(exchange_raw)
+    rules = _instrument_rules(
+        exchange_raw, provider_id=prepared.provider_id
+    )
+    funding_cost_quality = (
+        "OBSERVED_RATE_AND_PROVIDER_MARK_PRICE"
+        if prepared.provider_id == BINANCE_PROVIDER_ID
+        else (
+            "OBSERVED_REALIZED_RATE_WITH_TRADE_CANDLE_CLOSE_MARK_PROXY_"
+            "NOT_COST_COMPLETE"
+        )
+    )
+    configured_funding_quality = config["financial_contract"].get(
+        "funding_cost_quality"
+    )
+    if (
+        configured_funding_quality is not None
+        and configured_funding_quality != funding_cost_quality
+    ):
+        raise ContinuousExperimentError("FUNDING_COST_QUALITY_MISMATCH")
     first_decision = bars[indices[0]].available_at
     last_decision = bars[indices[-1]].available_at
     run_id = (
@@ -377,7 +524,6 @@ def freeze_continuous_experiment(
         f"{last_decision.strftime('%Y%m%dT%H%M%SZ')}"
     )
     run_root = Path(runtime_root).expanduser().resolve() / run_id
-    config_digest = canonical_digest(config)
     raw_map = responses.raw_body_by_request_id
     for capture in (responses.server_time, responses.exchange_info, responses.klines):
         _write_once_bytes(
@@ -398,7 +544,7 @@ def freeze_continuous_experiment(
     write_once_json(run_root / "frozen" / "config.json", config)
     dataset_document = {
         "schema_id": "continuous_p0_market_dataset",
-        "schema_version": "1.0.0",
+        "schema_version": "1.1.0",
         "provider": prepared.provider_id,
         "symbol": prepared.symbol,
         "interval": prepared.interval,
@@ -407,6 +553,7 @@ def freeze_continuous_experiment(
         "derived_4h_bars": [item.to_dict() for item in prepared.derived_4h_bars],
         "derived_1d_bars": [item.to_dict() for item in prepared.derived_1d_bars],
         "funding_events": funding,
+        "funding_cost_quality": funding_cost_quality,
         "instrument_rules": rules,
         "quality_receipt": prepared.quality.to_dict(),
         "replay_admissibility_receipt": prepared.replay_admissibility.to_dict(),
@@ -430,6 +577,7 @@ def freeze_continuous_experiment(
         "config_digest": config_digest,
         "dataset_digest": dataset_document["dataset_digest"],
         "dataset_quality_digest": prepared.quality.receipt_digest,
+        "funding_cost_quality": funding_cost_quality,
         "historical_replay_admissibility_digest": (
             prepared.replay_admissibility.receipt_digest
         ),
@@ -963,7 +1111,11 @@ def _initial_arm_state(arm_id: str, config: Mapping[str, Any]) -> dict[str, Any]
         "reentry_contract": None,
         "cumulative_slippage_cost": "0",
         "cumulative_funding": "0",
-        "funding_status": "OBSERVED_PUBLIC_HISTORY",
+        "funding_status": str(
+            financial.get(
+                "funding_cost_quality", "OBSERVED_PUBLIC_HISTORY"
+            )
+        ),
         "last_action": None,
         "last_action_reason": None,
         "exit_reason": None,
@@ -1159,6 +1311,9 @@ def _apply_funding(
                 "event_id": event["event_id"],
                 "notional": canonical_decimal(notional),
                 "rate": canonical_decimal(rate),
+                "mark_price": canonical_decimal(mark),
+                "funding_rate_basis": event.get("funding_rate_basis"),
+                "mark_price_basis": event.get("mark_price_basis"),
                 "payment_positive_is_cost": canonical_decimal(payment),
             }
         )
@@ -3380,12 +3535,18 @@ def _report_markdown(result: Mapping[str, Any]) -> bytes:
                 loss=decision["total_selected_action_opportunity_loss_24h"],
             )
         )
+    funding_note = (
+        "费用、滑点和 funding rate 已分开记录；OKX funding 结算价格使用结算前"
+        "已收盘交易 K 线 close 代理，因此不构成 cost-complete 结果。"
+        if not result.get("claims", {}).get("cost_complete", False)
+        else "费用、滑点和公开 funding 已分开记录；净值只扣一次滑点（滑点已进入成交价）。"
+    )
     lines.extend(
         [
             "",
             "## 结果边界",
             "",
-            "费用、滑点和公开 funding 已分开记录；净值只扣一次滑点（滑点已进入成交价）。",
+            funding_note,
             "多 horizon 动作结果彼此重叠，只作描述；hindsight best 仅用于机会损失诊断。",
             "",
             "## 结论",
@@ -3583,6 +3744,20 @@ def evaluate_continuous_experiment(
             str(row["arm_id"]),
         ),
     )["arm_id"]
+    funding_cost_quality = str(dataset.get("funding_cost_quality", "UNKNOWN"))
+    cost_complete = funding_cost_quality == "OBSERVED_RATE_AND_PROVIDER_MARK_PRICE"
+    limitations = [
+        "HISTORICAL_COUNTERFACTUAL_REPLAY_NOT_CONTEMPORANEOUS_AGENT_OPERATION",
+        "ONE_16_HOUR_DECISION_WINDOW",
+        "OVERLAPPING_FORWARD_HORIZONS_ARE_DESCRIPTIVE",
+        "PUBLIC_KLINE_AND_FUNDING_ONLY_OI_BOOK_LIQUIDATIONS_UNKNOWN",
+        "LONG_ONLY_REGISTERED_ACTION_SPACE",
+    ]
+    if not cost_complete:
+        limitations.append(
+            "FUNDING_SETTLEMENT_MARK_USES_PRECEDING_TRADE_CANDLE_CLOSE_PROXY_"
+            "NOT_COST_COMPLETE"
+        )
     result = self_digest(
         {
             "schema_id": "continuous_p0_result",
@@ -3597,6 +3772,7 @@ def evaluate_continuous_experiment(
             "sequential_metrics": sequential,
             "decision_metric_summary": decision_summary,
             "benchmark_core_hold": benchmark,
+            "funding_cost_quality": funding_cost_quality,
             "descriptive_net_leader": leader,
             "terminal_verdict": "RAW_RESULT_COMPLETE_DESCRIPTIVE_ONLY",
             "acceptance": {
@@ -3617,14 +3793,9 @@ def evaluate_continuous_experiment(
                 "contemporaneous_collection_proven": False,
                 "served_model_attested": False,
                 "single_short_window_generalization_proven": False,
+                "cost_complete": cost_complete,
             },
-            "limitations": [
-                "HISTORICAL_COUNTERFACTUAL_REPLAY_NOT_CONTEMPORANEOUS_AGENT_OPERATION",
-                "ONE_16_HOUR_DECISION_WINDOW",
-                "OVERLAPPING_FORWARD_HORIZONS_ARE_DESCRIPTIVE",
-                "PUBLIC_KLINE_AND_FUNDING_ONLY_OI_BOOK_LIQUIDATIONS_UNKNOWN",
-                "LONG_ONLY_REGISTERED_ACTION_SPACE",
-            ],
+            "limitations": limitations,
             "system_mode": SYSTEM_MODE,
             "external_execution_authority": EXTERNAL_EXECUTION_AUTHORITY,
             "executable": False,
