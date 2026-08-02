@@ -952,13 +952,14 @@
 
 ### 当前主要任务与状态
 
-- 冷启动权威文件、HEAD、分支和工作树核对：**已完成；HEAD=`6c73612628e9063713f6565dd35daf5209992db5`，工作树干净**；
+- 冷启动权威文件、HEAD、分支和工作树核对：**已完成**。本轮从干净 HEAD=`6c73612628e9063713f6565dd35daf5209992db5` 开始，现实映射与需求冻结提交后当前 HEAD=`0465ed4ead869dbc886de668813a0fdafa7aad55`；未覆盖用户变更；
 - 本节需求、权限和验收边界：**已完成记录**；
 - V1 市场数据、指标、战略状态、风险/账本和 Agent 输入的真实调用链映射：**已完成**。25 个周期形成 150 个唯一“cycle×symbol”快照，六标的齐全；150/150 均为 14/15 公共请求成功，15m/1h/4h/1d 闭合技术窗口、recent 500 trades、depth、OI、funding、basis、多空比和 taker ratio 均实际保存，25 轮新闻元数据共 841 条且无查询错误。点时复核未发现 market observed time 或测量层 `last_closed_bar` 晚于 decision cutoff。强平窗口 150/150 为 `UNKNOWN`，严格订单簿韧性 150/150 不可得，funding 虽有 rate 但未进入 V1 收益账本；这些不能补零；
 - 真实调用链裁决：**已完成**。V1 `run_hourly_cycle → process_market_bars → build_cycle_analysis → build_decision_template → validate/apply` 已计算 D/L/C/F/R/K 与新闻上下文，但 `_safe_portfolio_context` 主动把完整 lot、父假说、保护和退出/重入压缩为计数/ID，随后每轮新建 hypothesis instance，review 不回灌；旧分析还未透传 market 中已计算的 recent-window VWAP、完整 order-flow/depth、last closed bar，旧版本也未输出 Bollinger middle/bandwidth/%B。当前 `market.py/theory.py` 已能复算并透传这些指标，V1 raw klines 可合法派生其他少量观测；
 - 可复用能力裁决：**已完成**。`LegacyV1Adapter` 可只读验证 24 个已提交周期；`OfflineLot/PortfolioState`、逐 bar matcher、strategic/reentry/risk reducer、content/event store 均存在。固定 stage/profile、action-discrimination、三角色 DAG 和已退役 runner 会再次预设路径或动作，明确不接入本轮决策中心；
 - P0 差距裁决：**已完成**。唯一必要垂直切片是：从冻结 V1 原始快照生成不含旧决策/outcome 的开放研究上下文；接受单 Strategy Agent 自行形成的竞争路径与动作；只对 PIT、状态 head、硬风险、成本、保护、CORE 全退/reentry 原子性和逐 bar 撮合做确定性校验与提交。无需新理论文档、集群、transport、指标平台或通用数据层；
-- 单 Agent 历史顺序诊断协议与最小提交切片：**进行中，是当前唯一在途主任务**；
+- 单 Agent 历史顺序诊断协议与最小提交切片：**实现与正式运行前预检已完成，尚未产生候选市场结果**。冻结合同 `config/theory_paper_v2.single_agent_market_research.v1.json` canonical digest=`027ba9cdce927a44b857f0883d9ae521a27a78e808da04c6ce298806adffde09`，绑定 V1 源树摘要与单应用文件、单 CLI、单聚焦测试文件；代码不生成路径、候选或策略，只做 PIT 规范化、上一 accepted state 透传、证据引用校验、硬风险/成本、逐根 15m 撮合和 write-once 提交。真实 V1 只读预检成功冻结 25 个 context 并打开 cycle 1，V1 决策/outcome 仍为关闭；一轮合成 Agent 提交验证 5 个初始外生仓保护、11 个旧订单处理和 17 个动作均被连续提交。Agent 包从重复证据值造成的约 394KB 降至约 169KB，只删除重复副本，未删除实际技术、市场代理、证据引用或近期闭合序列；11 项聚焦及相邻测试通过，这些只证明研究闭环可运行；
+- 当前唯一在途主任务：**冻结并提交上述实现边界，然后启动单 Agent 的 24 轮 V1 历史顺序诊断；原始结果完成前不审查、不调规则**；
 - 首份 V1 历史诊断原始结果、审查与必要修复：**未开始**；
 - 修复后同数据复核：**未开始**；
 - 最新公开数据冻结与 V1 同内容本地纸面模拟：**未开始**；
