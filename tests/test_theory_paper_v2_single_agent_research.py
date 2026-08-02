@@ -9,6 +9,8 @@ from trade_system.theory_paper_v2.application.single_agent_research import (
     PATH_CLASSES,
     SYMBOLS,
     SingleAgentResearchError,
+    _maximum_drawdown,
+    _news_rows,
     _entry_geometry,
     _lot_document,
     _portfolio_document,
@@ -279,6 +281,36 @@ class SingleAgentResearchTests(unittest.TestCase):
             previous_episode=None,
         )
         self.assertEqual("HOLD", result["selected_actions"][0]["action_type"])
+
+    def test_rfc_news_timestamp_is_visible_only_after_publication(self) -> None:
+        news = {
+            "queries": {
+                "SNDKUSDT": {
+                    "items": [
+                        {
+                            "published_at": "Wed, 29 Jul 2026 15:37:26 GMT",
+                            "source": "example",
+                            "title": "Public headline",
+                            "url": "https://example.invalid/item",
+                        }
+                    ]
+                }
+            }
+        }
+        before = _news_rows(news, "SNDKUSDT", "2026-07-29T15:37:25Z")
+        after = _news_rows(news, "SNDKUSDT", "2026-07-29T15:37:26Z")
+        self.assertEqual([], before)
+        self.assertEqual(1, len(after))
+        self.assertEqual("2026-07-29T15:37:26.000Z", after[0]["published_at"])
+
+    def test_maximum_drawdown_includes_genesis_equity(self) -> None:
+        curve = [
+            {"equity_before_unknown_funding_usdt": "9900"},
+            {"equity_before_unknown_funding_usdt": "9950"},
+            {"equity_before_unknown_funding_usdt": "9925"},
+        ]
+        result = _maximum_drawdown(curve, initial_equity=Decimal("10000"))
+        self.assertEqual(Decimal("0.01"), result)
 
 
 if __name__ == "__main__":

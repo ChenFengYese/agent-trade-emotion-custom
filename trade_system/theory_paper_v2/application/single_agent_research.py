@@ -19,6 +19,7 @@ import tempfile
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -466,10 +467,17 @@ def _news_rows(news: Mapping[str, Any], symbol: str, decision_at: str) -> list[d
     for item in items if isinstance(items, list) else []:
         if not isinstance(item, Mapping):
             continue
+        published_value = str(item.get("published_at") or "")
         try:
-            published_at = _ts(str(item.get("published_at") or ""))
+            published_at = _ts(published_value)
         except SingleAgentResearchError:
-            continue
+            try:
+                published_at = parsedate_to_datetime(published_value)
+                if published_at.tzinfo is None:
+                    published_at = published_at.replace(tzinfo=UTC)
+                published_at = published_at.astimezone(UTC)
+            except (TypeError, ValueError, OverflowError):
+                continue
         if published_at > _ts(decision_at):
             continue
         source = str(item.get("source") or "UNKNOWN")
@@ -2777,12 +2785,14 @@ def finalize_research_run(*, run_root: Path) -> dict[str, Any]:
     return receipt
 
 
-def _maximum_drawdown(curve: Sequence[Mapping[str, Any]]) -> Decimal:
-    peak: Decimal | None = None
+def _maximum_drawdown(
+    curve: Sequence[Mapping[str, Any]], *, initial_equity: Decimal
+) -> Decimal:
+    peak = initial_equity
     maximum = ZERO
     for row in curve:
         equity = _d(row["equity_before_unknown_funding_usdt"], "EQUITY_CURVE_INVALID")
-        peak = equity if peak is None else max(peak, equity)
+        peak = max(peak, equity)
         if peak > ZERO:
             maximum = max(maximum, (peak - equity) / peak)
     return maximum
@@ -2825,8 +2835,29 @@ def _path_capture_metrics(
     correct = 0
     captured = 0
     total = 0
-    by_symbol: dict[str, dict[str, int]] = {
-        symbol: {"directional_opportunities": 0, "captured_with_aligned_exposure": 0}
+    neutral = 0
+    neutral_positive = 0
+    neutral_negative = 0
+    neutral_positive_sum = ZERO
+    neutral_negative_sum = ZERO
+    flat_positive = 0
+    flat_negative = 0
+    flat_positive_sum = ZERO
+    flat_negative_sum = ZERO
+    by_symbol: dict[str, dict[str, Any]] = {
+        symbol: {
+            "directional_opportunities": 0,
+            "captured_with_aligned_exposure": 0,
+            "neutral_primary_cycles": 0,
+            "neutral_positive_cycles": 0,
+            "neutral_negative_cycles": 0,
+            "neutral_positive_return_sum_pct": "0",
+            "neutral_negative_return_sum_pct": "0",
+            "flat_positive_cycles": 0,
+            "flat_negative_cycles": 0,
+            "flat_positive_return_sum_pct": "0",
+            "flat_negative_return_sum_pct": "0",
+        }
         for symbol in SYMBOLS
     }
     for index in range(min(len(states), len(contexts) - 1)):
@@ -2839,10 +2870,53 @@ def _path_capture_metrics(
             if not isinstance(episode, Mapping):
                 continue
             direction = str(episode.get("primary_direction"))
-            if direction not in {"LONG", "SHORT"}:
-                continue
             current_mark = _d(current_context["symbols"][symbol]["mark"], "CONTEXT_MARK_INVALID")
             next_mark = _d(next_context["symbols"][symbol]["mark"], "CONTEXT_MARK_INVALID")
+            market_return = (next_mark - current_mark) / current_mark
+            open_lots = _open_lots(portfolio, symbol)
+            if not open_lots:
+                if market_return > ZERO:
+                    flat_positive += 1
+                    flat_positive_sum += market_return
+                    by_symbol[symbol]["flat_positive_cycles"] += 1
+                    by_symbol[symbol]["flat_positive_return_sum_pct"] = canonical_decimal(
+                        _d(by_symbol[symbol]["flat_positive_return_sum_pct"], "PATH_CAPTURE_INVALID")
+                        + market_return * Decimal("100")
+                    )
+                elif market_return < ZERO:
+                    flat_negative += 1
+                    flat_negative_sum += market_return
+                    by_symbol[symbol]["flat_negative_cycles"] += 1
+                    by_symbol[symbol]["flat_negative_return_sum_pct"] = canonical_decimal(
+                        _d(by_symbol[symbol]["flat_negative_return_sum_pct"], "PATH_CAPTURE_INVALID")
+                        + market_return * Decimal("100")
+                    )
+            if direction not in {"LONG", "SHORT"}:
+                neutral += 1
+                by_symbol[symbol]["neutral_primary_cycles"] += 1
+                if market_return > ZERO:
+                    neutral_positive += 1
+                    neutral_positive_sum += market_return
+                    by_symbol[symbol]["neutral_positive_cycles"] += 1
+                    by_symbol[symbol]["neutral_positive_return_sum_pct"] = canonical_decimal(
+                        _d(
+                            by_symbol[symbol]["neutral_positive_return_sum_pct"],
+                            "PATH_CAPTURE_INVALID",
+                        )
+                        + market_return * Decimal("100")
+                    )
+                elif market_return < ZERO:
+                    neutral_negative += 1
+                    neutral_negative_sum += market_return
+                    by_symbol[symbol]["neutral_negative_cycles"] += 1
+                    by_symbol[symbol]["neutral_negative_return_sum_pct"] = canonical_decimal(
+                        _d(
+                            by_symbol[symbol]["neutral_negative_return_sum_pct"],
+                            "PATH_CAPTURE_INVALID",
+                        )
+                        + market_return * Decimal("100")
+                    )
+                continue
             actual_direction = "LONG" if next_mark > current_mark else "SHORT" if next_mark < current_mark else "FLAT"
             total += 1
             if actual_direction != direction:
@@ -2852,7 +2926,7 @@ def _path_capture_metrics(
             aligned = any(
                 (lot.side is LotSide.LONG and direction == "LONG")
                 or (lot.side is LotSide.SHORT and direction == "SHORT")
-                for lot in _open_lots(portfolio, symbol)
+                for lot in open_lots
             )
             if aligned:
                 captured += 1
@@ -2865,55 +2939,381 @@ def _path_capture_metrics(
         "aligned_exposure_capture_ratio_given_correct_direction": (
             None if correct == 0 else canonical_decimal(Decimal(captured) / Decimal(correct))
         ),
+        "neutral_primary_cycles": neutral,
+        "neutral_positive_cycles": neutral_positive,
+        "neutral_negative_cycles": neutral_negative,
+        "neutral_positive_return_sum_pct": canonical_decimal(
+            neutral_positive_sum * Decimal("100")
+        ),
+        "neutral_negative_return_sum_pct": canonical_decimal(
+            neutral_negative_sum * Decimal("100")
+        ),
+        "flat_positive_cycles": flat_positive,
+        "flat_negative_cycles": flat_negative,
+        "flat_positive_return_sum_pct": canonical_decimal(flat_positive_sum * Decimal("100")),
+        "flat_negative_return_sum_pct": canonical_decimal(flat_negative_sum * Decimal("100")),
         "by_symbol": by_symbol,
-        "boundary": "DESCRIPTIVE_ONE_STEP_PATH_CAPTURE_NOT_CAUSAL_OR_PREDICTIVE_PROOF",
+        "boundary": "DESCRIPTIVE_ONE_STEP_PATH_AND_FLAT_OPPORTUNITY_ACCOUNTING_NOT_CAUSAL_OR_PREDICTIVE_PROOF",
+    }
+
+
+def _candidate_attribution(
+    portfolio: PortfolioState,
+    *,
+    terminal_marks: Mapping[str, Decimal],
+) -> dict[str, Any]:
+    def empty_row() -> dict[str, Any]:
+        return {
+            "realized_pnl_before_cost_usdt": ZERO,
+            "unrealized_pnl_usdt": ZERO,
+            "fees_usdt": ZERO,
+            "fill_count": 0,
+            "entry_fill_count": 0,
+            "exit_fill_count": 0,
+        }
+
+    by_attribution = {item.value: empty_row() for item in Attribution}
+    by_symbol = {symbol: empty_row() for symbol in SYMBOLS}
+    for fill in portfolio.fills:
+        attribution_row = by_attribution[fill.attribution.value]
+        symbol_row = by_symbol[fill.instrument_id]
+        is_entry = fill.reason in {
+            "COUNTERFACTUAL_STAGE_ENTRY",
+            "EXOGENOUS_INITIAL_POSITION_NO_ENTRY_FILL",
+        }
+        for row in (attribution_row, symbol_row):
+            row["realized_pnl_before_cost_usdt"] += fill.realized_pnl_before_fee
+            row["fees_usdt"] += fill.fee
+            row["fill_count"] += 1
+            row["entry_fill_count" if is_entry else "exit_fill_count"] += 1
+    for lot in _open_lots(portfolio):
+        mark = terminal_marks[lot.instrument_id]
+        direction = ONE if lot.side is LotSide.LONG else -ONE
+        unrealized = (
+            (mark - lot.entry_price)
+            * lot.remaining_quantity
+            * lot.contract_multiplier
+            * direction
+        )
+        by_attribution[lot.attribution.value]["unrealized_pnl_usdt"] += unrealized
+        by_symbol[lot.instrument_id]["unrealized_pnl_usdt"] += unrealized
+
+    def finalize(rows: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+        output: dict[str, Any] = {}
+        for key, row in rows.items():
+            realized = _d(row["realized_pnl_before_cost_usdt"], "ATTRIBUTION_INVALID")
+            unrealized = _d(row["unrealized_pnl_usdt"], "ATTRIBUTION_INVALID")
+            fees = _d(row["fees_usdt"], "ATTRIBUTION_INVALID")
+            output[key] = {
+                "realized_pnl_before_cost_usdt": canonical_decimal(realized),
+                "unrealized_pnl_usdt": canonical_decimal(unrealized),
+                "fees_usdt": canonical_decimal(fees),
+                "net_pnl_before_unknown_funding_usdt": canonical_decimal(
+                    realized + unrealized - fees
+                ),
+                "fill_count": int(row["fill_count"]),
+                "entry_fill_count": int(row["entry_fill_count"]),
+                "exit_fill_count": int(row["exit_fill_count"]),
+            }
+        return output
+
+    return {
+        "by_attribution": finalize(by_attribution),
+        "by_symbol": finalize(by_symbol),
+        "funding_status": "UNKNOWN_NOT_IN_V1_PNL",
+        "boundary": "FILL_AND_TERMINAL_MARK_ATTRIBUTION_WITH_FEES_SLIPPAGE_EMBEDDED_IN_FILL_PRICE",
+    }
+
+
+def _reentry_history(states: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    contracts: dict[str, dict[str, Any]] = {}
+    for state in states:
+        observed_at = str(state["accepted_at"])
+        for symbol, episode in state["episodes"].items():
+            if not isinstance(episode, Mapping):
+                continue
+            contract = episode.get("reentry_contract")
+            if not isinstance(contract, Mapping):
+                continue
+            contract_id = str(contract.get("contract_id") or "")
+            if not contract_id:
+                raise SingleAgentResearchError("REENTRY_CONTRACT_ID_MISSING")
+            status = str(contract.get("status") or "UNKNOWN")
+            row = contracts.setdefault(
+                contract_id,
+                {
+                    "contract_id": contract_id,
+                    "symbol": symbol,
+                    "episode_id": contract.get("episode_id"),
+                    "created_at": contract.get("created_at"),
+                    "exit_price": contract.get("exit_price"),
+                    "exit_reason": contract.get("exit_reason"),
+                    "evidence_to_reenter": contract.get("evidence_to_reenter", []),
+                    "evidence_to_cancel": contract.get("evidence_to_cancel", []),
+                    "status_history": [],
+                },
+            )
+            history = row["status_history"]
+            if not history or history[-1]["status"] != status:
+                history.append({"observed_at": observed_at, "status": status})
+            row["final_status"] = status
+            row["last_review_at"] = contract.get("last_review_at")
+            row["resolution"] = contract.get("resolution")
+    rows = [contracts[key] for key in sorted(contracts)]
+    status_counts: dict[str, int] = {}
+    for row in rows:
+        status = str(row["final_status"])
+        status_counts[status] = status_counts.get(status, 0) + 1
+    return {
+        "contracts_created": len(rows),
+        "final_status_counts": dict(sorted(status_counts.items())),
+        "contracts": rows,
+        "boundary": "FULL_ACCEPTED_STATE_HISTORY_NOT_ONLY_TERMINAL_PENDING_CONTRACTS",
+    }
+
+
+def _news_visibility(contexts: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    unique_ids: set[str] = set()
+    item_observations = 0
+    symbol_cycles_with_metadata = 0
+    by_symbol: dict[str, dict[str, Any]] = {}
+    for symbol in SYMBOLS:
+        symbol_ids: set[str] = set()
+        symbol_observations = 0
+        symbol_cycles = 0
+        for context in contexts:
+            rows = context["symbols"][symbol].get("news_metadata", [])
+            if not isinstance(rows, list):
+                raise SingleAgentResearchError("CONTEXT_NEWS_METADATA_INVALID")
+            if rows:
+                symbol_cycles += 1
+                symbol_cycles_with_metadata += 1
+            for item in rows:
+                if not isinstance(item, Mapping) or not item.get("news_id"):
+                    raise SingleAgentResearchError("CONTEXT_NEWS_METADATA_INVALID")
+                news_id = str(item["news_id"])
+                symbol_ids.add(news_id)
+                unique_ids.add(news_id)
+                symbol_observations += 1
+                item_observations += 1
+        by_symbol[symbol] = {
+            "symbol_cycles_with_metadata": symbol_cycles,
+            "item_observations_including_repeats": symbol_observations,
+            "unique_news_items": len(symbol_ids),
+        }
+    return {
+        "symbol_cycles_total": len(contexts) * len(SYMBOLS),
+        "symbol_cycles_with_metadata": symbol_cycles_with_metadata,
+        "item_observations_including_repeats": item_observations,
+        "unique_news_items": len(unique_ids),
+        "by_symbol": by_symbol,
+        "boundary": "PIT_FILTERED_PUBLIC_HEADLINE_METADATA_VISIBILITY_NOT_SENTIMENT_TRUTH",
+    }
+
+
+def _multi_horizon_metrics(
+    states: Sequence[Mapping[str, Any]],
+    contexts: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    if len(states) != len(contexts):
+        raise SingleAgentResearchError("MULTI_HORIZON_ALIGNMENT_INVALID")
+    equity = [
+        _d(
+            state["equity_curve"][-1]["equity_before_unknown_funding_usdt"],
+            "EQUITY_CURVE_INVALID",
+        )
+        for state in states
+    ]
+    rows: dict[str, Any] = {}
+    for hours in (1, 4, 8, 24):
+        pnl_changes: list[Decimal] = []
+        assessed = 0
+        correct = 0
+        aligned_when_correct = 0
+        neutral_cycles = 0
+        flat_positive_cycles = 0
+        flat_negative_cycles = 0
+        for index in range(len(contexts) - 1):
+            start_at = _ts(str(contexts[index]["decision_at"]))
+            target_at = start_at + timedelta(hours=hours)
+            future_index = next(
+                (
+                    candidate
+                    for candidate in range(index + 1, len(contexts))
+                    if _ts(str(contexts[candidate]["decision_at"])) >= target_at
+                ),
+                None,
+            )
+            if future_index is None:
+                continue
+            pnl_changes.append(equity[future_index] - equity[index])
+            portfolio = _portfolio_from_document(states[index]["portfolio"])
+            for symbol in SYMBOLS:
+                current_mark = _d(
+                    contexts[index]["symbols"][symbol]["mark"], "CONTEXT_MARK_INVALID"
+                )
+                future_mark = _d(
+                    contexts[future_index]["symbols"][symbol]["mark"],
+                    "CONTEXT_MARK_INVALID",
+                )
+                market_return = future_mark - current_mark
+                open_lots = _open_lots(portfolio, symbol)
+                if not open_lots:
+                    if market_return > ZERO:
+                        flat_positive_cycles += 1
+                    elif market_return < ZERO:
+                        flat_negative_cycles += 1
+                episode = states[index]["episodes"].get(symbol)
+                direction = (
+                    str(episode.get("primary_direction"))
+                    if isinstance(episode, Mapping)
+                    else "NEUTRAL"
+                )
+                if direction not in {"LONG", "SHORT"}:
+                    neutral_cycles += 1
+                    continue
+                assessed += 1
+                direction_correct = (direction == "LONG" and market_return > ZERO) or (
+                    direction == "SHORT" and market_return < ZERO
+                )
+                if not direction_correct:
+                    continue
+                correct += 1
+                if any(
+                    (lot.side is LotSide.LONG and direction == "LONG")
+                    or (lot.side is LotSide.SHORT and direction == "SHORT")
+                    for lot in open_lots
+                ):
+                    aligned_when_correct += 1
+        rows[f"{hours}h"] = {
+            "eligible_start_cycles": len(pnl_changes),
+            "overlapping_actual_sequence_equity_change_mean_usdt": (
+                None
+                if not pnl_changes
+                else canonical_decimal(sum(pnl_changes, ZERO) / Decimal(len(pnl_changes)))
+            ),
+            "overlapping_actual_sequence_equity_change_median_usdt": (
+                None if not pnl_changes else canonical_decimal(statistics.median(pnl_changes))
+            ),
+            "overlapping_actual_sequence_equity_change_min_usdt": (
+                None if not pnl_changes else canonical_decimal(min(pnl_changes))
+            ),
+            "overlapping_actual_sequence_equity_change_max_usdt": (
+                None if not pnl_changes else canonical_decimal(max(pnl_changes))
+            ),
+            "positive_sequence_count": sum(value > ZERO for value in pnl_changes),
+            "negative_sequence_count": sum(value < ZERO for value in pnl_changes),
+            "assessed_directional_symbol_cycles": assessed,
+            "correct_direction_symbol_cycles": correct,
+            "correct_direction_rate": (
+                None if assessed == 0 else canonical_decimal(Decimal(correct) / Decimal(assessed))
+            ),
+            "aligned_exposure_when_direction_correct": aligned_when_correct,
+            "neutral_primary_symbol_cycles": neutral_cycles,
+            "flat_positive_symbol_cycles": flat_positive_cycles,
+            "flat_negative_symbol_cycles": flat_negative_cycles,
+        }
+    return {
+        "horizons": rows,
+        "boundary": "DESCRIPTIVE_OVERLAPPING_ACTUAL_POLICY_SEQUENCE_AND_START_STATE_PATH_ACCOUNTING_NOT_INDEPENDENT_SAMPLES_OR_CAUSAL_PROOF",
     }
 
 
 def _buy_hold_benchmark(
-    manifest: Mapping[str, Any], terminal_context: Mapping[str, Any]
+    manifest: Mapping[str, Any],
+    terminal_context: Mapping[str, Any],
+    *,
+    policy: Mapping[str, Decimal],
 ) -> dict[str, Any]:
     initial = manifest["source_config"]["initial_portfolio"]
-    total = ZERO
+    total_before_cost = ZERO
+    total_after_liquidation = ZERO
     rows: dict[str, Any] = {}
     for item in initial["positions"]:
         symbol = str(item["symbol"])
+        side = LotSide(str(item.get("side") or "LONG"))
         entry = _d(item["entry_price"], "SOURCE_INITIAL_POSITION_INVALID")
         notional = _d(item["notional_usdt"], "SOURCE_INITIAL_POSITION_INVALID")
         terminal = _d(terminal_context["symbols"][symbol]["mark"], "CONTEXT_MARK_INVALID")
-        pnl = notional / entry * (terminal - entry)
-        total += pnl
+        quantity = notional / entry
+        direction = ONE if side is LotSide.LONG else -ONE
+        pnl = quantity * (terminal - entry) * direction
+        liquidation_fill = _market_fill(
+            terminal,
+            side,
+            opening=False,
+            bps=policy["market_slippage_bps"],
+        )
+        liquidation_pnl = quantity * (liquidation_fill - entry) * direction
+        liquidation_fee = quantity * liquidation_fill * policy["taker_fee_rate"]
+        after_liquidation = liquidation_pnl - liquidation_fee
+        total_before_cost += pnl
+        total_after_liquidation += after_liquidation
         rows[symbol] = {
+            "side": side.value,
             "entry_price": canonical_decimal(entry),
             "terminal_mark": canonical_decimal(terminal),
             "initial_notional_usdt": canonical_decimal(notional),
             "mark_to_market_pnl_before_cost_usdt": canonical_decimal(pnl),
+            "terminal_liquidation_fill": canonical_decimal(liquidation_fill),
+            "terminal_liquidation_fee_usdt": canonical_decimal(liquidation_fee),
+            "pnl_after_terminal_liquidation_cost_usdt": canonical_decimal(
+                after_liquidation
+            ),
         }
     return {
-        "initial_portfolio_hold_pnl_before_cost_usdt": canonical_decimal(total),
+        "initial_portfolio_hold_pnl_before_cost_usdt": canonical_decimal(total_before_cost),
+        "initial_portfolio_hold_pnl_after_terminal_liquidation_cost_usdt": canonical_decimal(
+            total_after_liquidation
+        ),
         "by_symbol": rows,
-        "boundary": "STATIC_INITIAL_POSITION_HOLD_BENCHMARK_NO_REBALANCING_NO_EXIT_COST",
+        "boundary": "STATIC_INITIAL_POSITION_HOLD_NO_REBALANCING_WITH_SEPARATE_COSTED_TERMINAL_LIQUIDATION_VIEW",
     }
 
 
-def _v1_baseline(source: Path) -> dict[str, Any]:
+def _v1_baseline(source: Path, *, initial_equity: Decimal) -> dict[str, Any]:
     decision = _load_json_float(source / "cycles" / "cycle-0024" / "decision.json")
     metrics = decision.get("portfolio_metrics")
     if not isinstance(metrics, Mapping):
         raise SingleAgentResearchError("V1_BASELINE_METRICS_MISSING")
+    equity_curve: list[dict[str, Any]] = []
+    for index in range(1, 25):
+        cycle = _load_json_float(source / "cycles" / f"cycle-{index:04d}" / "decision.json")
+        cycle_metrics = cycle.get("portfolio_metrics")
+        if not isinstance(cycle_metrics, Mapping):
+            raise SingleAgentResearchError("V1_BASELINE_METRICS_MISSING")
+        equity_curve.append(
+            {
+                "cycle_index": index,
+                "equity_before_unknown_funding_usdt": cycle_metrics.get("equity_usdt"),
+            }
+        )
+    attribution = metrics.get("attribution")
+    chaos_present = isinstance(attribution, Mapping) and "CHAOS_AUTO" in attribution
     return _canonical_source_value(
         {
             "terminal_cycle": 24,
             "net_realized_pnl_usdt": metrics.get("net_realized_pnl_usdt"),
             "total_net_pnl_usdt": metrics.get("total_net_pnl_usdt"),
-            "max_drawdown_fraction": metrics.get("drawdown_fraction"),
+            "maximum_drawdown_fraction": _maximum_drawdown(
+                equity_curve, initial_equity=initial_equity
+            ),
+            "recorded_terminal_current_drawdown_fraction": metrics.get(
+                "drawdown_fraction"
+            ),
             "gross_notional_usdt": metrics.get("gross_notional_usdt"),
             "funding_status": metrics.get("funding_accrual_status"),
-            "attribution": metrics.get("attribution"),
+            "attribution": attribution,
+            "chaos_auto_attribution_present": chaos_present,
+            "comparator_content_difference": (
+                "V1_INCLUDES_CHAOS_AUTO_EXOGENOUS_EMOTION_INJECTION_CANDIDATE_DOES_NOT"
+                if chaos_present
+                else "NONE_OBSERVED"
+            ),
             "closed_trade_count": metrics.get("closed_trade_count"),
             "win_rate": metrics.get("win_rate"),
             "profit_factor": metrics.get("profit_factor"),
-            "boundary": "RECORDED_V1_RESULT_OPENED_ONLY_AFTER_CANDIDATE_TERMINAL_RECEIPT",
+            "boundary": "RECORDED_V1_RESULT_OPENED_ONLY_AFTER_CANDIDATE_TERMINAL_RECEIPT_GENESIS_INCLUDED_IN_MAX_DRAWDOWN",
         }
     )
 
@@ -3012,18 +3412,37 @@ def evaluate_seen_v1_research(
     )
     portfolio = _portfolio_from_document(terminal_state["portfolio"])
     terminal_context = contexts[-1]
+    terminal_marks = _marks(terminal_context)
     terminal_snapshot = mark_portfolio(
         portfolio,
-        marks=_marks(terminal_context),
+        marks=terminal_marks,
         marked_at=_ts(str(terminal_context["decision_at"])),
     )
-    buy_hold = _buy_hold_benchmark(manifest, terminal_context)
-    candidate_net = terminal_snapshot.net_pnl
     policy = _risk_policy(manifest)
+    buy_hold = _buy_hold_benchmark(
+        manifest,
+        terminal_context,
+        policy=policy,
+    )
+    candidate_net = terminal_snapshot.net_pnl
+    attribution = _candidate_attribution(portfolio, terminal_marks=terminal_marks)
+    attribution_total = sum(
+        (
+            _d(row["net_pnl_before_unknown_funding_usdt"], "ATTRIBUTION_INVALID")
+            for row in attribution["by_attribution"].values()
+        ),
+        ZERO,
+    )
+    if attribution_total != candidate_net:
+        raise SingleAgentResearchError("CANDIDATE_ATTRIBUTION_RECONCILIATION_FAILED")
+    all_states = [*states, terminal_state]
+    fill_reason_counts: dict[str, int] = {}
+    for fill in portfolio.fills:
+        fill_reason_counts[fill.reason] = fill_reason_counts.get(fill.reason, 0) + 1
     raw = self_digest(
         {
             "schema_id": "single_agent_seen_v1_raw_evaluation",
-            "schema_version": "1.0.0",
+            "schema_version": "1.1.0",
             "run_id": manifest["run_id"],
             "evaluated_at": _iso((evaluated_at or datetime.now(UTC)).astimezone(UTC)),
             "evidence_class": EVIDENCE_CLASS,
@@ -3044,17 +3463,47 @@ def evaluate_seen_v1_research(
                 "funding_status": "UNKNOWN_NOT_IN_V1_PNL",
                 "net_pnl_before_unknown_funding_usdt": canonical_decimal(candidate_net),
                 "terminal_equity_before_unknown_funding_usdt": canonical_decimal(terminal_snapshot.equity),
-                "maximum_drawdown_fraction": canonical_decimal(_maximum_drawdown(terminal_state["equity_curve"])),
+                "maximum_drawdown_fraction": canonical_decimal(
+                    _maximum_drawdown(
+                        terminal_state["equity_curve"],
+                        initial_equity=portfolio.initial_equity,
+                    )
+                ),
                 "open_lot_count": len(_open_lots(portfolio)),
                 "gross_notional_usdt": canonical_decimal(terminal_snapshot.gross_notional),
+                "attribution": attribution,
             },
-            "v1_recorded_baseline": _v1_baseline(source),
+            "v1_recorded_baseline": _v1_baseline(
+                source,
+                initial_equity=portfolio.initial_equity,
+            ),
             "initial_portfolio_hold_benchmark": buy_hold,
             "opportunity_difference": {
                 "candidate_minus_initial_hold_before_unknown_funding_usdt": canonical_decimal(
                     candidate_net - _d(buy_hold["initial_portfolio_hold_pnl_before_cost_usdt"], "BENCHMARK_INVALID")
                 ),
-                "boundary": "HOLD_BENCHMARK_EXCLUDES_EXIT_COST_AND_IS_NOT_ZERO_COST_CASH",
+                "candidate_minus_initial_hold_after_terminal_liquidation_cost_usdt": canonical_decimal(
+                    candidate_net
+                    - _d(
+                        buy_hold[
+                            "initial_portfolio_hold_pnl_after_terminal_liquidation_cost_usdt"
+                        ],
+                        "BENCHMARK_INVALID",
+                    )
+                ),
+                "candidate_minus_zero_pnl_cash_usdt": canonical_decimal(candidate_net),
+                "boundary": "CASH_AND_FLAT_EXPOSURE_HAVE_OPPORTUNITY_COST_HOLD_IS_SHOWN_BEFORE_AND_AFTER_TERMINAL_LIQUIDATION_COST",
+            },
+            "cost_and_execution_accounting": {
+                "taker_fee_rate": canonical_decimal(policy["taker_fee_rate"]),
+                "maker_fee_rate": canonical_decimal(policy["maker_fee_rate"]),
+                "market_slippage_bps": canonical_decimal(
+                    policy["market_slippage_bps"]
+                ),
+                "stop_slippage_bps": canonical_decimal(policy["stop_slippage_bps"]),
+                "slippage_status": "EMBEDDED_IN_EXECUTED_FILL_PRICE_NOT_ADDED_AS_A_SECOND_PNL_LINE",
+                "funding_status": "UNKNOWN_NOT_IN_V1_PNL",
+                "fill_reason_counts": dict(sorted(fill_reason_counts.items())),
             },
             "action_fidelity": {
                 "selected_actions": selected,
@@ -3063,9 +3512,10 @@ def evaluate_seen_v1_research(
                 "application_ratio": None if selected == 0 else canonical_decimal(Decimal(applied) / Decimal(selected)),
                 "new_risk_actions_applied": new_risk_applied,
             },
-            "flat_exposure": _flat_exposure_metrics(states),
+            "flat_exposure": _flat_exposure_metrics(all_states),
             "reentry": {
                 "recorded_delay_hours": terminal_state["reentry_delays_hours"],
+                "history": _reentry_history(all_states),
                 "pending_contracts": [
                     episode["reentry_contract"]
                     for episode in terminal_state["episodes"].values()
@@ -3075,6 +3525,8 @@ def evaluate_seen_v1_research(
                 ],
             },
             "path_capture": _path_capture_metrics(states, contexts),
+            "multi_horizon_outcomes": _multi_horizon_metrics(all_states, contexts),
+            "public_news_visibility": _news_visibility(contexts),
             "core_management_checkpoint_events": terminal_state["target_events"],
             "sndk_core_retention_sensitivity": _sndk_core_retention_sensitivity(
                 source, terminal_context, policy=policy
