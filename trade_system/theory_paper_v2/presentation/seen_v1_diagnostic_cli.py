@@ -9,6 +9,7 @@ from typing import Sequence
 
 from ..application.seen_v1_diagnostic import (
     SeenV1DiagnosticError,
+    audit_seen_v1_diagnostic,
     evaluate_seen_v1_diagnostic,
     prepare_seen_v1_diagnostic,
     run_seen_v1_candidates,
@@ -48,6 +49,10 @@ def _parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--runtime-root", type=Path, default=DEFAULT_RUNTIME)
     evaluate.add_argument("--artifact-root", type=Path, default=DEFAULT_ARTIFACTS)
     evaluate.add_argument("--run-id", required=True)
+    audit = sub.add_parser("audit")
+    audit.add_argument("--runtime-root", type=Path, default=DEFAULT_RUNTIME)
+    audit.add_argument("--artifact-root", type=Path, default=DEFAULT_ARTIFACTS)
+    audit.add_argument("--run-id", required=True)
     return parser
 
 
@@ -86,7 +91,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "terminal_receipt_digest": result["terminal_receipt_digest"],
                 "recorded_v1_outcomes_opened": False,
             }
-        else:
+        elif args.command == "evaluate":
             result = evaluate_seen_v1_diagnostic(
                 runtime_root=args.runtime_root,
                 run_id=args.run_id,
@@ -100,6 +105,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "descriptive_net_leader_without_funding"
                 ],
                 "result_digest": result["result_digest"],
+                "artifact_root": str(args.artifact_root / args.run_id),
+            }
+        else:
+            result = audit_seen_v1_diagnostic(
+                runtime_root=args.runtime_root,
+                run_id=args.run_id,
+                artifact_root=args.artifact_root,
+            )
+            output = {
+                "phase": "AUDITED",
+                "run_id": args.run_id,
+                "terminal_verdict": result["terminal_verdict"],
+                "audit_digest": result["audit_digest"],
                 "artifact_root": str(args.artifact_root / args.run_id),
             }
     except (SeenV1DiagnosticError, OSError, ValueError) as exc:

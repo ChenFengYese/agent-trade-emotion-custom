@@ -2407,14 +2407,12 @@ def _candidate_terminal_metrics(
         _d(row["equity_usdt"], "EQUITY_CURVE_INVALID")
         for row in state["equity_curve"]
     ]
-    peak = equity_values[0] if equity_values else portfolio.initial_equity
-    maximum_drawdown = ZERO
+    maximum_drawdown = _maximum_drawdown(
+        equity_values, initial_equity=portfolio.initial_equity
+    )
     minimum_step = ZERO
     prior = portfolio.initial_equity
     for equity in equity_values:
-        peak = max(peak, equity)
-        if peak > ZERO:
-            maximum_drawdown = max(maximum_drawdown, (peak - equity) / peak)
         minimum_step = min(minimum_step, equity - prior)
         prior = equity
     action_counts: dict[str, int] = {}
@@ -2464,6 +2462,34 @@ def _candidate_terminal_metrics(
         "barrier_transition_count": state["barrier_transition_count"],
         "attribution": rendered_attribution,
     }
+
+
+def _maximum_drawdown(
+    equities: Sequence[Decimal], *, initial_equity: Decimal
+) -> Decimal:
+    # Genesis equity is the first admissible peak.  Starting at the first
+    # post-decision value silently drops genesis->cycle-1 losses and can even
+    # reverse the relative drawdown ranking between arms.
+    peak = initial_equity
+    maximum = ZERO
+    for equity in equities:
+        peak = max(peak, equity)
+        if peak > ZERO:
+            maximum = max(maximum, (peak - equity) / peak)
+    return maximum
+
+
+def _baseline_maximum_drawdown(
+    baseline_decisions: Sequence[Mapping[str, Any]],
+) -> Decimal:
+    values = [
+        _d(
+            row["portfolio_metrics"]["drawdown_fraction"],
+            "BASELINE_DRAWDOWN_INVALID",
+        )
+        for row in baseline_decisions
+    ]
+    return max(values, default=ZERO)
 
 
 def _core_hold_benchmark(
@@ -2528,7 +2554,123 @@ def _decision_horizons(
     return output
 
 
-def _problem_verdicts(candidate: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
+def _action_horizon_summary(
+    horizons: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> dict[str, Any]:
+    flat_or_exit = {
+        ActionId.WAIT_WITH_REVIEW.value,
+        ActionId.EXIT_WITH_REENTRY.value,
+        ActionId.INVALIDATE_AND_EXIT.value,
+    }
+    summary: dict[str, Any] = {}
+    for arm_id, rows in horizons.items():
+        action_rows: dict[str, list[Mapping[str, Any]]] = {}
+        for row in rows:
+            action_rows.setdefault(str(row["selected_action"]), []).append(row)
+        by_action: dict[str, Any] = {}
+        for action_id, selected in sorted(action_rows.items()):
+            rendered: dict[str, Any] = {"decision_symbol_count": len(selected)}
+            for step in (1, 4, 8, 24):
+                key = f"step_{step}"
+                values = [
+                    _d(row["forward_returns"][key], "FORWARD_RETURN_INVALID")
+                    for row in selected
+                    if row["forward_returns"][key] is not None
+                ]
+                rendered[key] = {
+                    "available_count": len(values),
+                    "positive_count": sum(value > ZERO for value in values),
+                    "mean_underlying_return": (
+                        None
+                        if not values
+                        else canonical_decimal(sum(values, ZERO) / Decimal(len(values)))
+                    ),
+                    "maximum_underlying_return": (
+                        None if not values else canonical_decimal(max(values))
+                    ),
+                    "minimum_underlying_return": (
+                        None if not values else canonical_decimal(min(values))
+                    ),
+                }
+            by_action[action_id] = rendered
+        flat_exit_24 = [
+            _d(row["forward_returns"]["step_24"], "FORWARD_RETURN_INVALID")
+            for row in rows
+            if row["selected_action"] in flat_or_exit
+            and row["forward_returns"]["step_24"] is not None
+        ]
+        positive = [value for value in flat_exit_24 if value > ZERO]
+        summary[arm_id] = {
+            "by_selected_action": by_action,
+            "flat_or_exit_step_24_available_count": len(flat_exit_24),
+            "flat_or_exit_positive_continuation_count_step_24": len(positive),
+            "flat_or_exit_positive_underlying_return_sum_step_24": canonical_decimal(
+                sum(positive, ZERO)
+            ),
+            "interpretation_boundary": (
+                "UNDERLYING_FORWARD_RETURN_PROXY_NOT_COUNTERFACTUAL_PNL; "
+                "ROWS_AND_HORIZONS_OVERLAP"
+            ),
+        }
+    return summary
+
+
+def _flat_duration_summary(
+    *,
+    run_root: Path,
+    arms: Sequence[str],
+    contexts: Mapping[int, Mapping[str, Any]],
+) -> dict[str, Any]:
+    output: dict[str, Any] = {}
+    for arm_id in arms:
+        states = {
+            index: _load_run_object(
+                run_root / "arms" / arm_id / "states" / f"cycle-{index:04d}.json",
+                digest_field="state_digest",
+            )
+            for index in range(1, 26)
+        }
+        by_symbol: dict[str, Any] = {}
+        for symbol in SYMBOLS:
+            longest = ZERO
+            total = ZERO
+            current = ZERO
+            interval_count = 0
+            for index in range(1, 25):
+                state = states[index]
+                exposed = any(
+                    lot["instrument_id"] == symbol
+                    and _d(lot["remaining_quantity"], "LOT_QUANTITY_INVALID") > ZERO
+                    for lot in state["portfolio"]["lots"]
+                )
+                delta = _ts(contexts[index + 1]["decision_at"]) - _ts(
+                    contexts[index]["decision_at"]
+                )
+                duration = Decimal(
+                    delta.days * 86_400_000_000
+                    + delta.seconds * 1_000_000
+                    + delta.microseconds
+                ) / Decimal("3600000000")
+                if exposed:
+                    current = ZERO
+                else:
+                    interval_count += 1
+                    total += duration
+                    current += duration
+                    longest = max(longest, current)
+            by_symbol[symbol] = {
+                "flat_interval_count": interval_count,
+                "total_flat_hours": canonical_decimal(total),
+                "longest_flat_hours": canonical_decimal(longest),
+            }
+        output[arm_id] = by_symbol
+    return output
+
+
+def _problem_verdicts(
+    candidate: Mapping[str, Mapping[str, Any]],
+    action_horizons: Mapping[str, Mapping[str, Any]],
+) -> list[dict[str, Any]]:
     deterministic = candidate["CURRENT_DETERMINISTIC_CONTINUOUS"]
     agent = candidate["CURRENT_SINGLE_STRATEGY_AGENT"]
     outputs: list[dict[str, Any]] = []
@@ -2538,38 +2680,36 @@ def _problem_verdicts(candidate: Mapping[str, Mapping[str, Any]]) -> list[dict[s
             {"problem_id": problem_id, "verdict": verdict, "evidence": evidence}
         )
 
-    no_static_targets = True
     append(
         "K1_FIXED_FULL_TARGET_EXIT",
-        "RESOLVED_ON_SEEN_V1" if no_static_targets else "UNRESOLVED",
-        "Both current arms use stop-only dynamic protection; no automatic full target exists.",
+        "STRUCTURE_REMOVED_OUTCOME_UNRESOLVED",
+        "The fixed full target is absent, but removing a mechanism does not prove continuation capture.",
     )
-    exercised = sum(
-        metrics["action_counts"].get(ActionId.HOLD_CORE_TRAIL.value, 0)
-        + metrics["add_utilization_count"]
-        for metrics in candidate.values()
+    missed = sum(
+        int(row["flat_or_exit_positive_continuation_count_step_24"])
+        for row in action_horizons.values()
     )
     append(
         "K2_CONTINUATION_AND_TRAILING_CAPTURE",
-        "RESOLVED_ON_SEEN_V1" if exercised else "DATA_INSUFFICIENT",
-        f"Observed trailing-or-add action count across current arms={exercised}.",
+        "UNRESOLVED_ON_SEEN_V1" if missed else "DATA_INSUFFICIENT",
+        f"Positive 24-step continuation proxies after WAIT/exit across current arms={missed}; action counts are not capture proof.",
     )
     contracts = sum(len(metrics["reentry_contracts"]) for metrics in candidate.values())
     append(
         "K3_EXIT_REENTRY_OBLIGATION",
-        "RESOLVED_ON_SEEN_V1" if contracts else "DATA_INSUFFICIENT",
-        f"Terminally traceable reentry contract count={contracts}.",
+        "PARTIALLY_RESOLVED" if contracts else "UNRESOLVED",
+        f"Traceable reentry contracts={contracts}, but INVALIDATE_AND_EXIT creates no review obligation.",
     )
     append(
         "K4_STRATEGIC_STATE_RESET",
-        "RESOLVED_ON_SEEN_V1",
-        "All 24 decision commits plus terminal observation bind exact prior and post state digests.",
+        "UNRESOLVED_SEMANTIC_LINEAGE",
+        "Digest continuity proves byte-state succession, not stable hypothesis identity or explicit replacement.",
     )
     waits = deterministic["wait_decision_count"] + agent["wait_decision_count"]
     append(
         "K5_FLAT_AND_WAIT_OPPORTUNITY_COST",
-        "RESOLVED_ON_SEEN_V1",
-        f"Every recorded WAIT carries a reason; total WAIT decisions={waits}; forward returns are retained separately.",
+        "UNRESOLVED_ON_SEEN_V1",
+        f"WAIT reasons exist for {waits} decisions, but positive post-WAIT/exit continuation proxies={missed} show nonzero opportunity cost.",
     )
     append(
         "K6_FUNDING_AND_COST_COMPLETENESS",
@@ -2579,13 +2719,13 @@ def _problem_verdicts(candidate: Mapping[str, Mapping[str, Any]]) -> list[dict[s
     fidelity = sum(len(metrics["action_fidelity_failures"]) for metrics in candidate.values())
     append(
         "K7_ACTION_FIDELITY",
-        "RESOLVED_ON_SEEN_V1" if fidelity == 0 else "UNRESOLVED",
-        f"Selected-to-executed hard-veto mismatches={fidelity}.",
+        "PARTIALLY_RESOLVED" if fidelity == 0 else "UNRESOLVED",
+        f"Selected-to-executed hard-veto mismatches={fidelity}; intent-to-obligation fidelity remains incomplete.",
     )
     append(
         "K8_PATH_AND_PORTFOLIO_COMPETITION",
-        "RESOLVED_ON_SEEN_V1",
-        "Every cycle disclosed every registered candidate with rejection reasons and executed one six-symbol portfolio risk order.",
+        "PARTIALLY_RESOLVED",
+        "Feasible actions and six-symbol ordering are traceable, but path lineage and realized path-capture comparison remain incomplete.",
     )
     return outputs
 
@@ -2648,6 +2788,9 @@ def evaluate_seen_v1_diagnostic(
         ),
         "funding_usdt": None,
         "funding_status": baseline_metrics["funding_accrual_status"],
+        "maximum_drawdown_fraction": canonical_decimal(
+            _baseline_maximum_drawdown(baseline_decisions)
+        ),
         "closed_trade_count": baseline_metrics["closed_trade_count"],
         "win_rate": _canonical_source_value(baseline_metrics["win_rate"]),
         "profit_factor": _canonical_source_value(baseline_metrics["profit_factor"]),
@@ -2677,7 +2820,11 @@ def evaluate_seen_v1_diagnostic(
         arm: _decision_horizons(run_root=run_root, arm_id=arm, contexts=contexts)
         for arm in manifest["arms"]
     }
-    verdicts = _problem_verdicts(candidate)
+    action_horizons = _action_horizon_summary(horizons)
+    flat_durations = _flat_duration_summary(
+        run_root=run_root, arms=manifest["arms"], contexts=contexts
+    )
+    verdicts = _problem_verdicts(candidate, action_horizons)
     net_values = {
         "V1_RECORDED_ACTUAL": _d(
             baseline["net_pnl_without_funding_usdt"], "BASELINE_METRIC_INVALID"
@@ -2690,7 +2837,7 @@ def evaluate_seen_v1_diagnostic(
     descriptive_leader = max(net_values, key=net_values.get)
     result = {
         "schema_id": "seen_v1_diagnostic_raw_result",
-        "schema_version": "1.0.0",
+        "schema_version": "1.1.0",
         "run_id": run_id,
         "evaluated_at": _iso(datetime.now(UTC)),
         "evidence_class": EVIDENCE_CLASS,
@@ -2700,6 +2847,8 @@ def evaluate_seen_v1_diagnostic(
         "candidate_arms": candidate,
         "core_hold_benchmark": benchmark,
         "decision_horizons": horizons,
+        "action_horizon_summary": action_horizons,
+        "flat_duration_summary": flat_durations,
         "known_problem_verdicts": verdicts,
         "new_problem_verdicts": [
             {
@@ -2795,6 +2944,232 @@ def evaluate_seen_v1_diagnostic(
     return result
 
 
+def audit_seen_v1_diagnostic(
+    *,
+    runtime_root: Path,
+    run_id: str,
+    artifact_root: Path,
+) -> dict[str, Any]:
+    """Write a non-destructive audit successor for an immutable raw result."""
+
+    run_root = Path(runtime_root) / run_id
+    output_root = Path(artifact_root) / run_id
+    audit_path = output_root / "audit-result.v1.json"
+    if audit_path.exists():
+        audit = _load_run_object(audit_path, digest_field="audit_digest")
+        audit_manifest = _load_run_object(
+            output_root / "audit-manifest.v1.json",
+            digest_field="audit_manifest_digest",
+        )
+        if audit_manifest["audit_digest"] != audit["audit_digest"]:
+            raise SeenV1DiagnosticError("AUDIT_MANIFEST_MISMATCH")
+        return audit
+
+    manifest = _load_run_object(run_root / "manifest.json", digest_field="manifest_digest")
+    receipt = _load_run_object(
+        run_root / "candidate-terminal-receipt.json",
+        digest_field="terminal_receipt_digest",
+    )
+    completion = _load_run_object(
+        run_root / "evaluation-completion.json", digest_field="completion_digest"
+    )
+    raw = _load_run_object(output_root / "raw-result.json", digest_field="result_digest")
+    raw_manifest = _load_run_object(
+        output_root / "artifact-manifest.json",
+        digest_field="artifact_manifest_digest",
+    )
+    if (
+        raw["manifest_digest"] != manifest["manifest_digest"]
+        or raw["candidate_terminal_receipt_digest"]
+        != receipt["terminal_receipt_digest"]
+        or completion["result_digest"] != raw["result_digest"]
+        or raw_manifest["result_digest"] != raw["result_digest"]
+    ):
+        raise SeenV1DiagnosticError("RAW_RESULT_BINDING_MISMATCH")
+    for row in raw_manifest["files"]:
+        if sha256_file(output_root / row["path"]) != row["physical_sha256"]:
+            raise SeenV1DiagnosticError("RAW_ARTIFACT_PHYSICAL_DIGEST_MISMATCH")
+    source_root = Path(manifest["source_root"])
+    if legacy_tree_digest(source_root) != manifest["source_tree_digest_before"]:
+        raise SeenV1DiagnosticError("SOURCE_BINDING_DRIFT")
+
+    contexts = {
+        index: _load_run_object(
+            run_root / "contexts" / f"cycle-{index:04d}.json",
+            digest_field="context_digest",
+        )
+        for index in range(1, 26)
+    }
+    baseline_decisions = [
+        _load_json_float(source_root / "cycles" / f"cycle-{index:04d}" / "decision.json")
+        for index in range(1, 25)
+    ]
+    corrected_candidate = {
+        arm: _candidate_terminal_metrics(
+            run_root=run_root, arm_id=arm, terminal_context=contexts[25]
+        )
+        for arm in manifest["arms"]
+    }
+    horizons = {
+        arm: _decision_horizons(run_root=run_root, arm_id=arm, contexts=contexts)
+        for arm in manifest["arms"]
+    }
+    action_horizons = _action_horizon_summary(horizons)
+    flat_durations = _flat_duration_summary(
+        run_root=run_root, arms=manifest["arms"], contexts=contexts
+    )
+
+    raw_drawdown = {
+        arm: raw["candidate_arms"][arm]["maximum_drawdown_fraction"]
+        for arm in manifest["arms"]
+    }
+    corrected_drawdown = {
+        arm: corrected_candidate[arm]["maximum_drawdown_fraction"]
+        for arm in manifest["arms"]
+    }
+    raw_ranking = sorted(raw_drawdown, key=lambda arm: _d(raw_drawdown[arm], "DRAWDOWN_INVALID"))
+    corrected_ranking = sorted(
+        corrected_drawdown,
+        key=lambda arm: _d(corrected_drawdown[arm], "DRAWDOWN_INVALID"),
+    )
+
+    request_cycles = 0
+    request_items = 0
+    usage_totals = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 0,
+    }
+    output_over_request_count = 0
+    maximum_output_tokens = 0
+    latencies: list[int] = []
+    for cycle_index in range(1, 25):
+        agent_output = _load_json_float(
+            run_root
+            / "arms"
+            / "CURRENT_SINGLE_STRATEGY_AGENT"
+            / "raw"
+            / f"cycle-{cycle_index:04d}"
+            / "agent-output.json"
+        )
+        requested = agent_output.get("requested_features", [])
+        if requested:
+            request_cycles += 1
+            request_items += len(requested)
+        record = _load_run_object(
+            run_root
+            / "arms"
+            / "CURRENT_SINGLE_STRATEGY_AGENT"
+            / "decisions"
+            / f"cycle-{cycle_index:04d}.json",
+            digest_field="record_digest",
+        )
+        receipt_row = record["agent_receipt"]
+        usage = receipt_row.get("usage") or {}
+        for key in usage_totals:
+            usage_totals[key] += int(usage.get(key, 0))
+        output_tokens = int(usage.get("output_tokens", 0))
+        maximum_output_tokens = max(maximum_output_tokens, output_tokens)
+        output_over_request_count += output_tokens > 4000
+        latencies.append(int(receipt_row["latency_ms"]))
+
+    verdicts = _problem_verdicts(corrected_candidate, action_horizons)
+    audit = self_digest(
+        {
+            "schema_id": "seen_v1_diagnostic_audit_result",
+            "schema_version": "1.0.0",
+            "run_id": run_id,
+            "audited_at": _iso(datetime.now(UTC)),
+            "raw_result_digest": raw["result_digest"],
+            "raw_artifact_manifest_digest": raw_manifest[
+                "artifact_manifest_digest"
+            ],
+            "source_tree_digest_verified": manifest["source_tree_digest_before"],
+            "corrections": {
+                "maximum_drawdown": {
+                    "baseline_fraction": canonical_decimal(
+                        _baseline_maximum_drawdown(baseline_decisions)
+                    ),
+                    "raw_candidate_fraction": raw_drawdown,
+                    "corrected_candidate_fraction": corrected_drawdown,
+                    "raw_candidate_low_to_high_ranking": raw_ranking,
+                    "corrected_candidate_low_to_high_ranking": corrected_ranking,
+                    "root_cause": "GENESIS_EQUITY_OMITTED_FROM_CANDIDATE_PEAK",
+                },
+                "known_problem_verdicts": verdicts,
+            },
+            "action_horizon_summary": action_horizons,
+            "flat_duration_summary": flat_durations,
+            "state_semantic_audit": {
+                "digest_chain_complete": True,
+                "stable_hypothesis_identity_present": False,
+                "explicit_hypothesis_replacement_present": False,
+                "verdict": "BYTE_CONTINUITY_PROVEN_SEMANTIC_CONTINUITY_UNPROVEN",
+            },
+            "feature_request_audit": {
+                "cycles_with_requests": request_cycles,
+                "requested_item_count": request_items,
+                "next_cycle_fulfillment_receipt_count": 0,
+                "verdict": "REQUESTS_RECORDED_NOT_CONSUMED_AS_STATEFUL_INPUT",
+            },
+            "strategy_agent_transport_audit": {
+                "call_count": 24,
+                "requested_output_token_limit": 4000,
+                "calls_reporting_output_tokens_above_requested_limit": output_over_request_count,
+                "maximum_reported_output_tokens": maximum_output_tokens,
+                "usage_totals": usage_totals,
+                "mean_latency_ms": sum(latencies) // len(latencies),
+                "maximum_latency_ms": max(latencies),
+                "served_model_attestation": None,
+                "evidence_boundary": "PRACTICAL_NOT_STRICT_TOKEN_OR_SERVED_MODEL_ATTESTED",
+            },
+            "market_result_conclusion": {
+                "current_agent_policy_supported_over_v1": False,
+                "current_agent_policy_supported_over_core_hold": False,
+                "current_agent_net_advantage_vs_deterministic_usdt": canonical_decimal(
+                    _d(
+                        raw["candidate_arms"]["CURRENT_SINGLE_STRATEGY_AGENT"][
+                            "net_pnl_without_funding_usdt"
+                        ],
+                        "CANDIDATE_METRIC_INVALID",
+                    )
+                    - _d(
+                        raw["candidate_arms"]["CURRENT_DETERMINISTIC_CONTINUOUS"][
+                            "net_pnl_without_funding_usdt"
+                        ],
+                        "CANDIDATE_METRIC_INVALID",
+                    )
+                ),
+                "funding_cost_complete": False,
+            },
+            "terminal_verdict": "SEEN_DIAGNOSTIC_AUDITED_CURRENT_POLICY_NOT_SUPPORTED",
+            "claims_forbidden": raw["claims_forbidden"],
+            "original_raw_result_unchanged": True,
+            "system_mode": SYSTEM_MODE,
+            "external_execution_authority": EXECUTION_AUTHORITY,
+            "executable": False,
+        },
+        "audit_digest",
+    )
+    write_once_json(audit_path, audit)
+    audit_manifest = self_digest(
+        {
+            "schema_id": "seen_v1_diagnostic_audit_manifest",
+            "schema_version": "1.0.0",
+            "run_id": run_id,
+            "audit_result_path": audit_path.name,
+            "audit_result_physical_sha256": sha256_file(audit_path),
+            "audit_digest": audit["audit_digest"],
+            "raw_result_physical_sha256": sha256_file(output_root / "raw-result.json"),
+            "raw_result_digest": raw["result_digest"],
+        },
+        "audit_manifest_digest",
+    )
+    write_once_json(output_root / "audit-manifest.v1.json", audit_manifest)
+    return audit
+
+
 __all__ = [
     "EVIDENCE_CLASS",
     "EXECUTION_AUTHORITY",
@@ -2811,6 +3186,7 @@ __all__ = [
     "run_candidate_cycle",
     "run_seen_v1_candidates",
     "evaluate_seen_v1_diagnostic",
+    "audit_seen_v1_diagnostic",
     "strategy_agent_packet",
     "validate_strategy_agent_output",
     "verify_closed_bar_immutability",

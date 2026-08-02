@@ -506,7 +506,22 @@ def _feature_observations(
             parameters=parameters,
             input_ref=canonical_digest([row["bar_id"] for row in visible_bars]),
         )
-        if request.feature_id == "BOLLINGER_20_2":
+        if request.timeframe != "1h":
+            observation = FeatureObservation(
+                observation_id=(
+                    f"F-UNKNOWN-{request.feature_id}-{request.timeframe}"
+                ),
+                feature_id=request.feature_id,
+                status="UNKNOWN",
+                available_at=decision_at,
+                value=None,
+                unit=None,
+                formula_version="UNSUPPORTED_TIMEFRAME_V1",
+                source_bar_ids=(),
+                input_digest=canonical_digest(asdict(request)),
+                limitation="REQUESTED_TIMEFRAME_NOT_IMPLEMENTED_IN_MINIMAL_P0_SLICE",
+            )
+        elif request.feature_id == "BOLLINGER_20_2":
             period = int(dict(parameters).get("period", "20"))
             multiplier = _decimal(
                 dict(parameters).get("standard_deviations", "2"),
@@ -636,9 +651,56 @@ def _feature_observations(
                 limitation="FEATURE_NOT_IMPLEMENTED_IN_MINIMAL_P0_SLICE",
             )
         document = observation.document()
+        document["request_timeframe"] = request.timeframe
+        document["request_source"] = str(
+            raw_request.get("request_source", "FROZEN_BASE")
+        )
+        document["request_purpose"] = raw_request.get("purpose")
         document["observation_digest"] = canonical_digest(document)
         output.append(document)
     return output
+
+
+def _feature_requests_for_state(
+    config: Mapping[str, Any], state: Mapping[str, Any]
+) -> list[dict[str, Any]]:
+    requests = [
+        dict(row) | {"request_source": "FROZEN_BASE"}
+        for row in config["feature_requests"]
+    ]
+    by_feature = {
+        (str(row["feature_id"]), str(row["timeframe"])): index
+        for index, row in enumerate(requests)
+    }
+    for raw in state.get("requested_features", []):
+        feature_id = str(raw.get("feature_id", ""))
+        timeframe = str(raw.get("timeframe", ""))
+        purpose = str(raw.get("purpose", ""))
+        if not feature_id or not timeframe or not purpose:
+            raise ContinuousExperimentError("PRIOR_FEATURE_REQUEST_INVALID")
+        request_key = (feature_id, timeframe)
+        if request_key in by_feature:
+            index = by_feature[request_key]
+            requests[index] = dict(requests[index]) | {
+                "request_source": "FROZEN_BASE_AND_PRIOR_AGENT_REQUEST",
+                "purpose": purpose,
+            }
+            continue
+        by_feature[request_key] = len(requests)
+        requests.append(
+            {
+                "feature_id": feature_id,
+                "timeframe": timeframe,
+                "parameters": {},
+                "purpose": purpose,
+                "limitation": (
+                    "Agent-requested observation; unsupported features remain "
+                    "typed UNKNOWN in the minimal slice"
+                ),
+                "request_source": "PRIOR_AGENT_REQUEST",
+            }
+        )
+    return requests
 
 
 def _measurement_map(rows: Sequence[Mapping[str, Any]]) -> dict[str, Decimal | None]:
@@ -840,11 +902,12 @@ def _empty_portfolio(arm_id: str, equity: Decimal) -> PortfolioState:
 
 
 def _initial_paths(arm_id: str) -> list[dict[str, Any]]:
-    if arm_id == "SINGLE_STRATEGY_AGENT":
-        return []
     return [
         {
             "path_id": "PRIMARY",
+            "hypothesis_id": f"continuous:{arm_id}:path:PRIMARY:1",
+            "lineage_operation": "UPDATE",
+            "replaces_hypothesis_id": None,
             "thesis": "Frozen policy continuation path",
             "horizon_hours": 24,
             "status": "UNKNOWN",
@@ -853,6 +916,9 @@ def _initial_paths(arm_id: str) -> list[dict[str, Any]]:
         },
         {
             "path_id": "ALTERNATIVE",
+            "hypothesis_id": f"continuous:{arm_id}:path:ALTERNATIVE:1",
+            "lineage_operation": "UPDATE",
+            "replaces_hypothesis_id": None,
             "thesis": "Range or pullback path",
             "horizon_hours": 24,
             "status": "UNKNOWN",
@@ -861,6 +927,9 @@ def _initial_paths(arm_id: str) -> list[dict[str, Any]]:
         },
         {
             "path_id": "NULL",
+            "hypothesis_id": f"continuous:{arm_id}:path:NULL:1",
+            "lineage_operation": "UPDATE",
+            "replaces_hypothesis_id": None,
             "thesis": "No durable edge over waiting",
             "horizon_hours": 24,
             "status": "UNKNOWN",
@@ -875,13 +944,14 @@ def _initial_arm_state(arm_id: str, config: Mapping[str, Any]) -> dict[str, Any]
     equity = _decimal(financial["initial_equity_usdt"], "EQUITY_INVALID")
     value = {
         "schema_id": "continuous_strategy_state",
-        "schema_version": "1.0.0",
+        "schema_version": "1.1.0",
         "arm_id": arm_id,
         "revision": 0,
         "previous_state_digest": None,
         "accepted_at": None,
         "strategic_episode": {
             "episode_id": f"continuous:{arm_id}:episode:1",
+            "episode_sequence": 1,
             "strategic_status": StrategicStatus.ACTIVE.value,
             "exposure_status": ExposureStatus.FLAT.value,
             "hypothesis_set_id": f"continuous:{arm_id}:hypotheses:0",
@@ -901,6 +971,7 @@ def _initial_arm_state(arm_id: str, config: Mapping[str, Any]) -> dict[str, Any]
         "action_counts": {},
         "flat_cycle_count": 0,
         "reentry_delays_hours": [],
+        "requested_features": [],
         "system_mode": SYSTEM_MODE,
         "external_execution_authority": EXTERNAL_EXECUTION_AUTHORITY,
         "executable": False,
@@ -1470,6 +1541,28 @@ def _apply_action(
     rules: Mapping[str, Any],
     simulation_suffix: str = "accepted",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    prior_episode_id = str(state["strategic_episode"]["episode_id"])
+    new_episode_started = False
+    if action is ActionId.OPEN_CORE and state["strategic_episode"][
+        "strategic_status"
+    ] in {StrategicStatus.INVALIDATED.value, StrategicStatus.CLOSED.value}:
+        new_episode_started = True
+        state = dict(state)
+        strategic = dict(state["strategic_episode"])
+        sequence = int(strategic.get("episode_sequence", 1)) + 1
+        strategic.update(
+            {
+                "episode_id": f"continuous:{state['arm_id']}:episode:{sequence}",
+                "episode_sequence": sequence,
+                "strategic_status": StrategicStatus.ACTIVE.value,
+                "exposure_status": ExposureStatus.FLAT.value,
+                "hypothesis_set_id": (
+                    f"continuous:{state['arm_id']}:hypotheses:{sequence}:0"
+                ),
+            }
+        )
+        state["strategic_episode"] = strategic
+        state["reentry_contract"] = None
     financial = config["financial_contract"]
     portfolio = _portfolio_from_document(state["portfolio"])
     starting = _open_lots(portfolio)
@@ -1648,6 +1741,9 @@ def _apply_action(
         "immediate_slippage_cost": canonical_decimal(slippage_delta),
         "counterfactual_only": True,
         "reentry_contract_after": updated.get("reentry_contract"),
+        "new_strategic_episode_started": new_episode_started,
+        "prior_episode_id": prior_episode_id,
+        "post_episode_id": updated["strategic_episode"]["episode_id"],
     }
     return updated, transition
 
@@ -1878,6 +1974,9 @@ def _agent_schema() -> dict[str, Any]:
         "additionalProperties": False,
         "required": [
             "path_id",
+            "hypothesis_id",
+            "lineage_operation",
+            "replaces_hypothesis_id",
             "thesis",
             "horizon_hours",
             "status",
@@ -1886,6 +1985,17 @@ def _agent_schema() -> dict[str, Any]:
         ],
         "properties": {
             "path_id": {"type": "string", "enum": list(PATH_IDS)},
+            "hypothesis_id": {"type": "string", "minLength": 8},
+            "lineage_operation": {
+                "type": "string",
+                "enum": ["UPDATE", "REPLACE"],
+            },
+            "replaces_hypothesis_id": {
+                "anyOf": [
+                    {"type": "string", "minLength": 8},
+                    {"type": "null"},
+                ]
+            },
             "thesis": {"type": "string", "minLength": 8},
             "horizon_hours": {"type": "integer", "minimum": 1},
             "status": {
@@ -1959,6 +2069,23 @@ def _agent_schema() -> dict[str, Any]:
     }
 
 
+def _provider_agent_schema() -> dict[str, Any]:
+    """Project the local contract onto the provider-supported schema subset."""
+
+    def project(value: Any) -> Any:
+        if isinstance(value, Mapping):
+            return {
+                key: project(item)
+                for key, item in value.items()
+                if key != "uniqueItems"
+            }
+        if isinstance(value, list):
+            return [project(item) for item in value]
+        return value
+
+    return project(_agent_schema())
+
+
 def _agent_packet(
     *,
     context: Mapping[str, Any],
@@ -1976,9 +2103,11 @@ def _agent_packet(
             "Treat missing observations as UNKNOWN, never zero.",
             "Do not invent probabilities, expected value, Kelly sizing, orders, or authority.",
             "Preserve PRIMARY, ALTERNATIVE, and NULL path identities across cycles.",
+            "For each path, UPDATE keeps its hypothesis_id and sets replaces_hypothesis_id null; REPLACE uses a new hypothesis_id and names the exact prior hypothesis_id it replaces.",
             "Every evidence_refs value must be in allowed_evidence_ids.",
             "WAIT requires a concrete relative-utility, risk-veto, or data-gap reason; flat opportunity cost is not zero.",
             "Select only from feasible_action_ids and rank every feasible action exactly once.",
+            "Every ranked_actions, evidence_refs, and requested_features array must contain no duplicates.",
         ],
         "prior_accepted_state": state,
         "current_pit_context": context,
@@ -1994,6 +2123,8 @@ def _validate_agent_output(
     output: Mapping[str, Any],
     *,
     prior_state_digest: str,
+    prior_paths: Sequence[Mapping[str, Any]],
+    prior_strategic_status: str,
     feasible_ids: Sequence[str],
     allowed_evidence_ids: set[str],
 ) -> None:
@@ -2014,9 +2145,36 @@ def _validate_agent_output(
         row.get("path_id") for row in paths if isinstance(row, dict)
     ) != PATH_IDS:
         raise ContinuousExperimentError("AGENT_PATH_CONTINUITY_INVALID")
+    prior_by_slot = {str(path["path_id"]): path for path in prior_paths}
+    if set(prior_by_slot) != set(PATH_IDS):
+        raise ContinuousExperimentError("PRIOR_PATH_LINEAGE_INVALID")
+    hypothesis_ids: set[str] = set()
     for path in paths:
+        path_id = str(path["path_id"])
+        prior_id = str(prior_by_slot[path_id]["hypothesis_id"])
+        hypothesis_id = str(path["hypothesis_id"])
+        operation = str(path["lineage_operation"])
+        replaced = path.get("replaces_hypothesis_id")
+        if operation == "UPDATE" and (
+            hypothesis_id != prior_id or replaced is not None
+        ):
+            raise ContinuousExperimentError("AGENT_PATH_UPDATE_LINEAGE_INVALID")
+        if operation == "REPLACE" and (
+            hypothesis_id == prior_id or replaced != prior_id
+        ):
+            raise ContinuousExperimentError("AGENT_PATH_REPLACEMENT_LINEAGE_INVALID")
+        if hypothesis_id in hypothesis_ids:
+            raise ContinuousExperimentError("AGENT_HYPOTHESIS_ID_DUPLICATE")
+        hypothesis_ids.add(hypothesis_id)
         if any(ref not in allowed_evidence_ids for ref in path["evidence_refs"]):
             raise ContinuousExperimentError("AGENT_EVIDENCE_REF_INVALID")
+    if (
+        output.get("selected_action") == ActionId.OPEN_CORE.value
+        and prior_strategic_status
+        in {StrategicStatus.INVALIDATED.value, StrategicStatus.CLOSED.value}
+        and not any(path["lineage_operation"] == "REPLACE" for path in paths)
+    ):
+        raise ContinuousExperimentError("NEW_EPISODE_HYPOTHESIS_REPLACEMENT_MISSING")
     if (
         output.get("selected_action") == ActionId.WAIT_WITH_REVIEW.value
         and output.get("wait_reason") is None
@@ -2038,7 +2196,7 @@ def _invoke_strategy_agent(
 ) -> tuple[dict[str, Any], dict[str, Any], bytes, bytes]:
     agent = config["strategy_agent"]
     provider_input = canonical_bytes(packet)
-    schema_bytes = canonical_bytes(_agent_schema())
+    schema_bytes = canonical_bytes(_provider_agent_schema())
     attempt = transport.invoke(
         ModelCallRequest(
             paired_session_id=f"continuous-p0-cycle-{cycle_index:03d}",
@@ -2104,7 +2262,7 @@ def _context_for_cycle(
     features = _feature_observations(
         visible,
         decision_at=decision_at,
-        requests=config["feature_requests"],
+        requests=_feature_requests_for_state(config, state),
     )
     known_funding = [
         row for row in dataset["funding_events"] if row["available_at"] <= decision_at
@@ -2178,10 +2336,11 @@ def _state_after_action(
     updated["action_counts"] = counts
     portfolio = _portfolio_from_document(updated["portfolio"])
     exposure = ExposureStatus.EXPOSED if _open_lots(portfolio) else ExposureStatus.FLAT
-    strategic = dict(prior["strategic_episode"])
+    strategic = dict(updated["strategic_episode"])
     strategic["exposure_status"] = exposure.value
+    episode_sequence = int(strategic.get("episode_sequence", 1))
     strategic["hypothesis_set_id"] = (
-        f"continuous:{prior['arm_id']}:hypotheses:{next_revision}"
+        f"continuous:{prior['arm_id']}:hypotheses:{episode_sequence}:{next_revision}"
     )
     if action is ActionId.INVALIDATE_AND_EXIT:
         strategic["strategic_status"] = StrategicStatus.INVALIDATED.value
@@ -2198,7 +2357,21 @@ def _state_after_action(
         updated["last_action_reason"] = str(agent_output["decision_reason"])
         updated["requested_features"] = list(agent_output["requested_features"])
     elif prior["arm_id"] != "SINGLE_STRATEGY_AGENT":
-        updated["paths"] = list(prior["paths"])
+        if transition["new_strategic_episode_started"]:
+            updated["paths"] = [
+                dict(path)
+                | {
+                    "hypothesis_id": (
+                        f"continuous:{prior['arm_id']}:path:{path['path_id']}:"
+                        f"{episode_sequence}"
+                    ),
+                    "lineage_operation": "REPLACE",
+                    "replaces_hypothesis_id": path["hypothesis_id"],
+                }
+                for path in prior["paths"]
+            ]
+        else:
+            updated["paths"] = list(prior["paths"])
     if not _open_lots(portfolio):
         updated["flat_cycle_count"] = int(prior.get("flat_cycle_count", 0)) + 1
     else:
@@ -2434,11 +2607,6 @@ def run_continuous_decisions(
             derived_1d,
             decision_at=_timestamp(decision_at),
         )
-        feature_rows = _feature_observations(
-            visible,
-            decision_at=_timestamp(decision_at),
-            requests=config["feature_requests"],
-        )
         geometry = geometry_document(measurements)
         mark = _measurement_map(measurements)["E-MARK"]
         if mark is None:
@@ -2447,6 +2615,11 @@ def run_continuous_decisions(
         for arm_id in ARM_IDS:
             prior = states[arm_id]
             verify_self_digest(prior, "state_digest")
+            feature_rows = _feature_observations(
+                visible,
+                decision_at=_timestamp(decision_at),
+                requests=_feature_requests_for_state(config, prior),
+            )
             pre_action, protection_events = _replay_protection(
                 prior,
                 arm_id=arm_id,
@@ -2526,6 +2699,10 @@ def run_continuous_decisions(
                 _validate_agent_output(
                     agent_output,
                     prior_state_digest=str(prior["state_digest"]),
+                    prior_paths=prior["paths"],
+                    prior_strategic_status=str(
+                        prior["strategic_episode"]["strategic_status"]
+                    ),
                     feasible_ids=feasible,
                     allowed_evidence_ids=allowed,
                 )
@@ -2887,10 +3064,10 @@ def _decision_outcome_row(
     return value
 
 
-def _drawdown(equities: Sequence[Decimal]) -> Decimal:
-    if not equities:
-        return ZERO
-    peak = equities[0]
+def _drawdown(
+    equities: Sequence[Decimal], *, initial_equity: Decimal
+) -> Decimal:
+    peak = initial_equity
     maximum = ZERO
     for equity in equities:
         peak = max(peak, equity)
@@ -3008,6 +3185,9 @@ def _arm_sequential_metrics(
     ]
     net = _decimal(final["net_pnl"], "SNAPSHOT_INVALID")
     benchmark_net = _decimal(benchmark["net_pnl"], "SNAPSHOT_INVALID")
+    initial_equity = _portfolio_from_document(
+        records[0]["pre_action_state"]["portfolio"]
+    ).initial_equity
     return {
         "arm_id": arm_id,
         "terminal_snapshot": final,
@@ -3019,7 +3199,9 @@ def _arm_sequential_metrics(
         "slippage": final["slippage_cost_separately_attributed"],
         "funding_positive_is_cost": final["funding_positive_is_cost"],
         "net_pnl": final["net_pnl"],
-        "maximum_drawdown_fraction": canonical_decimal(_drawdown(equities)),
+        "maximum_drawdown_fraction": canonical_decimal(
+            _drawdown(equities, initial_equity=initial_equity)
+        ),
         "minimum_one_hour_equity_change": canonical_decimal(
             min(changes) if changes else ZERO
         ),
@@ -3404,7 +3586,7 @@ def evaluate_continuous_experiment(
     result = self_digest(
         {
             "schema_id": "continuous_p0_result",
-            "schema_version": "1.0.0",
+            "schema_version": "1.1.0",
             "run_id": run_id,
             "manifest_digest": manifest["manifest_digest"],
             "decision_terminal_receipt_digest": terminal[

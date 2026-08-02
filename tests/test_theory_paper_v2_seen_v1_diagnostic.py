@@ -14,7 +14,10 @@ from trade_system.theory_paper_v2.application.generative_topology_run import (
 from trade_system.theory_paper_v2.application.seen_v1_diagnostic import (
     SYMBOLS,
     SeenV1DiagnosticError,
+    _action_horizon_summary,
     _agent_schema,
+    _baseline_maximum_drawdown,
+    _maximum_drawdown,
     _provider_agent_schema,
     initial_candidate_state,
     normalize_source_cycle,
@@ -352,6 +355,43 @@ class SeenV1DiagnosticTests(unittest.TestCase):
         self.assertEqual(provider["properties"]["execution_order"]["minItems"], 6)
         self.assertEqual(provider["properties"]["symbol_decisions"]["maxItems"], 6)
         self.assertTrue(local["properties"]["execution_order"]["uniqueItems"])
+
+    def test_drawdown_includes_genesis_and_action_proxy_is_explicit(self) -> None:
+        self.assertEqual(
+            _maximum_drawdown(
+                [Decimal("9860"), Decimal("9900")],
+                initial_equity=Decimal("10000"),
+            ),
+            Decimal("0.014"),
+        )
+        self.assertEqual(
+            _baseline_maximum_drawdown(
+                [
+                    {"portfolio_metrics": {"drawdown_fraction": "0.014"}},
+                    {"portfolio_metrics": {"drawdown_fraction": "0.009"}},
+                ]
+            ),
+            Decimal("0.014"),
+        )
+        summary = _action_horizon_summary(
+            {
+                "ARM": [
+                    {
+                        "selected_action": "WAIT_WITH_REVIEW",
+                        "forward_returns": {
+                            "step_1": "0.01",
+                            "step_4": "0.02",
+                            "step_8": "0.03",
+                            "step_24": "0.10",
+                        },
+                    }
+                ]
+            }
+        )["ARM"]
+        self.assertEqual(
+            summary["flat_or_exit_positive_continuation_count_step_24"], 1
+        )
+        self.assertIn("NOT_COUNTERFACTUAL_PNL", summary["interpretation_boundary"])
 
     def test_processes_intermediate_bar_and_matches_stop(self) -> None:
         state = initial_candidate_state(

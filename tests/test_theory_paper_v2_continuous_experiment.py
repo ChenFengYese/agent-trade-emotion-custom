@@ -10,10 +10,14 @@ from urllib.parse import parse_qs, urlsplit
 
 from trade_system.theory_paper_v2.application.continuous_experiment import (
     ContinuousExperimentError,
+    _agent_schema,
     _candidate_set,
+    _drawdown,
     _feature_observations,
+    _feature_requests_for_state,
     _feasible_ids,
     _initial_arm_state,
+    _provider_agent_schema,
     _state_after_action,
     _verify_decision_terminal,
     evaluate_continuous_experiment,
@@ -186,6 +190,13 @@ class _WaitStrategyTransport:
             "path_updates": [
                 {
                     "path_id": path_id,
+                    "hypothesis_id": next(
+                        row["hypothesis_id"]
+                        for row in packet["prior_accepted_state"]["paths"]
+                        if row["path_id"] == path_id
+                    ),
+                    "lineage_operation": "UPDATE",
+                    "replaces_hypothesis_id": None,
                     "thesis": f"fixture thesis for {path_id}",
                     "horizon_hours": 24,
                     "status": "UNKNOWN",
@@ -262,6 +273,77 @@ class ContinuousExperimentTests(unittest.TestCase):
         )
         self.assertTrue(
             all(len(row["observation_digest"]) == 64 for row in observations)
+        )
+
+    def test_provider_projection_feature_fulfillment_and_genesis_drawdown(self) -> None:
+        local = _agent_schema()
+        provider = _provider_agent_schema()
+
+        def keys(value):
+            if isinstance(value, dict):
+                return set(value) | set().union(
+                    *(keys(item) for item in value.values())
+                )
+            if isinstance(value, list):
+                return set().union(*(keys(item) for item in value))
+            return set()
+
+        self.assertIn("uniqueItems", keys(local))
+        self.assertNotIn("uniqueItems", keys(provider))
+        self.assertEqual(
+            _drawdown(
+                [Decimal("9860"), Decimal("9900")],
+                initial_equity=Decimal("10000"),
+            ),
+            Decimal("0.014"),
+        )
+        state = _initial_arm_state("SINGLE_STRATEGY_AGENT", self.config)
+        state["requested_features"] = [
+            {
+                "feature_id": "ORDER_FLOW_DELTA",
+                "purpose": "distinguish absorption from continuation",
+                "timeframe": "1h",
+            }
+        ]
+        requests = _feature_requests_for_state(self.config, state)
+        observations = _feature_observations(
+            _bars(),
+            decision_at=str(_bars()[-1]["available_at"]),
+            requests=requests,
+        )
+        requested = next(
+            row for row in observations if row["feature_id"] == "ORDER_FLOW_DELTA"
+        )
+        self.assertEqual(requested["status"], "UNKNOWN")
+        self.assertEqual(requested["request_source"], "PRIOR_AGENT_REQUEST")
+
+    def test_open_core_after_invalidation_starts_new_episode(self) -> None:
+        prior = _initial_arm_state("DETERMINISTIC_CONTINUOUS", self.config)
+        old_episode = prior["strategic_episode"]["episode_id"]
+        prior.pop("state_digest")
+        prior["strategic_episode"]["strategic_status"] = "INVALIDATED"
+        prior = self_digest(prior, "state_digest")
+        post, transition = _state_after_action(
+            prior,
+            prior,
+            action=ActionId.OPEN_CORE,
+            action_reason="fixture starts a new strategic episode",
+            agent_output=None,
+            decision_at=self.now,
+            mark=Decimal("100"),
+            geometry=self.geometry,
+            feature_rows=_features(),
+            cycle_index=4,
+            config=self.config,
+            rules=self.rules,
+        )
+        new_episode = post["strategic_episode"]["episode_id"]
+        self.assertNotEqual(old_episode, new_episode)
+        self.assertEqual(post["strategic_episode"]["strategic_status"], "ACTIVE")
+        self.assertTrue(transition["new_strategic_episode_started"])
+        self.assertEqual(post["portfolio"]["lots"][0]["episode_id"], new_episode)
+        self.assertTrue(
+            all(path["lineage_operation"] == "REPLACE" for path in post["paths"])
         )
 
     def test_state_digest_lot_role_and_risk_persist_across_actions(self) -> None:
