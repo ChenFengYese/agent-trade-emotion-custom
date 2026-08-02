@@ -31,6 +31,7 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import (
     write_once_json,
 )
 from trade_system.theory_paper_v2.presentation.seen_v1_diagnostic_cli import (
+    DEFAULT_BINDING,
     DEFAULT_SOURCE,
     PROJECT_ROOT as CLI_PROJECT_ROOT,
 )
@@ -312,6 +313,10 @@ class SeenV1DiagnosticTests(unittest.TestCase):
         self.assertEqual(CLI_PROJECT_ROOT, ROOT)
         self.assertEqual(
             DEFAULT_SOURCE, ROOT / ".runtime" / "theory-paper-v1" / "current"
+        )
+        self.assertEqual(
+            DEFAULT_BINDING,
+            ROOT / "config" / "theory_paper_v2.seen_v1_diagnostic.v1_4.json",
         )
 
     def test_active_bar_is_excluded_and_closed_revision_fails(self) -> None:

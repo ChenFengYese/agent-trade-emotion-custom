@@ -22,7 +22,7 @@ DEFAULT_ARTIFACTS = PROJECT_ROOT / "artifacts" / "theory-agent-v2-seen-v1-diagno
 DEFAULT_PARENT = PROJECT_ROOT / "config" / "theory_paper_v2.seen_v1_diagnostic.v1.json"
 DEFAULT_PIT = PROJECT_ROOT / "config" / "theory_paper_v2.seen_v1_diagnostic.v1_1.json"
 DEFAULT_EXECUTION = PROJECT_ROOT / "config" / "theory_paper_v2.seen_v1_diagnostic.v1_2.json"
-DEFAULT_BINDING = PROJECT_ROOT / "config" / "theory_paper_v2.seen_v1_diagnostic.v1_3.json"
+DEFAULT_BINDING = PROJECT_ROOT / "config" / "theory_paper_v2.seen_v1_diagnostic.v1_4.json"
 DEFAULT_CONTINUOUS = PROJECT_ROOT / "config" / "theory_paper_v2.continuous_p0.v1.json"
 
 
