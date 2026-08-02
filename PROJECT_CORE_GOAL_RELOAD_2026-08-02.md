@@ -313,7 +313,7 @@ Blind Critic 只在全平、战略失效、显著加仓、重入、风险预算�
 - V1 事故根因：**已审计，主要为范围错配、实施和状态管理，定时系统放大，数据非根因**；
 - V2 动态政策设计：**大部分对象已设计/部分实现，但核心市场行为和经济价值未验证**；
 - Agent 集群：**不是必需主架构；现有 E0B 失败关闭，不再恢复**；
-- 当前最重要任务：**新的未见连续窗口上的最小单 Agent 动态基线与政策对照**；
+- 当前最重要任务：**退役已经证明会压缩 Agent 分析能力的固定动作排序器，保留原始失败证据与可复用机械组件；下一基线从真实市场研究而非新 runner 设计开始**；
 - automation/paper/live：**未授权**。
 
 ## 12. 后续窗口的固定读取顺序
@@ -330,90 +330,17 @@ Blind Critic 只在全平、战略失效、显著加仓、重入、风险预算�
 
 任何后续工作都应先回答：它是否直接提高市场理论可检验性、连续决策忠实度、风险收益质量或未见实验可完成性？若不能，默认不进入主线。
 
-## 13. 最小动态分析系统设计
+## 13. 纠偏后的最小研究边界
 
-本节只定义支持上述目标所需的最小结构。假设当前仍为离线研究、公开或已授权数据、无 paper/live 权限；不建设通用插件平台或固定集群。
+先前的模块表、事件流和 `FeatureFunctionRegistry` 不是当前 P0。它们在市场研究尚未成立时过早规定了系统形态，并被实际实现成“固定指标摘要 + 固定三路径 + 预筛动作集合 + Agent 排序”。该实现已经在 seen-V1 和 OKX 连续结果中失败，不再保留为推荐设计。
 
-### 13.1 四层架构
+下一基线只保留以下职责边界：
 
-```mermaid
-flowchart TB
-  P["Presentation: run / status / report"]
-  A["Application: one-cycle orchestrator"]
-  D1["Domain: strategic state"]
-  D2["Domain: generic feature calculator"]
-  D3["Domain: strategy reasoning + action comparison"]
-  D4["Domain: deterministic risk and accounting"]
-  I1["Infrastructure: PIT public-data adapters"]
-  I2["Infrastructure: state/content store"]
-  I3["Infrastructure: ephemeral model adapter"]
-  P --> A
-  A --> I1
-  I1 --> D2
-  A --> D1
-  D1 --> D3
-  D2 --> D3
-  D3 --> D4
-  D4 --> D3
-  D3 --> A
-  A --> I2
-  A --> I3
-```
+1. **Agent 负责市场研究**：读取上一 accepted strategic state 和当时可得资料，自主识别需要补取的公开数据，分析多时间尺度结构、情绪与参与行为代理，构造两条以上可证伪竞争路径，并比较持有、试探建仓、加仓、减仓、退出、重入与等待；
+2. **确定性代码负责验证与提交**：校验 `available_at <= decision_at`、来源和公式，复算风险、杠杆、保证金、成本和组合最坏损失，明确返回具体 veto，再原子提交状态、lot、账本与复核义务；
+3. **风险内核不能代替策略**：它只能删除硬边界上不可行的动作，不能用固定指标阈值、固定交易几何或“谨慎”预先压缩 Agent 的市场判断；
+4. **缺失不等于停止研究**：缺失保持 `UNKNOWN`，同时允许 Agent 提出最小公开数据请求；无法取得时保留有标签的多路径推论，不得把推论冒充事实；
+5. **空仓有机会成本**：`WAIT/ABSTAIN` 必须说明相对其他可行动作的效用、数据缺口或具体风险 veto，并携带下一复核条件；长期空仓、延迟重入和未使用风险预算都是被评价的结果；
+6. **工程只在重复计算出现后沉淀**：先用 V1 历史记录完成可审查的逐时点市场分析和连续仓位方案，再把已证明重复、稳定且直接影响研究结果的计算抽成最小代码；不先写第三个 runner。
 
-### 13.2 最小模块划分
-
-| 模块 | 层/类型 | 唯一职责与所有权 | 公开 IO | 独立验证/Mock |
-|---|---|---|---|---|
-| Run/Report | Presentation / Adapter | 展示周期状态、动作和结果 | run ID → report | 固定报告 fixture |
-| Cycle Orchestrator | Application / Service | 单周期调度；不拥有市场判断 | prior state + trigger → cycle result | fake ports |
-| Strategic State | Domain / Core | 持有 thesis、path、lot role、review/reentry | prior state + accepted delta → next state | reducer sequence tests |
-| Feature Calculator | Domain / Service | 通用指标公式与一次请求结果 | FeatureRequest → FeatureObservation | 固定 OHLCV/trades fixture |
-| Strategy Reasoner | Domain / Strategy | 动态分析、路径竞争、可行域内动作选择 | AnalysisContext → DecisionProposal | 单 Agent/fake Agent |
-| Risk & Accounting | Domain / Core | 风险、成本、RR、组合损失和权限 | proposal + portfolio → feasible/rejected | Decimal fixtures |
-| Data/State/Model Adapters | Infrastructure / Adapter | 公共数据、持久状态、一次模型调用 | typed ports | offline capture/fake model |
-
-每个模块只通过公开合同交互，旧 V1 只能作为只读数据/公式 adapter，不能继续充当新决策中心。
-
-### 13.3 三个通用 IO 合同
-
-只保留三个逻辑合同，优先扩展现有对象，不为每个指标新增 schema：
-
-1. `AnalysisContext`：decision time、PIT 数据引用、上一战略状态、开放 lot、风险预算、已有特征与 UNKNOWN；
-2. `FeatureRequest / FeatureObservation`：`feature_id`、参数、时间尺度/锚点、输入引用、`available_at`、值、质量、公式版本和限制；
-3. `DecisionProposal`：竞争路径、所用证据、候选动作排序、请求动作、复核条件和保留未知项；数值风险由内核回填而非 Agent 编造。
-
-### 13.4 单周期事件流
-
-```text
-市场/复核/风险触发
-→ 冻结 PIT AnalysisContext
-→ Strategy Agent 初步分析
-→ 按需 FeatureRequest 或公共数据请求
-→ 返回可复算 FeatureObservation/UNKNOWN
-→ Agent 更新竞争路径并排序动作
-→ Risk & Accounting 复算可行集合
-→ Agent 在真实可行集合内选择
-→ 提交状态增量和技术复盘
-```
-
-失败只影响本周期未提交结果；上一 accepted state 保持不变。
-
-### 13.5 最小扩展结构
-
-扩展点只需要一个 `FeatureFunctionRegistry`：每个新指标注册名称、公式函数、必需输入、参数、版本和质量规则。Bollinger、VWAP、volume profile 等只是函数项，不是独立 Agent、服务或交易规则。Strategy Agent 与可选 Blind Critic 使用同一 `AnalysisContext`；Critic 默认关闭，由高影响动作 feature flag 开启。
-
-### 13.6 三阶段路线
-
-1. **透传已有能力**：把现有 recent-window VWAP、Bollinger 中轨/带宽等低成本字段通过通用观测交给 Agent，验证 PIT 和复算一致；
-2. **按需动态分析**：允许 Agent 请求 session/anchored/event VWAP、`%B`、volume profile 等少量高价值指标，运行最小连续单 Agent 实验；
-3. **以证据裁剪**：比较指标对路径区分、动作质量、成本后结果和延迟的增量；无增量指标不晋级，Critic/集群只在单 Agent 基线后另做消融。
-
-### 13.7 验证门与成功指标
-
-- 所有指标可由冻结输入、参数和公式复算，`available_at <= decision_at`；
-- 缺失、陈旧或不适用返回 UNKNOWN，不阻塞无依赖的其他分析；
-- Agent 可以请求未预列但已授权、成本合格的公开观测，不受静态指标白名单封死；
-- 硬风险、最坏损失、杠杆、保证金、保护和权限仍由确定性内核强制；
-- 有可行动作时的无理由 ABSTAIN、可行集合被静默压缩或已有特征未透传均为功能失败；
-- 主要验收是连续状态忠实度、路径区分、动作质量、风险调整结果和技术增量，不是指标数量、schema 数或 Agent 调用数；
-- 任一新指标、策略或模型必须能关闭并回到上一版本，V1 历史始终只读。
+现行 `seen_v1_diagnostic` 与 `continuous_experiment` 的应用代码、CLI 和专用测试退役；九份冻结配置保留原始字节作为只读历史合同，其历史 artifact 继续作为负面证据。公开数据适配、点时质量检查、战略状态、风险、成本、账本和内容存储继续保留。任何新实现都必须先证明 Agent 实际看到了情绪/行为证据、产生了竞争路径和至少一个与确定性占位政策可区分的仓位选择，才有资格进入新的连续未见实验。

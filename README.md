@@ -1,8 +1,8 @@
 # Agent Trade Emotion
 
-> **2026-08-02 当前研究入口：**先读 [项目核心目标重载](./PROJECT_CORE_GOAL_RELOAD_2026-08-02.md)，新窗口按 [研究总控提示词](./NEXT_WINDOW_RESEARCH_AGENT_PROMPT.md) 工作。`CURRENT_SYSTEM_STATUS.md` 只代表 2026-08-01 的机器与证据快照，不再是研究优先级的唯一入口。冻结理论、实验和事故证据仍保持原始语义。
+> **2026-08-02 当前研究入口：**先读 [项目核心目标重载](./PROJECT_CORE_GOAL_RELOAD_2026-08-02.md) 和 [当前需求记录](./requirements/2026-07-30-theory-paper-practice.md)，新窗口再按 [研究总控提示词](./NEXT_WINDOW_RESEARCH_AGENT_PROMPT.md) 工作。当前 P0 是用 V1 点时记录恢复真实市场、情绪、竞争路径和连续仓位研究；不再启动固定指标、固定三路径、预筛动作的 seen-V1/continuous runner。`CURRENT_SYSTEM_STATUS.md` 只代表 2026-08-01 的机器与证据快照。冻结理论、配置、实验和事故证据仍保持原始语义。
 
-这是 [核心理论](./CORE_TRADING_THEORY.md)、[总计划与动态治理](./PROGRAM_GOVERNANCE.md)、[四层系统架构](./SYSTEM_ARCHITECTURE.md) 与 [系统路线图](./SYSTEM_DESIGN_ROADMAP.md) 的 P0-R 实现起点。
+下文保留了 [核心理论](./CORE_TRADING_THEORY.md)、[总计划与动态治理](./PROGRAM_GOVERNANCE.md)、[四层系统架构](./SYSTEM_ARCHITECTURE.md) 与 [系统路线图](./SYSTEM_DESIGN_ROADMAP.md) 的历史实现索引；它们不再覆盖上述当前 P0，也不能作为继续扩张平台、集群或协议的授权。
 
 2026-08-01 的机械状态快照见 [CURRENT_SYSTEM_STATUS.md](./CURRENT_SYSTEM_STATUS.md)，此前版本化边界见 [WORKSPACE_CHECKPOINT_2026-07-31.md](./WORKSPACE_CHECKPOINT_2026-07-31.md)，机器可验证覆盖层是 [current_system_status.v1.json](./config/current_system_status.v1.json)。历史 challenger、审计、gate 和终态文件保留其当时语义；若文件头与后续决策不同，以覆盖层所绑定的后续精确 gate 解释为准。
 
@@ -59,9 +59,9 @@ python3.12 -m trade_system.cli theory-paper-status \
   --run-dir .runtime/theory-paper-v1/current
 ```
 
-Theory Agent V2 将开放性路径生成、独立挑战和可行集选择交给三个互斥 Agent 角色，将 PIT、计算、风险、约束、状态、撮合和唯一提交保留给确定性内核。它当前仅为 `E0_OFFLINE_COUNTERFACTUAL`，`external_execution_authority=NONE_E0`，且显式拒绝 paper/live dispatch。完整实现边界和第一轮裁决见 [需求记录](./requirements/2026-07-30-theory-paper-practice.md) 与 [实现合同](./THEORY_AGENT_V2_IMPLEMENTATION_CONTRACT_v1_0.md)。
+历史 Theory Agent V2 曾把路径生成、挑战和选择拆给三个 Agent 角色；该集群路线现已退出主线，仍仅为 `E0_OFFLINE_COUNTERFACTUAL`、`external_execution_authority=NONE_E0`，且显式拒绝 paper/live dispatch。随后失败的 seen-V1/continuous 决策应用、CLI 和专用测试已经退役；九份冻结配置与历史 artifact 只用于核对失败事实，不能在当前代码树中启动策略。当前边界和裁决以 [需求记录](./requirements/2026-07-30-theory-paper-practice.md) 为准。
 
-第一轮只读回放只能精确识别 A 组；B–I 缺少事前 V2 状态与完整候选流，因此终局为 `INCONCLUSIVE_NO_ADVANCE`，第二轮与 101% 初始成本实验未创建。原生 Codex practical 拓扑实验已冻结但依用户要求在 `0/32` 处暂停，权威 run 与恢复规则见 [HANDOFF.md](./agent-cluster/experiments/native-codex-e0-20260731/HANDOFF.md)。若需要复验，只能创建新的显式 E0 运行 ID：
+第一轮只读回放只能精确识别 A 组；B–I 缺少事前 V2 状态与完整候选流，因此终局为 `INCONCLUSIVE_NO_ADVANCE`，第二轮与 101% 初始成本实验未创建。原生 Codex practical 拓扑实验已冻结，权威 run 与历史规则见 [HANDOFF.md](./agent-cluster/experiments/native-codex-e0-20260731/HANDOFF.md)。它不是当前下一步；只有用户重新明确授权 E0 时，才可按其合同创建新的显式运行 ID：
 
 ```bash
 python3.12 -m trade_system.theory_paper_v2.presentation.cli \
