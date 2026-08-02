@@ -1443,6 +1443,23 @@ def _agent_schema() -> dict[str, Any]:
     }
 
 
+def _provider_agent_schema() -> dict[str, Any]:
+    """Project the local contract onto the provider-supported schema subset."""
+
+    def project(value: Any) -> Any:
+        if isinstance(value, Mapping):
+            return {
+                key: project(item)
+                for key, item in value.items()
+                if key != "uniqueItems"
+            }
+        if isinstance(value, list):
+            return [project(item) for item in value]
+        return value
+
+    return project(_agent_schema())
+
+
 def strategy_agent_packet(
     state: Mapping[str, Any],
     *,
@@ -1497,8 +1514,10 @@ def strategy_agent_packet(
         "symbols": symbol_packets,
         "output_contract": {
             "execution_order": "rank every symbol once; hard risk rechecks new risk in this order",
+            "symbol_decisions_order": list(SYMBOLS),
             "ranked_actions": "must contain every and only hard-feasible action for that symbol; selected_action is rank 1",
             "path_order": list(PATH_IDS),
+            "array_uniqueness": "execution_order, ranked_actions, every evidence_refs array, and requested_features must contain no duplicates",
             "critic": "DISABLED",
         },
         "system_mode": SYSTEM_MODE,
@@ -1569,7 +1588,7 @@ def invoke_strategy_agent(
 ) -> tuple[dict[str, Any], dict[str, Any], bytes, bytes]:
     agent = continuous_config["strategy_agent"]
     input_bytes = canonical_bytes(packet)
-    schema_bytes = canonical_bytes(_agent_schema())
+    schema_bytes = canonical_bytes(_provider_agent_schema())
     attempt = transport.invoke(
         ModelCallRequest(
             paired_session_id=f"seen-v1-diagnostic-cycle-{cycle_index:04d}",

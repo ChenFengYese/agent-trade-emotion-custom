@@ -14,6 +14,8 @@ from trade_system.theory_paper_v2.application.generative_topology_run import (
 from trade_system.theory_paper_v2.application.seen_v1_diagnostic import (
     SYMBOLS,
     SeenV1DiagnosticError,
+    _agent_schema,
+    _provider_agent_schema,
     initial_candidate_state,
     normalize_source_cycle,
     process_new_closed_bars,
@@ -232,6 +234,7 @@ def _source_config(*, activated_at: str) -> dict:
 class _HoldStrategyTransport:
     def __init__(self) -> None:
         self.call_count = 0
+        self.requests = []
 
     @staticmethod
     def _bytes(value: object) -> bytes:
@@ -239,6 +242,7 @@ class _HoldStrategyTransport:
 
     def invoke(self, request):
         self.call_count += 1
+        self.requests.append(request)
         packet = json.loads(request.provider_input_bytes)
         decisions = []
         for symbol_row in packet["symbols"]:
@@ -332,6 +336,23 @@ class SeenV1DiagnosticTests(unittest.TestCase):
         ):
             verify_closed_bar_immutability((self.context, duplicate))
 
+    def test_provider_schema_removes_only_unsupported_uniqueness_keyword(self) -> None:
+        local = _agent_schema()
+        provider = _provider_agent_schema()
+
+        def keys(value):
+            if isinstance(value, dict):
+                return set(value) | set().union(*(keys(item) for item in value.values()))
+            if isinstance(value, list):
+                return set().union(*(keys(item) for item in value))
+            return set()
+
+        self.assertIn("uniqueItems", keys(local))
+        self.assertNotIn("uniqueItems", keys(provider))
+        self.assertEqual(provider["properties"]["execution_order"]["minItems"], 6)
+        self.assertEqual(provider["properties"]["symbol_decisions"]["maxItems"], 6)
+        self.assertTrue(local["properties"]["execution_order"]["uniqueItems"])
+
     def test_processes_intermediate_bar_and_matches_stop(self) -> None:
         state = initial_candidate_state(
             arm_id="CURRENT_DETERMINISTIC_CONTINUOUS",
@@ -410,13 +431,24 @@ class SeenV1DiagnosticTests(unittest.TestCase):
             source_config=self.source_config,
             activated_at=self.source_config["activated_at"],
         )
+        transport = _HoldStrategyTransport()
         final, record, raw = run_candidate_cycle(
             state,
             context=self.context,
             source_config=self.source_config,
             continuous_config=CONTINUOUS_CONFIG,
-            transport=_HoldStrategyTransport(),
+            transport=transport,
         )
+        self.assertEqual(transport.call_count, 1)
+        self.assertEqual(
+            json.loads(transport.requests[0].semantic_output_schema_bytes),
+            _provider_agent_schema(),
+        )
+        packet = json.loads(transport.requests[0].provider_input_bytes)
+        self.assertEqual(
+            packet["output_contract"]["symbol_decisions_order"], list(SYMBOLS)
+        )
+        self.assertIn("no duplicates", packet["output_contract"]["array_uniqueness"])
         self.assertEqual(record["agent_receipt"]["retry_count"], 0)
         self.assertEqual(set(record["execution_order"]), set(SYMBOLS))
         self.assertEqual(len(raw), 4)
