@@ -832,6 +832,7 @@
 - 本轮需求变更与权限边界记录：**已完成**；
 - V1 运行目录、数据谱系、时间覆盖和可复算性清点：**已完成第一阶段冻结前清点**。源 run=`msta-paper-20260729T212716Z-87cc29bb`，现存 25 个六标的市场/分析快照、24 个已提交决策和 24 份中文 v2 审计记录，实际观测约 25.60 小时而非完整 72 小时；每个市场快照包含公开的 15m/1h/4h/1d/1w K 线、depth、aggTrades、OI、funding、ratio 和 premium，liquidations 缺失保持 `UNKNOWN`；
 - 已知问题与冻结诊断协议：**已完成**。`config/theory_paper_v2.seen_v1_diagnostic.v1.json` 在打开逐轮动作、成交和盈亏前绑定源文件集合、当前代码身份、三臂、八项已知问题、PIT 隔离、成本、指标与停止条件；canonical digest=`186caa897597c6a853fa5165dc2700e6a60c1c60549b1e2a8265dd5ad5c52499`，证据标签固定为 `SEEN_V1_DIAGNOSTIC_REPLAY`；
+- 父诊断 v1.0 与 PIT bar successor：**v1.0 已按冻结条件停止，v1.1 已冻结**。源 raw kline 保留抓取时尚未收盘的活动 bar，六标的跨周期在 15m/1h/4h/1d/1w 分别出现 1800/1800/570/270/144 次成熟修订，因此父合同过宽的 `SHARED_MARKET_BAR_REVISION` 被触发；但以较早快照 `observed_at` 过滤后，五个 timeframe 的已收盘 bar 修订均为 0，存储的 `last_closed_bar` 与重算结果不一致也均为 0。`config/theory_paper_v2.seen_v1_diagnostic.v1_1.json`（canonical digest=`edd29908d2996b51ce537fd43e5c75659ef7d890ccc23c992ab14e96fb9c3f31`）只把不可变边界修正为“首次观察时已收盘的 bar”，不修改价格方向、问题、政策、风险、成本或评价；
 - 当前连续政策在 V1 数据上的同条件重放：**未开始**；
 - 新问题审查、最小修复和同数据复核：**未开始**；
 - 新公开数据采集与连续本地纸面实验：**未开始，必须等待诊断门通过**。
