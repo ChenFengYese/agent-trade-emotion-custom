@@ -15,6 +15,7 @@ from trade_system.theory_paper_v2.application.single_agent_research import (
     _entry_geometry,
     _lot_document,
     _portfolio_document,
+    _pnl_reconciles,
     _process_bars,
     _validate_symbol_decision,
 )
@@ -153,6 +154,12 @@ class SingleAgentResearchTests(unittest.TestCase):
         self.assertGreater(geometry["net_loss"], Decimal("25"))
         self.assertLess(geometry["net_reward"], Decimal("60"))
         self.assertGreater(geometry["net_reward_risk"], Decimal("1.5"))
+
+    def test_pnl_reconciliation_allows_only_decimal_rounding_dust(self) -> None:
+        candidate = Decimal("28.15827679609942350234527755")
+        attribution = Decimal("28.15827679609942350234527754")
+        self.assertTrue(_pnl_reconciles(candidate, attribution))
+        self.assertFalse(_pnl_reconciles(candidate, candidate - Decimal("0.000000001")))
 
     def valid_symbol_decision(self) -> tuple[dict, dict]:
         evidence_ref = "SNDKUSDT:mark"

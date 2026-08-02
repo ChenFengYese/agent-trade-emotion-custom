@@ -58,6 +58,7 @@ from ..infrastructure.offline_portfolio import (
 EVIDENCE_CLASS = "SEEN_V1_DIAGNOSTIC_REPLAY"
 SYSTEM_MODE = "LOCAL_PAPER_RESEARCH_NON_EXECUTABLE"
 EXECUTION_AUTHORITY = "NONE_LOCAL_SIMULATION"
+PNL_RECONCILIATION_TOLERANCE_USDT = Decimal("0.000000000001")
 SYMBOLS = (
     "SNDKUSDT",
     "MUUSDT",
@@ -3475,6 +3476,12 @@ def _candidate_attribution(
     }
 
 
+def _pnl_reconciles(left: Decimal, right: Decimal) -> bool:
+    """Allow only sub-picodollar Decimal aggregation noise."""
+
+    return abs(left - right) <= PNL_RECONCILIATION_TOLERANCE_USDT
+
+
 def _reentry_history(states: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     contracts: dict[str, dict[str, Any]] = {}
     for state in states:
@@ -3896,7 +3903,7 @@ def evaluate_seen_v1_research(
         ),
         ZERO,
     )
-    if attribution_total != candidate_net:
+    if not _pnl_reconciles(attribution_total, candidate_net):
         raise SingleAgentResearchError("CANDIDATE_ATTRIBUTION_RECONCILIATION_FAILED")
     all_states = [*states, terminal_state]
     fill_reason_counts: dict[str, int] = {}

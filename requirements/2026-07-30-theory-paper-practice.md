@@ -1009,8 +1009,11 @@
 - 冷启动权威材料、Git 身份、V1 事故证据和当前需求复核：**已完成**；
 - 作战框架、数据搜集阶梯和每轮分析流程冻结：**已完成**。`config/single_strategy_agent_research_playbook.v1.md` 以 Mermaid 流程和十段作战纪律覆盖数据、尺度、情绪代理、竞争机制、路径卡、路径选择、八类动作、Genesis/失效、输出自检和结果后改进；物理 SHA-256=`6314f71820a9cfd3f9fa4e21f2b3d9a4728a0bf47fbde8090b8144622f27cb65`；
 - 现有单 Agent context/validator 的最小绑定：**已完成实现，尚待 fresh run 实际 context 复核**。每轮 manifest/context 冻结并内嵌手册原文，decision 必须回绑手册摘要；四条核心路径仍必需，但只在有证据时允许增加流动性、事件、artifact 和 other 路径；路径卡、primary/runner-up、数据请求生命周期和八类动作比较成为可验证输出。战略 `INVALIDATE` 必须匹配上一 accepted hard invalidator，外生初始仓未声明 thesis 不再能自证市场失效；未增加价格阈值、持仓比例、强制交易、风险、成本、撮合或结果规则。successor 合同=`config/theory_paper_v2.single_agent_market_research.v1_4.json`，canonical digest=`7cebc8afc54e87643428ad107a03a478f5a01b47d7a4af9bbf0c71342efbe810`；12 项本切片测试和相邻 Theory Paper V2 回归通过；
-- fresh-genesis V1 顺序诊断与原始结果：**未开始，当前唯一在途主任务**；
-- post-result 审查：**未开始，必须等待原始结果封存**；
+- fresh-genesis V1 顺序诊断：**24 个决策周期与 cycle 25 terminal 已完整顺序完成并冻结，市场原始评价尚受确定性汇总阻塞**。run=`single-agent-seen-v1-20260802-v14-guided` 在 terminal receipt 前始终保持 V1 recorded decision/outcome 与 future context 关闭；terminal receipt digest=`e8099d4d87cad63c38628e8afd747e130120999698d4529ef66fccf9c2f2e49d`，terminal state digest=`b82785fc3737c2f37db4d6c7fe3a713ba6e5bcff490adf958da5edaf9f2c0792`。运行中保留并管理五个外生 CORE，完成战术开/加/减/目标/保护、一次明确风险 veto、一次止损后基于新证据重新进入、SNDK 两次 CORE checkpoint 非自动全平和 MU 目标后带义务等待；这些仍须由冻结 raw evaluation 统一裁决，不能先称为市场有效；
+- 单 Agent 决策交付阻塞：**已定位，采用一个最小运行期序列化切片解除，不改变冻结研究规则**。clean 子 Agent 对“整轮六标的 JSON”和“单标的增量 JSON”两种合理交付方式均长时间无文件产物，故不再增加 Agent/transport/平台；由当前研究总控本身承担唯一 Strategy Agent，市场解释与选择由 Agent 完成，单个运行期 serializer 只把其逐轮计划展开为既有 schema、证据引用和状态绑定，不计算或预选路径/动作；
+- 原始评价阻塞与最小修复边界：**已精确解除**。冻结 terminal 的候选净损益为高精度 Decimal 聚合，按归因分别规范化后再相加只产生 `0.00000000000000000000000001` USDT 的舍入差；评价器原先使用逐位完全相等将其误判为 `CANDIDATE_ATTRIBUTION_RECONCILIATION_FAILED`。现仅增加 `1e-12 USDT` 勾稽容差，超过容差仍失败；13 项聚焦测试通过，未改 terminal state、成交、动作、价格、风险、成本、基准、市场评价或验收；
+- fresh-genesis 原始结果：**已完成并封存，尚未完成 post-result 审查**。raw evaluation digest=`d8a37a55324a7dbceb052acbf369f28d41e52160024a43bf23e7cfb8890a6cd4`，物理 SHA-256=`bc0ece42cba51a3b1321f672d0c7cdf9240cfdd8a47b8c233bcca79349b7f2c1`。不含未知 funding 的候选净损益=`+28.158276796099...` USDT、V1 recorded baseline=`-70.46915232`、初始仓静态持有=`+126.073923611111...`；候选比 V1 高约 `98.63`，但比静态持有少约 `97.92` USDT。候选新增策略仓净贡献=`+39.627127924803...`，外生初始仓=`-11.468851128704...`；最大回撤=`1.3497620622%`。169 个选择动作中 168 个应用、1 个被风险内核拒绝；6 次新风险动作。上述只是已见诊断原始事实，不证明预测有效、稳定盈利或最新版纸面就绪；
+- post-result 审查：**当前唯一在途主任务**。只读检查逐 symbol 盈亏、SNDK 核心捕获、MU 退出/重入、路径方向准确与敞口捕获、空仓机会、情绪/新闻证据、成本/逐 bar 撮合、风险 veto、状态和等待义务；raw 文件保持上述 SHA-256 不变；
 - 最新公开数据冻结与 V1 同内容本地纸面模拟：**未开始**；
 
 ### 需求变更记录
