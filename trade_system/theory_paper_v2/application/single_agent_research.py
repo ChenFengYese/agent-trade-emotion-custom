@@ -1412,6 +1412,41 @@ def _risk_summary(
     }
 
 
+def _agent_decision_contract() -> dict[str, Any]:
+    return {
+        "episode_transition": {
+            "allowed_operations": [
+                "OPEN",
+                "UPDATE",
+                "CHALLENGE",
+                "INVALIDATE",
+                "CLOSE",
+                "REPLACE",
+            ],
+            "allowed_strategic_statuses": [
+                "ACTIVE",
+                "CHALLENGED",
+                "INVALIDATED",
+                "CLOSED",
+            ],
+            "genesis_without_previous_episode": "Use OPEN with a new episode_id; OPEN is required even for a flat watch episode.",
+            "existing_episode": "Keep the same episode_id and use UPDATE, CHALLENGE, INVALIDATE, or CLOSE.",
+            "replacement": "Use REPLACE with a new episode_id only after the prior episode is INVALIDATED or CLOSED.",
+            "operation_status_pairs": {
+                "OPEN": ["ACTIVE", "CHALLENGED"],
+                "UPDATE": ["ACTIVE", "CHALLENGED", "INVALIDATED", "CLOSED"],
+                "CHALLENGE": ["CHALLENGED"],
+                "INVALIDATE": ["INVALIDATED"],
+                "CLOSE": ["CLOSED"],
+                "REPLACE": ["ACTIVE", "CHALLENGED"],
+            },
+            "literal_boundary": "CREATE_IS_NOT_A_VALID_OPERATION_LITERAL",
+        },
+        "allowed_action_types": sorted(ACTION_TYPES),
+        "boundary": "OUTPUT_INTERFACE_ONLY_DOES_NOT_PRESELECT_ANALYSIS_PATH_OR_ACTION",
+    }
+
+
 def open_research_cycle(*, run_root: Path, cycle_index: int) -> dict[str, Any]:
     root, manifest, checkpoint = _run_documents(run_root)
     if checkpoint.get("status") not in {"PREPARED_OUTCOMES_SEALED", "RUNNING_OUTCOMES_SEALED"}:
@@ -1483,6 +1518,7 @@ def open_research_cycle(*, run_root: Path, cycle_index: int) -> dict[str, Any]:
                 "core_rule": "A CORE management checkpoint is an Agent review event, never an automatic full exit.",
                 "reentry_rule": "Flat exposure with a valid strategic thesis must preserve or resolve an explicit reentry contract.",
             },
+            "decision_contract": _agent_decision_contract(),
             "hard_boundaries": {
                 "point_in_time": "available_at <= decision_at",
                 "long_and_short_research_allowed": True,

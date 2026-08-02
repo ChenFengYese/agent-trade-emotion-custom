@@ -9,6 +9,7 @@ from trade_system.theory_paper_v2.application.single_agent_research import (
     PATH_CLASSES,
     SYMBOLS,
     SingleAgentResearchError,
+    _agent_decision_contract,
     _maximum_drawdown,
     _news_rows,
     _entry_geometry,
@@ -311,6 +312,17 @@ class SingleAgentResearchTests(unittest.TestCase):
         ]
         result = _maximum_drawdown(curve, initial_equity=Decimal("10000"))
         self.assertEqual(Decimal("0.01"), result)
+
+    def test_agent_context_exposes_exact_genesis_episode_literal(self) -> None:
+        contract = _agent_decision_contract()
+        transition = contract["episode_transition"]
+        self.assertIn("OPEN", transition["allowed_operations"])
+        self.assertNotIn("CREATE", transition["allowed_operations"])
+        self.assertIn("OPEN", transition["genesis_without_previous_episode"])
+        self.assertEqual(
+            ["ACTIVE", "CHALLENGED"],
+            transition["operation_status_pairs"]["OPEN"],
+        )
 
 
 if __name__ == "__main__":
