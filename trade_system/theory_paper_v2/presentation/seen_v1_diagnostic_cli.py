@@ -15,7 +15,7 @@ from ..application.seen_v1_diagnostic import (
 )
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[4]
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_SOURCE = PROJECT_ROOT / ".runtime" / "theory-paper-v1" / "current"
 DEFAULT_RUNTIME = PROJECT_ROOT / ".runtime" / "theory-paper-v2" / "seen-v1-diagnostic"
 DEFAULT_ARTIFACTS = PROJECT_ROOT / "artifacts" / "theory-agent-v2-seen-v1-diagnostic"

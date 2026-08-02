@@ -30,6 +30,10 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import (
     verify_self_digest,
     write_once_json,
 )
+from trade_system.theory_paper_v2.presentation.seen_v1_diagnostic_cli import (
+    DEFAULT_SOURCE,
+    PROJECT_ROOT as CLI_PROJECT_ROOT,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -303,6 +307,12 @@ class SeenV1DiagnosticTests(unittest.TestCase):
         )
         activated_at = _iso(datetime(2026, 7, 5, 22, 30, tzinfo=UTC))
         self.source_config = _source_config(activated_at=activated_at)
+
+    def test_cli_defaults_resolve_inside_repository(self) -> None:
+        self.assertEqual(CLI_PROJECT_ROOT, ROOT)
+        self.assertEqual(
+            DEFAULT_SOURCE, ROOT / ".runtime" / "theory-paper-v1" / "current"
+        )
 
     def test_active_bar_is_excluded_and_closed_revision_fails(self) -> None:
         for symbol in SYMBOLS:
