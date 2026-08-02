@@ -132,10 +132,19 @@ class SingleAgentResearchTests(unittest.TestCase):
     def test_tactical_target_fills_exactly_and_stop_wins_same_bar(self) -> None:
         tactical = self.lot(LotRole.TACTICAL, target=Decimal("110"))
         state, context = self.state_and_context((tactical,), low="99", high="112")
+        state["episodes"]["SNDKUSDT"] = {
+            "episode_id": "episode-1",
+            "revision": 1,
+            "strategic_status": "ACTIVE",
+            "exposure_status": "EXPOSED_TACTICAL_ONLY",
+            "reentry_contract": None,
+            "episode_digest": "pre-bar",
+        }
         updated, events = _process_bars(state, context, policy=self.policy)
         self.assertEqual("0", updated["portfolio"]["lots"][0]["remaining_quantity"])
         self.assertEqual("110", updated["portfolio"]["fills"][0]["fill_price"])
         self.assertEqual("TACTICAL_TARGET_FILLED", events[0]["event_type"])
+        self.assertEqual("FLAT_WATCH", updated["episodes"]["SNDKUSDT"]["exposure_status"])
 
         state, context = self.state_and_context((tactical,), low="89", high="112")
         updated, events = _process_bars(state, context, policy=self.policy)
@@ -298,6 +307,26 @@ class SingleAgentResearchTests(unittest.TestCase):
                 agent_context=context,
                 previous_episode=None,
             )
+
+    def test_cross_market_observation_has_a_citable_evidence_ref(self) -> None:
+        context, row = self.valid_symbol_decision()
+        cross_ref = "cross_market:six-symbol:relative-strength"
+        context["market"]["cross_market"] = {"evidence_ref": cross_ref, "rows": []}
+        row["sentiment_assessment"]["dimensions"]["cross_market_risk_appetite"][
+            "evidence_refs"
+        ] = [cross_ref]
+        result = _validate_symbol_decision(
+            row,
+            symbol="SNDKUSDT",
+            agent_context=context,
+            previous_episode=None,
+        )
+        self.assertEqual(
+            [cross_ref],
+            result["sentiment_assessment"]["dimensions"][
+                "cross_market_risk_appetite"
+            ]["evidence_refs"],
+        )
 
     def test_hold_uses_episode_review_obligation_without_fake_wait(self) -> None:
         context, row = self.valid_symbol_decision()

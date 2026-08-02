@@ -656,6 +656,10 @@ def _cross_market_context(symbols: Mapping[str, Mapping[str, Any]]) -> dict[str,
     for rank, row in enumerate(ranked, start=1):
         row["six_hour_strength_rank"] = rank
     return {
+        "evidence_ref": "cross_market:six-symbol:relative-strength",
+        "available_at": _iso(
+            max(_ts(str(symbols[symbol]["observed_at"])) for symbol in SYMBOLS)
+        ),
         "rows": sorted(ranked, key=lambda row: SYMBOLS.index(str(row["symbol"]))),
         "boundary": "RELATIVE_STRENGTH_IS_CROSS_SECTIONAL_OBSERVATION_NOT_CAUSAL_SIGNAL",
     }
@@ -1412,6 +1416,16 @@ def _process_bars(
                 )
             processed[symbol] = int(bar["close_time_ms"])
 
+    for symbol, episode in episodes.items():
+        if isinstance(episode, Mapping):
+            episodes[symbol] = _resolve_episode_exposure(
+                episode,
+                portfolio=portfolio,
+                symbol=symbol,
+                decision_at=str(context["decision_at"]),
+                wait_actions=(),
+            )
+
     current["portfolio"] = _portfolio_document(portfolio)
     current["lot_contracts"] = lot_contracts
     current["episodes"] = episodes
@@ -1948,6 +1962,12 @@ def _validate_symbol_decision(
         if (isinstance(item, str) and item)
         or (isinstance(item, Mapping) and item.get("evidence_ref"))
     }
+    cross_market = agent_context["market"].get("cross_market", {})
+    cross_market_ref = (
+        cross_market.get("evidence_ref") if isinstance(cross_market, Mapping) else None
+    )
+    if isinstance(cross_market_ref, str) and cross_market_ref:
+        valid_evidence.add(cross_market_ref)
     sentiment = row.get("sentiment_assessment")
     if not isinstance(sentiment, Mapping):
         raise SingleAgentResearchError("SENTIMENT_ASSESSMENT_MISSING")
