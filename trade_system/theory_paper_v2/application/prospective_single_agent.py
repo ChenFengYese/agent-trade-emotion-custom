@@ -1863,7 +1863,7 @@ def comparator_results(
                     new_one_hour_bars = [
                         bar
                         for bar in context["symbols"][symbol]["recent_closed_bars"]["1h"]
-                        if int(bar["close_time"]) > previous_close_time
+                        if int(bar["close_time_ms"]) > previous_close_time
                     ]
                     if new_one_hour_bars:
                         latest_high = max(
