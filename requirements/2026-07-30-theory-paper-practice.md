@@ -1061,13 +1061,15 @@
 - 用户授权、24 小时/4 小时节奏、102% 初始成本和逐轮完整报告口径：**已确认**；
 - Git 分支、HEAD 和工作树复核：**已完成**。启动前 HEAD=`474668bc88be2f383a050adac78fa14a8889d0fd`，工作树干净；
 - 需求记录：**已更新**；
-- genesis 模板、风险/成本/三政策/评价与停止条件冻结：**已完成，正式市场 genesis 尚未采集**。模板=`config/theory_paper_v2.prospective_24h.v1.json`，canonical digest=`75f1e4e94afc58781f1d82f50a366fc703d91251b7078f671233e7e8be6f1bcb`；固定 24 个逐小时决策、cycle 25 terminal、4/8/12/16/20/24 复盘、五个 V1 可比初始 market notional、102% 成本、V1 风险/费用/滑点、OKX realized funding、三政策和 raw-first 评价；
+- genesis 模板、风险/成本/三政策/评价与停止条件冻结：**已完成；正式 genesis 尝试的失败见下**。模板=`config/theory_paper_v2.prospective_24h.v1.json`，canonical digest=`75f1e4e94afc58781f1d82f50a366fc703d91251b7078f671233e7e8be6f1bcb`；固定 24 个逐小时决策、cycle 25 terminal、4/8/12/16/20/24 复盘、五个 V1 可比初始 market notional、102% 成本、V1 风险/费用/滑点、OKX realized funding、三政策和 raw-first 评价；
 - 最小前瞻垂直切片：**已实现并完成无交易聚焦验证**。复用现有单 Agent state/risk/lot/账本/15m matcher；新增 OKX 六市场 PIT 采集、逐请求原始摘要、逐小时 context append、funding settlement、路径概率合计 100%、理论来源与 epistemic trace、两条冻结 comparator 复算和 terminal 评价。17 项相关检查通过；这些只证明闭环可运行，不是市场结果；
 - 数据采集预检裁决：**必需数据实际可达，正式 genesis 仍须重新采集**。Python `urllib` 对 OKX TLS 握手超时，受同一 host/path 白名单约束的系统 curl 可用；MU 15m 的间歇失败定位为 HTTP/2 framing，固定 HTTP/1.1 后同 URL 返回 100 行、99 行闭合。同步等待 18 类数据曾超过 4 分钟，故冻结为每小时核心链与 4 小时慢统计补充链；可选慢端点失败保持 UNKNOWN，不拖延或伪造必需行情。三次预检目录均位于 `/tmp`，未作为正式输入；
-- 首轮单 Strategy Agent 市场研究与纸面决策：**未开始**；
+- 首轮单 Strategy Agent 市场研究与纸面决策：**受数据入口阻塞，未进入决策阶段**；
 - 首次正式 genesis 尝试：**在 manifest、初始仓和任何 Agent 决策前失败关闭，不得续用其部分数据**。run=`single-agent-prospective-24h-20260803t064523z` 的唯一 fatal=`REQUIRED_OKX_OBSERVATION_MISSING:MUUSDT:candles_1w`；其余已返回数据仍属部分 pre-freeze capture，不能拼接到 successor。该失败证明模板把 1W 错列为硬必需，而作战手册第 4 节明确规定“1W 历史不足则 UNKNOWN”；这与用户允许暂时不收集非必要数据冲突；
 - genesis successor 最小修复：**已冻结，尚无市场决策结果**。后继模板=`config/theory_paper_v2.prospective_24h.v1_1.json`，canonical digest=`d10bcde934eded0361f6feefda42a036adb6c22150625819543bcca1054bad75`。只把 1W 空缺从 fatal 改为显式 `UNKNOWN`，15m/1h/4h/1d 与 mark 仍为硬必需；不改变 24 小时窗口、102% 成本、三政策、仓位、风险、费用、概率、评价或其他数据。旧失败 run 保留独立失败收据，全新 successor 必须重新采集全部 genesis 数据，不复用旧响应。新增回归直接证明空 1W 可进入 `UNKNOWN`，18 项单 Agent 聚焦检查与 5 项 fresh-market 检查通过；
-- 24 个顺序周期、六次 4 小时复盘和 terminal 原始结果：**未开始**。
+- successor 正式 genesis：**再次在 manifest 前失败关闭，不得续用**。run=`single-agent-prospective-24h-20260803t065717z` 共请求 108 项 OKX 观测，成功 82 项；36 项冻结核心输入取得 33 项，缺失 SNDK 1h、SNDK 1d 与 ETH 4h。失败后同 URL 只读诊断为 SNDK 1h HTTP 200、SNDK 1d TLS `SSL_ERROR_SYSCALL`、ETH 4h empty reply，证明当前公开传输间歇不稳定；失败捕获没有持久化被 catch 的逐请求异常，因此正式请求的精确底层错误保持 UNKNOWN。failure receipt digest=`6f44821b06db972ac7e26e0c68502964693468dd7db0bbc2709a8ab5dfb014a2`；无 manifest、genesis state、102% 初始仓、Agent 分析、路径概率、动作或成交；
+- 当前唯一主任务状态：**受阻，未达到 24 小时纸面实验验收**。v1 的 1W 必需性分类错误和 v1.1 的核心 OHLC 公开传输缺口构成两次合理正式方案失败，按停止条件不再创建第三个 run、automation 或新数据平台。最短合法替代路径是用户再次授权后，仅冻结一个 OHLC 回退顺序：OKX `market/candles` 作为 `history-candles` 的公开同源回退，并让每个失败异常先写入 acquisition receipt；风险、成本、102% 初始仓、三政策、24 小时窗口与评价均不改变。先用非实验探针证明三项核心时框稳定，再从全新 genesis 开始；
+- 24 个顺序周期、六次 4 小时复盘和 terminal 原始结果：**受阻，0/24 accepted**。
 
 ### 需求变更记录
 
