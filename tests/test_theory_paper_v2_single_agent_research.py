@@ -151,6 +151,36 @@ class SingleAgentResearchTests(unittest.TestCase):
         self.assertEqual("PROTECTIVE_STOP_FILLED", events[0]["event_type"])
         self.assertEqual("89.973", updated["portfolio"]["fills"][0]["fill_price"])
 
+    def test_observed_funding_is_applied_once_at_settlement(self) -> None:
+        state, context = self.state_and_context((self.lot(LotRole.CORE),), low="99", high="101")
+        state["funding_status"] = "OBSERVED_OKX_REALIZED_FUNDING_APPLIED"
+        state["funding_usdt"] = "0"
+        state["processed_funding_event_ids"] = []
+        context["symbols"]["SNDKUSDT"]["funding_events"] = [
+            {
+                "event_id": "SNDKUSDT:funding:1",
+                "funding_time_ms": int(self.now.timestamp() * 1000),
+                "funding_time": self.iso(self.now),
+                "available_at": self.iso(self.now + timedelta(minutes=1)),
+                "funding_rate": "0.001",
+                "settlement_mark_proxy": "100",
+                "settlement_mark_basis": "TEST_PROXY",
+                "source": "OKX_PUBLIC_REALIZED_FUNDING_HISTORY",
+            }
+        ]
+        updated, events = _process_bars(state, context, policy=self.policy)
+        self.assertEqual("-0.1", updated["funding_usdt"])
+        self.assertEqual(["SNDKUSDT:funding:1"], updated["processed_funding_event_ids"])
+        self.assertEqual(
+            1,
+            len([event for event in events if event["event_type"] == "FUNDING_SETTLEMENT_APPLIED"]),
+        )
+        updated_again, events_again = _process_bars(updated, context, policy=self.policy)
+        self.assertEqual("-0.1", updated_again["funding_usdt"])
+        self.assertFalse(
+            [event for event in events_again if event["event_type"] == "FUNDING_SETTLEMENT_APPLIED"]
+        )
+
     def test_net_reward_risk_includes_costs(self) -> None:
         geometry = _entry_geometry(
             side=LotSide.LONG,
@@ -180,7 +210,13 @@ class SingleAgentResearchTests(unittest.TestCase):
                     "leverage_and_crowding",
                     "public_event_narrative",
                     "cross_market_risk_appetite",
-                ]
+                ],
+                "theory_source_catalog": [
+                    {
+                        "source_ref": "CORE_V2_1:16_DYNAMIC_COMPETING_PATHS",
+                        "document": "CORE_TRADING_THEORY_v2_1.md",
+                    }
+                ],
             },
             "market": {
                 "symbols": {
@@ -209,6 +245,9 @@ class SingleAgentResearchTests(unittest.TestCase):
                     else ["CONTINUATION"]
                 ),
                 "support_level": "PLAUSIBLE",
+                "probability_pct": "25",
+                "confidence": "LOW",
+                "theory_source_refs": ["CORE_V2_1:16_DYNAMIC_COMPETING_PATHS"],
                 "thesis": f"Assess {path_class}.",
                 "horizon": "1H_TO_1D",
                 "observed_prefix": "Current mark and closed-bar state are observed.",
@@ -228,6 +267,42 @@ class SingleAgentResearchTests(unittest.TestCase):
             for path_class in sorted(REQUIRED_PATH_CLASSES)
         ]
         row = {
+            "market_conclusion": "The market remains mixed and requires conditional path management.",
+            "dynamic_update_summary": "Genesis creates the first falsifiable path set.",
+            "analysis_trace": [
+                {
+                    "trace_id": "trace-observation",
+                    "epistemic_type": "OBSERVATION",
+                    "statement": "The current mark is visible at the decision boundary.",
+                    "evidence_refs": [evidence_ref],
+                    "theory_source_refs": ["CORE_V2_1:16_DYNAMIC_COMPETING_PATHS"],
+                    "limitation": "One mark is a point snapshot.",
+                },
+                {
+                    "trace_id": "trace-inference",
+                    "epistemic_type": "INFERENCE",
+                    "statement": "The evidence balance is mixed.",
+                    "evidence_refs": [evidence_ref],
+                    "theory_source_refs": ["CORE_V2_1:16_DYNAMIC_COMPETING_PATHS"],
+                    "limitation": "The inference is not participant identity.",
+                },
+                {
+                    "trace_id": "trace-hypothesis",
+                    "epistemic_type": "HYPOTHESIS",
+                    "statement": "Four competing paths remain falsifiable.",
+                    "evidence_refs": [],
+                    "theory_source_refs": ["CORE_V2_1:16_DYNAMIC_COMPETING_PATHS"],
+                    "limitation": "Probabilities are not calibrated frequencies.",
+                },
+                {
+                    "trace_id": "trace-policy",
+                    "epistemic_type": "POLICY",
+                    "statement": "Wait with an explicit review obligation.",
+                    "evidence_refs": [],
+                    "theory_source_refs": ["CORE_V2_1:16_DYNAMIC_COMPETING_PATHS"],
+                    "limitation": "Waiting has opportunity cost.",
+                },
+            ],
             "sentiment_assessment": {
                 "summary": "Mixed emotion with no decisive edge.",
                 "dimensions": dimensions,
@@ -253,6 +328,7 @@ class SingleAgentResearchTests(unittest.TestCase):
                 "runner_up_path_id": paths[1]["path_id"],
                 "path_selection_rationale": "The primary path has the best current evidence balance.",
                 "ranking_uncertainty": "Evidence remains ordinal and uncalibrated.",
+                "probability_boundary": "Subjective evidence-constrained probabilities, not calibrated frequencies.",
                 "switch_conditions": ["Independent closed-bar evidence favors the runner-up."],
                 "hard_invalidators": [],
                 "soft_challenges": ["mixed evidence"],
@@ -427,6 +503,8 @@ class SingleAgentResearchTests(unittest.TestCase):
 
     def test_optional_liquidity_path_is_allowed_without_replacing_core_paths(self) -> None:
         context, row = self.valid_symbol_decision()
+        for path in row["strategic_assessment"]["paths"]:
+            path["probability_pct"] = "20"
         extra = dict(row["strategic_assessment"]["paths"][0])
         extra.update(
             {
@@ -434,6 +512,7 @@ class SingleAgentResearchTests(unittest.TestCase):
                 "path_class": "LIQUIDITY_STRESS",
                 "mechanism_ids": ["LIQUIDATION_CASCADE_OR_LIQUIDITY_VACUUM"],
                 "thesis": "A liquidity stress path remains separately testable.",
+                "probability_pct": "20",
             }
         )
         row["strategic_assessment"]["paths"].append(extra)

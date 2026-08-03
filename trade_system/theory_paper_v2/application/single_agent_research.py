@@ -108,6 +108,10 @@ MECHANISM_IDS = frozenset(
 SUPPORT_LEVELS = frozenset(
     {"DOMINANT", "SUPPORTED", "PLAUSIBLE", "WEAK", "INVALIDATED", "UNKNOWN"}
 )
+PATH_CONFIDENCE_LEVELS = frozenset({"HIGH", "MEDIUM", "LOW", "UNKNOWN"})
+EPISTEMIC_TYPES = frozenset(
+    {"OBSERVATION", "DERIVED_MEASURE", "INFERENCE", "HYPOTHESIS", "FORECAST", "POLICY"}
+)
 STRATEGIC_STATUSES = frozenset({"ACTIVE", "CHALLENGED", "INVALIDATED", "CLOSED", "NONE"})
 EPISODE_OPERATIONS = frozenset(
     {"OPEN", "UPDATE", "CHALLENGE", "INVALIDATE", "CLOSE", "REPLACE", "NONE"}
@@ -623,6 +627,8 @@ def _symbol_context(
         "execution_bars_15m": execution_bars,
         "news_metadata": headlines,
         "evidence_catalog": evidence,
+        "funding_events": _canonical_source_value(source.get("funding_events", [])),
+        "instrument_rules": _canonical_source_value(source.get("instrument_rules", {})),
         "source_raw_digest": str(source.get("raw_digest") or "UNKNOWN"),
     }
 
@@ -736,7 +742,13 @@ def _initial_state(
         if symbol not in SYMBOLS or str(row.get("side")) != LotSide.LONG.value:
             raise SingleAgentResearchError("SOURCE_INITIAL_POSITION_INVALID")
         entry = _d(row.get("entry_price"), "SOURCE_INITIAL_POSITION_INVALID")
-        notional = _d(row.get("notional_usdt"), "SOURCE_INITIAL_POSITION_INVALID")
+        if row.get("quantity") is not None:
+            quantity = _d(row.get("quantity"), "SOURCE_INITIAL_POSITION_INVALID")
+        else:
+            notional = _d(row.get("notional_usdt"), "SOURCE_INITIAL_POSITION_INVALID")
+            quantity = notional / entry
+        if entry <= ZERO or quantity <= ZERO:
+            raise SingleAgentResearchError("SOURCE_INITIAL_POSITION_INVALID")
         lot_id = f"{run_id}:exogenous:{index:02d}"
         episode_id = f"{run_id}:{symbol}:episode-001"
         lot = OfflineLot(
@@ -745,8 +757,8 @@ def _initial_state(
             side=LotSide.LONG,
             role=LotRole.CORE,
             attribution=Attribution.EXOGENOUS,
-            quantity=notional / entry,
-            remaining_quantity=notional / entry,
+            quantity=quantity,
+            remaining_quantity=quantity,
             entry_price=entry,
             stop_price=None,
             target_price=None,
@@ -825,6 +837,12 @@ def _initial_state(
         bars = first_context["symbols"][symbol]["execution_bars_15m"]
         eligible = [int(row["close_time_ms"]) for row in bars if int(row["close_time_ms"]) <= activated_ms]
         processed[symbol] = max(eligible, default=0)
+    funding_policy = source_config.get("funding_policy")
+    funding_observed = (
+        isinstance(funding_policy, Mapping)
+        and funding_policy.get("status")
+        == "APPLY_OBSERVED_OKX_REALIZED_FUNDING_HISTORY"
+    )
     value = {
         "schema_id": "single_agent_accepted_state",
         "schema_version": "1.0.0",
@@ -844,8 +862,13 @@ def _initial_state(
         "reentry_delays_hours": [],
         "action_fidelity_failures": [],
         "state_continuity_failures": [],
-        "funding_status": "UNKNOWN_NOT_IN_V1_PNL",
-        "funding_usdt": None,
+        "funding_status": (
+            "OBSERVED_OKX_REALIZED_FUNDING_APPLIED"
+            if funding_observed
+            else "UNKNOWN_NOT_IN_V1_PNL"
+        ),
+        "funding_usdt": "0" if funding_observed else None,
+        "processed_funding_event_ids": [],
         "system_mode": SYSTEM_MODE,
         "external_execution_authority": EXECUTION_AUTHORITY,
         "executable": False,
@@ -1075,17 +1098,31 @@ def _marks(context: Mapping[str, Any]) -> dict[str, Decimal]:
     }
 
 
-def _snapshot_document(snapshot: Any) -> dict[str, Any]:
+def _snapshot_document(
+    snapshot: Any, *, funding_usdt: Decimal | None = None
+) -> dict[str, Any]:
+    adjusted_net = None if funding_usdt is None else snapshot.net_pnl + funding_usdt
+    adjusted_equity = None if funding_usdt is None else snapshot.equity + funding_usdt
     return {
         "marked_at": _iso(snapshot.marked_at),
         "marks": {key: canonical_decimal(value) for key, value in snapshot.marks},
         "realized_pnl_before_cost_usdt": canonical_decimal(snapshot.realized_pnl_before_cost),
         "unrealized_pnl_usdt": canonical_decimal(snapshot.unrealized_pnl),
         "fees_usdt": canonical_decimal(snapshot.total_fees),
-        "funding_usdt": None,
-        "funding_status": "UNKNOWN_NOT_IN_V1_PNL",
+        "funding_usdt": None if funding_usdt is None else canonical_decimal(funding_usdt),
+        "funding_status": (
+            "UNKNOWN_NOT_IN_V1_PNL"
+            if funding_usdt is None
+            else "OBSERVED_OKX_REALIZED_FUNDING_APPLIED"
+        ),
         "net_pnl_before_unknown_funding_usdt": canonical_decimal(snapshot.net_pnl),
         "equity_before_unknown_funding_usdt": canonical_decimal(snapshot.equity),
+        "net_pnl_after_observed_funding_usdt": (
+            None if adjusted_net is None else canonical_decimal(adjusted_net)
+        ),
+        "equity_after_observed_funding_usdt": (
+            None if adjusted_equity is None else canonical_decimal(adjusted_equity)
+        ),
         "gross_notional_usdt": canonical_decimal(snapshot.gross_notional),
         "open_risk_to_stop_usdt": (
             None
@@ -1184,6 +1221,67 @@ def _next_review_at(context: Mapping[str, Any]) -> str:
     return _iso(_ts(str(context["decision_at"])) + timedelta(hours=1))
 
 
+def _apply_due_funding(
+    portfolio: PortfolioState,
+    *,
+    symbol: str,
+    funding_events: Sequence[Mapping[str, Any]],
+    through: datetime,
+    decision_at: datetime,
+    processed_ids: set[str],
+    cumulative_funding: Decimal | None,
+) -> tuple[Decimal | None, list[dict[str, Any]]]:
+    """Apply newly visible settlements to lots open at the settlement instant."""
+
+    emitted: list[dict[str, Any]] = []
+    for event in sorted(funding_events, key=lambda item: int(item["funding_time_ms"])):
+        event_id = str(event.get("event_id") or "")
+        if not event_id or event_id in processed_ids:
+            continue
+        event_time = _ts(str(event.get("funding_time")))
+        available_at = _ts(str(event.get("available_at")))
+        if event_time > through or available_at > decision_at:
+            continue
+        rate = _d(event.get("funding_rate"), "FUNDING_EVENT_INVALID")
+        mark = _d(event.get("settlement_mark_proxy"), "FUNDING_EVENT_INVALID")
+        if cumulative_funding is None:
+            raise SingleAgentResearchError("FUNDING_STATUS_CONFLICT")
+        event_amount = ZERO
+        lot_rows: list[dict[str, Any]] = []
+        for lot in sorted(_open_lots(portfolio, symbol), key=lambda item: item.lot_id):
+            if lot.opened_at > event_time:
+                continue
+            direction = ONE if lot.side is LotSide.LONG else -ONE
+            amount = -direction * lot.remaining_quantity * lot.contract_multiplier * mark * rate
+            event_amount += amount
+            lot_rows.append(
+                {
+                    "lot_id": lot.lot_id,
+                    "side": lot.side.value,
+                    "quantity": canonical_decimal(lot.remaining_quantity),
+                    "funding_usdt": canonical_decimal(amount),
+                }
+            )
+        cumulative_funding += event_amount
+        processed_ids.add(event_id)
+        emitted.append(
+            {
+                "event_type": "FUNDING_SETTLEMENT_APPLIED",
+                "event_id": event_id,
+                "symbol": symbol,
+                "occurred_at": _iso(event_time),
+                "available_at": _iso(available_at),
+                "funding_rate": canonical_decimal(rate),
+                "settlement_mark_proxy": canonical_decimal(mark),
+                "funding_usdt": canonical_decimal(event_amount),
+                "lots": lot_rows,
+                "source": event.get("source"),
+                "mark_basis": event.get("settlement_mark_basis"),
+            }
+        )
+    return cumulative_funding, emitted
+
+
 def _process_bars(
     state: Mapping[str, Any],
     context: Mapping[str, Any],
@@ -1199,12 +1297,21 @@ def _process_bars(
     orders = copy.deepcopy(list(current["orders"]))
     processed = copy.deepcopy(dict(current["processed_15m_close_time_ms"]))
     target_events = copy.deepcopy(list(current["target_events"]))
+    processed_funding_ids = set(current.get("processed_funding_event_ids", []))
+    cumulative_funding = (
+        None
+        if current.get("funding_usdt") is None
+        else _d(current.get("funding_usdt"), "STATE_FUNDING_INVALID")
+    )
     events: list[dict[str, Any]] = []
     decision_at = _ts(str(context["decision_at"]))
 
     for symbol in SYMBOLS:
         cutoff = int(processed.get(symbol, 0))
         rows = context["symbols"][symbol]["execution_bars_15m"]
+        funding_rows = context["symbols"][symbol].get("funding_events", [])
+        if not isinstance(funding_rows, list):
+            raise SingleAgentResearchError("FUNDING_EVENTS_INVALID")
         bars = sorted(
             (
                 row
@@ -1217,6 +1324,17 @@ def _process_bars(
         for bar in bars:
             bar_open = _ts(str(bar["open_time"]))
             bar_close = _ts(str(bar["available_at"]))
+            if cumulative_funding is not None:
+                cumulative_funding, funding_events = _apply_due_funding(
+                    portfolio,
+                    symbol=symbol,
+                    funding_events=funding_rows,
+                    through=bar_close,
+                    decision_at=decision_at,
+                    processed_ids=processed_funding_ids,
+                    cumulative_funding=cumulative_funding,
+                )
+                events.extend(funding_events)
             low = _d(bar["low"], "BAR_VALUE_INVALID")
             high = _d(bar["high"], "BAR_VALUE_INVALID")
             open_price = _d(bar["open"], "BAR_VALUE_INVALID")
@@ -1415,6 +1533,17 @@ def _process_bars(
                     }
                 )
             processed[symbol] = int(bar["close_time_ms"])
+        if cumulative_funding is not None:
+            cumulative_funding, funding_events = _apply_due_funding(
+                portfolio,
+                symbol=symbol,
+                funding_events=funding_rows,
+                through=decision_at,
+                decision_at=decision_at,
+                processed_ids=processed_funding_ids,
+                cumulative_funding=cumulative_funding,
+            )
+            events.extend(funding_events)
 
     for symbol, episode in episodes.items():
         if isinstance(episode, Mapping):
@@ -1432,6 +1561,9 @@ def _process_bars(
     current["orders"] = orders
     current["processed_15m_close_time_ms"] = processed
     current["target_events"] = target_events
+    current["processed_funding_event_ids"] = sorted(processed_funding_ids)
+    if cumulative_funding is not None:
+        current["funding_usdt"] = canonical_decimal(cumulative_funding)
     current.pop("state_digest", None)
     return current, events
 
@@ -1466,9 +1598,15 @@ def _risk_summary(
     policy: Mapping[str, Decimal],
 ) -> dict[str, Any]:
     snapshot = mark_portfolio(portfolio, marks=dict(marks), marked_at=marked_at)
-    risk_cap_equity = min(snapshot.equity, portfolio.initial_equity)
+    funding = (
+        None
+        if state.get("funding_usdt") is None
+        else _d(state.get("funding_usdt"), "STATE_FUNDING_INVALID")
+    )
+    effective_equity = snapshot.equity if funding is None else snapshot.equity + funding
+    risk_cap_equity = min(effective_equity, portfolio.initial_equity)
     peak = _d(state["peak_equity_usdt"], "STATE_EQUITY_INVALID")
-    drawdown = ZERO if peak <= ZERO else max(ZERO, (peak - snapshot.equity) / peak)
+    drawdown = ZERO if peak <= ZERO else max(ZERO, (peak - effective_equity) / peak)
     symbol_risk: dict[str, Decimal] = {symbol: ZERO for symbol in SYMBOLS}
     portfolio_risk = ZERO
     for lot in _open_lots(portfolio):
@@ -1482,7 +1620,7 @@ def _risk_summary(
         symbol_risk[lot.instrument_id] += adverse
         portfolio_risk += adverse
     return {
-        "snapshot": _snapshot_document(snapshot),
+        "snapshot": _snapshot_document(snapshot, funding_usdt=funding),
         "risk_cap_equity_usdt": canonical_decimal(risk_cap_equity),
         "drawdown_fraction": canonical_decimal(drawdown),
         "new_risk_allowed_by_drawdown": drawdown < policy["drawdown_fraction"],
@@ -1493,8 +1631,8 @@ def _risk_summary(
             symbol: canonical_decimal(symbol_risk[symbol]) for symbol in SYMBOLS
         },
         "symbol_risk_cap_usdt": canonical_decimal(risk_cap_equity * policy["symbol_risk_fraction"]),
-        "gross_cap_usdt": canonical_decimal(snapshot.equity * policy["gross_multiple"]),
-        "symbol_notional_cap_usdt": canonical_decimal(snapshot.equity * policy["symbol_notional_fraction"]),
+        "gross_cap_usdt": canonical_decimal(effective_equity * policy["gross_multiple"]),
+        "symbol_notional_cap_usdt": canonical_decimal(effective_equity * policy["symbol_notional_fraction"]),
         "boundary": "RISK_KERNEL_MAY_VETO_BUT_DOES_NOT_PRESELECT_OR_DELETE_ACTIONS",
     }
 
@@ -1552,6 +1690,9 @@ def _agent_decision_contract() -> dict[str, Any]:
                 "path_class",
                 "mechanism_ids",
                 "support_level",
+                "probability_pct",
+                "confidence",
+                "theory_source_refs",
                 "thesis",
                 "horizon",
                 "observed_prefix",
@@ -1576,6 +1717,25 @@ def _agent_decision_contract() -> dict[str, Any]:
             ],
             "allowed_mechanism_ids": sorted(MECHANISM_IDS),
             "identity_rule": "Retain the prior path_id for every surviving path_class.",
+            "probability_rule": "All path probability_pct values for one symbol must total exactly 100 within 0.000001 tolerance; they remain subjective evidence-constrained judgments.",
+        },
+        "analysis_trace": {
+            "location": "symbol_decision.analysis_trace",
+            "required_epistemic_types": [
+                "OBSERVATION_OR_DERIVED_MEASURE",
+                "INFERENCE",
+                "HYPOTHESIS",
+                "POLICY",
+            ],
+            "required_fields": [
+                "trace_id",
+                "epistemic_type",
+                "statement",
+                "evidence_refs",
+                "theory_source_refs",
+                "limitation",
+            ],
+            "allowed_epistemic_types": sorted(EPISTEMIC_TYPES),
         },
         "strategic_selection": {
             "required_fields": [
@@ -1583,6 +1743,7 @@ def _agent_decision_contract() -> dict[str, Any]:
                 "runner_up_path_id",
                 "path_selection_rationale",
                 "ranking_uncertainty",
+                "probability_boundary",
                 "switch_conditions",
             ],
             "invalidation_rule": "INVALIDATE additionally requires invalidation_basis.matched_prior_hard_invalidator, invalidated_prior_premise, and current evidence_refs.",
@@ -1700,11 +1861,53 @@ def open_research_cycle(*, run_root: Path, cycle_index: int) -> dict[str, Any]:
                     "public_event_narrative",
                     "cross_market_risk_appetite",
                 ],
+                "theory_source_catalog": [
+                    {
+                        "source_ref": "CORE_V2_1:2.1-2.3_EPISTEMIC_AND_PIT",
+                        "document": "CORE_TRADING_THEORY_v2_1.md",
+                        "sections": ["2.1 强制标签", "2.2 唯一合法的推理链", "2.3 点时信息集"],
+                    },
+                    {
+                        "source_ref": "CORE_V2_1:4_OBSERVABILITY_BOUNDARIES",
+                        "document": "CORE_TRADING_THEORY_v2_1.md",
+                        "sections": ["4. 可观测性与不可识别边界"],
+                    },
+                    {
+                        "source_ref": "CORE_V2_1:5_DLCFRK_STATE",
+                        "document": "CORE_TRADING_THEORY_v2_1.md",
+                        "sections": ["5. 五因子状态条件理论"],
+                    },
+                    {
+                        "source_ref": "CORE_V2_1:6-8_EPISODE_EV_POSITION",
+                        "document": "CORE_TRADING_THEORY_v2_1.md",
+                        "sections": ["6. 时间、空间与 episode", "7. 状态演化", "8. 预测目标、EV 与行动"],
+                    },
+                    {
+                        "source_ref": "CORE_V2_1:16_DYNAMIC_COMPETING_PATHS",
+                        "document": "CORE_TRADING_THEORY_v2_1.md",
+                        "sections": ["16. 通用多视角竞争机制—动态路径方法论"],
+                    },
+                    {
+                        "source_ref": "FORMALIZATION_AUDIT:3.1-3.11_CONTINUITY",
+                        "document": "THEORY_AGENT_V2_THEORY_FORMALIZATION_AUDIT_v0_1.md",
+                        "sections": ["3.1 趋势延续", "3.3 target 事件", "3.4 role", "3.7 reentry", "3.9 动态几何", "3.10 多路径", "3.11 ABSTAIN"],
+                    },
+                    {
+                        "source_ref": "PLAYBOOK_V2:3-8_OPERATIONAL_FLOW",
+                        "document": "config/single_strategy_agent_research_playbook.v2.md",
+                        "sections": ["3. 数据与证据阶梯", "4. 多时间尺度职责", "5. 市场情绪", "6. 路径卡", "7. 路径选择", "8. 动作与仓位"],
+                    },
+                ],
+                "probability_rule": "Each symbol path set must assign nonnegative probability_pct values totaling 100. These are evidence-constrained subjective judgments with an explicit confidence and calibration boundary, not proven frequencies.",
                 "unknown_rule": "Missing evidence remains UNKNOWN; inference must be labeled as inference.",
                 "wait_rule": "WAIT requires a specific evidence gap, risk veto, or relative-utility reason plus a review obligation.",
                 "core_rule": "A CORE management checkpoint is an Agent review event, never an automatic full exit.",
                 "reentry_rule": "Flat exposure with a valid strategic thesis must preserve or resolve an explicit reentry contract.",
-                "diagnostic_learning_boundary": "Known V1 failure classes and the frozen playbook are authorized diagnostic guidance; current-cycle future prices, recorded V1 decisions, fills, and outcomes remain sealed until terminal.",
+                "diagnostic_learning_boundary": (
+                    "Known V1 failure classes and the frozen playbook are authorized guidance; this prospective cycle may use only public observations received by decision_at, prior accepted state, and already occurred fills. Later market observations remain unavailable until their scheduled cycle."
+                    if manifest.get("evidence_class") == "PROSPECTIVE_24H_PUBLIC_PAPER"
+                    else "Known V1 failure classes and the frozen playbook are authorized diagnostic guidance; current-cycle future prices, recorded V1 decisions, fills, and outcomes remain sealed until terminal."
+                ),
             },
             "decision_contract": _agent_decision_contract(),
             "hard_boundaries": {
@@ -1760,6 +1963,7 @@ def _validate_path_set(
     paths: Any,
     *,
     valid_evidence: set[str],
+    valid_theory_sources: set[str],
     previous_episode: Mapping[str, Any] | None,
     decision_at: str,
 ) -> list[dict[str, Any]]:
@@ -1772,6 +1976,7 @@ def _validate_path_set(
     output: list[dict[str, Any]] = []
     classes: set[str] = set()
     identifiers: set[str] = set()
+    probability_total = ZERO
     old_by_class = {
         str(row.get("path_class")): str(row.get("path_id"))
         for row in (previous_episode or {}).get("paths", [])
@@ -1783,9 +1988,18 @@ def _validate_path_set(
         path_class = str(row.get("path_class") or "")
         path_id = str(row.get("path_id") or "")
         support = str(row.get("support_level") or "")
+        confidence = str(row.get("confidence") or "")
+        probability = _d(row.get("probability_pct"), "PATH_PROBABILITY_INVALID")
         if path_class not in PATH_CLASSES or path_class in classes:
             raise SingleAgentResearchError("COMPETING_PATH_SET_INCOMPLETE")
-        if not path_id or path_id in identifiers or support not in SUPPORT_LEVELS:
+        if (
+            not path_id
+            or path_id in identifiers
+            or support not in SUPPORT_LEVELS
+            or confidence not in PATH_CONFIDENCE_LEVELS
+            or probability < ZERO
+            or probability > Decimal("100")
+        ):
             raise SingleAgentResearchError("COMPETING_PATH_INVALID")
         if path_class in old_by_class and old_by_class[path_class] != path_id:
             raise SingleAgentResearchError("PATH_ID_CONTINUITY_VIOLATION")
@@ -1821,11 +2035,21 @@ def _validate_path_set(
                 raise SingleAgentResearchError("PATH_MECHANISM_INVALID")
         elif "OTHER" in mechanism_ids:
             raise SingleAgentResearchError("PATH_MECHANISM_INVALID")
+        theory_source_refs = _string_list(
+            row.get("theory_source_refs", []),
+            "PATH_THEORY_SOURCE_INVALID",
+            allow_empty=False,
+        )
+        if any(item not in valid_theory_sources for item in theory_source_refs):
+            raise SingleAgentResearchError("PATH_THEORY_SOURCE_INVALID")
         normalized = {
             "path_id": path_id,
             "path_class": path_class,
             "mechanism_ids": mechanism_ids,
             "support_level": support,
+            "probability_pct": canonical_decimal(probability),
+            "confidence": confidence,
+            "theory_source_refs": theory_source_refs,
             "thesis": thesis,
             "horizon": horizon,
             "observed_prefix": observed_prefix,
@@ -1862,11 +2086,14 @@ def _validate_path_set(
         }
         classes.add(path_class)
         identifiers.add(path_id)
+        probability_total += probability
         output.append(normalized)
     if not REQUIRED_PATH_CLASSES.issubset(classes):
         raise SingleAgentResearchError("COMPETING_PATH_SET_INCOMPLETE")
     if old_by_class and not set(old_by_class).issubset(classes):
         raise SingleAgentResearchError("PATH_ID_CONTINUITY_VIOLATION")
+    if abs(probability_total - Decimal("100")) > Decimal("0.000001"):
+        raise SingleAgentResearchError("PATH_PROBABILITY_TOTAL_INVALID")
     return sorted(output, key=lambda row: PATH_CLASS_ORDER.index(row["path_class"]))
 
 
@@ -1968,6 +2195,70 @@ def _validate_symbol_decision(
     )
     if isinstance(cross_market_ref, str) and cross_market_ref:
         valid_evidence.add(cross_market_ref)
+    theory_catalog = agent_context["agent_task"].get("theory_source_catalog", [])
+    valid_theory_sources = {
+        str(item.get("source_ref"))
+        for item in theory_catalog
+        if isinstance(item, Mapping) and item.get("source_ref")
+    }
+    if not valid_theory_sources:
+        raise SingleAgentResearchError("THEORY_SOURCE_CATALOG_MISSING")
+
+    analysis_trace = row.get("analysis_trace")
+    if not isinstance(analysis_trace, list) or len(analysis_trace) < 4:
+        raise SingleAgentResearchError("ANALYSIS_TRACE_INCOMPLETE")
+    normalized_trace: list[dict[str, Any]] = []
+    trace_ids: set[str] = set()
+    epistemic_types: set[str] = set()
+    for item in analysis_trace:
+        if not isinstance(item, Mapping):
+            raise SingleAgentResearchError("ANALYSIS_TRACE_INVALID")
+        trace_id = str(item.get("trace_id") or "").strip()
+        epistemic_type = str(item.get("epistemic_type") or "")
+        statement = str(item.get("statement") or "").strip()
+        limitation = str(item.get("limitation") or "").strip()
+        if (
+            not trace_id
+            or trace_id in trace_ids
+            or epistemic_type not in EPISTEMIC_TYPES
+            or not statement
+            or not limitation
+        ):
+            raise SingleAgentResearchError("ANALYSIS_TRACE_INVALID")
+        source_refs = _string_list(
+            item.get("theory_source_refs", []),
+            "ANALYSIS_TRACE_THEORY_INVALID",
+            allow_empty=False,
+        )
+        if any(source not in valid_theory_sources for source in source_refs):
+            raise SingleAgentResearchError("ANALYSIS_TRACE_THEORY_INVALID")
+        evidence_refs = _validate_evidence_refs(
+            item.get("evidence_refs", []),
+            valid_evidence,
+            "ANALYSIS_TRACE_EVIDENCE_INVALID",
+        )
+        if epistemic_type in {"OBSERVATION", "DERIVED_MEASURE", "INFERENCE"} and not evidence_refs:
+            raise SingleAgentResearchError("ANALYSIS_TRACE_EVIDENCE_INVALID")
+        normalized_trace.append(
+            {
+                "trace_id": trace_id,
+                "epistemic_type": epistemic_type,
+                "statement": statement,
+                "evidence_refs": evidence_refs,
+                "theory_source_refs": source_refs,
+                "limitation": limitation,
+            }
+        )
+        trace_ids.add(trace_id)
+        epistemic_types.add(epistemic_type)
+    if not {
+        "INFERENCE",
+        "HYPOTHESIS",
+        "POLICY",
+    }.issubset(epistemic_types) or not epistemic_types.intersection(
+        {"OBSERVATION", "DERIVED_MEASURE"}
+    ):
+        raise SingleAgentResearchError("ANALYSIS_TRACE_INCOMPLETE")
     sentiment = row.get("sentiment_assessment")
     if not isinstance(sentiment, Mapping):
         raise SingleAgentResearchError("SENTIMENT_ASSESSMENT_MISSING")
@@ -2036,6 +2327,7 @@ def _validate_symbol_decision(
     paths = _validate_path_set(
         assessment.get("paths"),
         valid_evidence=valid_evidence,
+        valid_theory_sources=valid_theory_sources,
         previous_episode=(None if operation == "REPLACE" else previous_episode),
         decision_at=str(agent_context["decision_at"]),
     )
@@ -2224,8 +2516,16 @@ def _validate_symbol_decision(
             raise SingleAgentResearchError("WAIT_BASIS_INVALID")
         _string_list(item.get("required_observations", []), "WAIT_OBLIGATION_INVALID", allow_empty=False)
 
+    market_conclusion = str(row.get("market_conclusion") or "").strip()
+    dynamic_update_summary = str(row.get("dynamic_update_summary") or "").strip()
+    probability_boundary = str(assessment.get("probability_boundary") or "").strip()
+    if not market_conclusion or not dynamic_update_summary or not probability_boundary:
+        raise SingleAgentResearchError("MARKET_CONCLUSION_OR_PROBABILITY_BOUNDARY_MISSING")
     return {
         "symbol": symbol,
+        "market_conclusion": market_conclusion,
+        "dynamic_update_summary": dynamic_update_summary,
+        "analysis_trace": normalized_trace,
         "sentiment_assessment": {
             "summary": sentiment_summary,
             "dimensions": normalized_dimensions,
@@ -2246,6 +2546,7 @@ def _validate_symbol_decision(
             "runner_up_path_id": runner_up_path_id,
             "path_selection_rationale": path_selection_rationale,
             "ranking_uncertainty": ranking_uncertainty,
+            "probability_boundary": probability_boundary,
             "switch_conditions": switch_conditions,
             "hard_invalidators": _string_list(assessment.get("hard_invalidators", []), "EPISODE_INVALIDATOR_INVALID"),
             "soft_challenges": _string_list(assessment.get("soft_challenges", []), "EPISODE_CHALLENGE_INVALID"),
@@ -3091,8 +3392,15 @@ def _apply_agent_decision(
     snapshot = mark_portfolio(
         portfolio, marks=marks, marked_at=_ts(decision_at)
     )
+    funding = (
+        None
+        if state.get("funding_usdt") is None
+        else _d(state.get("funding_usdt"), "STATE_FUNDING_INVALID")
+    )
+    effective_equity = snapshot.equity if funding is None else snapshot.equity + funding
+    effective_net_pnl = snapshot.net_pnl if funding is None else snapshot.net_pnl + funding
     old_peak = _d(state["peak_equity_usdt"], "STATE_EQUITY_INVALID")
-    peak = max(old_peak, snapshot.equity)
+    peak = max(old_peak, effective_equity)
     curve = copy.deepcopy(list(state["equity_curve"]))
     curve.append(
         {
@@ -3100,6 +3408,13 @@ def _apply_agent_decision(
             "marked_at": decision_at,
             "equity_before_unknown_funding_usdt": canonical_decimal(snapshot.equity),
             "net_pnl_before_unknown_funding_usdt": canonical_decimal(snapshot.net_pnl),
+            "equity_after_observed_funding_usdt": (
+                None if funding is None else canonical_decimal(effective_equity)
+            ),
+            "net_pnl_after_observed_funding_usdt": (
+                None if funding is None else canonical_decimal(effective_net_pnl)
+            ),
+            "funding_usdt": None if funding is None else canonical_decimal(funding),
             "gross_notional_usdt": canonical_decimal(snapshot.gross_notional),
         }
     )
@@ -3116,7 +3431,9 @@ def _apply_agent_decision(
     state["reentry_delays_hours"] = reentry_delays
     state["last_decision_digest"] = decision["decision_digest"]
     state["last_action_results"] = action_results
-    state["post_decision_snapshot"] = _snapshot_document(snapshot)
+    state["post_decision_snapshot"] = _snapshot_document(
+        snapshot, funding_usdt=funding
+    )
     state.pop("state_digest", None)
     return self_digest(state, "state_digest"), action_results
 
@@ -3162,6 +3479,8 @@ def accept_research_decision(
             "decision_digest": decision["decision_digest"],
             "accepted_state_digest": accepted_state["state_digest"],
             "action_results": action_results,
+            "funding_status": accepted_state.get("funding_status"),
+            "funding_usdt": accepted_state.get("funding_usdt"),
             "recorded_v1_decisions_opened": False,
             "recorded_v1_outcomes_opened": False,
             "system_mode": SYSTEM_MODE,
@@ -3198,6 +3517,13 @@ def finalize_research_run(*, run_root: Path) -> dict[str, Any]:
     snapshot = mark_portfolio(
         portfolio, marks=marks, marked_at=_ts(str(context["decision_at"]))
     )
+    funding = (
+        None
+        if terminal.get("funding_usdt") is None
+        else _d(terminal.get("funding_usdt"), "STATE_FUNDING_INVALID")
+    )
+    effective_equity = snapshot.equity if funding is None else snapshot.equity + funding
+    effective_net_pnl = snapshot.net_pnl if funding is None else snapshot.net_pnl + funding
     curve = copy.deepcopy(list(terminal["equity_curve"]))
     curve.append(
         {
@@ -3205,6 +3531,13 @@ def finalize_research_run(*, run_root: Path) -> dict[str, Any]:
             "marked_at": context["decision_at"],
             "equity_before_unknown_funding_usdt": canonical_decimal(snapshot.equity),
             "net_pnl_before_unknown_funding_usdt": canonical_decimal(snapshot.net_pnl),
+            "equity_after_observed_funding_usdt": (
+                None if funding is None else canonical_decimal(effective_equity)
+            ),
+            "net_pnl_after_observed_funding_usdt": (
+                None if funding is None else canonical_decimal(effective_net_pnl)
+            ),
+            "funding_usdt": None if funding is None else canonical_decimal(funding),
             "gross_notional_usdt": canonical_decimal(snapshot.gross_notional),
             "terminal_observation": True,
         }
@@ -3216,10 +3549,12 @@ def finalize_research_run(*, run_root: Path) -> dict[str, Any]:
     terminal["cycle_index"] = 25
     terminal["terminal_bar_replay_events"] = events
     terminal["peak_equity_usdt"] = canonical_decimal(
-        max(_d(state["peak_equity_usdt"], "STATE_EQUITY_INVALID"), snapshot.equity)
+        max(_d(state["peak_equity_usdt"], "STATE_EQUITY_INVALID"), effective_equity)
     )
     terminal["equity_curve"] = curve
-    terminal["terminal_snapshot"] = _snapshot_document(snapshot)
+    terminal["terminal_snapshot"] = _snapshot_document(
+        snapshot, funding_usdt=funding
+    )
     terminal.pop("state_digest", None)
     terminal = self_digest(terminal, "state_digest")
     terminal_path = root / "states" / "state-0025-terminal.json"
@@ -3238,7 +3573,8 @@ def finalize_research_run(*, run_root: Path) -> dict[str, Any]:
             "terminal_bar_replay_events": events,
             "recorded_v1_decisions_opened": False,
             "recorded_v1_outcomes_opened": False,
-            "funding_status": "UNKNOWN_NOT_IN_V1_PNL",
+            "funding_status": terminal.get("funding_status"),
+            "funding_usdt": terminal.get("funding_usdt"),
             "system_mode": SYSTEM_MODE,
             "external_execution_authority": EXECUTION_AUTHORITY,
             "executable": False,

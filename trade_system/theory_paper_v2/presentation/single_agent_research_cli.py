@@ -16,6 +16,12 @@ from ..application.single_agent_research import (
     prepare_seen_v1_research,
     research_status,
 )
+from ..application.prospective_single_agent import (
+    comparator_results,
+    collect_next_prospective_cycle,
+    evaluate_prospective_research,
+    prepare_prospective_research,
+)
 
 
 def _print(value: Any) -> None:
@@ -32,6 +38,23 @@ def _parser() -> argparse.ArgumentParser:
     prepare.add_argument("--runtime-root", type=Path, required=True)
     prepare.add_argument("--contract", type=Path, required=True)
     prepare.add_argument("--run-id", required=True)
+
+    prepare_prospective = sub.add_parser("prepare-prospective")
+    prepare_prospective.add_argument("--project-root", type=Path, required=True)
+    prepare_prospective.add_argument("--runtime-root", type=Path, required=True)
+    prepare_prospective.add_argument("--template", type=Path, required=True)
+    prepare_prospective.add_argument("--run-id", required=True)
+
+    collect_prospective = sub.add_parser("collect-prospective-cycle")
+    collect_prospective.add_argument("--run-root", type=Path, required=True)
+    collect_prospective.add_argument("--cycle-index", type=int, required=True)
+
+    comparators = sub.add_parser("prospective-comparators")
+    comparators.add_argument("--run-root", type=Path, required=True)
+    comparators.add_argument("--through-cycle", type=int)
+
+    evaluate_prospective = sub.add_parser("evaluate-prospective")
+    evaluate_prospective.add_argument("--run-root", type=Path, required=True)
 
     open_cycle = sub.add_parser("open-cycle")
     open_cycle.add_argument("--run-root", type=Path, required=True)
@@ -63,6 +86,24 @@ def main(argv: list[str] | None = None) -> int:
             contract_path=args.contract,
             run_id=args.run_id,
             prepared_at=datetime.now(UTC),
+        ),
+        "prepare-prospective": lambda: prepare_prospective_research(
+            project_root=args.project_root,
+            runtime_root=args.runtime_root,
+            template_path=args.template,
+            run_id=args.run_id,
+            prepared_at=datetime.now(UTC),
+        ),
+        "collect-prospective-cycle": lambda: collect_next_prospective_cycle(
+            run_root=args.run_root,
+            cycle_index=args.cycle_index,
+        ),
+        "prospective-comparators": lambda: comparator_results(
+            run_root=args.run_root,
+            through_cycle=args.through_cycle,
+        ),
+        "evaluate-prospective": lambda: evaluate_prospective_research(
+            run_root=args.run_root,
         ),
         "open-cycle": lambda: open_research_cycle(
             run_root=args.run_root, cycle_index=args.cycle_index

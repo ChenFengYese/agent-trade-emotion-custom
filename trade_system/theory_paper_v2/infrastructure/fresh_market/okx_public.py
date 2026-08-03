@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import subprocess
+import tempfile
 import urllib.error
 import urllib.request
 from dataclasses import replace
@@ -25,8 +28,19 @@ _ALLOWED_PATHS = frozenset(
     {
         "/api/v5/public/time",
         "/api/v5/public/instruments",
+        "/api/v5/market/ticker",
+        "/api/v5/market/index-tickers",
+        "/api/v5/market/books",
+        "/api/v5/market/trades",
         "/api/v5/market/history-candles",
+        "/api/v5/public/mark-price",
+        "/api/v5/public/open-interest",
+        "/api/v5/public/funding-rate",
         "/api/v5/public/funding-rate-history",
+        "/api/v5/public/liquidation-orders",
+        "/api/v5/rubik/stat/contracts/open-interest-history",
+        "/api/v5/rubik/stat/contracts/long-short-account-ratio",
+        "/api/v5/rubik/stat/taker-volume",
     }
 )
 
@@ -102,6 +116,120 @@ class OkxUrllibPublicHttpTransport:
             OSError,
         ) as exc:
             raise OkxPublicCollectionError("EVIDENCE_SOURCE_UNAVAILABLE") from exc
+
+
+class OkxCurlPublicHttpTransport:
+    """Curl fallback with the same public-host/path allowlist and byte cap."""
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], datetime] | None = None,
+        curl_path: str = "/usr/bin/curl",
+        max_response_bytes: int = _MAX_RESPONSE_BYTES,
+    ) -> None:
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        if (
+            curl_path != "/usr/bin/curl"
+            or not os.path.isfile(curl_path)
+            or not os.access(curl_path, os.X_OK)
+            or max_response_bytes < 1
+            or max_response_bytes > _MAX_RESPONSE_BYTES
+        ):
+            raise OkxPublicCollectionError("EVIDENCE_LINEAGE_INVALID")
+        self._curl_path = curl_path
+        self._max_response_bytes = max_response_bytes
+
+    @staticmethod
+    def _headers(raw: bytes) -> dict[str, str]:
+        blocks = [block for block in raw.replace(b"\r\n", b"\n").split(b"\n\n") if block.strip()]
+        selected = next(
+            (block for block in reversed(blocks) if block.startswith(b"HTTP/")),
+            b"",
+        )
+        output: dict[str, str] = {}
+        for line in selected.splitlines()[1:]:
+            if b":" not in line:
+                continue
+            name, value = line.split(b":", 1)
+            try:
+                output[name.decode("ascii").strip()] = value.decode("utf-8").strip()
+            except UnicodeError:
+                continue
+        return output
+
+    def get(self, url: str, timeout: float) -> HttpCapture:
+        _validate_public_url(url)
+        if timeout <= 0 or timeout > 60:
+            raise OkxPublicCollectionError("EVIDENCE_LINEAGE_INVALID")
+        with tempfile.TemporaryDirectory(prefix="okx-public-curl-") as directory:
+            body_path = os.path.join(directory, "body")
+            header_path = os.path.join(directory, "headers")
+            marker = "__OKX_CAPTURE__"
+            command = [
+                self._curl_path,
+                "--silent",
+                "--show-error",
+                "--http1.1",
+                "--request",
+                "GET",
+                "--header",
+                "Accept: application/json",
+                "--user-agent",
+                "agent-trade-emotion-offline-research/2",
+                "--connect-timeout",
+                str(min(timeout, 15.0)),
+                "--max-time",
+                str(timeout),
+                "--max-filesize",
+                str(self._max_response_bytes),
+                "--dump-header",
+                header_path,
+                "--output",
+                body_path,
+                "--write-out",
+                f"{marker}%{{http_code}}|%{{url_effective}}",
+                url,
+            ]
+            try:
+                completed = subprocess.run(
+                    command,
+                    check=False,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=timeout + 5,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise OkxPublicCollectionError("EVIDENCE_SOURCE_UNAVAILABLE") from exc
+            if completed.returncode != 0:
+                raise OkxPublicCollectionError("EVIDENCE_SOURCE_UNAVAILABLE")
+            try:
+                metadata = completed.stdout.decode("utf-8")
+                if not metadata.startswith(marker):
+                    raise ValueError
+                status_raw, final_url = metadata.removeprefix(marker).split("|", 1)
+                status = int(status_raw)
+                with open(body_path, "rb") as body_handle:
+                    body = body_handle.read(self._max_response_bytes + 1)
+                with open(header_path, "rb") as header_handle:
+                    headers_raw = header_handle.read(256 * 1024)
+            except (OSError, UnicodeError, ValueError) as exc:
+                raise OkxPublicCollectionError("EVIDENCE_LINEAGE_INVALID") from exc
+            if len(body) > self._max_response_bytes:
+                raise OkxPublicCollectionError("EVIDENCE_LINEAGE_INVALID")
+            final_url = final_url.strip()
+            _validate_public_url(final_url)
+            if final_url != url:
+                raise OkxPublicCollectionError("EVIDENCE_LINEAGE_INVALID")
+            received_at = self._clock()
+            require_utc(received_at)
+            return HttpCapture(
+                status=status,
+                headers=self._headers(headers_raw),
+                body=body,
+                received_at=received_at,
+                final_url=final_url,
+            )
 
 
 def _decode_json(raw: bytes) -> object:
@@ -337,6 +465,7 @@ __all__ = [
     "OKX_INSTRUMENT_ID",
     "OKX_PUBLIC_BASE_URL",
     "OkxPublicCollectionError",
+    "OkxCurlPublicHttpTransport",
     "OkxPublicFreshCollector",
     "OkxUrllibPublicHttpTransport",
 ]
