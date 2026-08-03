@@ -1851,14 +1851,39 @@ def comparator_results(
                 continue
             atr = _d(atr_value, "COMPARATOR_ATR_INVALID")
             if isinstance(position, Mapping) and position["remaining_quantity"] > ZERO:
-                one_hour_bars = context["symbols"][symbol]["recent_closed_bars"]["1h"]
-                latest_high = max(
-                    (_d(bar["high"], "COMPARATOR_BAR_INVALID") for bar in one_hour_bars),
-                    default=mark,
-                )
-                position["high_water"] = max(position["high_water"], latest_high)
+                if previous_context is not None:
+                    previous_bar = previous_context["symbols"][symbol]["technical"]["1h"].get(
+                        "last_closed_bar"
+                    )
+                    previous_close_time = (
+                        -1
+                        if not isinstance(previous_bar, Mapping)
+                        else int(previous_bar["close_time"])
+                    )
+                    new_one_hour_bars = [
+                        bar
+                        for bar in context["symbols"][symbol]["recent_closed_bars"]["1h"]
+                        if int(bar["close_time"]) > previous_close_time
+                    ]
+                    if new_one_hour_bars:
+                        latest_high = max(
+                            _d(bar["high"], "COMPARATOR_BAR_INVALID")
+                            for bar in new_one_hour_bars
+                        )
+                        position["high_water"] = max(position["high_water"], latest_high)
                 candidate_stop = position["high_water"] - Decimal("2") * atr
-                position["stop_price"] = max(position["stop_price"], candidate_stop)
+                if candidate_stop < mark:
+                    position["stop_price"] = max(position["stop_price"], candidate_stop)
+                else:
+                    continuous_arm["events"].append(
+                        {
+                            "event_type": "TRAIL_UPDATE_SKIPPED_NOT_BELOW_CURRENT_MARK",
+                            "symbol": symbol,
+                            "occurred_at": decision_at,
+                            "candidate_stop": canonical_decimal(candidate_stop),
+                            "mark": canonical_decimal(mark),
+                        }
+                    )
             elif continuous_arm["reentry_count"][symbol] < 1 and previous_context is not None:
                 previous_technical = previous_context["symbols"][symbol]["technical"]
                 inputs = {

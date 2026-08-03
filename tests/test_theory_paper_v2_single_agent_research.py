@@ -12,6 +12,7 @@ from trade_system.theory_paper_v2.application.single_agent_research import (
     _agent_decision_contract,
     _maximum_drawdown,
     _news_rows,
+    _ordered_selected_actions,
     _entry_geometry,
     _lot_document,
     _portfolio_document,
@@ -47,6 +48,29 @@ class SingleAgentResearchTests(unittest.TestCase):
             "minimum_notional_usdt": Decimal("50"),
             "maximum_notional_usdt": Decimal("1500"),
         }
+
+    def test_multi_symbol_decision_applies_all_protection_before_new_risk(self) -> None:
+        decision = {
+            "symbol_decisions": {
+                symbol: {"selected_actions": []}
+                for symbol in SYMBOLS
+            }
+        }
+        decision["symbol_decisions"]["SNDKUSDT"]["selected_actions"] = [
+            {"action_id": "sndk-protect", "action_type": "SET_PROTECTION"},
+            {"action_id": "sndk-hold", "action_type": "HOLD"},
+        ]
+        decision["symbol_decisions"]["MUUSDT"]["selected_actions"] = [
+            {"action_id": "mu-open", "action_type": "OPEN_TACTICAL"}
+        ]
+        decision["symbol_decisions"]["BTCUSDT"]["selected_actions"] = [
+            {"action_id": "btc-protect", "action_type": "MOVE_STOP"}
+        ]
+        ordered = _ordered_selected_actions(decision)
+        self.assertEqual(
+            [action["action_id"] for _, action in ordered],
+            ["sndk-protect", "btc-protect", "sndk-hold", "mu-open"],
+        )
 
     @staticmethod
     def iso(value: datetime) -> str:

@@ -3237,6 +3237,30 @@ def _resolve_episode_exposure(
     return self_digest(current, "episode_digest")
 
 
+def _ordered_selected_actions(
+    decision: Mapping[str, Any],
+) -> list[tuple[str, Mapping[str, Any]]]:
+    """Apply portfolio protection before any other action in one decision.
+
+    A multi-symbol decision is atomic at one decision timestamp.  New-risk
+    checks must therefore see protection established elsewhere in that same
+    decision, rather than depend on SYMBOLS iteration order.  Relative order is
+    retained inside the protection phase and inside the remaining phase.
+    """
+
+    protection_types = {"SET_PROTECTION", "MOVE_STOP", "TRAIL_CORE"}
+    protection: list[tuple[str, Mapping[str, Any]]] = []
+    remaining: list[tuple[str, Mapping[str, Any]]] = []
+    for symbol in SYMBOLS:
+        for action in decision["symbol_decisions"][symbol]["selected_actions"]:
+            row = (symbol, action)
+            if action["action_type"] in protection_types:
+                protection.append(row)
+            else:
+                remaining.append(row)
+    return protection + remaining
+
+
 def _apply_agent_decision(
     pre_state: Mapping[str, Any],
     decision: Mapping[str, Any],
@@ -3266,102 +3290,100 @@ def _apply_agent_decision(
             evidence_update=symbol_decision["evidence_update"],
         )
 
-    for symbol in SYMBOLS:
-        symbol_decision = decision["symbol_decisions"][symbol]
+    for symbol, action in _ordered_selected_actions(decision):
         episode = episodes[symbol]
-        for action in symbol_decision["selected_actions"]:
-            action_type = action["action_type"]
-            result: dict[str, Any] = {
-                "symbol": symbol,
-                "action_id": action["action_id"],
-                "action_type": action_type,
-                "selected_by_agent": True,
-                "status": "APPLIED",
-                "risk_vetoes": [],
-            }
-            if action_type in {"HOLD", "WAIT"}:
-                result["effect"] = "NO_POSITION_MUTATION"
-            elif action_type in {"SET_PROTECTION", "MOVE_STOP", "TRAIL_CORE"}:
-                portfolio = _apply_protection_action(
-                    portfolio,
-                    lot_contracts,
-                    symbol=symbol,
-                    action=action,
-                    mark=marks[symbol],
-                    decision_at=decision_at,
-                )
-            elif action_type in NEW_RISK_ACTIONS:
-                if episode["strategic_status"] not in {"ACTIVE", "CHALLENGED"}:
-                    raise SingleAgentResearchError("NEW_RISK_WITHOUT_ACTIVE_EPISODE")
-                prior_contract = episode.get("reentry_contract")
-                portfolio, detail, vetoes = _apply_new_risk_action(
-                    portfolio,
-                    lot_contracts,
-                    orders,
-                    state=state,
-                    episode=episode,
-                    symbol=symbol,
-                    action=action,
-                    mark=marks[symbol],
-                    marks=marks,
-                    decision_at=decision_at,
-                    policy=policy,
-                )
-                result.update(detail)
-                if vetoes:
-                    result["status"] = "REJECTED_BY_RISK_KERNEL"
-                    result["risk_vetoes"] = vetoes
-                elif action_type == "REENTER_CORE":
-                    if not isinstance(prior_contract, Mapping) or prior_contract.get("status") != "PENDING_AGENT_REVIEW":
-                        raise SingleAgentResearchError("REENTER_WITHOUT_PENDING_CONTRACT")
-                    updated = copy.deepcopy(dict(prior_contract))
-                    updated.pop("reentry_digest", None)
-                    updated["status"] = "FULFILLED"
-                    updated["last_review_at"] = decision_at
-                    updated["resolution"] = action["action_id"]
-                    episode = copy.deepcopy(dict(episode))
-                    episode.pop("episode_digest", None)
-                    episode["reentry_contract"] = self_digest(updated, "reentry_digest")
-                    episode = self_digest(episode, "episode_digest")
-                    episodes[symbol] = episode
-                    delay = (_ts(decision_at) - _ts(str(prior_contract["created_at"]))).total_seconds() / 3600
-                    reentry_delays.append(canonical_decimal(Decimal(str(delay))))
-            elif action_type in REDUCTION_ACTIONS:
-                portfolio, detail, reentry = _apply_reduction_action(
-                    portfolio,
-                    episode=episode,
-                    symbol=symbol,
-                    action=action,
-                    mark=marks[symbol],
-                    decision_at=decision_at,
-                    policy=policy,
-                )
-                result.update(detail)
-                if reentry is not None:
-                    episode = copy.deepcopy(dict(episode))
-                    episode.pop("episode_digest", None)
-                    episode["reentry_contract"] = reentry
-                    episode = self_digest(episode, "episode_digest")
-                    episodes[symbol] = episode
-            elif action_type in {"CANCEL_ORDER", "ACTIVATE_ORDER"}:
-                portfolio, detail, vetoes = _apply_order_action(
-                    portfolio,
-                    orders,
-                    state=state,
-                    episode=episode,
-                    symbol=symbol,
-                    action=action,
-                    marks=marks,
-                    decision_at=decision_at,
-                    policy=policy,
-                )
-                result.update(detail)
-                if vetoes:
-                    result["status"] = "REJECTED_BY_RISK_KERNEL"
-                    result["risk_vetoes"] = vetoes
-            else:
-                raise SingleAgentResearchError("ACTION_TYPE_UNREACHABLE")
-            action_results.append(result)
+        action_type = action["action_type"]
+        result: dict[str, Any] = {
+            "symbol": symbol,
+            "action_id": action["action_id"],
+            "action_type": action_type,
+            "selected_by_agent": True,
+            "status": "APPLIED",
+            "risk_vetoes": [],
+        }
+        if action_type in {"HOLD", "WAIT"}:
+            result["effect"] = "NO_POSITION_MUTATION"
+        elif action_type in {"SET_PROTECTION", "MOVE_STOP", "TRAIL_CORE"}:
+            portfolio = _apply_protection_action(
+                portfolio,
+                lot_contracts,
+                symbol=symbol,
+                action=action,
+                mark=marks[symbol],
+                decision_at=decision_at,
+            )
+        elif action_type in NEW_RISK_ACTIONS:
+            if episode["strategic_status"] not in {"ACTIVE", "CHALLENGED"}:
+                raise SingleAgentResearchError("NEW_RISK_WITHOUT_ACTIVE_EPISODE")
+            prior_contract = episode.get("reentry_contract")
+            portfolio, detail, vetoes = _apply_new_risk_action(
+                portfolio,
+                lot_contracts,
+                orders,
+                state=state,
+                episode=episode,
+                symbol=symbol,
+                action=action,
+                mark=marks[symbol],
+                marks=marks,
+                decision_at=decision_at,
+                policy=policy,
+            )
+            result.update(detail)
+            if vetoes:
+                result["status"] = "REJECTED_BY_RISK_KERNEL"
+                result["risk_vetoes"] = vetoes
+            elif action_type == "REENTER_CORE":
+                if not isinstance(prior_contract, Mapping) or prior_contract.get("status") != "PENDING_AGENT_REVIEW":
+                    raise SingleAgentResearchError("REENTER_WITHOUT_PENDING_CONTRACT")
+                updated = copy.deepcopy(dict(prior_contract))
+                updated.pop("reentry_digest", None)
+                updated["status"] = "FULFILLED"
+                updated["last_review_at"] = decision_at
+                updated["resolution"] = action["action_id"]
+                episode = copy.deepcopy(dict(episode))
+                episode.pop("episode_digest", None)
+                episode["reentry_contract"] = self_digest(updated, "reentry_digest")
+                episode = self_digest(episode, "episode_digest")
+                episodes[symbol] = episode
+                delay = (_ts(decision_at) - _ts(str(prior_contract["created_at"]))).total_seconds() / 3600
+                reentry_delays.append(canonical_decimal(Decimal(str(delay))))
+        elif action_type in REDUCTION_ACTIONS:
+            portfolio, detail, reentry = _apply_reduction_action(
+                portfolio,
+                episode=episode,
+                symbol=symbol,
+                action=action,
+                mark=marks[symbol],
+                decision_at=decision_at,
+                policy=policy,
+            )
+            result.update(detail)
+            if reentry is not None:
+                episode = copy.deepcopy(dict(episode))
+                episode.pop("episode_digest", None)
+                episode["reentry_contract"] = reentry
+                episode = self_digest(episode, "episode_digest")
+                episodes[symbol] = episode
+        elif action_type in {"CANCEL_ORDER", "ACTIVATE_ORDER"}:
+            portfolio, detail, vetoes = _apply_order_action(
+                portfolio,
+                orders,
+                state=state,
+                episode=episode,
+                symbol=symbol,
+                action=action,
+                marks=marks,
+                decision_at=decision_at,
+                policy=policy,
+            )
+            result.update(detail)
+            if vetoes:
+                result["status"] = "REJECTED_BY_RISK_KERNEL"
+                result["risk_vetoes"] = vetoes
+        else:
+            raise SingleAgentResearchError("ACTION_TYPE_UNREACHABLE")
+        action_results.append(result)
 
     if int(decision["cycle_index"]) == 1:
         unresolved = [row["order_id"] for row in orders if row["status"] == "REVIEW_REQUIRED"]
@@ -3396,6 +3418,25 @@ def _apply_agent_decision(
             decision_at=decision_at,
             wait_actions=wait_actions,
         )
+
+    for lot in _open_lots(portfolio):
+        contract = lot_contracts.get(lot.lot_id)
+        if not isinstance(contract, dict):
+            raise SingleAgentResearchError("OPEN_LOT_CONTRACT_MISSING")
+        if lot.stop_price is None:
+            contract["risk_budget_usdt"] = None
+        else:
+            adverse = (
+                max(lot.entry_price - lot.stop_price, ZERO)
+                if lot.side is LotSide.LONG
+                else max(lot.stop_price - lot.entry_price, ZERO)
+            ) * lot.remaining_quantity * lot.contract_multiplier
+            contract["risk_budget_usdt"] = canonical_decimal(adverse)
+            if (
+                lot.role is LotRole.CORE
+                and contract.get("exit_intent") == "EXOGENOUS_RECONCILIATION_REQUIRED"
+            ):
+                contract["exit_intent"] = "CORE_DYNAMIC_MANAGEMENT"
 
     snapshot = mark_portfolio(
         portfolio, marks=marks, marked_at=_ts(decision_at)
@@ -3441,6 +3482,13 @@ def _apply_agent_decision(
     state["last_action_results"] = action_results
     state["post_decision_snapshot"] = _snapshot_document(
         snapshot, funding_usdt=funding
+    )
+    state["risk_snapshot"] = _risk_summary(
+        portfolio,
+        marks=marks,
+        marked_at=_ts(decision_at),
+        state=state,
+        policy=policy,
     )
     state.pop("state_digest", None)
     return self_digest(state, "state_digest"), action_results
