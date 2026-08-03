@@ -1065,6 +1065,8 @@
 - 最小前瞻垂直切片：**已实现并完成无交易聚焦验证**。复用现有单 Agent state/risk/lot/账本/15m matcher；新增 OKX 六市场 PIT 采集、逐请求原始摘要、逐小时 context append、funding settlement、路径概率合计 100%、理论来源与 epistemic trace、两条冻结 comparator 复算和 terminal 评价。17 项相关检查通过；这些只证明闭环可运行，不是市场结果；
 - 数据采集预检裁决：**必需数据实际可达，正式 genesis 仍须重新采集**。Python `urllib` 对 OKX TLS 握手超时，受同一 host/path 白名单约束的系统 curl 可用；MU 15m 的间歇失败定位为 HTTP/2 framing，固定 HTTP/1.1 后同 URL 返回 100 行、99 行闭合。同步等待 18 类数据曾超过 4 分钟，故冻结为每小时核心链与 4 小时慢统计补充链；可选慢端点失败保持 UNKNOWN，不拖延或伪造必需行情。三次预检目录均位于 `/tmp`，未作为正式输入；
 - 首轮单 Strategy Agent 市场研究与纸面决策：**未开始**；
+- 首次正式 genesis 尝试：**在 manifest、初始仓和任何 Agent 决策前失败关闭，不得续用其部分数据**。run=`single-agent-prospective-24h-20260803t064523z` 的唯一 fatal=`REQUIRED_OKX_OBSERVATION_MISSING:MUUSDT:candles_1w`；其余已返回数据仍属部分 pre-freeze capture，不能拼接到 successor。该失败证明模板把 1W 错列为硬必需，而作战手册第 4 节明确规定“1W 历史不足则 UNKNOWN”；这与用户允许暂时不收集非必要数据冲突；
+- genesis successor 最小修复：**已冻结，尚无市场决策结果**。后继模板=`config/theory_paper_v2.prospective_24h.v1_1.json`，canonical digest=`d10bcde934eded0361f6feefda42a036adb6c22150625819543bcca1054bad75`。只把 1W 空缺从 fatal 改为显式 `UNKNOWN`，15m/1h/4h/1d 与 mark 仍为硬必需；不改变 24 小时窗口、102% 成本、三政策、仓位、风险、费用、概率、评价或其他数据。旧失败 run 保留独立失败收据，全新 successor 必须重新采集全部 genesis 数据，不复用旧响应。新增回归直接证明空 1W 可进入 `UNKNOWN`，18 项单 Agent 聚焦检查与 5 项 fresh-market 检查通过；
 - 24 个顺序周期、六次 4 小时复盘和 terminal 原始结果：**未开始**。
 
 ### 需求变更记录

@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import unittest
+from datetime import UTC, datetime
 from decimal import Decimal
 
 from trade_system.theory_paper_v2.application.prospective_single_agent import (
     SYMBOLS,
     _prospective_source_config,
     _request_specs,
+)
+from trade_system.theory_paper_v2.application.single_agent_research import (
+    _symbol_context,
 )
 
 
@@ -54,6 +58,48 @@ class ProspectiveSingleAgentTests(unittest.TestCase):
             self.assertIn(name, terminal)
         for name in {"mark", "funding_history", "oi_history", "book", "trades"}:
             self.assertIn(name, hourly)
+
+    def test_missing_weekly_history_remains_explicit_unknown(self) -> None:
+        observed = datetime(2026, 8, 3, 7, tzinfo=UTC)
+        observed_ms = int(observed.timestamp() * 1000)
+
+        def rows(duration_ms: int) -> list[list[str | int]]:
+            return [
+                [
+                    observed_ms - (30 - index) * duration_ms,
+                    "100",
+                    "102",
+                    "99",
+                    str(100 + index / 10),
+                    "10",
+                    observed_ms - (29 - index) * duration_ms,
+                ]
+                for index in range(30)
+            ]
+
+        source = {
+            "symbol": "MUUSDT",
+            "observed_at": observed.isoformat().replace("+00:00", "Z"),
+            "raw": {
+                "klines": {
+                    "15m": rows(15 * 60 * 1000),
+                    "1h": rows(60 * 60 * 1000),
+                    "4h": rows(4 * 60 * 60 * 1000),
+                    "1d": rows(24 * 60 * 60 * 1000),
+                    "1w": [],
+                }
+            },
+            "measures": {"price": "100"},
+        }
+        context = _symbol_context(
+            source,
+            market_observed_at=source["observed_at"],
+            decision_at=source["observed_at"],
+            news={"queries": {}},
+        )
+        self.assertEqual("UNKNOWN", context["technical"]["1w"]["status"])
+        self.assertEqual(0, context["technical"]["1w"]["bar_count"])
+        self.assertEqual([], context["recent_closed_bars"]["1w"])
 
 
 if __name__ == "__main__":

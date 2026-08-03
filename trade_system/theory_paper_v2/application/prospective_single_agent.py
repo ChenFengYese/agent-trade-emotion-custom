@@ -448,7 +448,14 @@ def _symbol_snapshot(
     market_observed_at: str,
     decision_at: str,
 ) -> dict[str, Any]:
-    required = {"instrument", "mark", *(f"candles_{timeframe}" for timeframe in TIMEFRAME_REQUESTS)}
+    required = {
+        "instrument",
+        "mark",
+        "candles_15m",
+        "candles_1h",
+        "candles_4h",
+        "candles_1d",
+    }
     missing_required = sorted(required - set(successful))
     if missing_required:
         raise ProspectiveResearchError(
@@ -472,9 +479,15 @@ def _symbol_snapshot(
 
     raw_klines: dict[str, list[list[Any]]] = {}
     for timeframe, (_, duration_ms) in TIMEFRAME_REQUESTS.items():
-        raw_klines[timeframe] = _candle_rows(
-            payload[f"candles_{timeframe}"], duration_ms=duration_ms
-        )
+        source = payload.get(f"candles_{timeframe}")
+        if source is None:
+            if timeframe != "1w":
+                raise ProspectiveResearchError(
+                    f"REQUIRED_OKX_OBSERVATION_MISSING:{symbol}:candles_{timeframe}"
+                )
+            raw_klines[timeframe] = []
+        else:
+            raw_klines[timeframe] = _candle_rows(source, duration_ms=duration_ms)
 
     ticker = _latest_row(_rows(payload.get("ticker")))
     index = _latest_row(_rows(payload.get("index")))
