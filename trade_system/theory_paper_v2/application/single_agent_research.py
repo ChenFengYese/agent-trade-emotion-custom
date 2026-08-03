@@ -582,11 +582,12 @@ def _symbol_context(
         raw_rows = raw_klines.get(timeframe)
         bars = _closed_bars(raw_rows, observed_ms)
         if not bars:
-            if timeframe != "1w":
+            if timeframe == "15m":
                 raise SingleAgentResearchError("SOURCE_CLOSED_BARS_EMPTY")
             values = _timeframe_measures([])
             values["rolling_vwap_24"] = None
             values["realized_volatility_20"] = None
+            values["availability"] = "UNKNOWN_NOT_DIRECTLY_OBSERVED_OR_DERIVABLE"
             technical[timeframe] = _canonical_source_value(values)
             recent_bars[timeframe] = []
             continue

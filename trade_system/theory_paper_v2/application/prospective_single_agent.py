@@ -203,12 +203,44 @@ def _request_specs(cycle_index: int) -> list[_RequestSpec]:
             add(
                 f"candles_{timeframe}",
                 "/api/v5/market/history-candles",
-                {"instId": instrument, "bar": bar, "limit": 100},
+                {"instId": instrument, "bar": bar, "limit": 300},
             )
     slow_review_observations = {"long_short", "taker_volume", "liquidations"}
     if cycle_index in {1, TERMINAL_CYCLE} or cycle_index % 4 == 0:
         return specs
     return [spec for spec in specs if spec.name not in slow_review_observations]
+
+
+def _request_routes(spec: _RequestSpec) -> tuple[_RequestSpec, ...]:
+    """Return the bounded official-public route order for one observation."""
+
+    if not spec.name.startswith("candles_"):
+        return (spec,)
+    fallback = _RequestSpec(
+        symbol=spec.symbol,
+        name=spec.name,
+        path="/api/v5/market/candles",
+        query=spec.query,
+    )
+    return (spec, fallback)
+
+
+def _attempt_specs(spec: _RequestSpec) -> tuple[_RequestSpec, ...]:
+    routes = _request_routes(spec)
+    if spec.name in {"instrument", "mark"}:
+        return (spec, spec, spec, spec)
+    if spec.name == "candles_15m":
+        return routes + routes
+    if spec.name.startswith("candles_"):
+        return routes
+    return (spec,)
+
+
+def _request_url(spec: _RequestSpec) -> str:
+    value = f"{OKX_PUBLIC_BASE_URL}{spec.path}"
+    if spec.query:
+        value += "?" + urlencode(spec.query)
+    return value
 
 
 def _rows(root: Mapping[str, Any] | None) -> list[Any]:
@@ -254,57 +286,113 @@ def _freshness_limit(name: str) -> int:
 
 
 def _capture_request(
-    collector: OkxPublicFreshCollector, spec: _RequestSpec
+    collector: OkxPublicFreshCollector,
+    spec: _RequestSpec,
+    *,
+    receipt_root: Path | None = None,
 ) -> dict[str, Any]:
-    required = spec.name in {
-        "instrument",
-        "mark",
-        *(f"candles_{timeframe}" for timeframe in TIMEFRAME_REQUESTS),
-    }
-    maximum_attempts = 2 if required else 1
-    attempts: list[dict[str, str]] = []
+    attempts: list[dict[str, Any]] = []
     first_attempted_at = _now()
-    for attempt_index in range(1, maximum_attempts + 1):
+
+    def finish(value: dict[str, Any]) -> dict[str, Any]:
+        if receipt_root is not None:
+            receipt = self_digest(
+                {
+                    "schema_id": "prospective_public_request_attempt_receipt",
+                    "schema_version": PROSPECTIVE_SCHEMA_VERSION,
+                    "symbol": spec.symbol,
+                    "observation": spec.name,
+                    "final_status": value["status"],
+                    "selected_route": (
+                        None
+                        if value.get("used_spec") is None
+                        else value["used_spec"].path
+                    ),
+                    "attempts": attempts,
+                    "authority": "PUBLIC_READ_ONLY_NO_CREDENTIALS_NO_ACCOUNT_NO_ORDERS",
+                },
+                "receipt_digest",
+            )
+            write_once_json(
+                Path(receipt_root) / spec.symbol / f"{spec.name}.json", receipt
+            )
+            value["attempt_receipt_digest"] = receipt["receipt_digest"]
+        else:
+            value["attempt_receipt_digest"] = None
+        return value
+
+    planned = _attempt_specs(spec)
+    for attempt_index, routed_spec in enumerate(planned, start=1):
         attempted_at = _now()
         try:
             capture, raw = collector._get(  # one bounded public transport; no account surface
-                request_id=f"okx-{spec.symbol.lower()}-{spec.name.replace('_', '-')}",
-                path=spec.path,
-                query_items=dict(spec.query),
+                request_id=(
+                    f"okx-{spec.symbol.lower()}-{spec.name.replace('_', '-')}"
+                    f"-attempt-{attempt_index}"
+                ),
+                path=routed_spec.path,
+                query_items=dict(routed_spec.query),
             )
             root = _okx_root(raw, f"OKX_PAYLOAD_INVALID:{spec.symbol}:{spec.name}")
-            return {
+            attempts.append(
+                {
+                    "attempt": attempt_index,
+                    "route": routed_spec.path,
+                    "url": _request_url(routed_spec),
+                    "request_started_at": _iso(capture.request_started_at),
+                    "response_received_at": _iso(capture.response_received_at),
+                    "status": "SUCCESS",
+                    "http_status": capture.http_status,
+                    "rows": len(_rows(root)),
+                    "raw_sha256": capture.raw_body_sha256,
+                    "raw_bytes": capture.raw_body_byte_length,
+                    "error": None,
+                }
+            )
+            return finish({
                 "spec": spec,
+                "used_spec": routed_spec,
                 "status": "SUCCESS",
                 "capture": capture,
                 "raw": raw,
                 "root": root,
                 "attempted_at": first_attempted_at,
                 "attempt_count": attempt_index,
-                "prior_attempt_errors": attempts,
+                "prior_attempt_errors": [
+                    row for row in attempts[:-1] if row["status"] != "SUCCESS"
+                ],
                 "error": None,
-            }
+            })
         except Exception as exc:
             attempts.append(
                 {
-                    "attempt": str(attempt_index),
+                    "attempt": attempt_index,
+                    "route": routed_spec.path,
+                    "url": _request_url(routed_spec),
                     "attempted_at": _iso(attempted_at),
+                    "response_received_at": None,
+                    "status": "FAILED_UNKNOWN",
+                    "http_status": None,
+                    "rows": None,
+                    "raw_sha256": None,
+                    "raw_bytes": None,
                     "error": f"{type(exc).__name__}:{exc}",
                 }
             )
-            if attempt_index < maximum_attempts:
-                time.sleep(0.25)
-    return {
+            if attempt_index < len(planned):
+                time.sleep(min(2.0, 0.35 * attempt_index))
+    return finish({
         "spec": spec,
+        "used_spec": None,
         "status": "FAILED_UNKNOWN",
         "capture": None,
         "raw": None,
         "root": None,
         "attempted_at": first_attempted_at,
-        "attempt_count": maximum_attempts,
+        "attempt_count": len(planned),
         "prior_attempt_errors": attempts,
         "error": attempts[-1]["error"],
-    }
+    })
 
 
 def _candle_rows(root: Mapping[str, Any], *, duration_ms: int) -> list[list[Any]]:
@@ -335,6 +423,92 @@ def _candle_rows(root: Mapping[str, Any], *, duration_ms: int) -> list[list[Any]
     output.sort(key=lambda item: int(item[0]))
     if not output:
         raise ProspectiveResearchError("OKX_CLOSED_CANDLES_EMPTY")
+    return output
+
+
+def _utc_bucket_open(open_ms: int, duration_ms: int) -> int:
+    if duration_ms == 7 * 24 * 60 * 60 * 1000:
+        monday_offset_ms = 4 * 24 * 60 * 60 * 1000
+        return (
+            (open_ms - monday_offset_ms) // duration_ms * duration_ms
+            + monday_offset_ms
+        )
+    return open_ms // duration_ms * duration_ms
+
+
+def _aggregate_candle_rows(
+    rows: Sequence[Sequence[Any]],
+    *,
+    source_duration_ms: int,
+    target_duration_ms: int,
+    source_timeframe: str,
+) -> list[list[Any]]:
+    """Aggregate only complete fixed UTC buckets from already closed lower bars."""
+
+    if (
+        source_duration_ms <= 0
+        or target_duration_ms <= source_duration_ms
+        or target_duration_ms % source_duration_ms != 0
+    ):
+        raise ProspectiveResearchError("CANDLE_AGGREGATION_DURATION_INVALID")
+    ratio = target_duration_ms // source_duration_ms
+    grouped: dict[int, list[Sequence[Any]]] = {}
+    for row in rows:
+        if len(row) < 7:
+            continue
+        try:
+            open_ms = int(str(row[0]))
+        except (TypeError, ValueError):
+            continue
+        bucket = _utc_bucket_open(open_ms, target_duration_ms)
+        grouped.setdefault(bucket, []).append(row)
+
+    output: list[list[Any]] = []
+    for bucket, values in sorted(grouped.items()):
+        ordered = sorted(values, key=lambda row: int(str(row[0])))
+        expected = [
+            bucket + index * source_duration_ms for index in range(ratio)
+        ]
+        observed = [int(str(row[0])) for row in ordered]
+        if observed != expected:
+            continue
+        open_price = _d(ordered[0][1], "CANDLE_AGGREGATION_VALUE_INVALID")
+        high = max(_d(row[2], "CANDLE_AGGREGATION_VALUE_INVALID") for row in ordered)
+        low = min(_d(row[3], "CANDLE_AGGREGATION_VALUE_INVALID") for row in ordered)
+        close = _d(ordered[-1][4], "CANDLE_AGGREGATION_VALUE_INVALID")
+        volume = sum(
+            (_d(row[5], "CANDLE_AGGREGATION_VALUE_INVALID") for row in ordered),
+            ZERO,
+        )
+        quote_values = [row[7] for row in ordered if len(row) > 7]
+        quote_volume = (
+            sum(
+                (
+                    _d(value, "CANDLE_AGGREGATION_VALUE_INVALID")
+                    for value in quote_values
+                ),
+                ZERO,
+            )
+            if len(quote_values) == len(ordered)
+            and all(value is not None for value in quote_values)
+            else None
+        )
+        output.append(
+            [
+                bucket,
+                canonical_decimal(open_price),
+                canonical_decimal(high),
+                canonical_decimal(low),
+                canonical_decimal(close),
+                canonical_decimal(volume),
+                bucket + target_duration_ms - 1,
+                None if quote_volume is None else canonical_decimal(quote_volume),
+                None,
+                None,
+                None,
+                f"DERIVED_{source_timeframe.upper()}_UTC_COMPLETE_BUCKET",
+            ]
+        )
     return output
 
 
@@ -452,9 +626,6 @@ def _symbol_snapshot(
         "instrument",
         "mark",
         "candles_15m",
-        "candles_1h",
-        "candles_4h",
-        "candles_1d",
     }
     missing_required = sorted(required - set(successful))
     if missing_required:
@@ -478,16 +649,63 @@ def _symbol_snapshot(
         raise ProspectiveResearchError("OKX_MARK_INVALID")
 
     raw_klines: dict[str, list[list[Any]]] = {}
+    kline_lineage: dict[str, dict[str, Any]] = {}
+    lower_timeframe = {"1h": "15m", "4h": "1h", "1d": "4h", "1w": "1d"}
     for timeframe, (_, duration_ms) in TIMEFRAME_REQUESTS.items():
         source = payload.get(f"candles_{timeframe}")
-        if source is None:
-            if timeframe != "1w":
-                raise ProspectiveResearchError(
-                    f"REQUIRED_OKX_OBSERVATION_MISSING:{symbol}:candles_{timeframe}"
-                )
-            raw_klines[timeframe] = []
-        else:
-            raw_klines[timeframe] = _candle_rows(source, duration_ms=duration_ms)
+        direct_rows: list[list[Any]] = []
+        direct_error: str | None = None
+        if source is not None:
+            try:
+                direct_rows = _candle_rows(source, duration_ms=duration_ms)
+            except ProspectiveResearchError as exc:
+                direct_error = str(exc)
+        if direct_rows:
+            raw_klines[timeframe] = direct_rows
+            request = successful[f"candles_{timeframe}"]
+            used_spec: _RequestSpec = request["used_spec"]
+            kline_lineage[timeframe] = {
+                "status": "DIRECT_OKX_CLOSED_BARS",
+                "route": used_spec.path,
+                "row_count": len(direct_rows),
+                "source_body_sha256": request["capture"].raw_body_sha256,
+                "derived_digest": None,
+                "limitation": "OKX_CONFIRM_1_PROVIDER_CLOSED_BAR_PROTOCOL",
+            }
+            continue
+        if timeframe == "15m":
+            raise ProspectiveResearchError(
+                f"REQUIRED_OKX_OBSERVATION_MISSING:{symbol}:candles_15m"
+            )
+        source_timeframe = lower_timeframe[timeframe]
+        source_duration_ms = TIMEFRAME_REQUESTS[source_timeframe][1]
+        derived = _aggregate_candle_rows(
+            raw_klines[source_timeframe],
+            source_duration_ms=source_duration_ms,
+            target_duration_ms=duration_ms,
+            source_timeframe=source_timeframe,
+        )
+        raw_klines[timeframe] = derived
+        kline_lineage[timeframe] = {
+            "status": (
+                "DERIVED_FROM_COMPLETE_LOWER_UTC_BUCKETS" if derived else "UNKNOWN"
+            ),
+            "route": None,
+            "source_timeframe": source_timeframe,
+            "row_count": len(derived),
+            "source_row_count": len(raw_klines[source_timeframe]),
+            "source_rows_digest": canonical_digest(raw_klines[source_timeframe]),
+            "derived_digest": canonical_digest(derived),
+            "direct_collection_error": (
+                direct_error
+                or failures.get(f"candles_{timeframe}")
+                or "DIRECT_OBSERVATION_UNAVAILABLE"
+            ),
+            "formula": "FIXED_UTC_BUCKET_OPEN_FIRST_HIGH_MAX_LOW_MIN_CLOSE_LAST_VOLUME_SUM_COMPLETE_BUCKETS_ONLY",
+            "limitation": (
+                "NO_COMPLETE_DERIVED_BUCKET_AVAILABLE" if not derived else None
+            ),
+        }
 
     ticker = _latest_row(_rows(payload.get("ticker")))
     index = _latest_row(_rows(payload.get("index")))
@@ -639,11 +857,13 @@ def _symbol_snapshot(
         "observed_at": market_observed_at,
         "measures": measures,
         "data_quality": {
-            "required_components": total,
+            "requested_components": total,
+            "hard_required_components": ["instrument", "mark", "candles_15m"],
             "success_count": succeeded,
             "error_count": len(failures),
             "coverage_ratio": canonical_decimal(Decimal(succeeded) / Decimal(total)) if total else None,
             "errors": dict(sorted(failures.items())),
+            "timeframe_lineage": kline_lineage,
             "strict_R_available": False,
             "liquidation_history_complete": False,
         },
@@ -657,12 +877,16 @@ def _symbol_snapshot(
         },
         "raw_digest": canonical_digest(
             {
+                "request_bodies": {
                 name: row["capture"].raw_body_sha256
                 for name, row in sorted(successful.items())
+                },
+                "kline_lineage": kline_lineage,
             }
         ),
         "raw": {
             "klines": raw_klines,
+            "kline_lineage": kline_lineage,
             "request_body_digests": {
                 name: row["capture"].raw_body_sha256
                 for name, row in sorted(successful.items())
@@ -690,19 +914,60 @@ def collect_okx_six_context(
         transport=OkxCurlPublicHttpTransport(), timeout=30.0
     )
     time_errors: list[str] = []
+    time_attempt_rows: list[dict[str, Any]] = []
     time_capture = None
     time_raw = None
-    for time_attempt in (1, 2):
+    for time_attempt in (1, 2, 3, 4):
+        attempted_at = _now()
         try:
             time_capture, time_raw = active_collector._get(
-                request_id=f"okx-cycle-{cycle_index:04d}-server-time",
+                request_id=(
+                    f"okx-cycle-{cycle_index:04d}-server-time-attempt-{time_attempt}"
+                ),
                 path="/api/v5/public/time",
+            )
+            time_attempt_rows.append(
+                {
+                    "attempt": time_attempt,
+                    "request_started_at": _iso(time_capture.request_started_at),
+                    "response_received_at": _iso(time_capture.response_received_at),
+                    "status": "SUCCESS",
+                    "http_status": time_capture.http_status,
+                    "raw_sha256": time_capture.raw_body_sha256,
+                    "raw_bytes": time_capture.raw_body_byte_length,
+                    "error": None,
+                }
             )
             break
         except Exception as exc:
-            time_errors.append(f"attempt-{time_attempt}:{type(exc).__name__}:{exc}")
-            if time_attempt == 1:
-                time.sleep(0.25)
+            error = f"attempt-{time_attempt}:{type(exc).__name__}:{exc}"
+            time_errors.append(error)
+            time_attempt_rows.append(
+                {
+                    "attempt": time_attempt,
+                    "request_started_at": _iso(attempted_at),
+                    "response_received_at": None,
+                    "status": "FAILED_UNKNOWN",
+                    "http_status": None,
+                    "raw_sha256": None,
+                    "raw_bytes": None,
+                    "error": error,
+                }
+            )
+            if time_attempt < 4:
+                time.sleep(min(2.0, 0.35 * time_attempt))
+    time_attempt_receipt = self_digest(
+        {
+            "schema_id": "prospective_server_time_attempt_receipt",
+            "schema_version": PROSPECTIVE_SCHEMA_VERSION,
+            "cycle_index": cycle_index,
+            "final_status": "SUCCESS" if time_capture is not None else "FAILED_UNKNOWN",
+            "attempts": time_attempt_rows,
+            "authority": "PUBLIC_READ_ONLY_NO_CREDENTIALS_NO_ACCOUNT_NO_ORDERS",
+        },
+        "receipt_digest",
+    )
+    write_once_json(raw_root / "request-receipts" / "venue-time.json", time_attempt_receipt)
     if time_capture is None or time_raw is None:
         raise ProspectiveResearchError(
             "OKX_SERVER_TIME_UNAVAILABLE:" + "|".join(time_errors)
@@ -738,9 +1003,16 @@ def collect_okx_six_context(
             specs_by_symbol[symbol],
             key=lambda spec: (priority.get(spec.name, 100), spec.name),
         )
-        return [_capture_request(active_collector, spec) for spec in ordered]
+        return [
+            _capture_request(
+                active_collector,
+                spec,
+                receipt_root=raw_root / "request-receipts",
+            )
+            for spec in ordered
+        ]
 
-    with ThreadPoolExecutor(max_workers=len(SYMBOLS)) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
         futures = {pool.submit(collect_symbol, symbol): symbol for symbol in SYMBOLS}
         for future in as_completed(futures):
             results.extend(future.result())
@@ -752,9 +1024,8 @@ def collect_okx_six_context(
     received_times = [time_capture.response_received_at]
     for result in results:
         spec: _RequestSpec = result["spec"]
-        request_url = f"{OKX_PUBLIC_BASE_URL}{spec.path}"
-        if spec.query:
-            request_url += "?" + urlencode(spec.query)
+        used_spec: _RequestSpec | None = result.get("used_spec")
+        request_url = _request_url(used_spec or spec)
         if result["status"] == "SUCCESS":
             capture = result["capture"]
             raw = result["raw"]
@@ -799,6 +1070,8 @@ def collect_okx_six_context(
                     "request_identity_digest": capture.request_identity_digest,
                     "attempt_count": result["attempt_count"],
                     "prior_attempt_errors": result["prior_attempt_errors"],
+                    "selected_route": used_spec.path if used_spec is not None else None,
+                    "attempt_receipt_digest": result["attempt_receipt_digest"],
                 }
             )
         else:
@@ -822,6 +1095,8 @@ def collect_okx_six_context(
                     "error": result["error"],
                     "attempt_count": result["attempt_count"],
                     "attempt_errors": result["prior_attempt_errors"],
+                    "selected_route": None,
+                    "attempt_receipt_digest": result["attempt_receipt_digest"],
                 }
             )
 
@@ -853,6 +1128,35 @@ def collect_okx_six_context(
                 "boundary": "HEADLINE_METADATA_ONLY_NO_ARTICLE_BODY_NO_CAUSAL_TRUTH",
             }
         )
+
+    acquisition_attempts = self_digest(
+        {
+            "schema_id": "prospective_public_data_acquisition_attempts",
+            "schema_version": PROSPECTIVE_SCHEMA_VERSION,
+            "cycle_index": cycle_index,
+            "decision_at": decision_at,
+            "venue_time_attempt_receipt_digest": time_attempt_receipt["receipt_digest"],
+            "market_requests": acquisition_rows,
+            "news_requests": news_rows,
+            "summary": {
+                "market_request_count": len(acquisition_rows),
+                "market_success_count": sum(
+                    row["status"] == "SUCCESS" for row in acquisition_rows
+                ),
+                "market_failure_count": sum(
+                    row["status"] != "SUCCESS" for row in acquisition_rows
+                ),
+                "news_query_count": len(news_rows),
+                "news_success_count": sum(
+                    row["status"] == "SUCCESS" for row in news_rows
+                ),
+            },
+            "normalization_status": "PENDING",
+            "authority": "PUBLIC_READ_ONLY_NO_CREDENTIALS_NO_ACCOUNT_NO_ORDERS",
+        },
+        "attempts_digest",
+    )
+    write_once_json(raw_root / "acquisition-attempts.json", acquisition_attempts)
 
     symbols = [
         _symbol_snapshot(
@@ -1032,15 +1336,27 @@ def prepare_prospective_research(
     for position in source_config["initial_portfolio"]["positions"]:
         symbol = str(position["symbol"])
         mark = _d(context["symbols"][symbol]["mark"], "COMPARATOR_MARK_INVALID")
-        atr = _d(
-            context["symbols"][symbol]["technical"]["1h"].get("atr14"),
-            "COMPARATOR_ATR_INVALID",
-        )
+        atr_value = context["symbols"][symbol]["technical"]["1h"].get("atr14")
+        if atr_value is None:
+            comparator_geometry[symbol] = {
+                "status": "NOT_EVALUABLE_NO_1H_ATR",
+                "genesis_mark": canonical_decimal(mark),
+                "atr14_1h": None,
+                "initial_stop": None,
+                "one_r_from_genesis_mark": None,
+                "static_full_target_2r": None,
+                "deterministic_partial_1r": None,
+                "deterministic_partial_2r": None,
+                "same_bar_policy": "STOP_FIRST",
+            }
+            continue
+        atr = _d(atr_value, "COMPARATOR_ATR_INVALID")
         if atr <= ZERO or mark - Decimal("2") * atr <= ZERO:
             raise ProspectiveResearchError(f"COMPARATOR_GEOMETRY_INVALID:{symbol}")
         stop = mark - Decimal("2") * atr
         one_r = mark - stop
         comparator_geometry[symbol] = {
+            "status": "EVALUABLE",
             "genesis_mark": canonical_decimal(mark),
             "atr14_1h": canonical_decimal(atr),
             "initial_stop": canonical_decimal(stop),
@@ -1361,22 +1677,34 @@ def comparator_results(
     static_positions: dict[str, dict[str, Any]] = {}
     continuous_positions: dict[str, dict[str, Any]] = {}
     hold_positions: dict[str, dict[str, Any]] = {}
+    comparator_unavailable_symbols: set[str] = set()
     for symbol, row in position_by_symbol.items():
         entry = _d(row["entry_price"], "COMPARATOR_POSITION_INVALID")
         quantity = _d(row["quantity"], "COMPARATOR_POSITION_INVALID")
         mark = _d(row["initial_mark_price"], "COMPARATOR_POSITION_INVALID")
-        stop = _d(geometry[symbol]["initial_stop"], "COMPARATOR_GEOMETRY_INVALID")
-        one_r = _d(geometry[symbol]["one_r_from_genesis_mark"], "COMPARATOR_GEOMETRY_INVALID")
+        hold_positions[symbol] = _comparator_position(
+            symbol=symbol, quantity=quantity, entry=entry, stop=None, one_r=None, mark=mark
+        )
+        geometry_row = geometry.get(symbol)
+        if (
+            not isinstance(geometry_row, Mapping)
+            or geometry_row.get("status", "EVALUABLE") != "EVALUABLE"
+        ):
+            comparator_unavailable_symbols.add(symbol)
+            continue
+        stop = _d(geometry_row["initial_stop"], "COMPARATOR_GEOMETRY_INVALID")
+        one_r = _d(
+            geometry_row["one_r_from_genesis_mark"], "COMPARATOR_GEOMETRY_INVALID"
+        )
         static = _comparator_position(
             symbol=symbol, quantity=quantity, entry=entry, stop=stop, one_r=one_r, mark=mark
         )
-        static["partial_2r"] = _d(geometry[symbol]["static_full_target_2r"], "COMPARATOR_GEOMETRY_INVALID")
+        static["partial_2r"] = _d(
+            geometry_row["static_full_target_2r"], "COMPARATOR_GEOMETRY_INVALID"
+        )
         static_positions[symbol] = static
         continuous_positions[symbol] = _comparator_position(
             symbol=symbol, quantity=quantity, entry=entry, stop=stop, one_r=one_r, mark=mark
-        )
-        hold_positions[symbol] = _comparator_position(
-            symbol=symbol, quantity=quantity, entry=entry, stop=None, one_r=None, mark=mark
         )
     genesis_at = str(contract["genesis"]["decision_at"])
 
@@ -1408,6 +1736,15 @@ def comparator_results(
     static_arm = arm("STATIC_V1", static_positions)
     continuous_arm = arm("DETERMINISTIC_CONTINUOUS", continuous_positions)
     hold_arm = arm("INITIAL_STATIC_HOLD", hold_positions)
+    for symbol in sorted(comparator_unavailable_symbols):
+        for arm_value in (static_arm, continuous_arm):
+            arm_value["events"].append(
+                {
+                    "event_type": "COMPARATOR_SYMBOL_NOT_EVALUABLE_NO_GENESIS_1H_ATR",
+                    "symbol": symbol,
+                    "occurred_at": genesis_at,
+                }
+            )
     arms = (static_arm, continuous_arm, hold_arm)
     maker_fee = _d(manifest["source_config"]["risk_policy"]["default_maker_fee_rate"], "COMPARATOR_COST_INVALID")
     taker_fee = _d(manifest["source_config"]["risk_policy"]["default_taker_fee_rate"], "COMPARATOR_COST_INVALID")
@@ -1497,10 +1834,22 @@ def comparator_results(
                                     position[done_key] = True
                     arm_value["processed_bar_close_ms"][symbol] = int(bar["close_time_ms"])
 
+            if symbol in comparator_unavailable_symbols:
+                continue
             position = continuous_arm["positions"].get(symbol)
             technical = context["symbols"][symbol]["technical"]
             mark = _d(context["symbols"][symbol]["mark"], "COMPARATOR_MARK_INVALID")
-            atr = _d(technical["1h"].get("atr14"), "COMPARATOR_ATR_INVALID")
+            atr_value = technical["1h"].get("atr14")
+            if atr_value is None:
+                continuous_arm["events"].append(
+                    {
+                        "event_type": "COMPARATOR_ACTION_SKIPPED_MISSING_1H_ATR",
+                        "symbol": symbol,
+                        "occurred_at": decision_at,
+                    }
+                )
+                continue
+            atr = _d(atr_value, "COMPARATOR_ATR_INVALID")
             if isinstance(position, Mapping) and position["remaining_quantity"] > ZERO:
                 one_hour_bars = context["symbols"][symbol]["recent_closed_bars"]["1h"]
                 latest_high = max(
@@ -1511,12 +1860,37 @@ def comparator_results(
                 candidate_stop = position["high_water"] - Decimal("2") * atr
                 position["stop_price"] = max(position["stop_price"], candidate_stop)
             elif continuous_arm["reentry_count"][symbol] < 1 and previous_context is not None:
-                current_vwap = _d(technical["1h"].get("rolling_vwap_24"), "COMPARATOR_VWAP_INVALID")
                 previous_technical = previous_context["symbols"][symbol]["technical"]
-                previous_vwap = _d(previous_technical["1h"].get("rolling_vwap_24"), "COMPARATOR_VWAP_INVALID")
-                current_close = _d(technical["1h"]["last_closed_bar"]["close"], "COMPARATOR_CLOSE_INVALID")
-                previous_close = _d(previous_technical["1h"]["last_closed_bar"]["close"], "COMPARATOR_CLOSE_INVALID")
-                four_hour_change = _d(technical["4h"].get("change_1_bar_pct"), "COMPARATOR_TREND_INVALID")
+                inputs = {
+                    "current_vwap": technical["1h"].get("rolling_vwap_24"),
+                    "previous_vwap": previous_technical["1h"].get("rolling_vwap_24"),
+                    "current_bar": technical["1h"].get("last_closed_bar"),
+                    "previous_bar": previous_technical["1h"].get("last_closed_bar"),
+                    "four_hour_change": technical["4h"].get("change_1_bar_pct"),
+                }
+                if any(value is None for value in inputs.values()):
+                    continuous_arm["events"].append(
+                        {
+                            "event_type": "COMPARATOR_REENTRY_SKIPPED_MISSING_MEASURE",
+                            "symbol": symbol,
+                            "occurred_at": decision_at,
+                            "missing": sorted(
+                                key for key, value in inputs.items() if value is None
+                            ),
+                        }
+                    )
+                    continue
+                current_vwap = _d(inputs["current_vwap"], "COMPARATOR_VWAP_INVALID")
+                previous_vwap = _d(inputs["previous_vwap"], "COMPARATOR_VWAP_INVALID")
+                current_close = _d(
+                    inputs["current_bar"]["close"], "COMPARATOR_CLOSE_INVALID"
+                )
+                previous_close = _d(
+                    inputs["previous_bar"]["close"], "COMPARATOR_CLOSE_INVALID"
+                )
+                four_hour_change = _d(
+                    inputs["four_hour_change"], "COMPARATOR_TREND_INVALID"
+                )
                 if previous_close <= previous_vwap and current_close > current_vwap and four_hour_change > ZERO:
                     base_notional = _d(
                         contract["comparator_policies"]["deterministic_continuous"]["mu_probe_notional_usdt"]

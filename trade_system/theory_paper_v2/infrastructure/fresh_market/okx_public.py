@@ -32,6 +32,7 @@ _ALLOWED_PATHS = frozenset(
         "/api/v5/market/index-tickers",
         "/api/v5/market/books",
         "/api/v5/market/trades",
+        "/api/v5/market/candles",
         "/api/v5/market/history-candles",
         "/api/v5/public/mark-price",
         "/api/v5/public/open-interest",
@@ -200,9 +201,20 @@ class OkxCurlPublicHttpTransport:
                     timeout=timeout + 5,
                 )
             except (OSError, subprocess.SubprocessError) as exc:
-                raise OkxPublicCollectionError("EVIDENCE_SOURCE_UNAVAILABLE") from exc
+                raise OkxPublicCollectionError(
+                    f"EVIDENCE_SOURCE_UNAVAILABLE:CURL_PROCESS:{type(exc).__name__}"
+                ) from exc
             if completed.returncode != 0:
-                raise OkxPublicCollectionError("EVIDENCE_SOURCE_UNAVAILABLE")
+                try:
+                    detail = " ".join(
+                        completed.stderr.decode("utf-8", errors="replace").split()
+                    )[:400]
+                except Exception:
+                    detail = "STDERR_UNREADABLE"
+                raise OkxPublicCollectionError(
+                    f"EVIDENCE_SOURCE_UNAVAILABLE:CURL_EXIT_{completed.returncode}:"
+                    f"{detail or 'NO_STDERR'}"
+                )
             try:
                 metadata = completed.stdout.decode("utf-8")
                 if not metadata.startswith(marker):
