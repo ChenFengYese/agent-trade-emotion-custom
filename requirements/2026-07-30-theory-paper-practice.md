@@ -1256,3 +1256,37 @@
 ### 需求变更记录
 
 - 2026-08-04：用户回复“确认，执行”，明确批准上一节唯一推荐路径。该授权只打开全新 successor 的公开数据采集、本地不可执行纸面状态写入和完成 24 小时窗口所需的单一递进任务；不授权旧 run 恢复、账户/凭据、paper/live、真实订单或资金操作。
+
+## 二十五、运行中的 v1.3 实验迁移至全新窗口
+
+### 用户最终需要的交付结果
+
+- 用户指出当前聊天上下文已经严重压缩，可能污染或截断后续单 Strategy Agent 分析，要求把正在运行的 v1.3 实验迁移到一个全新 Codex 窗口；
+- 新窗口必须直接使用同一项目目录和唯一 run_root，从 durable checkpoint、accepted state、decision、receipt、冻结合同、作战手册与本需求记录恢复，不从旧聊天摘要重建市场状态；
+- 现有逐小时 heartbeat 必须原子迁移到新窗口，不能让新旧两个窗口并行采集或提交同一 cycle。
+
+### 验收标准
+
+1. 新窗口运行在保存项目 `/Users/wt/Documents/agent-trade-emotion` 的 `local` 环境，不创建隔离 worktree，不复制或重建 `.runtime`；
+2. 新窗口首条指令绑定唯一 run=`single-agent-prospective-24h-v13-20260804t100154z`，先完成冷启动权威文档读取，并以 checkpoint/status 为当前进度；
+3. 迁移时权威边界保持 `completed_cycles=1 / next_cycle_index=2 / accepted_state_digest=ab6772ea... / RUNNING_OUTCOMES_SEALED`，不打开 Cycle 2、不读取 later outcome、不改写 Cycle 1；
+4. heartbeat `v1-3` 只更改 `target_thread_id`，名称、周期、状态、prompt 和研究边界保持不变；新窗口 ready 并取得正式 thread id 后才能切换；
+5. 当前窗口切换后不再推进实验，只负责报告新窗口与 automation 绑定结果；旧 `automation-2` 继续 PAUSED，旧 `24h-agent` 不恢复；
+6. 迁移不改变 Core v2.1、v3 手册、风险、成本、102% 初始成本、三政策、评价、24h 时钟或外部执行权限。
+
+### 当前范围与明确不做
+
+- 本轮只更新同一需求记录、创建一个使用保存项目 local 环境的新窗口、迁移既有 heartbeat 并验证绑定；
+- 不创建第二个 automation、Agent 集群、Critic、transport 或数据平台，不在迁移过程中采集 Cycle 2；
+- 不访问账户、凭据、paper/live、真实订单或资金，不修改任何 runtime write-once 工件。
+
+### 当前主要任务与状态
+
+- 当前权威 checkpoint 与工作树：**已复核**。HEAD=`74f5de7aa02942e97b6583485e4da253fc119397`、工作树在记录本节前干净；checkpoint=`RUNNING_OUTCOMES_SEALED / completed=1 / next=2 / no pending context`；
+- 全新 local 项目窗口：**已创建并 ready**。project=`agent-trade-emotion / 1f64fdfa-5700-47fb-83e8-b6a9343c122e`，thread id=`019fcc52-c1ab-7b70-b249-dfeb1892e773`；首条 handoff 要求完整冷启动读取、现场复核 checkpoint，并只从 durable 工件恢复；没有使用 worktree、聊天摘要或复制 runtime；
+- heartbeat `v1-3` 的单目标迁移：**已完成并复核**。automation 保持 `ACTIVE`、同名、同周期、同 prompt，只将 `target_thread_id` 从旧窗口 `019fafdd-15d4-7531-bc5d-d34df2fc52e3` 切换为新窗口 `019fcc52-c1ab-7b70-b249-dfeb1892e773`；未创建第二个 automation；
+- Cycle 2 及以后市场推进：**本窗口明确不执行**。
+
+### 需求变更记录
+
+- 2026-08-04：用户要求在全新窗口继续实验，因为当前窗口上下文压缩严重、可能影响实验进程。本变更只授权上下文载体迁移，不扩大市场、自动化或外部执行权限。
