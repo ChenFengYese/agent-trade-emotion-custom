@@ -1245,10 +1245,12 @@
 ### 当前主要任务与状态
 
 - 用户对全新 v1.3 24 小时窗口的单独启动授权：**已确认**；
-- 授权合同副本：**已冻结待提交**；路径=`config/theory_paper_v2.prospective_24h.v1_3_authorized_20260804.json`，physical SHA-256=`9349f54fd4e7f339dd7d26a2522c96e4d88d948ae6288b24f2a3b84bb08893c6`，canonical digest=`fe6ed71f456853492aa111517190fe05edd863483ee303ffb14077b92e30510d`；已验证除 identity、授权元数据和 `start_authorized=true` 外与未授权 v1.3 的研究政策完全一致；
-- fresh genesis：**未开始**；预定 run_id=`single-agent-prospective-24h-v13-20260804t100154z`，必须在本节与授权合同提交后采集；
-- cycle 1 单 Agent 决策、状态提交、报告与三政策对照：**未开始**；
-- 后续逐小时递进任务：**未开始**；
+- 授权合同副本：**已冻结并提交**；路径=`config/theory_paper_v2.prospective_24h.v1_3_authorized_20260804.json`，physical SHA-256=`9349f54fd4e7f339dd7d26a2522c96e4d88d948ae6288b24f2a3b84bb08893c6`，canonical digest=`fe6ed71f456853492aa111517190fe05edd863483ee303ffb14077b92e30510d`；已验证除 identity、授权元数据和 `start_authorized=true` 外与未授权 v1.3 的研究政策完全一致，授权冻结 commit=`55e10069335b6942a2e6c2f17687d87467a0d426`；
+- fresh genesis：**已完成**。run=`single-agent-prospective-24h-v13-20260804t100154z`，genesis/decision cutoff=`2026-08-04T10:04:50.094Z`，terminal due=`2026-08-05T10:04:50.094Z`；acquisition digest=`74fd023d28f42a071efa6153f8a5b532a12696cc7d40b6c710efe6e4646217d3`、market context digest=`43e20ec488b3370fc6c3307d1059ef1efed53b882f3b13418640fa8ad91e0747`、manifest digest=`2da95cd49587cdc02da7cba94d2ac895bfd56a04aba2a60eaafdcef7dbef6f03`。六标的 18/18 请求成功、硬输入齐全；五个 102% 成本外生 CORE 在首轮前已有 role、episode、stop、risk budget、checkpoint、geometry 和 24h horizon；SNDK/MU 1W 因仅 22 根保持 UNKNOWN，严格 R 与完整清算历史不补零；
+- cycle 1 单 Agent 决策、状态提交与市场动作：**已 write-once accepted**。Agent 在 `4100 USDT` 初始毛敞口下 HOLD SNDK/BTC/SOL/HYPE CORE，MU 以明确的下一小时区间/流量复核义务 WAIT；ETH 因 1W/1D/4H/1H 弱势与小时卖压将 CORE 减半，卖出数量=`0.2694371995775224710624447654`、模拟成交=`1855.348856`、费前实现=`-10.1 USDT`、fee=`0.24995 USDT`，保留半数 CORE 与原 stop，不把风险收缩冒充战略硬失效。6/6 动作 applied、0 veto、0 unprotected lot、0 state continuity/action fidelity failure；decision digest=`8afa4cbef35729c7941a1b05b2f63c692fb14f1bd108c8ae64dba9687e79cd54`、accepted state digest=`ab6772ea2762afe410293a279deb922a49b713b8f4233c937d826ed1c93d2f2a`、receipt digest=`0ff50872d27edfd9bfc405d6f1898619994ce9f9aa292e4e8090ccc436dd54fb`；
+- cycle 1 成本、风险、序数路径与同条件对照：**已复算并封存**。Agent equity=`9917.65005`、net PnL=`-82.34995`、费前已实现=`-10.1`、未实现=`-72`、fees=`0.24995`、funding=`0`、gross=`3600`、当前 mark 到 stop 风险=`61.837591713412... / cap 297.5295015 USDT`。STATIC_V1/DETERMINISTIC_CONTINUOUS/INITIAL_STATIC_HOLD 在尚无新时间推进时均为 `-82 USDT`；Agent 因 ETH 主动降险先支付 `0.34995 USDT` 摩擦，不能据此判断市场价值。SNDK/HYPE 的延续为 operational lead，BTC/SOL 的正常回撤为 lead，ETH 失败为 lead、MU 区间为 lead；所有标的保留五条稳定 path_id 与 OTHER，使用未校准序数支持且明确禁止 sum-to-100 伪概率。comparator digest=`2a3b76ed4600a1d5810bc03c689c952af4409ba81f256289a8f94c71ffeaddab`；
+- cycle 1 完整中文报告：**已完成**。报告=`.runtime/theory-paper-v2-prospective/single-agent-prospective-24h-v13-20260804t100154z/reports/cycle-0001.md`，SHA-256=`e68ee2c11b0aebb7e5e21cb910f682be8cfef0191f47bb520253d5d88e0c2b07`，包含采集与质量、多周期、D/L/C/F/R、新闻、跨市场、理论来源、认识论推论链、五路径序数竞争、八动作、逐 lot、ETH 成交、风险成本、对照与下一义务；
+- 后续逐小时递进任务：**已建立并 ACTIVE**。heartbeat automation id=`v1-3`、名称=`v1.3未见实验逐小时续跑`，只绑定本 run 与当前线程；每次最多推进 checkpoint 指定的一个到期周期，旧 `automation-2` 保持 PAUSED，旧 `24h-agent` 不恢复；
 - terminal raw、评价和审计：**未开始**。
 
 ### 需求变更记录
