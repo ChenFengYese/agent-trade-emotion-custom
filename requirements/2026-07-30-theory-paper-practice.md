@@ -1131,3 +1131,42 @@
 
 - 2026-08-03：用户明确授权并要求立即启动新的本地不可执行纸面实验；窗口由此前建议的 72 小时改为 24 小时，复盘由 8 小时改为 4 小时；V1 可比初始仓成本改为 genesis 现价的 102%；要求每次运行详细汇报数据采集、理论来源、推论体系、市场结论、多路径概率、动态假说、操作选择及完整仓位/交易信息，并要求在硬风险内积极检验理论而非保守空仓。本授权只打开本实验的公开数据定时采集和本地纸面写入，不打开账户、凭据、交易接口、订单或资金权限。
 - 2026-08-03：用户确认继续并允许为目标适当灵活修正规范，优先解决两次 genesis 暴露的采集问题。授权范围是数据可见性 successor、fresh run 和成功后的本地逐小时任务；不可前视、不可伪造、硬风险与外部交易权限边界不变。
+
+## 二十二、24 小时实验网络中断后的截尾复盘
+
+### 用户最终需要的交付结果
+
+- 因连续约 8 小时网络中断，立即停止 `single-agent-prospective-24h-20260803t085252z` 的后续采集与决策，不补写 cycle 15 以后数据，也不把中断后的市场结果拼接回原窗口；
+- 以实际 write-once accepted 边界为准，对已经完成的前瞻实验前缀做全面整理，明确实际覆盖、数据质量、点时完整性、连续状态、市场/情绪分析、路径概率、动作与逐 lot 仓位、风险、成本、模拟成交和三政策阶段性结果；
+- 逐项裁决 V1 已知问题在该前缀中是已解决、部分解决、未解决、未验证或被新问题替代，并识别本次新暴露的数据、理论、分析、状态、政策、执行、评价和运行连续性问题；
+- 形成一份独立的中断实验复盘报告。结果只能作为 `INTERRUPTED_PROSPECTIVE_PREFIX` 的截尾诊断，不得包装为 24 小时 terminal 原始结果、预测有效性、稳定盈利或交易授权。
+
+### 验收标准
+
+1. 以 checkpoint、manifest、accepted state/decision/receipt、market context、collection receipt、comparator 和逐轮报告为权威，确认最后 accepted cycle、下一未完成 cycle、是否存在 pending/半提交工件及自动任务停止状态；
+2. 不调用 `collect-prospective-cycle`、`finalize` 或 `evaluate-prospective` 获取中断后的行情，不修改任何 accepted decision/state、冻结理论、风险、成本、102% 初始成本、三政策和评价；
+3. 复核全部 accepted 周期的摘要链、上一 state 绑定、`available_at <= decision_at`、硬输入和数据缺失；数据结论按直接证据、可复算派生、弱代理与 `UNKNOWN` 分级；
+4. 量化前缀的净值、已实现/未实现盈亏、费用、funding、最大回撤、开放风险、仓位角色、成交、退出/重入、动作忠实度，以及同条件 STATIC_V1、DETERMINISTIC_CONTINUOUS、INITIAL_STATIC_HOLD 阶段性比较；
+5. 审查四条稳定路径及概率更新是否真的由新增证据驱动，市场情绪、新闻、订单流、拥挤、流动性和跨市场判断是否具有足够来源与局限说明，不把主观概率称为已校准频率；
+6. 明确区分网络中断造成的可用性失败、系统/执行缺陷、理论形式化问题、Agent 分析与政策问题、市场表现和当前无法判定事项；
+7. 报告必须指出截尾和非随机缺失对结论的限制，并只给出一个最短、合法、不会后见拼接原窗口的推荐下一步。
+
+### 当前范围与明确不做
+
+- 范围只含 genesis 至最后 accepted cycle 的既有不可执行本地工件，以及为复盘生成的派生统计和报告；不读取或采集最后 accepted decision 之后的 future outcome；
+- 不恢复或新建定时任务，不恢复 E0/E0B、`automation-2`，不连接 paper/live、账户、凭据、订单或资金；
+- 不为解释本次结果修改作战手册、概率、仓位比例、风险、成本、执行或评价规则，不新建 Agent 集群、数据平台、指标平台或通用审计框架；
+- 本轮只做停止边界确认、事实复盘和问题裁决；任何 successor 实验必须使用全新 chronology、run 和事前冻结合同，另行决策。
+
+### 当前主要任务与状态
+
+- 24 小时 heartbeat automation `24h-agent`：**已删除，防止旧指令在中断后继续采集或补写**；
+- 权威停止边界：**已确认**。checkpoint 为 `RUNNING_OUTCOMES_SEALED / completed_cycles=14 / next_cycle_index=15`，accepted head=`33a770b0b83eff5b1e764201076c8edf6404225ba0e7ab94f8a27dfc73e60f10`，无 pending context、无 terminal receipt、无 evaluation；cycle 15 及以后不存在正式 context/decision/state/receipt；
+- 截尾前缀的数据、状态、动作、风险、成本、路径和三政策全面复算：**已完成**。复算 99 个自摘要/状态绑定均通过，47,429/47,429 个 `available_at` 满足点时边界，84 个 symbol-cycle 的 252 项 instrument/mark/closed15m 硬输入全部成功；1,332 项市场请求成功 1,309、失败 23，420 个时间尺度中 392 个技术状态可用、28 个 SNDK/MU 1W 保持 UNKNOWN。14/24 accepted、3/6 四小时复盘，末态 5 CORE+2 TACTICAL、25 笔 fill、开放 stop 风险 `34.906989740905 / 299.955447440924 USDT`；Agent 成本后净 PnL=`-1.485085302540...`、MDD=`1.110698547%`，领先 STATIC_V1 `23.760972020533...`、领先确定性持续 `28.945711031477...`，但落后初始持有 `12.977246894759... USDT`。费前总边际 `+3.873507010830...` 被费用与 funding 合计 `5.358592313370...` 完全吞噬；该截尾比较不能替代 terminal；
+- 已知 V1 问题裁决：**连续 state、CORE/TACTICAL 分层和战术 target 不全平在本前缀获得直接支持；退出后恢复、动态 geometry、重入、情绪与机会成本只获部分支持；调度连续性再次失败，盈利与市场有效性未验证**。Agent 共执行 13 次策略入场和 124 个 applied 动作，未复现全程空仓；SNDK target 后 CORE 保留、HYPE CORE 保护退出后 `0.340638h` 部分重入。`REENTER_TACTICAL` 缺失、cycle 5 partial 可行性误标、cycle 8 HYPE 约 `0.661 USDT` 乐观成交和 cycle 1 lot 合同字段缺口仍成立；
+- 新暴露 P0：**已定位**。其一，网络中断没有 interruption/failure receipt，控制任务已删除但 checkpoint 仍为 `RUNNING_OUTCOMES_SEALED`；其二，336 张路径卡强制每标的 sum100，却无互斥完备 partition、`OTHER_PATH`、calibration 或 dependency group，与 Core v2.1 和形式化审计的 ordinal-support 边界冲突；其三，672 张八动作卡中 576 张 best/failure case 为通用模板，84/84 个标的周期给八动作使用相同 path set，至少 23 张 EXIT 卡把 TREND_CONTINUATION 写成有利过程，字段完整不等于真实反事实比较。数据层另暴露 recent 100 trades 实际覆盖 `0.013–60.002s` 的不等时间窗、严格 R 0/84、F/拥挤稀疏、headline-only 和 signed impact 语义异常；
+- 独立中断复盘报告、问题分级和唯一下一步：**已完成**。报告=`audits/2026-08-04-prospective-24h-network-interruption/POSTMORTEM.md`，SHA-256=`84561dd5fd9d8420304abdf461fe67f9d8a03fac9e470a2e1a5678040d8a7202`。唯一推荐是不得恢复旧 run；先做只包含“中断失败关闭、理论合法的序数路径/依赖去重、真实八动作路径反事实”的最小 successor 合同，再由用户另行确认是否从新 genesis 启动新 24 小时窗口。
+
+### 需求变更记录
+
+- 2026-08-04：用户确认网络问题造成约 8 小时连续性中断，原 24 小时实验被迫提前结束，要求对已经进行的实验做全面复盘、整理并确定暴露问题。该变更终止原 run 的后续采集和 terminal 路径，只授权对已接受前缀做只读诊断与派生报告，不授权补数据、拼接窗口或重启实验。
