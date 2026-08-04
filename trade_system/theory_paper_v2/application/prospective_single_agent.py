@@ -42,6 +42,7 @@ from ..infrastructure.fresh_market.okx_public import (
     _decode_json,
 )
 from .single_agent_research import (
+    FUNDING_PROXY_STATUS,
     EXECUTION_AUTHORITY,
     SYMBOLS,
     SYSTEM_MODE,
@@ -532,21 +533,33 @@ def _latest_row(rows: Sequence[Any]) -> Any:
     return max(rows, key=key)
 
 
-def _trade_measures(rows: Sequence[Any], *, contract_value: Decimal) -> dict[str, Any]:
+def _trade_measures(
+    rows: Sequence[Any],
+    *,
+    contract_value: Decimal,
+    decision_at: str,
+    requested_count: int = 100,
+) -> dict[str, Any]:
     buy_base = ZERO
     sell_base = ZERO
     buy_quote = ZERO
     sell_quote = ZERO
     buy_count = 0
     sell_count = 0
+    trade_times_ms: list[int] = []
+    decision_ms = int(_ts(decision_at).timestamp() * 1000)
     for row in rows:
         if not isinstance(row, Mapping):
             continue
         try:
             price = _d(row.get("px"), "OKX_TRADE_INVALID")
             base = _d(row.get("sz"), "OKX_TRADE_INVALID") * contract_value
-        except ProspectiveResearchError:
+            trade_ms = int(str(row.get("ts")))
+        except (ProspectiveResearchError, TypeError, ValueError):
             continue
+        if trade_ms > decision_ms:
+            continue
+        trade_times_ms.append(trade_ms)
         if row.get("side") == "buy":
             buy_base += base
             buy_quote += base * price
@@ -556,6 +569,8 @@ def _trade_measures(rows: Sequence[Any], *, contract_value: Decimal) -> dict[str
             sell_quote += base * price
             sell_count += 1
     total_quote = buy_quote + sell_quote
+    earliest_ms = min(trade_times_ms) if trade_times_ms else None
+    latest_ms = max(trade_times_ms) if trade_times_ms else None
     return {
         "status": "OBSERVED_RECENT_TRADES" if buy_count + sell_count else "UNKNOWN_EMPTY",
         "trade_count": buy_count + sell_count,
@@ -568,6 +583,28 @@ def _trade_measures(rows: Sequence[Any], *, contract_value: Decimal) -> dict[str
         "taker_buy_quote_share": (
             None if total_quote <= ZERO else canonical_decimal(buy_quote / total_quote)
         ),
+        "requested_count": requested_count,
+        "raw_row_count": len(rows),
+        "timestamped_trade_count": len(trade_times_ms),
+        "window_start": (
+            None
+            if earliest_ms is None
+            else _iso(datetime.fromtimestamp(earliest_ms / 1000, UTC))
+        ),
+        "window_end": (
+            None
+            if latest_ms is None
+            else _iso(datetime.fromtimestamp(latest_ms / 1000, UTC))
+        ),
+        "window_span_seconds": (
+            None
+            if earliest_ms is None or latest_ms is None
+            else canonical_decimal(
+                Decimal(latest_ms - earliest_ms) / Decimal("1000")
+            )
+        ),
+        "window_semantics": "LATEST_N_TRADES_NOT_FIXED_TIME_WINDOW",
+        "cross_cycle_comparable": False,
         "interpretation_boundary": "RECENT_AGGRESSOR_SIDE_PROXY_NOT_PARTICIPANT_IDENTITY",
     }
 
@@ -606,9 +643,10 @@ def _funding_events(
             "funding_time": _iso(datetime.fromtimestamp(funding_ms / 1000, UTC)),
             "available_at": available_at,
             "funding_rate": canonical_decimal(rate),
-            "settlement_mark_proxy": mark_proxy,
-            "settlement_mark_basis": "LATEST_CLOSED_15M_TRADE_CANDLE_BEFORE_SETTLEMENT",
+            "settlement_price_proxy": mark_proxy,
+            "settlement_price_basis": "LATEST_CLOSED_15M_TRADE_CANDLE_CLOSE_BEFORE_SETTLEMENT",
             "source": "OKX_PUBLIC_REALIZED_FUNDING_HISTORY",
+            "model_boundary": "REALIZED_RATE_WITH_TRADE_PRICE_PROXY_NOT_TRUE_SETTLEMENT_MARK_OR_ACCOUNT_CASHFLOW",
         }
         output.append(self_digest(value, "event_digest"))
     return sorted(output, key=lambda item: int(item["funding_time_ms"]))
@@ -745,7 +783,11 @@ def _symbol_snapshot(
     liquidity["strict_resilience_status"] = "UNKNOWN_SNAPSHOT_ONLY"
     liquidity["quantity_conversion"] = "CONTRACT_SIZE_TIMES_CTVAL_TO_BASE_PROXY"
 
-    trade_measure = _trade_measures(_rows(payload.get("trades")), contract_value=contract_value)
+    trade_measure = _trade_measures(
+        _rows(payload.get("trades")),
+        contract_value=contract_value,
+        decision_at=decision_at,
+    )
     long_short = _latest_row(_rows(payload.get("long_short")))
     taker_volume = _latest_row(_rows(payload.get("taker_volume")))
 
@@ -796,6 +838,7 @@ def _symbol_snapshot(
     measures = {
         "price": canonical_decimal(mark),
         "ticker_24h": {
+            "last": ticker.get("last") if isinstance(ticker, Mapping) else None,
             "change_pct": None if ticker_change is None else canonical_decimal(ticker_change),
             "high": ticker.get("high24h") if isinstance(ticker, Mapping) else None,
             "low": ticker.get("low24h") if isinstance(ticker, Mapping) else None,
@@ -1251,23 +1294,54 @@ def _prospective_source_config(
     if not isinstance(notionals, Mapping):
         raise ProspectiveResearchError("INITIAL_NOTIONALS_MISSING")
     positions: list[dict[str, Any]] = []
+    genesis_decision_at = str(context.get("decision_at") or "")
+    if not genesis_decision_at:
+        raise ProspectiveResearchError("GENESIS_DECISION_TIME_MISSING")
+    maximum_horizon_at = _iso(_ts(genesis_decision_at) + timedelta(hours=24))
+    taker_fee_rate = _d(
+        config["risk_policy"].get("default_taker_fee_rate", "0.0005"),
+        "RISK_POLICY_INVALID",
+    )
     for symbol in SYMBOLS:
         if symbol not in notionals:
             continue
         notional = _d(notionals[symbol], "INITIAL_NOTIONAL_INVALID")
         mark = _d(context["symbols"][symbol]["mark"], "INITIAL_MARK_INVALID")
         entry = mark * Decimal("1.02")
+        technical = context["symbols"][symbol].get("technical", {})
+        one_hour = technical.get("1h", {}) if isinstance(technical, Mapping) else {}
+        atr_value = one_hour.get("atr14") if isinstance(one_hour, Mapping) else None
+        if atr_value is None:
+            raise ProspectiveResearchError(
+                f"INITIAL_PROTECTION_NOT_EVALUABLE_NO_1H_ATR:{symbol}"
+            )
+        atr = _d(atr_value, "INITIAL_ATR_INVALID")
+        stop = mark - Decimal("2") * atr
+        if atr <= ZERO or stop <= ZERO or stop >= entry:
+            raise ProspectiveResearchError(f"INITIAL_PROTECTION_INVALID:{symbol}")
+        quantity = notional / mark
+        risk_budget = quantity * (entry - stop) + quantity * stop * taker_fee_rate
+        management_checkpoint = entry + Decimal("2") * (entry - stop)
+        geometry_id = f"{symbol}:genesis-1h-atr-protection-v1"
         positions.append(
             {
                 "symbol": symbol,
                 "side": "LONG",
                 "origin": "EXOGENOUS_INITIAL_POSITION",
                 "entry_price": canonical_decimal(entry),
-                "quantity": canonical_decimal(notional / mark),
+                "quantity": canonical_decimal(quantity),
                 "market_notional_at_genesis_usdt": canonical_decimal(notional),
                 "entry_notional_usdt": canonical_decimal(notional * Decimal("1.02")),
                 "initial_mark_price": canonical_decimal(mark),
                 "cost_basis_rule": "GENESIS_OKX_MARK_MULTIPLIED_BY_1.02",
+                "initial_stop_price": canonical_decimal(stop),
+                "management_checkpoint": canonical_decimal(management_checkpoint),
+                "management_checkpoint_id": f"{symbol}:genesis-core-checkpoint-v1",
+                "risk_budget_usdt": canonical_decimal(risk_budget),
+                "max_horizon_at": maximum_horizon_at,
+                "exit_intent": "CORE_DYNAMIC_MANAGEMENT_NOT_FIXED_TARGET",
+                "geometry_id": geometry_id,
+                "geometry_basis": "GENESIS_MARK_MINUS_2_TIMES_1H_ATR14_PROTECTION;CHECKPOINT_IS_REVIEW_EVENT_NOT_AUTO_EXIT",
             }
         )
     config["initial_portfolio"] = {
@@ -1278,9 +1352,10 @@ def _prospective_source_config(
         "position_notional_semantics": "MARKET_NOTIONAL_AT_GENESIS_WITH_102_PERCENT_COST_BASIS",
     }
     config["funding_policy"] = {
-        "status": "APPLY_OBSERVED_OKX_REALIZED_FUNDING_HISTORY",
+        "status": FUNDING_PROXY_STATUS,
         "position_basis": "OPEN_LOTS_AT_SETTLEMENT_TIME",
-        "mark_basis": "LATEST_CLOSED_15M_TRADE_CANDLE_BEFORE_SETTLEMENT_PROXY",
+        "price_basis": "LATEST_CLOSED_15M_TRADE_CANDLE_CLOSE_BEFORE_SETTLEMENT_PROXY",
+        "truth_boundary": "MODELED_ACCRUAL_NOT_TRUE_SETTLEMENT_MARK_OR_ACCOUNT_CASHFLOW",
         "missing": "UNKNOWN_NOT_ZERO",
     }
     return config
@@ -1301,6 +1376,8 @@ def prepare_prospective_research(
     template = load_json_strict(template_path)
     if template.get("evidence_class") != PROSPECTIVE_EVIDENCE_CLASS:
         raise ProspectiveResearchError("CONTRACT_EVIDENCE_CLASS_INVALID")
+    if template.get("start_authorized") is not True:
+        raise ProspectiveResearchError("PROSPECTIVE_START_NOT_AUTHORIZED")
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{5,95}", run_id):
         raise ProspectiveResearchError("RUN_ID_INVALID")
     _verify_bindings(project, template)
@@ -1416,7 +1493,7 @@ def prepare_prospective_research(
             "critic_enabled": False,
             "recorded_v1_decisions_opened": False,
             "recorded_v1_outcomes_opened": False,
-            "funding_status": "APPLY_OBSERVED_OKX_REALIZED_FUNDING_HISTORY",
+            "funding_status": FUNDING_PROXY_STATUS,
             "system_mode": SYSTEM_MODE,
             "external_execution_authority": EXECUTION_AUTHORITY,
             "executable": False,
@@ -1452,6 +1529,11 @@ def collect_next_prospective_cycle(
     root, manifest, checkpoint = _run_documents(run_root)
     if manifest.get("evidence_class") != PROSPECTIVE_EVIDENCE_CLASS:
         raise ProspectiveResearchError("NOT_PROSPECTIVE_RUN")
+    if checkpoint.get("status") not in {
+        "PREPARED_OUTCOMES_SEALED",
+        "RUNNING_OUTCOMES_SEALED",
+    }:
+        raise ProspectiveResearchError("RUN_NOT_COLLECTABLE")
     if cycle_index == 1:
         raise ProspectiveResearchError("GENESIS_CONTEXT_ALREADY_FROZEN")
     if int(checkpoint.get("next_cycle_index", 0)) != cycle_index:
@@ -1505,6 +1587,96 @@ def collect_next_prospective_cycle(
     write_once_json(
         root / "collection-receipts" / f"cycle-{cycle_index:04d}.json", receipt
     )
+    return receipt
+
+
+def interrupt_prospective_research(
+    *,
+    run_root: Path,
+    reason_code: str,
+    recorded_at: datetime | None = None,
+) -> dict[str, Any]:
+    """Failure-close an incomplete prospective run without collecting outcomes."""
+
+    root, manifest, checkpoint = _run_documents(run_root)
+    if manifest.get("evidence_class") != PROSPECTIVE_EVIDENCE_CLASS:
+        raise ProspectiveResearchError("NOT_PROSPECTIVE_RUN")
+    receipt_path = root / "receipts" / "interruption.json"
+    if receipt_path.exists():
+        receipt = _load_verified(receipt_path, "interruption_digest")
+        if checkpoint.get("status") != "INTERRUPTED_OUTCOMES_SEALED":
+            checkpoint["status"] = "INTERRUPTED_OUTCOMES_SEALED"
+            checkpoint["interruption_receipt_path"] = (
+                receipt_path.relative_to(root).as_posix()
+            )
+            checkpoint["interruption_digest"] = receipt["interruption_digest"]
+            _write_atomic_json(root / "checkpoint.json", checkpoint)
+        return receipt
+    if checkpoint.get("status") not in {
+        "PREPARED_OUTCOMES_SEALED",
+        "RUNNING_OUTCOMES_SEALED",
+    }:
+        raise ProspectiveResearchError("RUN_NOT_INTERRUPTIBLE")
+    if checkpoint.get("pending_agent_context_path") is not None:
+        raise ProspectiveResearchError("PENDING_CYCLE_REQUIRES_SEPARATE_FAILURE_REVIEW")
+    completed = int(checkpoint.get("completed_cycles", -1))
+    next_cycle = int(checkpoint.get("next_cycle_index", -1))
+    if completed < 0 or completed >= DECISION_CYCLES or next_cycle != completed + 1:
+        raise ProspectiveResearchError("INTERRUPTION_BOUNDARY_INVALID")
+    if (root / "market-contexts" / f"cycle-{next_cycle:04d}.json").exists():
+        raise ProspectiveResearchError("UNACCEPTED_FUTURE_CONTEXT_PRESENT")
+    accepted_state = _load_verified(
+        root / str(checkpoint["accepted_state_path"]), "state_digest"
+    )
+    if accepted_state["state_digest"] != checkpoint["accepted_state_digest"]:
+        raise ProspectiveResearchError("CHECKPOINT_STATE_MISMATCH")
+    last_receipt_digest = None
+    last_decision_digest = None
+    if completed:
+        last_receipt = _load_verified(
+            root / "receipts" / f"cycle-{completed:04d}.json", "receipt_digest"
+        )
+        last_receipt_digest = last_receipt["receipt_digest"]
+        last_decision_digest = last_receipt.get("decision_digest")
+    reason = str(reason_code or "").strip()
+    if not reason:
+        raise ProspectiveResearchError("INTERRUPTION_REASON_MISSING")
+    receipt = self_digest(
+        {
+            "schema_id": "prospective_run_interruption_receipt",
+            "schema_version": "1.0.0",
+            "run_id": manifest["run_id"],
+            "manifest_digest": manifest["manifest_digest"],
+            "recorded_at": _iso((recorded_at or _now()).astimezone(UTC)),
+            "failure_at": None,
+            "failure_time_status": "UNKNOWN_USER_REPORTED_APPROXIMATE_NETWORK_OUTAGE",
+            "reason_code": reason,
+            "status": "INTERRUPTED_OUTCOMES_SEALED",
+            "completed_cycles": completed,
+            "next_uncompleted_cycle": next_cycle,
+            "last_accepted_state_path": checkpoint["accepted_state_path"],
+            "last_accepted_state_digest": checkpoint["accepted_state_digest"],
+            "last_accepted_decision_digest": last_decision_digest,
+            "last_cycle_receipt_digest": last_receipt_digest,
+            "uncompleted_decision_cycles": list(
+                range(next_cycle, DECISION_CYCLES + 1)
+            ),
+            "terminal_cycle_uncollected": TERMINAL_CYCLE,
+            "pending_agent_context_path": None,
+            "future_context_or_outcome_collected_by_close": False,
+            "resume_allowed": False,
+            "required_successor": "NEW_RUN_NEW_CHRONOLOGY_NEW_FROZEN_CONTRACT",
+            "system_mode": SYSTEM_MODE,
+            "external_execution_authority": EXECUTION_AUTHORITY,
+            "executable": False,
+        },
+        "interruption_digest",
+    )
+    write_once_json(receipt_path, receipt)
+    checkpoint["status"] = "INTERRUPTED_OUTCOMES_SEALED"
+    checkpoint["interruption_receipt_path"] = receipt_path.relative_to(root).as_posix()
+    checkpoint["interruption_digest"] = receipt["interruption_digest"]
+    _write_atomic_json(root / "checkpoint.json", checkpoint)
     return receipt
 
 
@@ -1625,7 +1797,12 @@ def _apply_comparator_funding(
     ):
         amount = -(
             position["remaining_quantity"]
-            * _d(event["settlement_mark_proxy"], "COMPARATOR_FUNDING_INVALID")
+            * _d(
+                event.get(
+                    "settlement_price_proxy", event.get("settlement_mark_proxy")
+                ),
+                "COMPARATOR_FUNDING_INVALID",
+            )
             * _d(event["funding_rate"], "COMPARATOR_FUNDING_INVALID")
         )
     arm["funding"] += amount
@@ -2055,5 +2232,6 @@ __all__ = [
     "collect_okx_six_context",
     "comparator_results",
     "evaluate_prospective_research",
+    "interrupt_prospective_research",
     "prepare_prospective_research",
 ]

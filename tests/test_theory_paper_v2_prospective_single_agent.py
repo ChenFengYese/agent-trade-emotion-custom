@@ -9,19 +9,29 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 
+from trade_system.theory_paper.market import _book_measures
+
 from trade_system.theory_paper_v2.application.prospective_single_agent import (
+    PROSPECTIVE_EVIDENCE_CLASS,
+    ProspectiveResearchError,
     SYMBOLS,
     _aggregate_candle_rows,
     _capture_request,
     _prospective_source_config,
     _request_routes,
     _request_specs,
+    _trade_measures,
+    collect_next_prospective_cycle,
+    interrupt_prospective_research,
 )
 from trade_system.theory_paper_v2.domain.contracts.canonical import (
     load_json_strict,
+    self_digest,
     verify_self_digest,
+    write_once_json,
 )
 from trade_system.theory_paper_v2.application.single_agent_research import (
+    _initial_state,
     _symbol_context,
 )
 
@@ -42,8 +52,12 @@ class ProspectiveSingleAgentTests(unittest.TestCase):
 
     def context(self) -> dict:
         return {
+            "decision_at": "2026-08-03T08:00:00Z",
             "symbols": {
-                symbol: {"mark": str(100 + index * 10)}
+                symbol: {
+                    "mark": str(100 + index * 10),
+                    "technical": {"1h": {"atr14": "2"}},
+                }
                 for index, symbol in enumerate(SYMBOLS)
             }
         }
@@ -57,8 +71,36 @@ class ProspectiveSingleAgentTests(unittest.TestCase):
         self.assertEqual("102", row["entry_price"])
         self.assertEqual(Decimal("5"), Decimal(row["quantity"]))
         self.assertEqual("500", row["market_notional_at_genesis_usdt"])
+        self.assertEqual("96", row["initial_stop_price"])
+        self.assertEqual("114", row["management_checkpoint"])
+        self.assertIsNotNone(row["risk_budget_usdt"])
+        self.assertEqual(
+            "CORE_DYNAMIC_MANAGEMENT_NOT_FIXED_TARGET", row["exit_intent"]
+        )
         self.assertNotIn("MUUSDT", positions)
         self.assertEqual([], config["initial_portfolio"]["orders"])
+
+    def test_genesis_agent_input_has_complete_initial_lot_contracts(self) -> None:
+        context = self.context()
+        for symbol in SYMBOLS:
+            context["symbols"][symbol]["execution_bars_15m"] = []
+        config = _prospective_source_config(self.template(), context)
+        state = _initial_state(
+            run_id="genesis-contract-test",
+            source_config=config,
+            activated_at=context["decision_at"],
+            first_context=context,
+        )
+        self.assertEqual(5, len(state["portfolio"]["lots"]))
+        for lot in state["portfolio"]["lots"]:
+            contract = state["lot_contracts"][lot["lot_id"]]
+            self.assertIsNotNone(lot["stop_price"])
+            self.assertEqual("CORE", contract["role"])
+            self.assertIsNotNone(contract["risk_budget_usdt"])
+            self.assertIsNotNone(contract["management_checkpoint"])
+            self.assertIsNotNone(contract["management_checkpoint_id"])
+            self.assertIsNotNone(contract["protection_active_from"])
+            self.assertIsNotNone(contract["max_horizon_at"])
 
     def test_slow_sentiment_routes_are_four_hour_and_terminal_only(self) -> None:
         hourly = {spec.name for spec in _request_specs(2)}
@@ -218,6 +260,97 @@ class ProspectiveSingleAgentTests(unittest.TestCase):
             self.assertEqual("UNKNOWN", context["technical"][timeframe]["status"])
             self.assertEqual(0, context["technical"][timeframe]["bar_count"])
             self.assertEqual([], context["recent_closed_bars"][timeframe])
+
+    def test_recent_trades_disclose_variable_time_window(self) -> None:
+        rows = [
+            {"px": "100", "sz": "2", "side": "buy", "ts": "1785743999000"},
+            {"px": "101", "sz": "1", "side": "sell", "ts": "1785743990000"},
+        ]
+        result = _trade_measures(
+            rows,
+            contract_value=Decimal("0.1"),
+            decision_at="2026-08-03T08:00:00Z",
+        )
+        self.assertEqual("9", result["window_span_seconds"])
+        self.assertEqual("LATEST_N_TRADES_NOT_FIXED_TIME_WINDOW", result["window_semantics"])
+        self.assertFalse(result["cross_cycle_comparable"])
+        self.assertEqual(100, result["requested_count"])
+
+    def test_static_book_impact_uses_midpoint_and_nonnegative_adverse_legs(self) -> None:
+        result = _book_measures(
+            {
+                "bids": [["99", "20"], ["98", "20"]],
+                "asks": [["101", "20"], ["102", "20"]],
+            },
+            reference_price=110,
+            notional=1000,
+        )
+        self.assertEqual("VALID_TOP_OF_BOOK_MIDPOINT", result["impact_reference"])
+        self.assertGreaterEqual(result["buy_1000_impact_bps"], 0)
+        self.assertGreaterEqual(result["sell_1000_impact_bps"], 0)
+        self.assertAlmostEqual(
+            result["buy_1000_impact_bps"], result["sell_1000_impact_bps"]
+        )
+
+    def test_interruption_receipt_is_idempotent_and_blocks_collection(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "prospective-run"
+            manifest = self_digest(
+                {
+                    "run_id": "prospective-run",
+                    "evidence_class": PROSPECTIVE_EVIDENCE_CLASS,
+                },
+                "manifest_digest",
+            )
+            state = self_digest(
+                {"run_id": "prospective-run", "revision": 14}, "state_digest"
+            )
+            receipt = self_digest(
+                {
+                    "run_id": "prospective-run",
+                    "cycle_index": 14,
+                    "decision_digest": "d" * 64,
+                },
+                "receipt_digest",
+            )
+            write_once_json(root / "manifest.json", manifest)
+            write_once_json(root / "states" / "state-0014.json", state)
+            write_once_json(root / "receipts" / "cycle-0014.json", receipt)
+            write_once_json(
+                root / "checkpoint.json",
+                {
+                    "run_id": "prospective-run",
+                    "manifest_digest": manifest["manifest_digest"],
+                    "status": "RUNNING_OUTCOMES_SEALED",
+                    "completed_cycles": 14,
+                    "next_cycle_index": 15,
+                    "accepted_state_path": "states/state-0014.json",
+                    "accepted_state_digest": state["state_digest"],
+                    "pending_agent_context_path": None,
+                    "pending_pre_decision_state_path": None,
+                    "terminal_receipt_path": None,
+                    "recorded_v1_decisions_opened": False,
+                    "recorded_v1_outcomes_opened": False,
+                },
+            )
+            first = interrupt_prospective_research(
+                run_root=root,
+                reason_code="USER_REPORTED_NETWORK_INTERRUPTION",
+                recorded_at=datetime(2026, 8, 4, 0, tzinfo=UTC),
+            )
+            second = interrupt_prospective_research(
+                run_root=root,
+                reason_code="IGNORED_IDEMPOTENT_RETRY",
+                recorded_at=datetime(2026, 8, 4, 1, tzinfo=UTC),
+            )
+            self.assertEqual(first["interruption_digest"], second["interruption_digest"])
+            self.assertEqual(state["state_digest"], first["last_accepted_state_digest"])
+            self.assertEqual(
+                "INTERRUPTED_OUTCOMES_SEALED",
+                load_json_strict(root / "checkpoint.json")["status"],
+            )
+            with self.assertRaisesRegex(ProspectiveResearchError, "RUN_NOT_COLLECTABLE"):
+                collect_next_prospective_cycle(run_root=root, cycle_index=15)
 
 
 if __name__ == "__main__":

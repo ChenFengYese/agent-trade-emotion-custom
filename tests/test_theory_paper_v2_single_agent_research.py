@@ -5,19 +5,26 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from trade_system.theory_paper_v2.application.single_agent_research import (
+    AGENT_JUDGMENT_EVIDENCE_LABEL,
     COMPARISON_CLASSES,
+    FUNDING_PROXY_STATUS,
     REQUIRED_PATH_CLASSES,
     SYMBOLS,
     SingleAgentResearchError,
     _agent_decision_contract,
+    _current_open_risk,
     _maximum_drawdown,
     _news_rows,
     _ordered_selected_actions,
     _entry_geometry,
     _lot_document,
+    _new_risk_vetoes,
     _portfolio_document,
+    _portfolio_from_document,
     _pnl_reconciles,
     _process_bars,
+    _tactical_reentry_exit_time,
+    _timeframe_role_profile,
     _validate_symbol_decision,
 )
 from trade_system.theory_paper_v2.domain.position import LotRole
@@ -175,9 +182,42 @@ class SingleAgentResearchTests(unittest.TestCase):
         self.assertEqual("PROTECTIVE_STOP_FILLED", events[0]["event_type"])
         self.assertEqual("89.973", updated["portfolio"]["fills"][0]["fill_price"])
 
+    def test_visible_last_trade_crosses_registered_target_before_agent_market_exit(self) -> None:
+        tactical = self.lot(LotRole.TACTICAL, target=Decimal("110"))
+        state, context = self.state_and_context((tactical,), low="99", high="109")
+        state["episodes"]["SNDKUSDT"] = {
+            "episode_id": "episode-1",
+            "revision": 1,
+            "strategic_status": "ACTIVE",
+            "exposure_status": "EXPOSED_TACTICAL_ONLY",
+            "reentry_contract": None,
+            "episode_digest": "pre-bar",
+        }
+        context["cycle_index"] = 2
+        context["symbols"]["SNDKUSDT"]["market_proxies"] = {
+            "ticker_24h": {"last": "111"}
+        }
+        updated, events = _process_bars(state, context, policy=self.policy)
+        target_event = next(
+            event for event in events if event["event_type"] == "TACTICAL_TARGET_FILLED"
+        )
+        self.assertEqual("110", target_event["fill_price"])
+        self.assertEqual(
+            "VISIBLE_PUBLIC_LAST_TRADE_AT_DECISION", target_event["trigger_source"]
+        )
+        self.assertEqual("0", updated["portfolio"]["lots"][0]["remaining_quantity"])
+        self.assertEqual(
+            self.now + timedelta(minutes=15),
+            _tactical_reentry_exit_time(
+                _portfolio_from_document(updated["portfolio"]),
+                symbol="SNDKUSDT",
+                episode_id="episode-1",
+            ),
+        )
+
     def test_observed_funding_is_applied_once_at_settlement(self) -> None:
         state, context = self.state_and_context((self.lot(LotRole.CORE),), low="99", high="101")
-        state["funding_status"] = "OBSERVED_OKX_REALIZED_FUNDING_APPLIED"
+        state["funding_status"] = FUNDING_PROXY_STATUS
         state["funding_usdt"] = "0"
         state["processed_funding_event_ids"] = []
         context["symbols"]["SNDKUSDT"]["funding_events"] = [
@@ -187,8 +227,8 @@ class SingleAgentResearchTests(unittest.TestCase):
                 "funding_time": self.iso(self.now),
                 "available_at": self.iso(self.now + timedelta(minutes=1)),
                 "funding_rate": "0.001",
-                "settlement_mark_proxy": "100",
-                "settlement_mark_basis": "TEST_PROXY",
+                "settlement_price_proxy": "100",
+                "settlement_price_basis": "TEST_PROXY",
                 "source": "OKX_PUBLIC_REALIZED_FUNDING_HISTORY",
             }
         ]
@@ -197,12 +237,12 @@ class SingleAgentResearchTests(unittest.TestCase):
         self.assertEqual(["SNDKUSDT:funding:1"], updated["processed_funding_event_ids"])
         self.assertEqual(
             1,
-            len([event for event in events if event["event_type"] == "FUNDING_SETTLEMENT_APPLIED"]),
+            len([event for event in events if event["event_type"] == "FUNDING_PROXY_ACCRUAL_APPLIED"]),
         )
         updated_again, events_again = _process_bars(updated, context, policy=self.policy)
         self.assertEqual("-0.1", updated_again["funding_usdt"])
         self.assertFalse(
-            [event for event in events_again if event["event_type"] == "FUNDING_SETTLEMENT_APPLIED"]
+            [event for event in events_again if event["event_type"] == "FUNDING_PROXY_ACCRUAL_APPLIED"]
         )
 
     def test_net_reward_risk_includes_costs(self) -> None:
@@ -218,6 +258,115 @@ class SingleAgentResearchTests(unittest.TestCase):
         self.assertLess(geometry["net_reward"], Decimal("60"))
         self.assertGreater(geometry["net_reward_risk"], Decimal("1.5"))
 
+    def test_risk_kernel_allows_bounded_probe_and_vetoes_cap_breach(self) -> None:
+        portfolio = PortfolioState(
+            portfolio_id="risk-test",
+            revision=0,
+            initial_equity=Decimal("10000"),
+            realized_pnl_before_cost=Decimal("0"),
+            total_fees=Decimal("0"),
+            lots=(),
+            fills=(),
+        )
+        marks = {symbol: Decimal("100") for symbol in SYMBOLS}
+        state = {"peak_equity_usdt": "10000"}
+        valid = _new_risk_vetoes(
+            portfolio=portfolio,
+            orders=(),
+            state=state,
+            marks=marks,
+            marked_at=self.now,
+            symbol="SNDKUSDT",
+            notional=Decimal("100"),
+            geometry={
+                "net_loss": Decimal("5"),
+                "net_reward": Decimal("10"),
+                "net_reward_risk": Decimal("2"),
+            },
+            risk_class="STANDARD",
+            policy=self.policy,
+        )
+        self.assertEqual([], valid)
+        breached = _new_risk_vetoes(
+            portfolio=portfolio,
+            orders=(),
+            state=state,
+            marks=marks,
+            marked_at=self.now,
+            symbol="SNDKUSDT",
+            notional=Decimal("100"),
+            geometry={
+                "net_loss": Decimal("150"),
+                "net_reward": Decimal("300"),
+                "net_reward_risk": Decimal("2"),
+            },
+            risk_class="STANDARD",
+            policy=self.policy,
+        )
+        self.assertIn("TRADE_RISK_CAP_EXCEEDED", breached)
+        self.assertIn("SYMBOL_RISK_CAP_EXCEEDED", breached)
+
+    def test_open_risk_uses_current_mark_stop_cost_and_negative_funding_equity(self) -> None:
+        lot = OfflineLot(
+            lot_id="risk-current-mark",
+            instrument_id="SNDKUSDT",
+            side=LotSide.LONG,
+            role=LotRole.CORE,
+            attribution=Attribution.STRATEGY,
+            quantity=Decimal("1"),
+            remaining_quantity=Decimal("1"),
+            entry_price=Decimal("100"),
+            stop_price=Decimal("110"),
+            target_price=None,
+            opened_at=self.now - timedelta(hours=1),
+            episode_id="episode-risk",
+            stage_id="stage-risk",
+            geometry_id="geometry-risk",
+        )
+        portfolio = PortfolioState(
+            portfolio_id="risk-current-mark",
+            revision=0,
+            initial_equity=Decimal("10000"),
+            realized_pnl_before_cost=Decimal("0"),
+            total_fees=Decimal("0"),
+            lots=(lot,),
+            fills=(),
+        )
+        marks = {symbol: Decimal("100") for symbol in SYMBOLS}
+        marks["SNDKUSDT"] = Decimal("120")
+        total, by_symbol = _current_open_risk(
+            portfolio, marks=marks, policy=self.policy
+        )
+        self.assertGreater(total, Decimal("10"))
+        self.assertEqual(total, by_symbol["SNDKUSDT"])
+
+        vetoes = _new_risk_vetoes(
+            portfolio=PortfolioState(
+                portfolio_id="funding-risk",
+                revision=0,
+                initial_equity=Decimal("10000"),
+                realized_pnl_before_cost=Decimal("0"),
+                total_fees=Decimal("0"),
+                lots=(),
+                fills=(),
+            ),
+            orders=(),
+            state={"peak_equity_usdt": "10000", "funding_usdt": "-1000"},
+            marks={symbol: Decimal("100") for symbol in SYMBOLS},
+            marked_at=self.now,
+            symbol="SNDKUSDT",
+            notional=Decimal("100"),
+            geometry={
+                "net_loss": Decimal("48"),
+                "net_reward": Decimal("96"),
+                "net_reward_risk": Decimal("2"),
+            },
+            risk_class="STANDARD",
+            policy=self.policy,
+        )
+        self.assertIn("DRAWDOWN_NO_NEW_RISK", vetoes)
+        self.assertIn("TRADE_RISK_CAP_EXCEEDED", vetoes)
+
     def test_pnl_reconciliation_allows_only_decimal_rounding_dust(self) -> None:
         candidate = Decimal("28.15827679609942350234527755")
         attribution = Decimal("28.15827679609942350234527754")
@@ -226,6 +375,14 @@ class SingleAgentResearchTests(unittest.TestCase):
 
     def valid_symbol_decision(self) -> tuple[dict, dict]:
         evidence_ref = "SNDKUSDT:mark"
+        evidence_meta = {
+            "evidence_ref": evidence_ref,
+            "available_at": self.iso(self.now),
+            "source": "PUBLIC_MARK_SNAPSHOT",
+            "source_version": "PUBLIC_MARK_SNAPSHOT",
+            "dependency_group": "SNDKUSDT:mark:test",
+            "limitation": "POINT_SNAPSHOT",
+        }
         context = {
             "decision_at": self.iso(self.now),
             "agent_task": {
@@ -244,9 +401,10 @@ class SingleAgentResearchTests(unittest.TestCase):
             },
             "market": {
                 "symbols": {
-                    "SNDKUSDT": {"evidence_catalog": [{"evidence_ref": evidence_ref}]}
+                    "SNDKUSDT": {"evidence_catalog": [evidence_meta]}
                 }
             },
+            "accepted_strategy_state": {"portfolio": {"lots": []}},
         }
         dimensions = {
             name: {
@@ -262,6 +420,9 @@ class SingleAgentResearchTests(unittest.TestCase):
                 "path_id": f"episode-1:{path_class.lower()}",
                 "path_class": path_class,
                 "mechanism_ids": (
+                    ["OTHER"]
+                    if path_class == "OTHER_OR_UNKNOWN"
+                    else
                     ["RANGE"]
                     if path_class == "RANGE_REFORMATION"
                     else ["ABSORPTION_REVERSAL"]
@@ -269,7 +430,6 @@ class SingleAgentResearchTests(unittest.TestCase):
                     else ["CONTINUATION"]
                 ),
                 "support_level": "PLAUSIBLE",
-                "probability_pct": "25",
                 "confidence": "LOW",
                 "theory_source_refs": ["CORE_V2_1:16_DYNAMIC_COMPETING_PATHS"],
                 "thesis": f"Assess {path_class}.",
@@ -316,7 +476,7 @@ class SingleAgentResearchTests(unittest.TestCase):
                     "statement": "Four competing paths remain falsifiable.",
                     "evidence_refs": [],
                     "theory_source_refs": ["CORE_V2_1:16_DYNAMIC_COMPETING_PATHS"],
-                    "limitation": "Probabilities are not calibrated frequencies.",
+                    "limitation": "Ordinal support is not a calibrated frequency.",
                 },
                 {
                     "trace_id": "trace-policy",
@@ -348,11 +508,31 @@ class SingleAgentResearchTests(unittest.TestCase):
                 "market_regime": "MIXED",
                 "origin_hypothesis": "Genesis watch",
                 "paths": paths,
-                "primary_path_id": paths[0]["path_id"],
+                "evidence_ledger": [
+                    {
+                        "evidence_id": evidence_ref,
+                        "available_at": self.iso(self.now),
+                        "perspective_id": "PRICE_STRUCTURE",
+                        "dependency_group": "SNDKUSDT:mark:test",
+                        "target_ids": sorted(path["path_id"] for path in paths),
+                        "direction": "SUPPORT",
+                        "ordinal_strength": "WEAK",
+                        "quality": "VALID",
+                        "source_version": "PUBLIC_MARK_SNAPSHOT",
+                    }
+                ],
+                "operational_lead_path_id": paths[0]["path_id"],
                 "runner_up_path_id": paths[1]["path_id"],
                 "path_selection_rationale": "The primary path has the best current evidence balance.",
                 "ranking_uncertainty": "Evidence remains ordinal and uncalibrated.",
-                "probability_boundary": "Subjective evidence-constrained probabilities, not calibrated frequencies.",
+                "support_boundary": "Primitive support is ordinal, non-normalized, and not a probability.",
+                "competition_set_status": "UNKNOWN_NO_VALID_COMPETITION_SET",
+                "active_primitive_mechanism_ids": [
+                    "ABSORPTION_REVERSAL",
+                    "CONTINUATION",
+                    "OTHER",
+                    "RANGE",
+                ],
                 "switch_conditions": ["Independent closed-bar evidence favors the runner-up."],
                 "hard_invalidators": [],
                 "soft_challenges": ["mixed evidence"],
@@ -363,15 +543,43 @@ class SingleAgentResearchTests(unittest.TestCase):
             "action_comparison": [
                 {
                     "action_class": action_class,
-                    "feasible": action_class in {"HOLD", "WAIT"},
+                    "feasible": action_class == "WAIT",
                     "relative_utility": "LOW" if action_class != "WAIT" else "HIGHEST",
                     "reason": "Compared under current evidence.",
-                    "applicable_path_ids": [paths[0]["path_id"]],
-                    "best_case": "The action captures its supporting path.",
-                    "failure_case": "The competing path dominates.",
-                    "opportunity_cost": "Foregone exposure or avoided loss is explicit.",
-                    "risk_and_cost": "Fees, slippage, and stop loss are considered.",
-                    "hard_vetoes": [],
+                    "path_conditioned_outcomes": [
+                        {
+                            "path_id": path_id,
+                            "position_effect": {
+                                "HOLD": "MAINTAIN_EXPOSURE",
+                                "OPEN": "INCREASE_EXPOSURE",
+                                "ADD": "INCREASE_EXPOSURE",
+                                "REDUCE": "DECREASE_EXPOSURE",
+                                "PARTIAL_TAKE_PROFIT": "DECREASE_EXPOSURE",
+                                "EXIT": "EXIT_SCOPE_EXPOSURE",
+                                "REENTER": "RESTORE_EXPOSURE",
+                                "WAIT": "NO_EXPOSURE_CHANGE",
+                            }[action_class],
+                            "compatibility": "CONDITIONAL",
+                            "path_realization": f"{action_class} responds to {path_id} realization.",
+                            "failure_process": f"{action_class} fails if {path_id} reverses its stated prefix.",
+                            "opportunity_cost": f"{action_class} forgoes the alternative to {path_id}.",
+                            "cost_and_risk": f"{action_class} cost and risk are specific to {path_id}.",
+                        }
+                        for path_id in {
+                            paths[0]["path_id"],
+                            paths[1]["path_id"],
+                            next(
+                                path["path_id"]
+                                for path in paths
+                                if path["path_class"] == "OTHER_OR_UNKNOWN"
+                            ),
+                        }
+                    ],
+                    "hard_vetoes": (
+                        []
+                        if action_class == "WAIT"
+                        else ["NO_OPEN_RISK_AUTHORITY_IN_TEST"]
+                    ),
                 }
                 for action_class in sorted(COMPARISON_CLASSES)
             ],
@@ -411,7 +619,13 @@ class SingleAgentResearchTests(unittest.TestCase):
     def test_cross_market_observation_has_a_citable_evidence_ref(self) -> None:
         context, row = self.valid_symbol_decision()
         cross_ref = "cross_market:six-symbol:relative-strength"
-        context["market"]["cross_market"] = {"evidence_ref": cross_ref, "rows": []}
+        context["market"]["cross_market"] = {
+            "evidence_ref": cross_ref,
+            "available_at": self.iso(self.now),
+            "dependency_group": "cross-market:test",
+            "source_version": "CROSS_MARKET_RELATIVE_STRENGTH_V1",
+            "rows": [],
+        }
         row["sentiment_assessment"]["dimensions"]["cross_market_risk_appetite"][
             "evidence_refs"
         ] = [cross_ref]
@@ -430,11 +644,23 @@ class SingleAgentResearchTests(unittest.TestCase):
 
     def test_hold_uses_episode_review_obligation_without_fake_wait(self) -> None:
         context, row = self.valid_symbol_decision()
+        context["accepted_strategy_state"]["portfolio"]["lots"] = [
+            {"instrument_id": "SNDKUSDT", "remaining_quantity": "1"}
+        ]
+        for card in row["action_comparison"]:
+            if card["action_class"] in {
+                "HOLD",
+                "REDUCE",
+                "PARTIAL_TAKE_PROFIT",
+                "EXIT",
+            }:
+                card["feasible"] = True
+                card["hard_vetoes"] = []
         row["selected_actions"] = [
             {
                 "action_id": "hold-1",
                 "action_type": "HOLD",
-                "path_id": row["strategic_assessment"]["primary_path_id"],
+                "path_id": row["strategic_assessment"]["operational_lead_path_id"],
                 "reason": "Keep protected exposure while the episode remains active.",
                 "evidence_refs": ["SNDKUSDT:mark"],
             }
@@ -491,6 +717,187 @@ class SingleAgentResearchTests(unittest.TestCase):
             sorted(COMPARISON_CLASSES),
             contract["action_comparison"]["required_classes"],
         )
+        self.assertEqual(
+            AGENT_JUDGMENT_EVIDENCE_LABEL,
+            contract["required_evidence_label"],
+        )
+        self.assertIn(
+            "forbidden",
+            contract["path_card"]["numeric_probability_rule"],
+        )
+        self.assertIn("REENTER_TACTICAL", contract["allowed_action_types"])
+
+    def test_timeframe_role_profiles_are_symbol_and_market_specific(self) -> None:
+        sndk = _timeframe_role_profile(
+            "SNDKUSDT", "CONTINUOUS_DERIVATIVE_WITH_EQUITY_REFERENCE_LIMITATION"
+        )
+        btc = _timeframe_role_profile(
+            "BTCUSDT", "CONTINUOUS_CRYPTO_DERIVATIVE"
+        )
+        self.assertNotEqual(sndk["profile_id"], btc["profile_id"])
+        self.assertIn("SESSION_GAP_CAVEAT", sndk["roles"]["1d"])
+        self.assertIn("SYMBOL_SPECIFIC", btc["roles"]["4h"])
+        self.assertIn("NOT_UNIVERSAL", sndk["boundary"])
+
+    def test_numeric_path_probability_is_rejected_without_partition_authority(self) -> None:
+        context, row = self.valid_symbol_decision()
+        row["strategic_assessment"]["paths"][0]["probability_pct"] = "20"
+        with self.assertRaisesRegex(
+            SingleAgentResearchError, "PATH_NUMERIC_PROBABILITY_UNAUTHORIZED"
+        ):
+            _validate_symbol_decision(
+                row,
+                symbol="SNDKUSDT",
+                agent_context=context,
+                previous_episode=None,
+            )
+
+    def test_dependency_group_uses_one_maximum_ordinal_increment(self) -> None:
+        context, row = self.valid_symbol_decision()
+        second_ref = "SNDKUSDT:mark-derived-wording"
+        context["market"]["symbols"]["SNDKUSDT"]["evidence_catalog"].append(
+            {
+                "evidence_ref": second_ref,
+                "available_at": self.iso(self.now),
+                "source": "PUBLIC_MARK_SNAPSHOT",
+                "source_version": "PUBLIC_MARK_SNAPSHOT",
+                "dependency_group": "SNDKUSDT:mark:test",
+                "limitation": "SAME_UNDERLYING_INCREMENT",
+            }
+        )
+        target = row["strategic_assessment"]["operational_lead_path_id"]
+        row["strategic_assessment"]["evidence_ledger"].append(
+            {
+                "evidence_id": second_ref,
+                "available_at": self.iso(self.now),
+                "perspective_id": "ORDER_FLOW",
+                "dependency_group": "SNDKUSDT:mark:test",
+                "target_ids": [target],
+                "direction": "SUPPORT",
+                "ordinal_strength": "STRONG",
+                "quality": "VALID",
+                "source_version": "PUBLIC_MARK_SNAPSHOT",
+            }
+        )
+        result = _validate_symbol_decision(
+            row,
+            symbol="SNDKUSDT",
+            agent_context=context,
+            previous_episode=None,
+        )
+        aggregation = result["strategic_assessment"]["evidence_aggregation"][target]
+        self.assertEqual(1, aggregation["dependency_group_count"])
+        self.assertEqual([second_ref], aggregation["selected_evidence_ids"])
+        self.assertEqual(3, aggregation["net_ordinal_delta"])
+
+    def test_same_evidence_increment_cannot_be_counted_again_next_cycle(self) -> None:
+        context, row = self.valid_symbol_decision()
+        first = _validate_symbol_decision(
+            row,
+            symbol="SNDKUSDT",
+            agent_context=context,
+            previous_episode=None,
+        )
+        previous = {
+            "episode_id": "episode-1",
+            "strategic_status": "CHALLENGED",
+            "origin_hypothesis": "Genesis watch",
+            "hard_invalidators": [],
+            "paths": first["strategic_assessment"]["paths"],
+            "observation_requests": [],
+            "consumed_evidence_keys": first["strategic_assessment"][
+                "consumed_evidence_keys"
+            ],
+        }
+        row["strategic_assessment"]["episode_operation"] = "UPDATE"
+        with self.assertRaisesRegex(
+            SingleAgentResearchError, "EVIDENCE_INCREMENT_REUSED"
+        ):
+            _validate_symbol_decision(
+                row,
+                symbol="SNDKUSDT",
+                agent_context=context,
+                previous_episode=previous,
+            )
+
+    def test_exit_cannot_call_long_continuation_favorable(self) -> None:
+        context, row = self.valid_symbol_decision()
+        context["accepted_strategy_state"]["portfolio"]["lots"] = [
+            {
+                "instrument_id": "SNDKUSDT",
+                "remaining_quantity": "1",
+            }
+        ]
+        row["strategic_assessment"]["primary_direction"] = "LONG"
+        for card in row["action_comparison"]:
+            if card["action_class"] in {
+                "HOLD",
+                "REDUCE",
+                "PARTIAL_TAKE_PROFIT",
+                "EXIT",
+            }:
+                card["feasible"] = True
+                card["hard_vetoes"] = []
+        prior_lead = row["strategic_assessment"]["operational_lead_path_id"]
+        continuation_id = next(
+            path["path_id"]
+            for path in row["strategic_assessment"]["paths"]
+            if path["path_class"] == "TREND_CONTINUATION"
+        )
+        row["strategic_assessment"]["operational_lead_path_id"] = continuation_id
+        for card in row["action_comparison"]:
+            for value in card["path_conditioned_outcomes"]:
+                if value["path_id"] == prior_lead:
+                    value["path_id"] = continuation_id
+        exit_card = next(
+            card for card in row["action_comparison"] if card["action_class"] == "EXIT"
+        )
+        outcome = next(
+            value
+            for value in exit_card["path_conditioned_outcomes"]
+            if value["path_id"] == continuation_id
+        )
+        outcome["compatibility"] = "FAVORS_ACTION"
+        with self.assertRaisesRegex(
+            SingleAgentResearchError, "ACTION_PATH_SEMANTIC_INVERSION"
+        ):
+            _validate_symbol_decision(
+                row,
+                symbol="SNDKUSDT",
+                agent_context=context,
+                previous_episode=None,
+            )
+
+    def test_open_position_partial_profit_cannot_be_declared_infeasible(self) -> None:
+        context, row = self.valid_symbol_decision()
+        context["accepted_strategy_state"]["portfolio"]["lots"] = [
+            {"instrument_id": "SNDKUSDT", "remaining_quantity": "1"}
+        ]
+        for card in row["action_comparison"]:
+            if card["action_class"] in {
+                "HOLD",
+                "REDUCE",
+                "PARTIAL_TAKE_PROFIT",
+                "EXIT",
+            }:
+                card["feasible"] = True
+                card["hard_vetoes"] = []
+        partial = next(
+            card
+            for card in row["action_comparison"]
+            if card["action_class"] == "PARTIAL_TAKE_PROFIT"
+        )
+        partial["feasible"] = False
+        partial["hard_vetoes"] = ["GENERIC_CONSERVATISM"]
+        with self.assertRaisesRegex(
+            SingleAgentResearchError, "ACTION_COMPARISON_POSITION_INCONSISTENT"
+        ):
+            _validate_symbol_decision(
+                row,
+                symbol="SNDKUSDT",
+                agent_context=context,
+                previous_episode=None,
+            )
 
     def test_required_paths_cannot_be_replaced_by_optional_story(self) -> None:
         context, row = self.valid_symbol_decision()
@@ -527,8 +934,6 @@ class SingleAgentResearchTests(unittest.TestCase):
 
     def test_optional_liquidity_path_is_allowed_without_replacing_core_paths(self) -> None:
         context, row = self.valid_symbol_decision()
-        for path in row["strategic_assessment"]["paths"]:
-            path["probability_pct"] = "20"
         extra = dict(row["strategic_assessment"]["paths"][0])
         extra.update(
             {
@@ -536,10 +941,21 @@ class SingleAgentResearchTests(unittest.TestCase):
                 "path_class": "LIQUIDITY_STRESS",
                 "mechanism_ids": ["LIQUIDATION_CASCADE_OR_LIQUIDITY_VACUUM"],
                 "thesis": "A liquidity stress path remains separately testable.",
-                "probability_pct": "20",
             }
         )
         row["strategic_assessment"]["paths"].append(extra)
+        row["strategic_assessment"]["evidence_ledger"][0]["target_ids"] = sorted(
+            [
+                *row["strategic_assessment"]["evidence_ledger"][0]["target_ids"],
+                extra["path_id"],
+            ]
+        )
+        row["strategic_assessment"]["active_primitive_mechanism_ids"] = sorted(
+            [
+                *row["strategic_assessment"]["active_primitive_mechanism_ids"],
+                "LIQUIDATION_CASCADE_OR_LIQUIDITY_VACUUM",
+            ]
+        )
         result = _validate_symbol_decision(
             row,
             symbol="SNDKUSDT",
@@ -553,7 +969,7 @@ class SingleAgentResearchTests(unittest.TestCase):
 
     def test_pending_observation_request_must_be_resolved_or_carried(self) -> None:
         context, row = self.valid_symbol_decision()
-        primary = row["strategic_assessment"]["primary_path_id"]
+        primary = row["strategic_assessment"]["operational_lead_path_id"]
         row["evidence_update"]["observation_requests"] = [
             {
                 "request_id": "request-1",

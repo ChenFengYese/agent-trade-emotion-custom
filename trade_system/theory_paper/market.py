@@ -245,13 +245,28 @@ def _closed_bars(raw: Any, observed_ms: int) -> list[dict[str, float]]:
 def _book_measures(depth: Any, reference_price: float, notional: float = 1000.0) -> dict[str, Any]:
     if not isinstance(depth, dict):
         return {"status": "UNKNOWN"}
-    bids = [(float(price), float(qty)) for price, qty in depth.get("bids", []) if float(qty) > 0]
-    asks = [(float(price), float(qty)) for price, qty in depth.get("asks", []) if float(qty) > 0]
+    bids = sorted(
+        ((float(price), float(qty)) for price, qty in depth.get("bids", []) if float(qty) > 0),
+        key=lambda row: row[0],
+        reverse=True,
+    )
+    asks = sorted(
+        ((float(price), float(qty)) for price, qty in depth.get("asks", []) if float(qty) > 0),
+        key=lambda row: row[0],
+    )
     if not bids or not asks:
         return {"status": "UNKNOWN"}
+    if bids[0][0] >= asks[0][0]:
+        return {
+            "status": "UNKNOWN_CROSSED_OR_LOCKED_SNAPSHOT",
+            "strict_resilience_available": False,
+            "strict_resilience_reason": "INVALID_TOP_OF_BOOK_FOR_STATIC_IMPACT",
+        }
     bid_value = sum(price * qty for price, qty in bids[:20])
     ask_value = sum(price * qty for price, qty in asks[:20])
     total = bid_value + ask_value
+
+    midpoint = (bids[0][0] + asks[0][0]) / 2.0
 
     def impact(levels: Iterable[tuple[float, float]], side: str) -> float | None:
         remaining = notional
@@ -268,9 +283,13 @@ def _book_measures(depth: Any, reference_price: float, notional: float = 1000.0)
         if remaining > 1e-6 or acquired <= 0:
             return None
         average = spent / acquired
-        return 10000.0 * ((average / reference_price - 1.0) if side == "BUY" else (1.0 - average / reference_price))
+        adverse = (
+            average / midpoint - 1.0
+            if side == "BUY"
+            else 1.0 - average / midpoint
+        )
+        return max(0.0, 10000.0 * adverse)
 
-    midpoint = (bids[0][0] + asks[0][0]) / 2.0
     return {
         "status": "OBSERVED_SNAPSHOT_PROXY",
         "best_bid": bids[0][0],
@@ -282,6 +301,9 @@ def _book_measures(depth: Any, reference_price: float, notional: float = 1000.0)
         "top20_imbalance": _round(0.0 if total == 0 else (bid_value - ask_value) / total, 6),
         "buy_1000_impact_bps": _round(impact(asks, "BUY"), 4),
         "sell_1000_impact_bps": _round(impact(bids, "SELL"), 4),
+        "impact_reference": "VALID_TOP_OF_BOOK_MIDPOINT",
+        "impact_semantics": "NONNEGATIVE_ADVERSE_STATIC_WALK_IMPACT",
+        "external_reference_price": _round(reference_price, 8),
         "strict_resilience_available": False,
         "strict_resilience_reason": "ONE_SNAPSHOT_HAS_NO_POST_PRESSURE_REPLENISHMENT_SEQUENCE",
     }

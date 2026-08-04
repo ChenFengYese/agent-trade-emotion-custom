@@ -1170,3 +1170,47 @@
 ### 需求变更记录
 
 - 2026-08-04：用户确认网络问题造成约 8 小时连续性中断，原 24 小时实验被迫提前结束，要求对已经进行的实验做全面复盘、整理并确定暴露问题。该变更终止原 run 的后续采集和 terminal 路径，只授权对已接受前缀做只读诊断与派生报告，不授权补数据、拼接窗口或重启实验。
+
+## 二十三、理论符合性修复与深层复盘
+
+### 用户最终需要的交付结果
+
+- 解决中断前缀及 V1 延续暴露出的所有可定位代码、合同和作战指导问题；从市场金融、证据认识论、连续策略状态、仓位政策、风险、成本、撮合和单 Agent 设计角度形成更深层复盘；
+- 使后继单 Strategy Agent 的输入、推论、竞争路径、动作比较和状态提交能够机器证明“按 Core v2.1 的边界工作”，而不是仅有字段齐全或报告写了理论引用；
+- 保留 Agent 对开放市场解释和可行域内选择的自由，确定性代码只拒绝前视、伪证据、状态冲突、风险超限、执行语义冲突和理论合同违规，不预选方向或以谨慎名义删除加仓、持有、重入；
+- 原中断 run 只写入一个绑定最后 accepted head 的失败关闭回执，不补写 cycle 15 以后市场、决策或 outcome，不改变任何 accepted decision/state 或冻结规则；所有研究修复进入全新 successor 合同，尚不启动新纸面窗口。
+
+### 验收标准
+
+1. 原 run 形成 write-once interruption receipt，绑定 manifest、最后 accepted state、`completed=14 / next=15`、中断原因、未知发生时刻和未完成周期；checkpoint 原子切换为不可继续的 `INTERRUPTED_OUTCOMES_SEALED`，重复调用幂等，`open/collect/finalize/evaluate` 不得继续；
+2. 路径合同回归 Core v2.1 §16：机制允许并存，稳定 path identity 保留；每条使用 `DOMINANT / SUPPORTED / PLAUSIBLE / WEAK / INVALIDATED / UNKNOWN` 序数支持，必须包含 residual `OTHER_OR_UNKNOWN`；未经事前冻结的互斥完备 partition、OTHER、依赖去重和校准证明时禁止 `probability_pct`、sum-to-100 或伪概率 top-path；
+3. 每条关键证据带 `evidence_id / available_at / perspective_id / dependency_group / target_ids / direction / ordinal_strength / quality / source_version`；同一 dependency group 对同一目标只能贡献最大绝对序数增量，稳定 evidence-id 破同值，不能把同源价格、指标和文字解释重复计票；
+4. operational lead 与 runner-up 只表示当前行动排序，并明确 `UNKNOWN_NO_VALID_COMPETITION_SET` 边界；路径选择必须说明新增独立证据、交换条件、最脆弱前提和 residual/unknown，不能把排名解释为预测概率；
+5. 八类动作比较必须对 operational lead、runner-up 和 residual/unknown 分别写明仓位影响、路径兑现过程、失败过程、成本风险与机会成本；拒绝八动作复制同一模板、把对已有多头有利的趋势延续机械写成 `EXIT` 有利过程，或宣称不可行但没有具体硬约束；
+6. 增加 `REENTER_TACTICAL`，并让战术退出后的恢复语义、重入延迟和 lot role 可真实记录；Genesis 的每个初始 lot 在首轮 Agent 输入前已有完整 role、父 episode、风险预算、保护、checkpoint/target、退出意图与期限，不允许首轮 accepted 后才补齐；
+7. 自动 barrier 与 Agent 市场动作保持互斥执行语义：已登记 tactical target 按逐 15m barrier 价格成交，不能因 Agent 下轮市价退出取得更优价；Agent 动态取消/替换目标必须在目标触发前形成 accepted state；
+8. recent trades 报告真实首末时间、覆盖秒数、请求条数、固定条数而非固定窗口，以及 `cross_cycle_comparable=false`；盘口冲击以有效 bid/ask midpoint 为基准并输出非负 buy/sell adverse impact，空/交叉簿保持 UNKNOWN；严格 R、稀疏 F/C、headline-only 继续保持 UNKNOWN/弱代理；
+9. funding 明确称为“公开 realized rate 加闭合 15m 成交价代理的模拟应计”，不得把代理称真实结算 mark；SNDK/MU 的股权参考衍生品与 BTC/ETH/SOL/HYPE 的连续加密衍生品使用各自冻结时间尺度职责，不声称一套通用周期角色适配所有标的；
+10. 风险验证至少覆盖一条真实可行新风险动作和一条超 symbol/portfolio/gross cap 的明确 veto，证明内核既不预删合法动作也能拒绝越界；开放/挂单风险按当前 mark 到含止损滑点的 fill 加退出费计量，模拟 funding 进入有效权益但不得把 cap 抬高到初始权益以上；证据标签固定为 `PRACTICAL_SINGLE_AGENT_JUDGMENT`，不得冒充模型版本、token 或生成过程可复现证明；
+11. 聚焦测试必须证明旧 accepted 工件摘要不变、旧 run 不可续写、successor 决策拒绝伪概率/重复依赖/通用动作模板/语义倒置，并接受有区别的序数路径、真实路径条件反事实、合法持有/加仓/战术重入；
+12. 深层复盘逐项将问题裁决为“已解决 / 部分解决 / 结构已解决但市场未验证 / 数据不可判 / 未解决”，并明确工程理论符合性不能替代新未见 terminal 市场结果、盈利能力或真实交易许可。
+
+### 当前范围与明确不做
+
+- 当前只修改既有单 Agent context/validator、公开数据正规化、状态/撮合边界、CLI 中断封存、冻结作战手册与 successor 模板，以及直接相关聚焦测试和一份深层复盘；不创建 Agent 集群、Critic、transport、插件、指标平台、通用概率平台或第二决策中心；
+- 不修改 `CORE_TRADING_THEORY_v2_1.md`、V1、旧 accepted decision/state、旧逐轮报告或旧冻结合同，不读取/采集 cycle 15 以后 outcome，不以已见价格选择方向、阈值、CORE 比例、stop、target、风险或评分；
+- 不恢复 automation、E0/E0B、paper/live，不访问账户、凭据、订单或资金；新 24 小时窗口需要在本轮修复和冻结完成后另行确认；
+- “解决全部已知问题”指解决当前证据能定位的实现、形式化和运行关闭缺陷；完整重入表现、跨 regime 预测、成本后盈利和稳定市场有效性只能由新的连续未见实验验证，不能靠代码宣称解决。
+
+### 当前主要任务与状态
+
+- 冷启动权威文档、HEAD、干净工作树和旧实验停止边界：**已完成核对**；本轮从 HEAD=`df416eeba0208d7e26ba7e4c18d9ecc98705b5d6` 开始，不覆盖用户变更；
+- 本节需求、理论冲突和验收边界：**已完成记录**；
+- 中断失败关闭、序数竞争路径/依赖账本、真实八动作反事实、战术重入、Genesis 合同、数据与执行语义修复：**已完成**；旧 run 保持 `completed=14 / next=15`，中断回执 digest=`0917660fc3f5acfed5a55c37c73a0e58248a342eb18e6238c31eac41f5415e25`；
+- 聚焦验证、successor 冻结和深层市场/Agent 复盘：**已完成**；35 项本切片、243 项 Theory Paper V2 相邻回归和 25 项旧 market/theory/inference 回归通过；successor 保持 `start_authorized=false`，深层复盘见 `audits/2026-08-04-theory-conformance-successor/DEEP_REVIEW.md`，SHA-256=`7b5b63e3e6462b8d14b509291347bce67c023647f88c33364007ab3a900a77e7`；
+- 新公开市场实验、automation、paper/live/账户与资金操作：**明确不做**。
+
+### 需求变更记录
+
+- 2026-08-04：用户要求解决全部已知问题，并从市场金融和 Agent 设计角度加深复盘，确保当前 Agent 真正遵循竞争路径与 Core 理论。该要求以 Core v2.1 的证据依赖、序数支持和无有效竞争集边界纠正上一版强制 sum-to-100 概率要求；只授权 successor 结构修复、旧 run 失败关闭、验证与复盘，不授权恢复中断窗口或启动新市场实验。
+- 2026-08-04：完成旧 run 失败关闭、单 Agent 理论合同 v1.2、数据/撮合真实性、战术重入和完整 Genesis 修复；冻结 v3 作战手册与未授权启动的 v1.3 successor，并完成市场金融、Agent 设计与剩余证据缺口的逐项裁决。工程理论符合性已可验证，市场有效性仍待全新未见窗口检验。

@@ -20,6 +20,7 @@ from ..application.prospective_single_agent import (
     comparator_results,
     collect_next_prospective_cycle,
     evaluate_prospective_research,
+    interrupt_prospective_research,
     prepare_prospective_research,
 )
 
@@ -55,6 +56,10 @@ def _parser() -> argparse.ArgumentParser:
 
     evaluate_prospective = sub.add_parser("evaluate-prospective")
     evaluate_prospective.add_argument("--run-root", type=Path, required=True)
+
+    interrupt_prospective = sub.add_parser("interrupt-prospective")
+    interrupt_prospective.add_argument("--run-root", type=Path, required=True)
+    interrupt_prospective.add_argument("--reason-code", required=True)
 
     open_cycle = sub.add_parser("open-cycle")
     open_cycle.add_argument("--run-root", type=Path, required=True)
@@ -104,6 +109,11 @@ def main(argv: list[str] | None = None) -> int:
         ),
         "evaluate-prospective": lambda: evaluate_prospective_research(
             run_root=args.run_root,
+        ),
+        "interrupt-prospective": lambda: interrupt_prospective_research(
+            run_root=args.run_root,
+            reason_code=args.reason_code,
+            recorded_at=datetime.now(UTC),
         ),
         "open-cycle": lambda: open_research_cycle(
             run_root=args.run_root, cycle_index=args.cycle_index

@@ -56,6 +56,10 @@ from ..infrastructure.offline_portfolio import (
 
 
 EVIDENCE_CLASS = "SEEN_V1_DIAGNOSTIC_REPLAY"
+AGENT_JUDGMENT_EVIDENCE_LABEL = "PRACTICAL_SINGLE_AGENT_JUDGMENT"
+FUNDING_PROXY_STATUS = (
+    "MODELED_OKX_REALIZED_RATE_WITH_CLOSED_15M_TRADE_PRICE_PROXY_ACCRUAL"
+)
 SYSTEM_MODE = "LOCAL_PAPER_RESEARCH_NON_EXECUTABLE"
 EXECUTION_AUTHORITY = "NONE_LOCAL_SIMULATION"
 PNL_RECONCILIATION_TOLERANCE_USDT = Decimal("0.000000000001")
@@ -73,6 +77,7 @@ REQUIRED_PATH_CLASSES = frozenset(
         "NORMAL_PULLBACK",
         "EXHAUSTION_OR_FAILURE",
         "RANGE_REFORMATION",
+        "OTHER_OR_UNKNOWN",
     }
 )
 OPTIONAL_PATH_CLASSES = frozenset(
@@ -80,7 +85,6 @@ OPTIONAL_PATH_CLASSES = frozenset(
         "LIQUIDITY_STRESS",
         "EVENT_REPRICING",
         "DATA_ARTIFACT",
-        "OTHER_OR_UNKNOWN",
     }
 )
 PATH_CLASSES = REQUIRED_PATH_CLASSES | OPTIONAL_PATH_CLASSES
@@ -108,6 +112,23 @@ MECHANISM_IDS = frozenset(
 SUPPORT_LEVELS = frozenset(
     {"DOMINANT", "SUPPORTED", "PLAUSIBLE", "WEAK", "INVALIDATED", "UNKNOWN"}
 )
+EVIDENCE_PERSPECTIVES = frozenset(
+    {
+        "PRICE_STRUCTURE",
+        "ORDER_FLOW",
+        "LIQUIDITY",
+        "LEVERAGE_CROWDING",
+        "VOLATILITY",
+        "PUBLIC_EVENT",
+        "CROSS_MARKET",
+        "DATA_QUALITY",
+        "EXECUTION",
+    }
+)
+EVIDENCE_DIRECTIONS = frozenset(
+    {"SUPPORT", "SOFT_CONTRADICTION", "HARD_FALSIFIER"}
+)
+ORDINAL_STRENGTHS = frozenset({"WEAK", "MODERATE", "STRONG"})
 PATH_CONFIDENCE_LEVELS = frozenset({"HIGH", "MEDIUM", "LOW", "UNKNOWN"})
 EPISTEMIC_TYPES = frozenset(
     {"OBSERVATION", "DERIVED_MEASURE", "INFERENCE", "HYPOTHESIS", "FORECAST", "POLICY"}
@@ -134,12 +155,20 @@ ACTION_TYPES = frozenset(
         "EXIT_WITH_REENTRY",
         "EXIT_STRATEGIC",
         "REENTER_CORE",
+        "REENTER_TACTICAL",
         "CANCEL_ORDER",
         "ACTIVATE_ORDER",
     }
 )
 NEW_RISK_ACTIONS = frozenset(
-    {"OPEN_CORE", "OPEN_TACTICAL", "ADD_CORE", "ADD_TACTICAL", "REENTER_CORE"}
+    {
+        "OPEN_CORE",
+        "OPEN_TACTICAL",
+        "ADD_CORE",
+        "ADD_TACTICAL",
+        "REENTER_CORE",
+        "REENTER_TACTICAL",
+    }
 )
 REDUCTION_ACTIONS = frozenset(
     {
@@ -446,22 +475,44 @@ def _evidence_rows(
     technical: Mapping[str, Mapping[str, Any]],
     measures: Mapping[str, Any],
     news: Sequence[Mapping[str, Any]],
+    source_version: str,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
 
-    def add(identifier: str, value: Any, source: str, limitation: str) -> None:
+    def add(
+        identifier: str,
+        value: Any,
+        source: str,
+        limitation: str,
+        dependency_group: str,
+        version: str | None = None,
+    ) -> None:
         rows.append(
             {
                 "evidence_ref": f"{symbol}:{identifier}",
                 "value": _canonical_source_value(value),
                 "available_at": observed_at,
                 "source": source,
+                "source_version": version or f"{source}:{source_version}",
+                "dependency_group": dependency_group,
                 "limitation": limitation,
             }
         )
 
-    add("mark", measures.get("price"), "PUBLIC_MARK_SNAPSHOT", "POINT_SNAPSHOT")
+    add(
+        "mark",
+        measures.get("price"),
+        "PUBLIC_MARK_SNAPSHOT",
+        "POINT_SNAPSHOT",
+        f"{symbol}:mark:{observed_at}",
+    )
     for timeframe, values in technical.items():
+        last_closed = values.get("last_closed_bar")
+        technical_version = (
+            str(last_closed.get("close_time"))
+            if isinstance(last_closed, Mapping) and last_closed.get("close_time")
+            else "UNKNOWN_NO_CLOSED_BAR"
+        )
         for key, value in values.items():
             if key in {"last_closed_bar", "status", "supports", "resistances"}:
                 continue
@@ -470,6 +521,7 @@ def _evidence_rows(
                 value,
                 f"CLOSED_BARS_{timeframe}",
                 "DERIVED_OBSERVATION_NOT_MECHANICAL_SIGNAL",
+                f"{symbol}:closed-bars:{timeframe}:{technical_version}",
             )
         for key in ("supports", "resistances"):
             add(
@@ -477,6 +529,7 @@ def _evidence_rows(
                 values.get(key),
                 f"CLOSED_BARS_{timeframe}",
                 "PIVOT_CANDIDATES_NOT_ORDER_LEVELS",
+                f"{symbol}:closed-bars:{timeframe}:{technical_version}",
             )
     mapping = {
         "flow": measures.get("directional_pressure_D", {}),
@@ -497,6 +550,7 @@ def _evidence_rows(
                         nested_value,
                         "PUBLIC_MARKET_SNAPSHOT",
                         "PROXY_OR_WINDOWED_OBSERVATION",
+                        f"{symbol}:{group}:{key}:{observed_at}",
                     )
             elif key != "interpretation_boundary":
                 add(
@@ -504,6 +558,7 @@ def _evidence_rows(
                     value,
                     "PUBLIC_MARKET_SNAPSHOT",
                     "PROXY_OR_WINDOWED_OBSERVATION",
+                    f"{symbol}:{group}:{key}:{observed_at}",
                 )
     for item in news:
         add(
@@ -511,8 +566,41 @@ def _evidence_rows(
             item["title"],
             "PUBLIC_NEWS_DISCOVERY_METADATA",
             "HEADLINE_METADATA_NOT_CAUSAL_OR_SENTIMENT_TRUTH",
+            f"{symbol}:news:{item['news_id']}",
+            f"PUBLIC_NEWS_DISCOVERY_METADATA:{item['news_id']}",
         )
     return rows
+
+
+def _timeframe_role_profile(symbol: str, underlying_session: str) -> dict[str, Any]:
+    if symbol in {"SNDKUSDT", "MUUSDT"}:
+        roles = {
+            "1w": "REFERENCE_EQUITY_TAIL_BACKGROUND_ONLY_WHEN_HISTORY_IS_ADEQUATE",
+            "1d": "REFERENCE_EQUITY_STRATEGIC_STRUCTURE_WITH_SESSION_GAP_CAVEAT",
+            "4h": "DERIVATIVE_REGIME_AND_REFERENCE_SESSION_TRANSITION",
+            "1h": "SETUP_AND_DYNAMIC_GEOMETRY",
+            "15m": "EXECUTION_PRESSURE_AND_FROZEN_BARRIER_REPLAY",
+        }
+        profile_kind = "EQUITY_REFERENCE_CONTINUOUS_DERIVATIVE"
+    else:
+        roles = {
+            "1w": "SYMBOL_SPECIFIC_TAIL_RISK_BACKGROUND",
+            "1d": "SYMBOL_SPECIFIC_STRATEGIC_STRUCTURE",
+            "4h": "SYMBOL_SPECIFIC_OPERATIONAL_REGIME",
+            "1h": "SYMBOL_SPECIFIC_SETUP_AND_DYNAMIC_GEOMETRY",
+            "15m": "SYMBOL_SPECIFIC_EXECUTION_PRESSURE_AND_BARRIER_REPLAY",
+        }
+        profile_kind = "CONTINUOUS_CRYPTO_DERIVATIVE"
+    return {
+        "profile_id": f"{symbol}:{profile_kind}:V1",
+        "symbol": symbol,
+        "profile_kind": profile_kind,
+        "underlying_session": underlying_session,
+        "ordered_high_to_low": ["1w", "1d", "4h", "1h", "15m"],
+        "roles": roles,
+        "information_flow": "HIGHER_ROLE_CONSTRAINS_LOWER_ROLE;NO_MAJORITY_VOTE",
+        "boundary": "SYMBOL_AND_MARKET_SPECIFIC_PROFILE_NOT_UNIVERSAL_BTC_ROLE_REUSE",
+    }
 
 
 def _news_rows(news: Mapping[str, Any], symbol: str, decision_at: str) -> list[dict[str, Any]]:
@@ -607,18 +695,22 @@ def _symbol_context(
     headlines = _news_rows(news, symbol, decision_at)
     measures = copy.deepcopy(dict(stored_measures))
     measures["timeframes"] = technical
+    source_version = str(source.get("raw_digest") or canonical_digest(raw))
     evidence = _evidence_rows(
         symbol,
         observed_at=observed_at,
         technical=technical,
         measures=measures,
         news=headlines,
+        source_version=source_version,
     )
+    underlying_session = str(source.get("underlying_session") or "UNKNOWN")
     return {
         "symbol": symbol,
         "venue": str(source.get("venue") or "UNKNOWN"),
         "instrument_kind": str(source.get("instrument_kind") or "UNKNOWN"),
-        "underlying_session": str(source.get("underlying_session") or "UNKNOWN"),
+        "underlying_session": underlying_session,
+        "timeframe_role_profile": _timeframe_role_profile(symbol, underlying_session),
         "reference_mode": str(source.get("reference_mode") or "UNKNOWN"),
         "observed_at": observed_at,
         "mark": canonical_decimal(_d(stored_measures.get("price"), "SOURCE_MARK_INVALID")),
@@ -637,7 +729,7 @@ def _symbol_context(
         "evidence_catalog": evidence,
         "funding_events": _canonical_source_value(source.get("funding_events", [])),
         "instrument_rules": _canonical_source_value(source.get("instrument_rules", {})),
-        "source_raw_digest": str(source.get("raw_digest") or "UNKNOWN"),
+        "source_raw_digest": source_version,
     }
 
 
@@ -669,12 +761,15 @@ def _cross_market_context(symbols: Mapping[str, Mapping[str, Any]]) -> dict[str,
     )
     for rank, row in enumerate(ranked, start=1):
         row["six_hour_strength_rank"] = rank
+    ordered_rows = sorted(ranked, key=lambda row: SYMBOLS.index(str(row["symbol"])))
     return {
         "evidence_ref": "cross_market:six-symbol:relative-strength",
         "available_at": _iso(
             max(_ts(str(symbols[symbol]["observed_at"])) for symbol in SYMBOLS)
         ),
-        "rows": sorted(ranked, key=lambda row: SYMBOLS.index(str(row["symbol"]))),
+        "dependency_group": "cross-market:six-symbol:relative-strength",
+        "source_version": f"CROSS_MARKET_RELATIVE_STRENGTH_V1:{canonical_digest(ordered_rows)}",
+        "rows": ordered_rows,
         "boundary": "RELATIVE_STRENGTH_IS_CROSS_SECTIONAL_OBSERVATION_NOT_CAUSAL_SIGNAL",
     }
 
@@ -759,6 +854,27 @@ def _initial_state(
             raise SingleAgentResearchError("SOURCE_INITIAL_POSITION_INVALID")
         lot_id = f"{run_id}:exogenous:{index:02d}"
         episode_id = f"{run_id}:{symbol}:episode-001"
+        initial_stop = (
+            None
+            if row.get("initial_stop_price") is None
+            else _d(row.get("initial_stop_price"), "SOURCE_INITIAL_POSITION_INVALID")
+        )
+        management_checkpoint = (
+            None
+            if row.get("management_checkpoint") is None
+            else _d(row.get("management_checkpoint"), "SOURCE_INITIAL_POSITION_INVALID")
+        )
+        if initial_stop is not None and not (
+            ZERO < initial_stop < entry
+            and management_checkpoint is not None
+            and management_checkpoint > entry
+            and row.get("risk_budget_usdt") is not None
+            and row.get("max_horizon_at") is not None
+        ):
+            raise SingleAgentResearchError("SOURCE_INITIAL_CONTRACT_INCOMPLETE")
+        geometry_id = str(
+            row.get("geometry_id") or f"{episode_id}:geometry-unset"
+        )
         lot = OfflineLot(
             lot_id=lot_id,
             instrument_id=symbol,
@@ -768,23 +884,32 @@ def _initial_state(
             quantity=quantity,
             remaining_quantity=quantity,
             entry_price=entry,
-            stop_price=None,
+            stop_price=initial_stop,
             target_price=None,
             opened_at=_ts(activated_at),
             episode_id=episode_id,
             stage_id=f"{episode_id}:genesis",
-            geometry_id=f"{episode_id}:geometry-unset",
+            geometry_id=geometry_id,
         )
         lots.append(lot)
         lot_contracts[lot_id] = {
             "lot_id": lot_id,
             "episode_id": episode_id,
             "role": "CORE",
-            "exit_intent": "EXOGENOUS_RECONCILIATION_REQUIRED",
-            "risk_budget_usdt": None,
-            "management_checkpoint": None,
-            "max_horizon_at": None,
-            "protection_active_from": None,
+            "exit_intent": str(
+                row.get("exit_intent") or "EXOGENOUS_RECONCILIATION_REQUIRED"
+            ),
+            "risk_budget_usdt": row.get("risk_budget_usdt"),
+            "management_checkpoint": (
+                None
+                if management_checkpoint is None
+                else canonical_decimal(management_checkpoint)
+            ),
+            "management_checkpoint_id": row.get("management_checkpoint_id"),
+            "max_horizon_at": row.get("max_horizon_at"),
+            "protection_active_from": (
+                activated_at if initial_stop is not None else None
+            ),
             "geometry_id": lot.geometry_id,
             "checkpoint_event_ids": [],
         }
@@ -793,17 +918,36 @@ def _initial_state(
             "revision": 0,
             "previous_episode_digest": None,
             "strategic_status": "CHALLENGED",
-            "exposure_status": "EXPOSED",
+            "exposure_status": "EXPOSED_CORE",
             "primary_direction": "LONG",
             "primary_horizon": "UNDECLARED_GENESIS",
             "market_regime": "UNKNOWN_REQUIRES_GENESIS_REVIEW",
             "origin_hypothesis": "EXOGENOUS_INITIAL_POSITION_THESIS_UNDECLARED",
             "paths": [],
-            "primary_path_id": None,
-            "hard_invalidators": ["GENESIS_THESIS_UNDECLARED"],
+            "evidence_ledger": [],
+            "evidence_aggregation": {},
+            "consumed_evidence_keys": [],
+            "operational_lead_path_id": None,
+            "runner_up_path_id": None,
+            "competition_set_status": "UNKNOWN_NO_VALID_COMPETITION_SET",
+            "active_primitive_mechanism_ids": ["OTHER"],
+            "hard_invalidators": [],
             "pending_observations": ["GENESIS_REVIEW_REQUIRED"],
             "review_by": str(first_context["decision_at"]),
-            "geometry": None,
+            "geometry": (
+                None
+                if initial_stop is None
+                else {
+                    "geometry_id": geometry_id,
+                    "status": "EXOGENOUS_GENESIS_PROTECTION_ONLY",
+                    "hard_stop": canonical_decimal(initial_stop),
+                    "management_checkpoint": canonical_decimal(
+                        management_checkpoint
+                    ),
+                    "valid_until": str(row["max_horizon_at"]),
+                    "basis": "FROZEN_GENESIS_1H_ATR_NOT_A_MARKET_PATH_SIGNAL",
+                }
+            ),
             "exit_reason": None,
             "reentry_contract": None,
         }
@@ -849,7 +993,7 @@ def _initial_state(
     funding_observed = (
         isinstance(funding_policy, Mapping)
         and funding_policy.get("status")
-        == "APPLY_OBSERVED_OKX_REALIZED_FUNDING_HISTORY"
+        == FUNDING_PROXY_STATUS
     )
     value = {
         "schema_id": "single_agent_accepted_state",
@@ -871,7 +1015,7 @@ def _initial_state(
         "action_fidelity_failures": [],
         "state_continuity_failures": [],
         "funding_status": (
-            "OBSERVED_OKX_REALIZED_FUNDING_APPLIED"
+            FUNDING_PROXY_STATUS
             if funding_observed
             else "UNKNOWN_NOT_IN_V1_PNL"
         ),
@@ -1107,7 +1251,10 @@ def _marks(context: Mapping[str, Any]) -> dict[str, Decimal]:
 
 
 def _snapshot_document(
-    snapshot: Any, *, funding_usdt: Decimal | None = None
+    snapshot: Any,
+    *,
+    funding_usdt: Decimal | None = None,
+    cost_aware_open_risk_usdt: Decimal | None = None,
 ) -> dict[str, Any]:
     adjusted_net = None if funding_usdt is None else snapshot.net_pnl + funding_usdt
     adjusted_equity = None if funding_usdt is None else snapshot.equity + funding_usdt
@@ -1121,7 +1268,12 @@ def _snapshot_document(
         "funding_status": (
             "UNKNOWN_NOT_IN_V1_PNL"
             if funding_usdt is None
-            else "OBSERVED_OKX_REALIZED_FUNDING_APPLIED"
+            else FUNDING_PROXY_STATUS
+        ),
+        "funding_model_boundary": (
+            "MISSING_NOT_ZERO"
+            if funding_usdt is None
+            else "REALIZED_PUBLIC_RATE_TIMES_OPEN_QUANTITY_TIMES_LATEST_CLOSED_15M_TRADE_PRICE_PROXY;NOT_TRUE_SETTLEMENT_MARK"
         ),
         "net_pnl_before_unknown_funding_usdt": canonical_decimal(snapshot.net_pnl),
         "equity_before_unknown_funding_usdt": canonical_decimal(snapshot.equity),
@@ -1135,7 +1287,16 @@ def _snapshot_document(
         "open_risk_to_stop_usdt": (
             None
             if snapshot.open_risk_to_stop is None
-            else canonical_decimal(snapshot.open_risk_to_stop)
+            else canonical_decimal(
+                snapshot.open_risk_to_stop
+                if cost_aware_open_risk_usdt is None
+                else cost_aware_open_risk_usdt
+            )
+        ),
+        "open_risk_semantics": (
+            "ENTRY_TO_REGISTERED_STOP_WITHOUT_EXECUTION_COST_LEGACY"
+            if cost_aware_open_risk_usdt is None
+            else "CURRENT_MARK_TO_SLIPPAGE_ADJUSTED_STOP_PLUS_EXIT_FEE"
         ),
         "unprotected_lot_ids": list(snapshot.unprotected_lot_ids),
     }
@@ -1251,7 +1412,10 @@ def _apply_due_funding(
         if event_time > through or available_at > decision_at:
             continue
         rate = _d(event.get("funding_rate"), "FUNDING_EVENT_INVALID")
-        mark = _d(event.get("settlement_mark_proxy"), "FUNDING_EVENT_INVALID")
+        mark = _d(
+            event.get("settlement_price_proxy", event.get("settlement_mark_proxy")),
+            "FUNDING_EVENT_INVALID",
+        )
         if cumulative_funding is None:
             raise SingleAgentResearchError("FUNDING_STATUS_CONFLICT")
         event_amount = ZERO
@@ -1274,17 +1438,20 @@ def _apply_due_funding(
         processed_ids.add(event_id)
         emitted.append(
             {
-                "event_type": "FUNDING_SETTLEMENT_APPLIED",
+                "event_type": "FUNDING_PROXY_ACCRUAL_APPLIED",
                 "event_id": event_id,
                 "symbol": symbol,
                 "occurred_at": _iso(event_time),
                 "available_at": _iso(available_at),
                 "funding_rate": canonical_decimal(rate),
-                "settlement_mark_proxy": canonical_decimal(mark),
+                "settlement_price_proxy": canonical_decimal(mark),
                 "funding_usdt": canonical_decimal(event_amount),
                 "lots": lot_rows,
                 "source": event.get("source"),
-                "mark_basis": event.get("settlement_mark_basis"),
+                "price_proxy_basis": event.get(
+                    "settlement_price_basis", event.get("settlement_mark_basis")
+                ),
+                "model_boundary": "NOT_TRUE_VENUE_SETTLEMENT_MARK_OR_ACCOUNT_CASHFLOW",
             }
         )
     return cumulative_funding, emitted
@@ -1553,6 +1720,160 @@ def _process_bars(
             )
             events.extend(funding_events)
 
+        ticker_proxy = (
+            context["symbols"][symbol]
+            .get("market_proxies", {})
+            .get("ticker_24h", {})
+        )
+        decision_trade_value = (
+            ticker_proxy.get("last") if isinstance(ticker_proxy, Mapping) else None
+        )
+        if decision_trade_value is not None:
+            decision_trade = _d(
+                decision_trade_value, "DECISION_TRADE_PRICE_INVALID"
+            )
+            for lot in sorted(
+                _open_lots(portfolio, symbol), key=lambda item: item.lot_id
+            ):
+                contract = lot_contracts.get(lot.lot_id, {})
+                active_from_value = contract.get("protection_active_from")
+                if (
+                    not active_from_value
+                    or _ts(str(active_from_value)) > decision_at
+                ):
+                    continue
+                stop_crossed = lot.stop_price is not None and (
+                    decision_trade <= lot.stop_price
+                    if lot.side is LotSide.LONG
+                    else decision_trade >= lot.stop_price
+                )
+                if stop_crossed:
+                    assert lot.stop_price is not None
+                    reference = (
+                        min(lot.stop_price, decision_trade)
+                        if lot.side is LotSide.LONG
+                        else max(lot.stop_price, decision_trade)
+                    )
+                    price = _stop_fill(
+                        reference, lot.side, policy["stop_slippage_bps"]
+                    )
+                    portfolio = _close_quantity(
+                        portfolio,
+                        lot=lot,
+                        quantity=lot.remaining_quantity,
+                        price=price,
+                        fee_rate=policy["taker_fee_rate"],
+                        occurred_at=decision_at,
+                        reason="PROTECTIVE_STOP_VISIBLE_LAST_TRADE",
+                        fill_id=f"decision:{context['cycle_index']}:{lot.lot_id}:stop",
+                    )
+                    events.append(
+                        {
+                            "event_type": "PROTECTIVE_STOP_FILLED",
+                            "symbol": symbol,
+                            "lot_id": lot.lot_id,
+                            "occurred_at": _iso(decision_at),
+                            "fill_price": canonical_decimal(price),
+                            "trigger_source": "VISIBLE_PUBLIC_LAST_TRADE_AT_DECISION",
+                        }
+                    )
+                    episode = episodes.get(symbol)
+                    if (
+                        lot.role is LotRole.CORE
+                        and isinstance(episode, Mapping)
+                        and episode.get("strategic_status")
+                        in {"ACTIVE", "CHALLENGED"}
+                        and not any(
+                            item.role is LotRole.CORE
+                            for item in _open_lots(portfolio, symbol)
+                        )
+                    ):
+                        updated = copy.deepcopy(dict(episode))
+                        updated["reentry_contract"] = _new_reentry_obligation(
+                            episode=episode,
+                            symbol=symbol,
+                            exit_time=_iso(decision_at),
+                            exit_price=price,
+                            reason="PROTECTIVE_STOP_FILLED_STRATEGIC_THESIS_NOT_INVALIDATED",
+                            next_review_at=_next_review_at(context),
+                        )
+                        updated["revision"] = int(updated["revision"]) + 1
+                        updated["previous_episode_digest"] = episode[
+                            "episode_digest"
+                        ]
+                        updated.pop("episode_digest", None)
+                        episodes[symbol] = self_digest(
+                            updated, "episode_digest"
+                        )
+                    continue
+                target_crossed = (
+                    lot.role is LotRole.TACTICAL
+                    and lot.target_price is not None
+                    and (
+                        decision_trade >= lot.target_price
+                        if lot.side is LotSide.LONG
+                        else decision_trade <= lot.target_price
+                    )
+                )
+                if target_crossed:
+                    assert lot.target_price is not None
+                    portfolio = _close_quantity(
+                        portfolio,
+                        lot=lot,
+                        quantity=lot.remaining_quantity,
+                        price=lot.target_price,
+                        fee_rate=policy["maker_fee_rate"],
+                        occurred_at=decision_at,
+                        reason="TACTICAL_TARGET_VISIBLE_LAST_TRADE",
+                        fill_id=f"decision:{context['cycle_index']}:{lot.lot_id}:target",
+                    )
+                    events.append(
+                        {
+                            "event_type": "TACTICAL_TARGET_FILLED",
+                            "symbol": symbol,
+                            "lot_id": lot.lot_id,
+                            "occurred_at": _iso(decision_at),
+                            "fill_price": canonical_decimal(lot.target_price),
+                            "trigger_source": "VISIBLE_PUBLIC_LAST_TRADE_AT_DECISION",
+                            "market_exit_after_trigger_forbidden": True,
+                        }
+                    )
+                    continue
+                checkpoint_value = contract.get("management_checkpoint")
+                checkpoint_id = contract.get("management_checkpoint_id")
+                emitted = set(contract.get("checkpoint_event_ids", []))
+                if (
+                    lot.role is LotRole.CORE
+                    and checkpoint_value is not None
+                    and checkpoint_id
+                    and checkpoint_id not in emitted
+                    and (
+                        decision_trade
+                        >= _d(checkpoint_value, "LOT_CONTRACT_INVALID")
+                        if lot.side is LotSide.LONG
+                        else decision_trade
+                        <= _d(checkpoint_value, "LOT_CONTRACT_INVALID")
+                    )
+                ):
+                    event = {
+                        "event_id": f"decision:{context['cycle_index']}:{lot.lot_id}:{checkpoint_id}",
+                        "event_type": "CORE_MANAGEMENT_CHECKPOINT_REACHED",
+                        "symbol": symbol,
+                        "lot_id": lot.lot_id,
+                        "episode_id": lot.episode_id,
+                        "management_checkpoint_id": checkpoint_id,
+                        "management_checkpoint": checkpoint_value,
+                        "occurred_at": _iso(decision_at),
+                        "trigger_source": "VISIBLE_PUBLIC_LAST_TRADE_AT_DECISION",
+                        "automatic_exit": False,
+                    }
+                    target_events.append(event)
+                    events.append(event)
+                    contract.setdefault("checkpoint_event_ids", []).append(
+                        checkpoint_id
+                    )
+                    lot_contracts[lot.lot_id] = contract
+
     for symbol, episode in episodes.items():
         if isinstance(episode, Mapping):
             episodes[symbol] = _resolve_episode_exposure(
@@ -1582,11 +1903,20 @@ def _compact_market_for_agent(context: Mapping[str, Any]) -> dict[str, Any]:
         row = compact["symbols"][symbol]
         row.pop("execution_bars_15m", None)
         row["evidence_catalog"] = [
-            evidence["evidence_ref"] for evidence in row["evidence_catalog"]
+            {
+                "evidence_ref": evidence["evidence_ref"],
+                "available_at": evidence["available_at"],
+                "source": evidence["source"],
+                "source_version": evidence["source_version"],
+                "dependency_group": evidence["dependency_group"],
+                "limitation": evidence["limitation"],
+            }
+            for evidence in row["evidence_catalog"]
         ]
         row["evidence_catalog_boundary"] = (
-            "REFERENCES_BIND_TO_THE_FULL_FROZEN_CONTEXT; TECHNICALS_ARE_DERIVED_OBSERVATIONS, "
-            "MARKET_FIELDS_ARE_SNAPSHOTS_OR_PROXIES, AND_NEWS_IS_HEADLINE_METADATA"
+            "METADATA_BINDS_TO_THE_FULL_FROZEN_CONTEXT; DEPENDENCY_GROUP_IS_AUTHORITATIVE_FOR_DEDUP; "
+            "TECHNICALS_ARE_DERIVED_OBSERVATIONS, MARKET_FIELDS_ARE_SNAPSHOTS_OR_PROXIES, "
+            "AND_NEWS_IS_HEADLINE_METADATA"
         )
         keep_by_timeframe = {"15m": 12, "1h": 12, "4h": 8, "1d": 8, "1w": 6}
         row["recent_closed_bars"] = {
@@ -1615,20 +1945,15 @@ def _risk_summary(
     risk_cap_equity = min(effective_equity, portfolio.initial_equity)
     peak = _d(state["peak_equity_usdt"], "STATE_EQUITY_INVALID")
     drawdown = ZERO if peak <= ZERO else max(ZERO, (peak - effective_equity) / peak)
-    symbol_risk: dict[str, Decimal] = {symbol: ZERO for symbol in SYMBOLS}
-    portfolio_risk = ZERO
-    for lot in _open_lots(portfolio):
-        if lot.stop_price is None:
-            continue
-        adverse = (
-            max(lot.entry_price - lot.stop_price, ZERO)
-            if lot.side is LotSide.LONG
-            else max(lot.stop_price - lot.entry_price, ZERO)
-        ) * lot.remaining_quantity * lot.contract_multiplier
-        symbol_risk[lot.instrument_id] += adverse
-        portfolio_risk += adverse
+    portfolio_risk, symbol_risk = _current_open_risk(
+        portfolio, marks=marks, policy=policy
+    )
     return {
-        "snapshot": _snapshot_document(snapshot, funding_usdt=funding),
+        "snapshot": _snapshot_document(
+            snapshot,
+            funding_usdt=funding,
+            cost_aware_open_risk_usdt=portfolio_risk,
+        ),
         "risk_cap_equity_usdt": canonical_decimal(risk_cap_equity),
         "drawdown_fraction": canonical_decimal(drawdown),
         "new_risk_allowed_by_drawdown": drawdown < policy["drawdown_fraction"],
@@ -1641,6 +1966,7 @@ def _risk_summary(
         "symbol_risk_cap_usdt": canonical_decimal(risk_cap_equity * policy["symbol_risk_fraction"]),
         "gross_cap_usdt": canonical_decimal(effective_equity * policy["gross_multiple"]),
         "symbol_notional_cap_usdt": canonical_decimal(effective_equity * policy["symbol_notional_fraction"]),
+        "open_risk_semantics": "CURRENT_MARK_TO_SLIPPAGE_ADJUSTED_STOP_PLUS_EXIT_FEE",
         "boundary": "RISK_KERNEL_MAY_VETO_BUT_DOES_NOT_PRESELECT_OR_DELETE_ACTIONS",
     }
 
@@ -1657,12 +1983,13 @@ def _agent_decision_contract() -> dict[str, Any]:
                 "agent_context_digest",
                 "pre_decision_state_digest",
                 "strategy_playbook_sha256",
+                "evidence_label",
                 "symbol_decisions",
                 "portfolio_rationale",
                 "agent_attestation",
             ],
             "schema_id": "single_strategy_agent_decision",
-            "schema_version": "1.1.0",
+            "schema_version": "1.2.0",
         },
         "episode_transition": {
             "allowed_operations": [
@@ -1698,7 +2025,6 @@ def _agent_decision_contract() -> dict[str, Any]:
                 "path_class",
                 "mechanism_ids",
                 "support_level",
-                "probability_pct",
                 "confidence",
                 "theory_source_refs",
                 "thesis",
@@ -1725,7 +2051,27 @@ def _agent_decision_contract() -> dict[str, Any]:
             ],
             "allowed_mechanism_ids": sorted(MECHANISM_IDS),
             "identity_rule": "Retain the prior path_id for every surviving path_class.",
-            "probability_rule": "All path probability_pct values for one symbol must total exactly 100 within 0.000001 tolerance; they remain subjective evidence-constrained judgments.",
+            "support_rule": "Primitive mechanisms may coexist. support_level is ordinal and must never be normalized or interpreted as a mixture weight.",
+            "numeric_probability_rule": "probability_pct, sum-to-100, top-path probability, margin, entropy, and EV are forbidden because this contract has no registered partition proof or calibration authority.",
+        },
+        "evidence_ledger": {
+            "location": "symbol_decision.strategic_assessment.evidence_ledger",
+            "exact_fields": [
+                "evidence_id",
+                "available_at",
+                "perspective_id",
+                "dependency_group",
+                "target_ids",
+                "direction",
+                "ordinal_strength",
+                "quality",
+                "source_version",
+            ],
+            "allowed_perspectives": sorted(EVIDENCE_PERSPECTIVES),
+            "allowed_directions": sorted(EVIDENCE_DIRECTIONS),
+            "allowed_strengths": sorted(ORDINAL_STRENGTHS),
+            "quality": "VALID",
+            "aggregation": "FOR_EACH_TARGET_AND_DEPENDENCY_GROUP_KEEP_MAX_ABSOLUTE_STRENGTH_WITH_STABLE_EVIDENCE_ID_TIE_BREAK",
         },
         "analysis_trace": {
             "location": "symbol_decision.analysis_trace",
@@ -1747,13 +2093,17 @@ def _agent_decision_contract() -> dict[str, Any]:
         },
         "strategic_selection": {
             "required_fields": [
-                "primary_path_id",
+                "operational_lead_path_id",
                 "runner_up_path_id",
                 "path_selection_rationale",
                 "ranking_uncertainty",
-                "probability_boundary",
+                "support_boundary",
+                "competition_set_status",
+                "active_primitive_mechanism_ids",
                 "switch_conditions",
             ],
+            "competition_set_status": "UNKNOWN_NO_VALID_COMPETITION_SET",
+            "lead_boundary": "Operational lead and runner-up are action-ordering judgments, not normalized path probabilities or calibrated top-path claims.",
             "invalidation_rule": "INVALIDATE additionally requires invalidation_basis.matched_prior_hard_invalidator, invalidated_prior_premise, and current evidence_refs.",
             "genesis_rule": "An undeclared exogenous thesis is a governance gap, not a hard falsifier.",
         },
@@ -1783,15 +2133,22 @@ def _agent_decision_contract() -> dict[str, Any]:
                 "feasible",
                 "relative_utility",
                 "reason",
-                "applicable_path_ids",
-                "best_case",
-                "failure_case",
-                "opportunity_cost",
-                "risk_and_cost",
+                "path_conditioned_outcomes",
                 "hard_vetoes",
             ],
+            "path_conditioned_outcome_fields": [
+                "path_id",
+                "position_effect",
+                "compatibility",
+                "path_realization",
+                "failure_process",
+                "opportunity_cost",
+                "cost_and_risk",
+            ],
+            "coverage_rule": "Every action compares the operational lead, runner-up, and OTHER_OR_UNKNOWN residual with action-specific counterfactual text.",
         },
         "allowed_action_types": sorted(ACTION_TYPES),
+        "required_evidence_label": AGENT_JUDGMENT_EVIDENCE_LABEL,
         "boundary": "OUTPUT_INTERFACE_ONLY_DOES_NOT_PRESELECT_ANALYSIS_PATH_OR_ACTION",
     }
 
@@ -1835,7 +2192,7 @@ def open_research_cycle(*, run_root: Path, cycle_index: int) -> dict[str, Any]:
     agent_context = self_digest(
         {
             "schema_id": "single_strategy_agent_context",
-            "schema_version": "1.1.0",
+            "schema_version": "1.2.0",
             "run_id": manifest["run_id"],
             "cycle_index": cycle_index,
             "decision_at": context["decision_at"],
@@ -1901,16 +2258,24 @@ def open_research_cycle(*, run_root: Path, cycle_index: int) -> dict[str, Any]:
                         "sections": ["3.1 趋势延续", "3.3 target 事件", "3.4 role", "3.7 reentry", "3.9 动态几何", "3.10 多路径", "3.11 ABSTAIN"],
                     },
                     {
-                        "source_ref": "PLAYBOOK_V2:3-8_OPERATIONAL_FLOW",
-                        "document": "config/single_strategy_agent_research_playbook.v2.md",
-                        "sections": ["3. 数据与证据阶梯", "4. 多时间尺度职责", "5. 市场情绪", "6. 路径卡", "7. 路径选择", "8. 动作与仓位"],
+                        "source_ref": "BOUND_SINGLE_AGENT_PLAYBOOK:OPERATIONAL_FLOW",
+                        "document": manifest["strategy_playbook"]["path"],
+                        "sections": [
+                            "标的专属周期职责",
+                            "Evidence ledger 与依赖去重",
+                            "有限机制和动态路径",
+                            "八动作的真实路径反事实",
+                            "仓位、barrier、重入和成本",
+                        ],
                     },
                 ],
-                "probability_rule": "Each symbol path set must assign nonnegative probability_pct values totaling 100. These are evidence-constrained subjective judgments with an explicit confidence and calibration boundary, not proven frequencies.",
+                "evidence_label": AGENT_JUDGMENT_EVIDENCE_LABEL,
+                "competition_boundary": "Primitive mechanisms may coexist and use ordinal support. This run has no registered partition proof or calibration authority, so probability_pct, sum-to-100, top-path probability, margin, entropy, and EV are forbidden. Report UNKNOWN_NO_VALID_COMPETITION_SET plus an operational lead and runner-up for action ordering.",
+                "dependency_rule": "Copy the authoritative dependency_group/source_version/available_at from evidence_catalog; for one target and dependency group only the maximum absolute ordinal increment counts, with stable evidence_id tie break.",
                 "unknown_rule": "Missing evidence remains UNKNOWN; inference must be labeled as inference.",
                 "wait_rule": "WAIT requires a specific evidence gap, risk veto, or relative-utility reason plus a review obligation.",
                 "core_rule": "A CORE management checkpoint is an Agent review event, never an automatic full exit.",
-                "reentry_rule": "Flat exposure with a valid strategic thesis must preserve or resolve an explicit reentry contract.",
+                "reentry_rule": "A valid strategic thesis after CORE liquidation must preserve or resolve an explicit reentry contract; a prior tactical exit is restored with REENTER_TACTICAL or reviewed with an explicit WAIT obligation.",
                 "diagnostic_learning_boundary": (
                     "Known V1 failure classes and the frozen playbook are authorized guidance; this prospective cycle may use only public observations received by decision_at, prior accepted state, and already occurred fills. Later market observations remain unavailable until their scheduled cycle."
                     if manifest.get("evidence_class") == "PROSPECTIVE_24H_PUBLIC_PAPER"
@@ -1984,7 +2349,6 @@ def _validate_path_set(
     output: list[dict[str, Any]] = []
     classes: set[str] = set()
     identifiers: set[str] = set()
-    probability_total = ZERO
     old_by_class = {
         str(row.get("path_class")): str(row.get("path_id"))
         for row in (previous_episode or {}).get("paths", [])
@@ -1997,7 +2361,8 @@ def _validate_path_set(
         path_id = str(row.get("path_id") or "")
         support = str(row.get("support_level") or "")
         confidence = str(row.get("confidence") or "")
-        probability = _d(row.get("probability_pct"), "PATH_PROBABILITY_INVALID")
+        if "probability_pct" in row:
+            raise SingleAgentResearchError("PATH_NUMERIC_PROBABILITY_UNAUTHORIZED")
         if path_class not in PATH_CLASSES or path_class in classes:
             raise SingleAgentResearchError("COMPETING_PATH_SET_INCOMPLETE")
         if (
@@ -2005,8 +2370,6 @@ def _validate_path_set(
             or path_id in identifiers
             or support not in SUPPORT_LEVELS
             or confidence not in PATH_CONFIDENCE_LEVELS
-            or probability < ZERO
-            or probability > Decimal("100")
         ):
             raise SingleAgentResearchError("COMPETING_PATH_INVALID")
         if path_class in old_by_class and old_by_class[path_class] != path_id:
@@ -2055,7 +2418,6 @@ def _validate_path_set(
             "path_class": path_class,
             "mechanism_ids": mechanism_ids,
             "support_level": support,
-            "probability_pct": canonical_decimal(probability),
             "confidence": confidence,
             "theory_source_refs": theory_source_refs,
             "thesis": thesis,
@@ -2094,15 +2456,120 @@ def _validate_path_set(
         }
         classes.add(path_class)
         identifiers.add(path_id)
-        probability_total += probability
         output.append(normalized)
     if not REQUIRED_PATH_CLASSES.issubset(classes):
         raise SingleAgentResearchError("COMPETING_PATH_SET_INCOMPLETE")
     if old_by_class and not set(old_by_class).issubset(classes):
         raise SingleAgentResearchError("PATH_ID_CONTINUITY_VIOLATION")
-    if abs(probability_total - Decimal("100")) > Decimal("0.000001"):
-        raise SingleAgentResearchError("PATH_PROBABILITY_TOTAL_INVALID")
     return sorted(output, key=lambda row: PATH_CLASS_ORDER.index(row["path_class"]))
+
+
+def _validate_evidence_ledger(
+    ledger: Any,
+    *,
+    evidence_metadata: Mapping[str, Mapping[str, Any]],
+    valid_path_ids: set[str],
+    decision_at: str,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    if not isinstance(ledger, list) or not ledger:
+        raise SingleAgentResearchError("EVIDENCE_LEDGER_MISSING")
+    exact_fields = {
+        "evidence_id",
+        "available_at",
+        "perspective_id",
+        "dependency_group",
+        "target_ids",
+        "direction",
+        "ordinal_strength",
+        "quality",
+        "source_version",
+    }
+    normalized: list[dict[str, Any]] = []
+    evidence_ids: set[str] = set()
+    for item in ledger:
+        if not isinstance(item, Mapping) or set(item) != exact_fields:
+            raise SingleAgentResearchError("EVIDENCE_LEDGER_SCHEMA_INVALID")
+        evidence_id = str(item.get("evidence_id") or "")
+        perspective_id = str(item.get("perspective_id") or "")
+        dependency_group = str(item.get("dependency_group") or "")
+        direction = str(item.get("direction") or "")
+        ordinal_strength = str(item.get("ordinal_strength") or "")
+        quality = str(item.get("quality") or "")
+        source_version = str(item.get("source_version") or "")
+        target_ids = item.get("target_ids")
+        if (
+            not evidence_id
+            or evidence_id in evidence_ids
+            or evidence_id not in evidence_metadata
+            or perspective_id not in EVIDENCE_PERSPECTIVES
+            or not dependency_group
+            or direction not in EVIDENCE_DIRECTIONS
+            or ordinal_strength not in ORDINAL_STRENGTHS
+            or quality != "VALID"
+            or not source_version
+            or not isinstance(target_ids, list)
+            or not target_ids
+            or target_ids != sorted(set(target_ids))
+            or any(not isinstance(target, str) or target not in valid_path_ids for target in target_ids)
+        ):
+            raise SingleAgentResearchError("EVIDENCE_LEDGER_VALUE_INVALID")
+        metadata = evidence_metadata[evidence_id]
+        available_at = str(item.get("available_at") or "")
+        if (
+            available_at != str(metadata.get("available_at") or "")
+            or dependency_group != str(metadata.get("dependency_group") or "")
+            or source_version != str(metadata.get("source_version") or "")
+            or _ts(available_at) > _ts(decision_at)
+        ):
+            raise SingleAgentResearchError("EVIDENCE_LEDGER_LINEAGE_INVALID")
+        normalized.append(
+            {
+                "evidence_id": evidence_id,
+                "available_at": available_at,
+                "perspective_id": perspective_id,
+                "dependency_group": dependency_group,
+                "target_ids": list(target_ids),
+                "direction": direction,
+                "ordinal_strength": ordinal_strength,
+                "quality": quality,
+                "source_version": source_version,
+            }
+        )
+        evidence_ids.add(evidence_id)
+
+    strength_value = {"WEAK": 1, "MODERATE": 2, "STRONG": 3}
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for item in normalized:
+        for target_id in item["target_ids"]:
+            grouped.setdefault((target_id, item["dependency_group"]), []).append(item)
+    selected: dict[str, list[dict[str, Any]]] = {target: [] for target in valid_path_ids}
+    for (target_id, _), candidates in sorted(grouped.items()):
+        def priority(candidate: Mapping[str, Any]) -> tuple[int, str]:
+            magnitude = 4 if candidate["direction"] == "HARD_FALSIFIER" else strength_value[candidate["ordinal_strength"]]
+            return (-magnitude, str(candidate["evidence_id"]))
+
+        selected[target_id].append(sorted(candidates, key=priority)[0])
+    aggregation: dict[str, dict[str, Any]] = {}
+    for target_id in sorted(valid_path_ids):
+        winners = sorted(selected[target_id], key=lambda item: (item["dependency_group"], item["evidence_id"]))
+        net_delta = 0
+        hard_ids: list[str] = []
+        for winner in winners:
+            if winner["direction"] == "HARD_FALSIFIER":
+                net_delta -= 4
+                hard_ids.append(winner["evidence_id"])
+            elif winner["direction"] == "SOFT_CONTRADICTION":
+                net_delta -= strength_value[winner["ordinal_strength"]]
+            else:
+                net_delta += strength_value[winner["ordinal_strength"]]
+        aggregation[target_id] = {
+            "aggregator": "MAX_ABSOLUTE_STRENGTH_THEN_EVIDENCE_ID",
+            "dependency_group_count": len(winners),
+            "selected_evidence_ids": [winner["evidence_id"] for winner in winners],
+            "hard_falsifier_evidence_ids": hard_ids,
+            "net_ordinal_delta": net_delta,
+        }
+    return sorted(normalized, key=lambda item: item["evidence_id"]), aggregation
 
 
 def _validate_observation_requests(
@@ -2191,18 +2658,30 @@ def _validate_symbol_decision(
     if not isinstance(row, Mapping):
         raise SingleAgentResearchError("SYMBOL_DECISION_INVALID")
     evidence_catalog = agent_context["market"]["symbols"][symbol]["evidence_catalog"]
-    valid_evidence = {
-        str(item["evidence_ref"] if isinstance(item, Mapping) else item)
+    evidence_metadata = {
+        str(item["evidence_ref"]): item
         for item in evidence_catalog
-        if (isinstance(item, str) and item)
-        or (isinstance(item, Mapping) and item.get("evidence_ref"))
+        if isinstance(item, Mapping) and item.get("evidence_ref")
     }
+    valid_evidence = set(evidence_metadata)
     cross_market = agent_context["market"].get("cross_market", {})
     cross_market_ref = (
         cross_market.get("evidence_ref") if isinstance(cross_market, Mapping) else None
     )
     if isinstance(cross_market_ref, str) and cross_market_ref:
         valid_evidence.add(cross_market_ref)
+        evidence_metadata[cross_market_ref] = {
+            "available_at": cross_market.get("available_at"),
+            "dependency_group": cross_market.get("dependency_group"),
+            "source_version": cross_market.get("source_version"),
+        }
+    if not valid_evidence or any(
+        not metadata.get("available_at")
+        or not metadata.get("dependency_group")
+        or not metadata.get("source_version")
+        for metadata in evidence_metadata.values()
+    ):
+        raise SingleAgentResearchError("EVIDENCE_CATALOG_LINEAGE_MISSING")
     theory_catalog = agent_context["agent_task"].get("theory_source_catalog", [])
     valid_theory_sources = {
         str(item.get("source_ref"))
@@ -2340,14 +2819,85 @@ def _validate_symbol_decision(
         decision_at=str(agent_context["decision_at"]),
     )
     valid_path_ids = {item["path_id"] for item in paths}
-    primary_path_id = str(assessment.get("primary_path_id") or "")
-    runner_up_path_id = str(assessment.get("runner_up_path_id") or "")
-    if (
-        primary_path_id not in valid_path_ids
-        or runner_up_path_id not in valid_path_ids
-        or runner_up_path_id == primary_path_id
+    evidence_ledger, evidence_aggregation = _validate_evidence_ledger(
+        assessment.get("evidence_ledger"),
+        evidence_metadata=evidence_metadata,
+        valid_path_ids=valid_path_ids,
+        decision_at=str(agent_context["decision_at"]),
+    )
+    current_evidence_keys = {
+        f"{item['evidence_id']}|{item['dependency_group']}|{target_id}"
+        for item in evidence_ledger
+        for target_id in item["target_ids"]
+    }
+    prior_evidence_keys = set(
+        (previous_episode or {}).get("consumed_evidence_keys", [])
+    )
+    if current_evidence_keys.intersection(prior_evidence_keys):
+        raise SingleAgentResearchError("EVIDENCE_INCREMENT_REUSED")
+    consumed_evidence_keys = sorted(prior_evidence_keys | current_evidence_keys)
+    ledger_by_evidence = {item["evidence_id"]: item for item in evidence_ledger}
+    for path in paths:
+        for evidence_ref in path["evidence_for_refs"]:
+            ledger_row = ledger_by_evidence.get(evidence_ref)
+            if (
+                ledger_row is None
+                or path["path_id"] not in ledger_row["target_ids"]
+                or ledger_row["direction"] != "SUPPORT"
+            ):
+                raise SingleAgentResearchError("PATH_EVIDENCE_LEDGER_MISMATCH")
+        for evidence_ref in path["evidence_against_refs"]:
+            ledger_row = ledger_by_evidence.get(evidence_ref)
+            if (
+                ledger_row is None
+                or path["path_id"] not in ledger_row["target_ids"]
+                or ledger_row["direction"] == "SUPPORT"
+            ):
+                raise SingleAgentResearchError("PATH_EVIDENCE_LEDGER_MISMATCH")
+    if any(
+        key in assessment
+        for key in {
+            "primary_path_id",
+            "probability_boundary",
+            "top_path_probability",
+            "margin",
+            "entropy",
+        }
     ):
-        raise SingleAgentResearchError("PRIMARY_PATH_INVALID")
+        raise SingleAgentResearchError("PATH_NUMERIC_COMPETITION_UNAUTHORIZED")
+    operational_lead_path_id = str(assessment.get("operational_lead_path_id") or "")
+    runner_up_path_id = str(assessment.get("runner_up_path_id") or "")
+    path_class_by_id = {item["path_id"]: item["path_class"] for item in paths}
+    if (
+        operational_lead_path_id not in valid_path_ids
+        or runner_up_path_id not in valid_path_ids
+        or runner_up_path_id == operational_lead_path_id
+        or path_class_by_id[operational_lead_path_id] in {"OTHER_OR_UNKNOWN", "DATA_ARTIFACT"}
+        or path_class_by_id[runner_up_path_id] in {"OTHER_OR_UNKNOWN", "DATA_ARTIFACT"}
+    ):
+        raise SingleAgentResearchError("OPERATIONAL_PATH_ORDER_INVALID")
+    residual_path_id = next(
+        item["path_id"] for item in paths if item["path_class"] == "OTHER_OR_UNKNOWN"
+    )
+    competition_set_status = str(assessment.get("competition_set_status") or "")
+    if competition_set_status != "UNKNOWN_NO_VALID_COMPETITION_SET":
+        raise SingleAgentResearchError("COMPETITION_SET_STATUS_INVALID")
+    active_primitive_mechanism_ids = _string_list(
+        assessment.get("active_primitive_mechanism_ids", []),
+        "ACTIVE_MECHANISM_SET_INVALID",
+        allow_empty=False,
+    )
+    declared_mechanisms = {
+        mechanism for path in paths for mechanism in path["mechanism_ids"]
+    }
+    if (
+        active_primitive_mechanism_ids != sorted(set(active_primitive_mechanism_ids))
+        or any(
+            mechanism not in MECHANISM_IDS or mechanism not in declared_mechanisms
+            for mechanism in active_primitive_mechanism_ids
+        )
+    ):
+        raise SingleAgentResearchError("ACTIVE_MECHANISM_SET_INVALID")
     path_selection_rationale = str(assessment.get("path_selection_rationale") or "").strip()
     ranking_uncertainty = str(assessment.get("ranking_uncertainty") or "").strip()
     switch_conditions = _string_list(
@@ -2355,7 +2905,8 @@ def _validate_symbol_decision(
         "PATH_SWITCH_CONDITION_INVALID",
         allow_empty=False,
     )
-    if not path_selection_rationale or not ranking_uncertainty:
+    support_boundary = str(assessment.get("support_boundary") or "").strip()
+    if not path_selection_rationale or not ranking_uncertainty or not support_boundary:
         raise SingleAgentResearchError("PATH_SELECTION_RATIONALE_MISSING")
     primary_direction = str(assessment.get("primary_direction") or "")
     if primary_direction not in {"LONG", "SHORT", "NEUTRAL"}:
@@ -2433,21 +2984,39 @@ def _validate_symbol_decision(
         raise SingleAgentResearchError("ACTION_COMPARISON_INCOMPLETE")
     comparison_rows: list[dict[str, Any]] = []
     seen_classes: set[str] = set()
+    narrative_signatures: set[tuple[str, str, str, str]] = set()
+    position_effect_by_class = {
+        "HOLD": "MAINTAIN_EXPOSURE",
+        "OPEN": "INCREASE_EXPOSURE",
+        "ADD": "INCREASE_EXPOSURE",
+        "REDUCE": "DECREASE_EXPOSURE",
+        "PARTIAL_TAKE_PROFIT": "DECREASE_EXPOSURE",
+        "EXIT": "EXIT_SCOPE_EXPOSURE",
+        "REENTER": "RESTORE_EXPOSURE",
+        "WAIT": "NO_EXPOSURE_CHANGE",
+    }
+    open_lots = [
+        lot
+        for lot in agent_context["accepted_strategy_state"]["portfolio"].get("lots", [])
+        if isinstance(lot, Mapping)
+        and lot.get("instrument_id") == symbol
+        and _d(lot.get("remaining_quantity"), "ACTION_COMPARISON_POSITION_INVALID") > ZERO
+    ]
+    has_open_exposure = bool(open_lots)
+    comparison_path_ids = {
+        operational_lead_path_id,
+        runner_up_path_id,
+        residual_path_id,
+    }
     for item in comparisons:
         if not isinstance(item, Mapping):
             raise SingleAgentResearchError("ACTION_COMPARISON_INVALID")
         action_class = str(item.get("action_class") or "")
         reason = str(item.get("reason") or "").strip()
         relative_utility = str(item.get("relative_utility") or "").strip()
-        best_case = str(item.get("best_case") or "").strip()
-        failure_case = str(item.get("failure_case") or "").strip()
-        opportunity_cost = str(item.get("opportunity_cost") or "").strip()
-        risk_and_cost = str(item.get("risk_and_cost") or "").strip()
         feasible = item.get("feasible")
-        applicable_path_ids = _string_list(
-            item.get("applicable_path_ids", []),
-            "ACTION_COMPARISON_PATH_INVALID",
-            allow_empty=False,
+        hard_vetoes = _string_list(
+            item.get("hard_vetoes", []), "ACTION_COMPARISON_VETO_INVALID"
         )
         if (
             action_class not in COMPARISON_CLASSES
@@ -2455,27 +3024,98 @@ def _validate_symbol_decision(
             or not isinstance(feasible, bool)
             or not reason
             or not relative_utility
-            or not best_case
-            or not failure_case
-            or not opportunity_cost
-            or not risk_and_cost
-            or any(path_id not in valid_path_ids for path_id in applicable_path_ids)
+            or (not feasible and not hard_vetoes)
+            or (feasible and hard_vetoes)
         ):
             raise SingleAgentResearchError("ACTION_COMPARISON_INVALID")
+        if action_class in {"HOLD", "REDUCE", "PARTIAL_TAKE_PROFIT", "EXIT"} and feasible != has_open_exposure:
+            raise SingleAgentResearchError("ACTION_COMPARISON_POSITION_INCONSISTENT")
+        if action_class == "ADD" and feasible and not has_open_exposure:
+            raise SingleAgentResearchError("ACTION_COMPARISON_POSITION_INCONSISTENT")
+        if action_class == "OPEN" and feasible and has_open_exposure:
+            raise SingleAgentResearchError("ACTION_COMPARISON_POSITION_INCONSISTENT")
+        conditioned = item.get("path_conditioned_outcomes")
+        if not isinstance(conditioned, list) or len(conditioned) != 3:
+            raise SingleAgentResearchError("ACTION_PATH_COUNTERFACTUAL_INCOMPLETE")
+        normalized_outcomes: list[dict[str, Any]] = []
+        seen_path_ids: set[str] = set()
+        for outcome in conditioned:
+            if not isinstance(outcome, Mapping):
+                raise SingleAgentResearchError("ACTION_PATH_COUNTERFACTUAL_INVALID")
+            path_id = str(outcome.get("path_id") or "")
+            position_effect = str(outcome.get("position_effect") or "")
+            compatibility = str(outcome.get("compatibility") or "")
+            path_realization = str(outcome.get("path_realization") or "").strip()
+            failure_process = str(outcome.get("failure_process") or "").strip()
+            opportunity_cost = str(outcome.get("opportunity_cost") or "").strip()
+            cost_and_risk = str(outcome.get("cost_and_risk") or "").strip()
+            if (
+                path_id not in comparison_path_ids
+                or path_id in seen_path_ids
+                or position_effect != position_effect_by_class[action_class]
+                or compatibility
+                not in {"FAVORS_ACTION", "HARMS_ACTION", "CONDITIONAL", "NEUTRAL"}
+                or not path_realization
+                or not failure_process
+                or not opportunity_cost
+                or not cost_and_risk
+            ):
+                raise SingleAgentResearchError("ACTION_PATH_COUNTERFACTUAL_INVALID")
+            if (
+                has_open_exposure
+                and primary_direction == "LONG"
+                and action_class == "EXIT"
+                and path_class_by_id[path_id] == "TREND_CONTINUATION"
+                and compatibility == "FAVORS_ACTION"
+            ):
+                raise SingleAgentResearchError("ACTION_PATH_SEMANTIC_INVERSION")
+            if (
+                primary_direction == "LONG"
+                and action_class in {"OPEN", "ADD", "REENTER"}
+                and path_class_by_id[path_id] == "EXHAUSTION_OR_FAILURE"
+                and compatibility == "FAVORS_ACTION"
+            ):
+                raise SingleAgentResearchError("ACTION_PATH_SEMANTIC_INVERSION")
+            signature = (
+                path_realization,
+                failure_process,
+                opportunity_cost,
+                cost_and_risk,
+            )
+            if signature in narrative_signatures:
+                raise SingleAgentResearchError("ACTION_COUNTERFACTUAL_TEMPLATE_REUSE")
+            narrative_signatures.add(signature)
+            normalized_outcomes.append(
+                {
+                    "path_id": path_id,
+                    "position_effect": position_effect,
+                    "compatibility": compatibility,
+                    "path_realization": path_realization,
+                    "failure_process": failure_process,
+                    "opportunity_cost": opportunity_cost,
+                    "cost_and_risk": cost_and_risk,
+                }
+            )
+            seen_path_ids.add(path_id)
+        if seen_path_ids != comparison_path_ids:
+            raise SingleAgentResearchError("ACTION_PATH_COUNTERFACTUAL_INCOMPLETE")
         comparison_rows.append(
             {
                 "action_class": action_class,
                 "feasible": feasible,
                 "relative_utility": relative_utility,
                 "reason": reason,
-                "applicable_path_ids": applicable_path_ids,
-                "best_case": best_case,
-                "failure_case": failure_case,
-                "opportunity_cost": opportunity_cost,
-                "risk_and_cost": risk_and_cost,
-                "hard_vetoes": _string_list(
-                    item.get("hard_vetoes", []), "ACTION_COMPARISON_VETO_INVALID"
+                "path_conditioned_outcomes": sorted(
+                    normalized_outcomes,
+                    key=lambda outcome: (
+                        0
+                        if outcome["path_id"] == operational_lead_path_id
+                        else 1
+                        if outcome["path_id"] == runner_up_path_id
+                        else 2
+                    ),
                 ),
+                "hard_vetoes": hard_vetoes,
             }
         )
         seen_classes.add(action_class)
@@ -2487,7 +3127,6 @@ def _validate_symbol_decision(
         raise SingleAgentResearchError("SELECTED_ACTION_MISSING")
     actions: list[dict[str, Any]] = []
     action_ids: set[str] = set()
-    path_class_by_id = {item["path_id"]: item["path_class"] for item in paths}
     for item in selected:
         if not isinstance(item, Mapping):
             raise SingleAgentResearchError("ACTION_INVALID")
@@ -2523,12 +3162,36 @@ def _validate_symbol_decision(
         if not str(item.get("wait_basis") or "") in {"DATA_GAP", "RISK_VETO", "RELATIVE_UTILITY"}:
             raise SingleAgentResearchError("WAIT_BASIS_INVALID")
         _string_list(item.get("required_observations", []), "WAIT_OBLIGATION_INVALID", allow_empty=False)
+    comparison_by_class = {
+        item["action_class"]: item["feasible"] for item in comparison_rows
+    }
+    action_to_class = {
+        "HOLD": "HOLD",
+        "WAIT": "WAIT",
+        "OPEN_CORE": "OPEN",
+        "OPEN_TACTICAL": "OPEN",
+        "ADD_CORE": "ADD",
+        "ADD_TACTICAL": "ADD",
+        "REDUCE_CORE": "REDUCE",
+        "REDUCE_TACTICAL": "REDUCE",
+        "PARTIAL_TAKE_PROFIT": "PARTIAL_TAKE_PROFIT",
+        "EXIT_TACTICAL": "EXIT",
+        "EXIT_WITH_REENTRY": "EXIT",
+        "EXIT_STRATEGIC": "EXIT",
+        "REENTER_CORE": "REENTER",
+        "REENTER_TACTICAL": "REENTER",
+    }
+    if any(
+        action_to_class.get(action["action_type"]) is not None
+        and not comparison_by_class[action_to_class[action["action_type"]]]
+        for action in actions
+    ):
+        raise SingleAgentResearchError("SELECTED_ACTION_DECLARED_INFEASIBLE")
 
     market_conclusion = str(row.get("market_conclusion") or "").strip()
     dynamic_update_summary = str(row.get("dynamic_update_summary") or "").strip()
-    probability_boundary = str(assessment.get("probability_boundary") or "").strip()
-    if not market_conclusion or not dynamic_update_summary or not probability_boundary:
-        raise SingleAgentResearchError("MARKET_CONCLUSION_OR_PROBABILITY_BOUNDARY_MISSING")
+    if not market_conclusion or not dynamic_update_summary:
+        raise SingleAgentResearchError("MARKET_CONCLUSION_MISSING")
     return {
         "symbol": symbol,
         "market_conclusion": market_conclusion,
@@ -2550,11 +3213,16 @@ def _validate_symbol_decision(
             "market_regime": str(assessment.get("market_regime") or "UNKNOWN"),
             "origin_hypothesis": str(assessment.get("origin_hypothesis") or "UNSPECIFIED"),
             "paths": paths,
-            "primary_path_id": primary_path_id,
+            "evidence_ledger": evidence_ledger,
+            "evidence_aggregation": evidence_aggregation,
+            "consumed_evidence_keys": consumed_evidence_keys,
+            "operational_lead_path_id": operational_lead_path_id,
             "runner_up_path_id": runner_up_path_id,
             "path_selection_rationale": path_selection_rationale,
             "ranking_uncertainty": ranking_uncertainty,
-            "probability_boundary": probability_boundary,
+            "support_boundary": support_boundary,
+            "competition_set_status": competition_set_status,
+            "active_primitive_mechanism_ids": active_primitive_mechanism_ids,
             "switch_conditions": switch_conditions,
             "hard_invalidators": _string_list(assessment.get("hard_invalidators", []), "EPISODE_INVALIDATOR_INVALID"),
             "soft_challenges": _string_list(assessment.get("soft_challenges", []), "EPISODE_CHALLENGE_INVALID"),
@@ -2576,7 +3244,11 @@ def _normalize_agent_decision(
     agent_context: Mapping[str, Any],
     pre_state: Mapping[str, Any],
 ) -> dict[str, Any]:
-    if decision.get("schema_id") != "single_strategy_agent_decision":
+    if (
+        decision.get("schema_id") != "single_strategy_agent_decision"
+        or decision.get("schema_version") != "1.2.0"
+        or decision.get("evidence_label") != AGENT_JUDGMENT_EVIDENCE_LABEL
+    ):
         raise SingleAgentResearchError("DECISION_SCHEMA_INVALID")
     for key, expected in (
         ("run_id", agent_context["run_id"]),
@@ -2596,7 +3268,7 @@ def _normalize_agent_decision(
         raise SingleAgentResearchError("DECISION_SYMBOL_SET_INVALID")
     normalized = {
         "schema_id": "single_strategy_agent_decision",
-        "schema_version": "1.1.0",
+        "schema_version": "1.2.0",
         "run_id": agent_context["run_id"],
         "cycle_index": agent_context["cycle_index"],
         "decision_at": agent_context["decision_at"],
@@ -2605,6 +3277,7 @@ def _normalize_agent_decision(
         "strategy_playbook_sha256": agent_context["strategy_playbook"][
             "physical_sha256"
         ],
+        "evidence_label": AGENT_JUDGMENT_EVIDENCE_LABEL,
         "symbol_decisions": {
             symbol: _validate_symbol_decision(
                 rows[symbol],
@@ -2647,10 +3320,18 @@ def _episode_from_assessment(
         "market_regime": assessment["market_regime"],
         "origin_hypothesis": assessment["origin_hypothesis"],
         "paths": assessment["paths"],
-        "primary_path_id": assessment["primary_path_id"],
+        "evidence_ledger": assessment["evidence_ledger"],
+        "evidence_aggregation": assessment["evidence_aggregation"],
+        "consumed_evidence_keys": assessment["consumed_evidence_keys"],
+        "operational_lead_path_id": assessment["operational_lead_path_id"],
         "runner_up_path_id": assessment["runner_up_path_id"],
         "path_selection_rationale": assessment["path_selection_rationale"],
         "ranking_uncertainty": assessment["ranking_uncertainty"],
+        "support_boundary": assessment["support_boundary"],
+        "competition_set_status": assessment["competition_set_status"],
+        "active_primitive_mechanism_ids": assessment[
+            "active_primitive_mechanism_ids"
+        ],
         "switch_conditions": assessment["switch_conditions"],
         "hard_invalidators": assessment["hard_invalidators"],
         "soft_challenges": assessment["soft_challenges"],
@@ -2681,6 +3362,8 @@ def _replace_portfolio_lot(
 
 def _active_pending_metrics(
     orders: Sequence[Mapping[str, Any]],
+    *,
+    policy: Mapping[str, Decimal],
 ) -> tuple[Decimal, dict[str, Decimal], dict[str, Decimal]]:
     gross = ZERO
     risks = {symbol: ZERO for symbol in SYMBOLS}
@@ -2692,26 +3375,52 @@ def _active_pending_metrics(
         notional = _d(order["notional_usdt"], "ORDER_INVALID")
         entry = _d(order["limit_price"], "ORDER_INVALID")
         stop = _d(order["stop_price"], "ORDER_INVALID")
-        risk = abs(entry - stop) * notional / entry
+        budget = order.get("risk_budget_usdt")
+        if budget is not None:
+            risk = _d(budget, "ORDER_INVALID")
+        else:
+            quantity = notional / entry
+            stop_fill = _stop_fill(
+                stop, LotSide.LONG, policy["stop_slippage_bps"]
+            )
+            risk = (
+                abs(entry - stop_fill) * quantity
+                + notional * policy["maker_fee_rate"]
+                + quantity * stop_fill * policy["taker_fee_rate"]
+            )
         gross += notional
         notionals[symbol] += notional
         risks[symbol] += risk
     return gross, risks, notionals
 
 
-def _current_open_risk(portfolio: PortfolioState) -> tuple[Decimal, dict[str, Decimal]]:
+def _current_open_risk(
+    portfolio: PortfolioState,
+    *,
+    marks: Mapping[str, Decimal],
+    policy: Mapping[str, Decimal],
+) -> tuple[Decimal, dict[str, Decimal]]:
     total = ZERO
     rows = {symbol: ZERO for symbol in SYMBOLS}
     for lot in _open_lots(portfolio):
         if lot.stop_price is None:
             continue
-        adverse = (
-            max(lot.entry_price - lot.stop_price, ZERO)
+        mark = marks[lot.instrument_id]
+        stop_fill = _stop_fill(
+            lot.stop_price, lot.side, policy["stop_slippage_bps"]
+        )
+        adverse_from_current_equity = (
+            max(mark - stop_fill, ZERO)
             if lot.side is LotSide.LONG
-            else max(lot.stop_price - lot.entry_price, ZERO)
-        ) * lot.remaining_quantity * lot.contract_multiplier
-        total += adverse
-        rows[lot.instrument_id] += adverse
+            else max(stop_fill - mark, ZERO)
+        )
+        quantity_multiplier = lot.remaining_quantity * lot.contract_multiplier
+        risk = (
+            adverse_from_current_equity * quantity_multiplier
+            + stop_fill * quantity_multiplier * policy["taker_fee_rate"]
+        )
+        total += risk
+        rows[lot.instrument_id] += risk
     return total, rows
 
 
@@ -2775,9 +3484,15 @@ def _new_risk_vetoes(
     if notional < policy["minimum_notional_usdt"] or notional > policy["maximum_notional_usdt"]:
         vetoes.append("NOTIONAL_OUTSIDE_FROZEN_RANGE")
     snapshot = mark_portfolio(portfolio, marks=dict(marks), marked_at=marked_at)
-    risk_cap_equity = min(snapshot.equity, portfolio.initial_equity)
+    funding = (
+        ZERO
+        if state.get("funding_usdt") is None
+        else _d(state.get("funding_usdt"), "STATE_FUNDING_INVALID")
+    )
+    effective_equity = snapshot.equity + funding
+    risk_cap_equity = min(effective_equity, portfolio.initial_equity)
     peak = _d(state["peak_equity_usdt"], "STATE_EQUITY_INVALID")
-    drawdown = ZERO if peak <= ZERO else max(ZERO, (peak - snapshot.equity) / peak)
+    drawdown = ZERO if peak <= ZERO else max(ZERO, (peak - effective_equity) / peak)
     if drawdown >= policy["drawdown_fraction"]:
         vetoes.append("DRAWDOWN_NO_NEW_RISK")
     if snapshot.unprotected_lot_ids:
@@ -2791,19 +3506,23 @@ def _new_risk_vetoes(
         vetoes.append("RISK_CLASS_INVALID")
     if geometry["net_loss"] > risk_cap_equity * trade_fraction:
         vetoes.append("TRADE_RISK_CAP_EXCEEDED")
-    current_risk, symbol_risk = _current_open_risk(portfolio)
-    pending_gross, pending_risk, pending_notional = _active_pending_metrics(orders)
+    current_risk, symbol_risk = _current_open_risk(
+        portfolio, marks=marks, policy=policy
+    )
+    pending_gross, pending_risk, pending_notional = _active_pending_metrics(
+        orders, policy=policy
+    )
     if current_risk + sum(pending_risk.values(), ZERO) + geometry["net_loss"] > risk_cap_equity * policy["portfolio_risk_fraction"]:
         vetoes.append("PORTFOLIO_RISK_CAP_EXCEEDED")
     if symbol_risk[symbol] + pending_risk[symbol] + geometry["net_loss"] > risk_cap_equity * policy["symbol_risk_fraction"]:
         vetoes.append("SYMBOL_RISK_CAP_EXCEEDED")
-    if snapshot.gross_notional + pending_gross + notional > snapshot.equity * policy["gross_multiple"]:
+    if snapshot.gross_notional + pending_gross + notional > effective_equity * policy["gross_multiple"]:
         vetoes.append("GROSS_NOTIONAL_CAP_EXCEEDED")
     symbol_open_notional = sum(
         lot.remaining_quantity * marks[symbol] * lot.contract_multiplier
         for lot in _open_lots(portfolio, symbol)
     )
-    if symbol_open_notional + pending_notional[symbol] + notional > snapshot.equity * policy["symbol_notional_fraction"]:
+    if symbol_open_notional + pending_notional[symbol] + notional > effective_equity * policy["symbol_notional_fraction"]:
         vetoes.append("SYMBOL_NOTIONAL_CAP_EXCEEDED")
     return sorted(set(vetoes))
 
@@ -3261,6 +3980,36 @@ def _ordered_selected_actions(
     return protection + remaining
 
 
+def _tactical_reentry_exit_time(
+    portfolio: PortfolioState,
+    *,
+    symbol: str,
+    episode_id: str,
+) -> datetime:
+    if any(
+        lot.role is LotRole.TACTICAL for lot in _open_lots(portfolio, symbol)
+    ):
+        raise SingleAgentResearchError("TACTICAL_REENTRY_WHILE_TACTICAL_OPEN")
+    closed_tactical_ids = {
+        lot.lot_id
+        for lot in portfolio.lots
+        if lot.instrument_id == symbol
+        and lot.episode_id == episode_id
+        and lot.role is LotRole.TACTICAL
+        and lot.remaining_quantity <= ZERO
+    }
+    exit_times = [
+        fill.occurred_at
+        for fill in portfolio.fills
+        if fill.lot_id in closed_tactical_ids and fill.side == "SELL"
+    ]
+    if not exit_times:
+        raise SingleAgentResearchError(
+            "REENTER_TACTICAL_WITHOUT_PRIOR_TACTICAL_EXIT"
+        )
+    return max(exit_times)
+
+
 def _apply_agent_decision(
     pre_state: Mapping[str, Any],
     decision: Mapping[str, Any],
@@ -3316,6 +4065,13 @@ def _apply_agent_decision(
             if episode["strategic_status"] not in {"ACTIVE", "CHALLENGED"}:
                 raise SingleAgentResearchError("NEW_RISK_WITHOUT_ACTIVE_EPISODE")
             prior_contract = episode.get("reentry_contract")
+            tactical_exit_at: datetime | None = None
+            if action_type == "REENTER_TACTICAL":
+                tactical_exit_at = _tactical_reentry_exit_time(
+                    portfolio,
+                    symbol=symbol,
+                    episode_id=str(episode["episode_id"]),
+                )
             portfolio, detail, vetoes = _apply_new_risk_action(
                 portfolio,
                 lot_contracts,
@@ -3348,6 +4104,33 @@ def _apply_agent_decision(
                 episodes[symbol] = episode
                 delay = (_ts(decision_at) - _ts(str(prior_contract["created_at"]))).total_seconds() / 3600
                 reentry_delays.append(canonical_decimal(Decimal(str(delay))))
+            elif action_type == "REENTER_TACTICAL":
+                assert tactical_exit_at is not None
+                delay = (
+                    _ts(decision_at) - tactical_exit_at
+                ).total_seconds() / 3600
+                reentry_delays.append(canonical_decimal(Decimal(str(delay))))
+                result["reentry_role"] = "TACTICAL"
+                result["reentry_delay_hours"] = canonical_decimal(
+                    Decimal(str(delay))
+                )
+                if (
+                    isinstance(prior_contract, Mapping)
+                    and prior_contract.get("status") == "PENDING_AGENT_REVIEW"
+                ):
+                    updated = copy.deepcopy(dict(prior_contract))
+                    updated.pop("reentry_digest", None)
+                    updated["last_review_at"] = decision_at
+                    updated["resolution"] = (
+                        f"PARTIAL_TACTICAL_RESTORATION:{action['action_id']}"
+                    )
+                    episode = copy.deepcopy(dict(episode))
+                    episode.pop("episode_digest", None)
+                    episode["reentry_contract"] = self_digest(
+                        updated, "reentry_digest"
+                    )
+                    episode = self_digest(episode, "episode_digest")
+                    episodes[symbol] = episode
         elif action_type in REDUCTION_ACTIONS:
             portfolio, detail, reentry = _apply_reduction_action(
                 portfolio,
@@ -3480,8 +4263,13 @@ def _apply_agent_decision(
     state["reentry_delays_hours"] = reentry_delays
     state["last_decision_digest"] = decision["decision_digest"]
     state["last_action_results"] = action_results
+    cost_aware_open_risk, _ = _current_open_risk(
+        portfolio, marks=marks, policy=policy
+    )
     state["post_decision_snapshot"] = _snapshot_document(
-        snapshot, funding_usdt=funding
+        snapshot,
+        funding_usdt=funding,
+        cost_aware_open_risk_usdt=cost_aware_open_risk,
     )
     state["risk_snapshot"] = _risk_summary(
         portfolio,
@@ -3608,8 +4396,13 @@ def finalize_research_run(*, run_root: Path) -> dict[str, Any]:
         max(_d(state["peak_equity_usdt"], "STATE_EQUITY_INVALID"), effective_equity)
     )
     terminal["equity_curve"] = curve
+    cost_aware_open_risk, _ = _current_open_risk(
+        portfolio, marks=marks, policy=policy
+    )
     terminal["terminal_snapshot"] = _snapshot_document(
-        snapshot, funding_usdt=funding
+        snapshot,
+        funding_usdt=funding,
+        cost_aware_open_risk_usdt=cost_aware_open_risk,
     )
     terminal.pop("state_digest", None)
     terminal = self_digest(terminal, "state_digest")
@@ -4461,6 +5254,8 @@ def research_status(*, run_root: Path) -> dict[str, Any]:
         "recorded_v1_decisions_opened": checkpoint["recorded_v1_decisions_opened"],
         "recorded_v1_outcomes_opened": checkpoint["recorded_v1_outcomes_opened"],
         "terminal_receipt_path": checkpoint["terminal_receipt_path"],
+        "interruption_receipt_path": checkpoint.get("interruption_receipt_path"),
+        "interruption_digest": checkpoint.get("interruption_digest"),
         "evaluation_path": checkpoint.get("evaluation_path"),
         "system_mode": SYSTEM_MODE,
         "external_execution_authority": EXECUTION_AUTHORITY,
