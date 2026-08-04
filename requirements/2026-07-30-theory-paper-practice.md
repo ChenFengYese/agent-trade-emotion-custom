@@ -1214,3 +1214,43 @@
 
 - 2026-08-04：用户要求解决全部已知问题，并从市场金融和 Agent 设计角度加深复盘，确保当前 Agent 真正遵循竞争路径与 Core 理论。该要求以 Core v2.1 的证据依赖、序数支持和无有效竞争集边界纠正上一版强制 sum-to-100 概率要求；只授权 successor 结构修复、旧 run 失败关闭、验证与复盘，不授权恢复中断窗口或启动新市场实验。
 - 2026-08-04：完成旧 run 失败关闭、单 Agent 理论合同 v1.2、数据/撮合真实性、战术重入和完整 Genesis 修复；冻结 v3 作战手册与未授权启动的 v1.3 successor，并完成市场金融、Agent 设计与剩余证据缺口的逐项裁决。工程理论符合性已可验证，市场有效性仍待全新未见窗口检验。
+
+## 二十四、授权启动 v1.3 全新 24 小时未见实验
+
+### 用户最终需要的交付结果
+
+- 用户已确认执行上一节唯一推荐路径：基于已冻结 v1.3 successor，从全新 genesis 和全新 chronology 启动一次完整 24 小时、逐小时决策、每 4 小时复盘的本地不可执行单 Strategy Agent 实验；
+- 授权变更只允许把新副本的 `start_authorized` 从 `false` 改为 `true` 并记录本次确认，不修改 Core v2.1、v3 作战手册、实现绑定、风险、成本、102% 初始成本、三政策、评价、停止条件或旧实验；
+- 每轮继续输出完整数据采集、质量、理论来源、事实到推论链、序数竞争路径、八动作比较、Agent 选择、逐 lot 仓位/风险/成本、状态推进、重入与复核义务；先封存 raw terminal，再进行结果审计。
+
+### 验收标准
+
+1. 先生成新的授权合同副本，保留 v1.3 未授权模板不变；授权副本精确绑定当前实现与 v3 作战手册，除授权元数据、合同 identity 和 `start_authorized=true` 外不改变研究政策；
+2. 使用新的 run_id 和 runtime root；不得复用旧 run 的 genesis、context、accepted state、decision、receipt 或 outcome；
+3. Genesis 使用当时公开无凭据 PIT 数据，五个 V1 可比初始 CORE 的成本为当时 mark 的 102%，首轮输入前已有完整 stop、risk budget、checkpoint、role、episode、geometry 和 24h horizon；
+4. instrument、mark、闭合 15m 为硬输入；高周期按 direct、官方 fallback、完整 UTC 聚合或 UNKNOWN，不补零、不前视；
+5. cycle 1 由当前 Codex 作为唯一 Strategy Agent 读取 frozen context 和 genesis state，提交符合 v1.2 决策合同的真实市场分析，不使用通用模板或伪概率；
+6. 每次只推进 checkpoint 指定且已经到期的一个周期；读取上一 accepted state，先重放 barrier/funding，再分析、校验、accept 和复算三政策；
+7. 只允许一个与新 run 精确绑定的本地递进任务；它不能恢复旧 automation、E0/E0B、Agent 集群、Critic、transport 或插件平台；
+8. 24 个决策周期和 cycle 25 terminal 连续完成后，先封存 raw，再 evaluate 和单独审计；运行中不得根据后来价格修改理论、阈值、仓位比例或评分；
+9. 任一硬输入不可得、状态/保护冲突、future outcome 暴露、授权越界或两条合理采集方案失败时失败关闭；
+10. 始终保持 `LOCAL_PAPER_RESEARCH_NON_EXECUTABLE / NONE_LOCAL_SIMULATION`，不访问账户、凭据、真实订单或资金，不调用 paper/live 接口。
+
+### 当前范围与明确不做
+
+- 当前只创建授权合同、fresh run、逐周期完整报告与一个精确绑定的新递进任务；不修改已冻结未授权模板和旧中断 run；
+- 不把“成功采集/accepted/测试通过”称为预测有效、盈利或生产就绪；
+- 不创建 Agent 集群或通用基础设施，不恢复 E0/E0B，不连接账户、paper/live、订单和资金。
+
+### 当前主要任务与状态
+
+- 用户对全新 v1.3 24 小时窗口的单独启动授权：**已确认**；
+- 授权合同副本：**已冻结待提交**；路径=`config/theory_paper_v2.prospective_24h.v1_3_authorized_20260804.json`，physical SHA-256=`9349f54fd4e7f339dd7d26a2522c96e4d88d948ae6288b24f2a3b84bb08893c6`，canonical digest=`fe6ed71f456853492aa111517190fe05edd863483ee303ffb14077b92e30510d`；已验证除 identity、授权元数据和 `start_authorized=true` 外与未授权 v1.3 的研究政策完全一致；
+- fresh genesis：**未开始**；预定 run_id=`single-agent-prospective-24h-v13-20260804t100154z`，必须在本节与授权合同提交后采集；
+- cycle 1 单 Agent 决策、状态提交、报告与三政策对照：**未开始**；
+- 后续逐小时递进任务：**未开始**；
+- terminal raw、评价和审计：**未开始**。
+
+### 需求变更记录
+
+- 2026-08-04：用户回复“确认，执行”，明确批准上一节唯一推荐路径。该授权只打开全新 successor 的公开数据采集、本地不可执行纸面状态写入和完成 24 小时窗口所需的单一递进任务；不授权旧 run 恢复、账户/凭据、paper/live、真实订单或资金操作。
