@@ -22,6 +22,7 @@ from ..application.prospective_single_agent import (
     evaluate_prospective_research,
     interrupt_prospective_research,
     prepare_prospective_research,
+    prepare_prospective_successor,
 )
 
 
@@ -45,6 +46,15 @@ def _parser() -> argparse.ArgumentParser:
     prepare_prospective.add_argument("--runtime-root", type=Path, required=True)
     prepare_prospective.add_argument("--template", type=Path, required=True)
     prepare_prospective.add_argument("--run-id", required=True)
+
+    recover_prospective = sub.add_parser("recover-prospective")
+    recover_prospective.add_argument("--project-root", type=Path, required=True)
+    recover_prospective.add_argument("--runtime-root", type=Path, required=True)
+    recover_prospective.add_argument(
+        "--predecessor-run-root", type=Path, required=True
+    )
+    recover_prospective.add_argument("--template", type=Path, required=True)
+    recover_prospective.add_argument("--run-id", required=True)
 
     collect_prospective = sub.add_parser("collect-prospective-cycle")
     collect_prospective.add_argument("--run-root", type=Path, required=True)
@@ -95,6 +105,14 @@ def main(argv: list[str] | None = None) -> int:
         "prepare-prospective": lambda: prepare_prospective_research(
             project_root=args.project_root,
             runtime_root=args.runtime_root,
+            template_path=args.template,
+            run_id=args.run_id,
+            prepared_at=datetime.now(UTC),
+        ),
+        "recover-prospective": lambda: prepare_prospective_successor(
+            project_root=args.project_root,
+            runtime_root=args.runtime_root,
+            predecessor_run_root=args.predecessor_run_root,
             template_path=args.template,
             run_id=args.run_id,
             prepared_at=datetime.now(UTC),

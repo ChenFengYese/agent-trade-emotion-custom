@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urlencode
 
@@ -1644,13 +1645,18 @@ def interrupt_prospective_research(
     receipt = self_digest(
         {
             "schema_id": "prospective_run_interruption_receipt",
-            "schema_version": "1.0.0",
+            "schema_version": "1.1.0",
             "run_id": manifest["run_id"],
             "manifest_digest": manifest["manifest_digest"],
             "recorded_at": _iso((recorded_at or _now()).astimezone(UTC)),
             "failure_at": None,
-            "failure_time_status": "UNKNOWN_USER_REPORTED_APPROXIMATE_NETWORK_OUTAGE",
+            "failure_time_status": "CONTROLLER_RECORDED_AT_ONLY;FAILURE_ORIGIN_TIME_NOT_ASSERTED",
             "reason_code": reason,
+            "failure_stage": (
+                "POST_ACCEPT_WRITE_ONCE_TRUTH_CONFLICT"
+                if reason.startswith("ACCEPTED_")
+                else "UNCLASSIFIED_FAIL_CLOSED"
+            ),
             "status": "INTERRUPTED_OUTCOMES_SEALED",
             "completed_cycles": completed,
             "next_uncompleted_cycle": next_cycle,
@@ -1666,6 +1672,7 @@ def interrupt_prospective_research(
             "future_context_or_outcome_collected_by_close": False,
             "resume_allowed": False,
             "required_successor": "NEW_RUN_NEW_CHRONOLOGY_NEW_FROZEN_CONTRACT",
+            "automatic_recovery_disposition": "SEAL_PREDECESSOR_THEN_PREPARE_BOUND_FRESH_SUCCESSOR",
             "system_mode": SYSTEM_MODE,
             "external_execution_authority": EXECUTION_AUTHORITY,
             "executable": False,
@@ -1678,6 +1685,127 @@ def interrupt_prospective_research(
     checkpoint["interruption_digest"] = receipt["interruption_digest"]
     _write_atomic_json(root / "checkpoint.json", checkpoint)
     return receipt
+
+
+def _validate_successor_recovery_contract(
+    *,
+    template: Mapping[str, Any],
+    predecessor_manifest: Mapping[str, Any],
+    predecessor_checkpoint: Mapping[str, Any],
+    interruption: Mapping[str, Any],
+) -> dict[str, Any]:
+    if predecessor_checkpoint.get("status") != "INTERRUPTED_OUTCOMES_SEALED":
+        raise ProspectiveResearchError("PREDECESSOR_NOT_INTERRUPTED")
+    if interruption.get("resume_allowed") is not False:
+        raise ProspectiveResearchError("PREDECESSOR_RESUME_BOUNDARY_INVALID")
+    recovery = template.get("automatic_recovery")
+    if not isinstance(recovery, Mapping):
+        raise ProspectiveResearchError("AUTOMATIC_RECOVERY_CONTRACT_MISSING")
+    required = {
+        "mode": "SEALED_PREDECESSOR_TO_FRESH_SUCCESSOR",
+        "predecessor_run_id": predecessor_manifest.get("run_id"),
+        "predecessor_manifest_digest": predecessor_manifest.get("manifest_digest"),
+        "predecessor_interruption_digest": interruption.get("interruption_digest"),
+        "predecessor_reason_code": interruption.get("reason_code"),
+        "resume_predecessor": False,
+        "reuse_predecessor_state_or_context": False,
+        "post_accept_truth_conflict": "SEAL_AND_START_NEW_CHRONOLOGY",
+    }
+    for key, expected in required.items():
+        if recovery.get(key) != expected:
+            raise ProspectiveResearchError(
+                f"AUTOMATIC_RECOVERY_BINDING_INVALID:{key}"
+            )
+    bounded_attempts = recovery.get("bounded_pre_accept_repair_attempts")
+    if (
+        isinstance(bounded_attempts, bool)
+        or not isinstance(bounded_attempts, int)
+        or not 1 <= bounded_attempts <= 2
+    ):
+        raise ProspectiveResearchError("AUTOMATIC_RECOVERY_RETRY_BOUND_INVALID")
+    return dict(recovery)
+
+
+def prepare_prospective_successor(
+    *,
+    project_root: Path,
+    runtime_root: Path,
+    predecessor_run_root: Path,
+    template_path: Path,
+    run_id: str,
+    prepared_at: datetime | None = None,
+) -> dict[str, Any]:
+    """Prepare a fresh successor without ever reopening an interrupted chronology."""
+
+    predecessor_root, predecessor_manifest, predecessor_checkpoint = _run_documents(
+        predecessor_run_root
+    )
+    interruption_path = predecessor_root / str(
+        predecessor_checkpoint.get("interruption_receipt_path") or ""
+    )
+    if not interruption_path.is_file():
+        raise ProspectiveResearchError("PREDECESSOR_INTERRUPTION_RECEIPT_MISSING")
+    interruption = _load_verified(interruption_path, "interruption_digest")
+    template = load_json_strict(template_path)
+    recovery = _validate_successor_recovery_contract(
+        template=template,
+        predecessor_manifest=predecessor_manifest,
+        predecessor_checkpoint=predecessor_checkpoint,
+        interruption=interruption,
+    )
+    runtime = Path(runtime_root).resolve()
+    runtime.mkdir(parents=True, exist_ok=True)
+    target = runtime / run_id
+    if target.exists():
+        raise ProspectiveResearchError("RUN_ROOT_ALREADY_EXISTS")
+    with TemporaryDirectory(prefix=f".{run_id}-staging-", dir=runtime) as staging:
+        manifest = prepare_prospective_research(
+            project_root=project_root,
+            runtime_root=Path(staging),
+            template_path=template_path,
+            run_id=run_id,
+            prepared_at=prepared_at,
+        )
+        staged_root = Path(staging) / run_id
+        lineage = self_digest(
+            {
+                "schema_id": "prospective_successor_recovery_receipt",
+                "schema_version": "1.0.0",
+                "predecessor_run_id": predecessor_manifest["run_id"],
+                "predecessor_manifest_digest": predecessor_manifest[
+                    "manifest_digest"
+                ],
+                "predecessor_interruption_digest": interruption[
+                    "interruption_digest"
+                ],
+                "predecessor_completed_cycles": predecessor_checkpoint[
+                    "completed_cycles"
+                ],
+                "predecessor_resume_allowed": False,
+                "successor_run_id": manifest["run_id"],
+                "successor_manifest_digest": manifest["manifest_digest"],
+                "recovery_mode": recovery["mode"],
+                "state_or_context_reused": False,
+                "prepared_at": _iso((prepared_at or _now()).astimezone(UTC)),
+                "system_mode": SYSTEM_MODE,
+                "external_execution_authority": EXECUTION_AUTHORITY,
+                "executable": False,
+            },
+            "recovery_digest",
+        )
+        write_once_json(staged_root / "receipts" / "recovery-lineage.json", lineage)
+        os.replace(staged_root, target)
+    return {
+        "status": "FRESH_SUCCESSOR_PREPARED",
+        "run_id": manifest["run_id"],
+        "run_root": str(target),
+        "manifest_digest": manifest["manifest_digest"],
+        "predecessor_run_id": predecessor_manifest["run_id"],
+        "predecessor_interruption_digest": interruption["interruption_digest"],
+        "recovery_digest": lineage["recovery_digest"],
+        "next_cycle_index": 1,
+        "state_or_context_reused": False,
+    }
 
 
 def _comparator_position(
@@ -2234,4 +2362,5 @@ __all__ = [
     "evaluate_prospective_research",
     "interrupt_prospective_research",
     "prepare_prospective_research",
+    "prepare_prospective_successor",
 ]

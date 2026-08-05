@@ -21,6 +21,7 @@ from trade_system.theory_paper_v2.application.prospective_single_agent import (
     _request_routes,
     _request_specs,
     _trade_measures,
+    _validate_successor_recovery_contract,
     collect_next_prospective_cycle,
     interrupt_prospective_research,
 )
@@ -351,6 +352,48 @@ class ProspectiveSingleAgentTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ProspectiveResearchError, "RUN_NOT_COLLECTABLE"):
                 collect_next_prospective_cycle(run_root=root, cycle_index=15)
+
+    def test_successor_recovery_requires_exact_sealed_predecessor_binding(self) -> None:
+        predecessor_manifest = {
+            "run_id": "predecessor-run",
+            "manifest_digest": "a" * 64,
+        }
+        checkpoint = {"status": "INTERRUPTED_OUTCOMES_SEALED"}
+        interruption = {
+            "resume_allowed": False,
+            "interruption_digest": "b" * 64,
+            "reason_code": "ACCEPTED_TRUTH_CONFLICT",
+        }
+        recovery = {
+            "mode": "SEALED_PREDECESSOR_TO_FRESH_SUCCESSOR",
+            "predecessor_run_id": "predecessor-run",
+            "predecessor_manifest_digest": "a" * 64,
+            "predecessor_interruption_digest": "b" * 64,
+            "predecessor_reason_code": "ACCEPTED_TRUTH_CONFLICT",
+            "resume_predecessor": False,
+            "reuse_predecessor_state_or_context": False,
+            "post_accept_truth_conflict": "SEAL_AND_START_NEW_CHRONOLOGY",
+            "bounded_pre_accept_repair_attempts": 2,
+        }
+        result = _validate_successor_recovery_contract(
+            template={"automatic_recovery": recovery},
+            predecessor_manifest=predecessor_manifest,
+            predecessor_checkpoint=checkpoint,
+            interruption=interruption,
+        )
+        self.assertEqual(2, result["bounded_pre_accept_repair_attempts"])
+
+        recovery["reuse_predecessor_state_or_context"] = True
+        with self.assertRaisesRegex(
+            ProspectiveResearchError,
+            "AUTOMATIC_RECOVERY_BINDING_INVALID:reuse_predecessor_state_or_context",
+        ):
+            _validate_successor_recovery_contract(
+                template={"automatic_recovery": recovery},
+                predecessor_manifest=predecessor_manifest,
+                predecessor_checkpoint=checkpoint,
+                interruption=interruption,
+            )
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ from trade_system.theory_paper_v2.application.single_agent_research import (
     SYMBOLS,
     SingleAgentResearchError,
     _agent_decision_contract,
+    _action_position_truth,
     _current_open_risk,
     _maximum_drawdown,
     _news_rows,
@@ -384,7 +385,9 @@ class SingleAgentResearchTests(unittest.TestCase):
             "limitation": "POINT_SNAPSHOT",
         }
         context = {
+            "cycle_index": 1,
             "decision_at": self.iso(self.now),
+            "pre_decision_state_digest": "a" * 64,
             "agent_task": {
                 "required_sentiment_dimensions": [
                     "price_and_flow_emotion",
@@ -401,10 +404,20 @@ class SingleAgentResearchTests(unittest.TestCase):
             },
             "market": {
                 "symbols": {
-                    "SNDKUSDT": {"evidence_catalog": [evidence_meta]}
+                    "SNDKUSDT": {
+                        "mark": "100",
+                        "evidence_catalog": [evidence_meta],
+                    }
                 }
             },
-            "accepted_strategy_state": {"portfolio": {"lots": []}},
+            "accepted_strategy_state": {
+                "portfolio": {"lots": []},
+                "risk": {
+                    "symbol_open_risk_usdt": {
+                        symbol: "0" for symbol in SYMBOLS
+                    }
+                },
+            },
         }
         dimensions = {
             name: {
@@ -452,6 +465,7 @@ class SingleAgentResearchTests(unittest.TestCase):
         ]
         row = {
             "market_conclusion": "The market remains mixed and requires conditional path management.",
+            "dynamic_update_from_cycle_index": 0,
             "dynamic_update_summary": "Genesis creates the first falsifiable path set.",
             "analysis_trace": [
                 {
@@ -596,7 +610,15 @@ class SingleAgentResearchTests(unittest.TestCase):
                 }
             ],
         }
+        self.bind_position_truth(context, row)
         return context, row
+
+    @staticmethod
+    def bind_position_truth(context: dict, row: dict) -> None:
+        truth = _action_position_truth(context, symbol="SNDKUSDT")
+        for card in row["action_comparison"]:
+            for outcome in card["path_conditioned_outcomes"]:
+                outcome["position_truth_digest"] = truth["position_truth_digest"]
 
     def test_wait_requires_real_obligation_and_sentiment_is_mandatory(self) -> None:
         context, row = self.valid_symbol_decision()
@@ -615,6 +637,68 @@ class SingleAgentResearchTests(unittest.TestCase):
                 agent_context=context,
                 previous_episode=None,
             )
+
+    def test_action_counterfactual_rejects_stale_numeric_position_prose(self) -> None:
+        context, row = self.valid_symbol_decision()
+        outcome = row["action_comparison"][0]["path_conditioned_outcomes"][0]
+        outcome["path_realization"] = (
+            "当前为 CORE 1，mark 名义 100 USDT、open risk 10 USDT；继续比较路径。"
+        )
+        with self.assertRaisesRegex(
+            SingleAgentResearchError,
+            "ACTION_COUNTERFACTUAL_UNSTRUCTURED_POSITION_TRUTH",
+        ):
+            _validate_symbol_decision(
+                row,
+                symbol="SNDKUSDT",
+                agent_context=context,
+                previous_episode=None,
+            )
+
+    def test_action_counterfactual_digest_must_bind_current_pre_state(self) -> None:
+        context, row = self.valid_symbol_decision()
+        row["action_comparison"][0]["path_conditioned_outcomes"][0][
+            "position_truth_digest"
+        ] = "f" * 64
+        with self.assertRaisesRegex(
+            SingleAgentResearchError, "ACTION_PATH_COUNTERFACTUAL_INVALID"
+        ):
+            _validate_symbol_decision(
+                row,
+                symbol="SNDKUSDT",
+                agent_context=context,
+                previous_episode=None,
+            )
+
+    def test_dynamic_update_rejects_current_cycle_as_prior_label(self) -> None:
+        context, row = self.valid_symbol_decision()
+        context["cycle_index"] = 17
+        row["dynamic_update_from_cycle_index"] = 16
+        row["dynamic_update_summary"] = (
+            "Cycle 17 后的新证据改变了上一 accepted state。"
+        )
+        self.bind_position_truth(context, row)
+        with self.assertRaisesRegex(
+            SingleAgentResearchError,
+            "DYNAMIC_UPDATE_PRIOR_CYCLE_LABEL_CONFLICT",
+        ):
+            _validate_symbol_decision(
+                row,
+                symbol="SNDKUSDT",
+                agent_context=context,
+                previous_episode=None,
+            )
+
+        row["dynamic_update_summary"] = (
+            "Cycle 16 后的新证据改变了上一 accepted state。"
+        )
+        result = _validate_symbol_decision(
+            row,
+            symbol="SNDKUSDT",
+            agent_context=context,
+            previous_episode=None,
+        )
+        self.assertEqual(16, result["dynamic_update_from_cycle_index"])
 
     def test_cross_market_observation_has_a_citable_evidence_ref(self) -> None:
         context, row = self.valid_symbol_decision()
@@ -647,6 +731,7 @@ class SingleAgentResearchTests(unittest.TestCase):
         context["accepted_strategy_state"]["portfolio"]["lots"] = [
             {"instrument_id": "SNDKUSDT", "remaining_quantity": "1"}
         ]
+        self.bind_position_truth(context, row)
         for card in row["action_comparison"]:
             if card["action_class"] in {
                 "HOLD",
@@ -705,6 +790,7 @@ class SingleAgentResearchTests(unittest.TestCase):
 
     def test_agent_context_exposes_exact_genesis_episode_literal(self) -> None:
         contract = _agent_decision_contract()
+        self.assertEqual("1.3.0", contract["top_level"]["schema_version"])
         transition = contract["episode_transition"]
         self.assertIn("OPEN", transition["allowed_operations"])
         self.assertNotIn("CREATE", transition["allowed_operations"])
@@ -828,6 +914,7 @@ class SingleAgentResearchTests(unittest.TestCase):
                 "remaining_quantity": "1",
             }
         ]
+        self.bind_position_truth(context, row)
         row["strategic_assessment"]["primary_direction"] = "LONG"
         for card in row["action_comparison"]:
             if card["action_class"] in {
@@ -873,6 +960,7 @@ class SingleAgentResearchTests(unittest.TestCase):
         context["accepted_strategy_state"]["portfolio"]["lots"] = [
             {"instrument_id": "SNDKUSDT", "remaining_quantity": "1"}
         ]
+        self.bind_position_truth(context, row)
         for card in row["action_comparison"]:
             if card["action_class"] in {
                 "HOLD",

@@ -57,6 +57,7 @@ from ..infrastructure.offline_portfolio import (
 
 EVIDENCE_CLASS = "SEEN_V1_DIAGNOSTIC_REPLAY"
 AGENT_JUDGMENT_EVIDENCE_LABEL = "PRACTICAL_SINGLE_AGENT_JUDGMENT"
+AGENT_DECISION_SCHEMA_VERSION = "1.3.0"
 FUNDING_PROXY_STATUS = (
     "MODELED_OKX_REALIZED_RATE_WITH_CLOSED_15M_TRADE_PRICE_PROXY_ACCRUAL"
 )
@@ -1971,6 +1972,103 @@ def _risk_summary(
     }
 
 
+def _action_position_truth(
+    agent_context: Mapping[str, Any], *, symbol: str
+) -> dict[str, Any]:
+    """Build the only authoritative position facts used by action counterfactuals."""
+
+    accepted = agent_context.get("accepted_strategy_state")
+    market = agent_context.get("market")
+    if not isinstance(accepted, Mapping) or not isinstance(market, Mapping):
+        raise SingleAgentResearchError("ACTION_POSITION_TRUTH_CONTEXT_INVALID")
+    portfolio = accepted.get("portfolio")
+    risk = accepted.get("risk")
+    market_symbols = market.get("symbols")
+    if (
+        not isinstance(portfolio, Mapping)
+        or not isinstance(risk, Mapping)
+        or not isinstance(market_symbols, Mapping)
+        or not isinstance(market_symbols.get(symbol), Mapping)
+    ):
+        raise SingleAgentResearchError("ACTION_POSITION_TRUTH_CONTEXT_INVALID")
+    mark = _d(market_symbols[symbol].get("mark"), "ACTION_POSITION_TRUTH_MARK_INVALID")
+    if mark <= ZERO:
+        raise SingleAgentResearchError("ACTION_POSITION_TRUTH_MARK_INVALID")
+    lots = portfolio.get("lots")
+    if not isinstance(lots, list):
+        raise SingleAgentResearchError("ACTION_POSITION_TRUTH_LOTS_INVALID")
+    open_lots: list[dict[str, Any]] = []
+    gross_quantity = ZERO
+    mark_notional = ZERO
+    for raw_lot in lots:
+        if not isinstance(raw_lot, Mapping) or raw_lot.get("instrument_id") != symbol:
+            continue
+        remaining = _d(
+            raw_lot.get("remaining_quantity"), "ACTION_POSITION_TRUTH_LOTS_INVALID"
+        )
+        if remaining <= ZERO:
+            continue
+        multiplier = _d(
+            raw_lot.get("contract_multiplier", "1"),
+            "ACTION_POSITION_TRUTH_LOTS_INVALID",
+        )
+        if multiplier <= ZERO:
+            raise SingleAgentResearchError("ACTION_POSITION_TRUTH_LOTS_INVALID")
+        lot_notional = remaining * multiplier * mark
+        gross_quantity += remaining
+        mark_notional += lot_notional
+        open_lots.append(
+            {
+                "lot_id": str(raw_lot.get("lot_id") or ""),
+                "role": str(raw_lot.get("role") or ""),
+                "side": str(raw_lot.get("side") or ""),
+                "remaining_quantity": canonical_decimal(remaining),
+                "contract_multiplier": canonical_decimal(multiplier),
+                "mark_notional_usdt": canonical_decimal(lot_notional),
+                "stop_price": raw_lot.get("stop_price"),
+            }
+        )
+    symbol_risk = risk.get("symbol_open_risk_usdt")
+    if not isinstance(symbol_risk, Mapping) or symbol not in symbol_risk:
+        raise SingleAgentResearchError("ACTION_POSITION_TRUTH_RISK_INVALID")
+    open_risk = _d(
+        symbol_risk[symbol], "ACTION_POSITION_TRUTH_RISK_INVALID"
+    )
+    if open_risk < ZERO:
+        raise SingleAgentResearchError("ACTION_POSITION_TRUTH_RISK_INVALID")
+    truth = {
+        "schema_id": "action_position_truth",
+        "schema_version": "1.0.0",
+        "cycle_index": int(agent_context.get("cycle_index", 0)),
+        "pre_decision_state_digest": str(
+            agent_context.get("pre_decision_state_digest") or ""
+        ),
+        "symbol": symbol,
+        "mark_price": canonical_decimal(mark),
+        "open_lots": sorted(open_lots, key=lambda row: row["lot_id"]),
+        "gross_remaining_quantity": canonical_decimal(gross_quantity),
+        "mark_notional_usdt": canonical_decimal(mark_notional),
+        "mark_to_stop_open_risk_usdt": canonical_decimal(open_risk),
+        "truth_boundary": "DETERMINISTIC_PRE_DECISION_STATE_PLUS_CURRENT_MARK;NARRATIVE_MUST_NOT_DUPLICATE_NUMERIC_POSITION_FACTS",
+    }
+    return self_digest(truth, "position_truth_digest")
+
+
+def _reject_unstructured_position_truth(*narratives: str) -> None:
+    joined = " ".join(narratives)
+    position_metric_claims = (
+        r"mark\s*名义\s*[=:：]?\s*[+-]?\d",
+        r"mark[ _-]*notional\s*[=:：]?\s*[+-]?\d",
+        r"open[ _-]*risk\s*[=:：]?\s*[+-]?\d",
+        r"remaining[ _-]*quantity\s*[=:：]?\s*[+-]?\d",
+        r"(?:CORE|TACTICAL|HEDGE)\s*[=:：]?\s*[+-]?\d",
+    )
+    if any(re.search(pattern, joined, flags=re.IGNORECASE) for pattern in position_metric_claims):
+        raise SingleAgentResearchError(
+            "ACTION_COUNTERFACTUAL_UNSTRUCTURED_POSITION_TRUTH"
+        )
+
+
 def _agent_decision_contract() -> dict[str, Any]:
     return {
         "top_level": {
@@ -1989,7 +2087,7 @@ def _agent_decision_contract() -> dict[str, Any]:
                 "agent_attestation",
             ],
             "schema_id": "single_strategy_agent_decision",
-            "schema_version": "1.2.0",
+            "schema_version": AGENT_DECISION_SCHEMA_VERSION,
         },
         "episode_transition": {
             "allowed_operations": [
@@ -2091,6 +2189,10 @@ def _agent_decision_contract() -> dict[str, Any]:
             ],
             "allowed_epistemic_types": sorted(EPISTEMIC_TYPES),
         },
+        "dynamic_update": {
+            "required_field": "dynamic_update_from_cycle_index",
+            "binding_rule": "Must equal current cycle_index minus one. The free-text summary may only use that prior-cycle label; prefer '上一 accepted cycle' wording.",
+        },
         "strategic_selection": {
             "required_fields": [
                 "operational_lead_path_id",
@@ -2140,12 +2242,14 @@ def _agent_decision_contract() -> dict[str, Any]:
                 "path_id",
                 "position_effect",
                 "compatibility",
+                "position_truth_digest",
                 "path_realization",
                 "failure_process",
                 "opportunity_cost",
                 "cost_and_risk",
             ],
             "coverage_rule": "Every action compares the operational lead, runner-up, and OTHER_OR_UNKNOWN residual with action-specific counterfactual text.",
+            "position_truth_rule": "Every outcome must reference the exact deterministic per-symbol position_truth_digest. Numeric lot quantity, mark notional, and open-risk claims are forbidden in narrative fields so stale prose cannot conflict with pre-state truth.",
         },
         "allowed_action_types": sorted(ACTION_TYPES),
         "required_evidence_label": AGENT_JUDGMENT_EVIDENCE_LABEL,
@@ -2189,10 +2293,9 @@ def open_research_cycle(*, run_root: Path, cycle_index: int) -> dict[str, Any]:
     pre = self_digest(pre, "state_digest")
     pre_path = root / "pre-decision-states" / f"cycle-{cycle_index:04d}.json"
     write_once_json(pre_path, pre)
-    agent_context = self_digest(
-        {
+    agent_context_document = {
             "schema_id": "single_strategy_agent_context",
-            "schema_version": "1.2.0",
+            "schema_version": AGENT_DECISION_SCHEMA_VERSION,
             "run_id": manifest["run_id"],
             "cycle_index": cycle_index,
             "decision_at": context["decision_at"],
@@ -2299,9 +2402,12 @@ def open_research_cycle(*, run_root: Path, cycle_index: int) -> dict[str, Any]:
             },
             "recorded_v1_decisions_visible": False,
             "recorded_v1_outcomes_visible": False,
-        },
-        "agent_context_digest",
-    )
+        }
+    agent_context_document["accepted_strategy_state"]["position_truth"] = {
+        symbol: _action_position_truth(agent_context_document, symbol=symbol)
+        for symbol in SYMBOLS
+    }
+    agent_context = self_digest(agent_context_document, "agent_context_digest")
     agent_path = root / "agent-contexts" / f"cycle-{cycle_index:04d}.json"
     write_once_json(agent_path, agent_context)
     checkpoint["status"] = "AWAITING_SINGLE_AGENT_DECISION_OUTCOMES_SEALED"
@@ -2657,6 +2763,14 @@ def _validate_symbol_decision(
 ) -> dict[str, Any]:
     if not isinstance(row, Mapping):
         raise SingleAgentResearchError("SYMBOL_DECISION_INVALID")
+    position_truth = _action_position_truth(agent_context, symbol=symbol)
+    stored_position_truth = (
+        agent_context.get("accepted_strategy_state", {})
+        .get("position_truth", {})
+        .get(symbol)
+    )
+    if stored_position_truth is not None and stored_position_truth != position_truth:
+        raise SingleAgentResearchError("ACTION_POSITION_TRUTH_CONTEXT_MISMATCH")
     evidence_catalog = agent_context["market"]["symbols"][symbol]["evidence_catalog"]
     evidence_metadata = {
         str(item["evidence_ref"]): item
@@ -3045,6 +3159,9 @@ def _validate_symbol_decision(
             path_id = str(outcome.get("path_id") or "")
             position_effect = str(outcome.get("position_effect") or "")
             compatibility = str(outcome.get("compatibility") or "")
+            position_truth_digest = str(
+                outcome.get("position_truth_digest") or ""
+            )
             path_realization = str(outcome.get("path_realization") or "").strip()
             failure_process = str(outcome.get("failure_process") or "").strip()
             opportunity_cost = str(outcome.get("opportunity_cost") or "").strip()
@@ -3055,12 +3172,19 @@ def _validate_symbol_decision(
                 or position_effect != position_effect_by_class[action_class]
                 or compatibility
                 not in {"FAVORS_ACTION", "HARMS_ACTION", "CONDITIONAL", "NEUTRAL"}
+                or position_truth_digest != position_truth["position_truth_digest"]
                 or not path_realization
                 or not failure_process
                 or not opportunity_cost
                 or not cost_and_risk
             ):
                 raise SingleAgentResearchError("ACTION_PATH_COUNTERFACTUAL_INVALID")
+            _reject_unstructured_position_truth(
+                path_realization,
+                failure_process,
+                opportunity_cost,
+                cost_and_risk,
+            )
             if (
                 has_open_exposure
                 and primary_direction == "LONG"
@@ -3090,6 +3214,7 @@ def _validate_symbol_decision(
                     "path_id": path_id,
                     "position_effect": position_effect,
                     "compatibility": compatibility,
+                    "position_truth_digest": position_truth_digest,
                     "path_realization": path_realization,
                     "failure_process": failure_process,
                     "opportunity_cost": opportunity_cost,
@@ -3192,10 +3317,23 @@ def _validate_symbol_decision(
     dynamic_update_summary = str(row.get("dynamic_update_summary") or "").strip()
     if not market_conclusion or not dynamic_update_summary:
         raise SingleAgentResearchError("MARKET_CONCLUSION_MISSING")
+    expected_prior_cycle = int(agent_context.get("cycle_index", 0)) - 1
+    prior_cycle = row.get("dynamic_update_from_cycle_index")
+    if isinstance(prior_cycle, bool) or prior_cycle != expected_prior_cycle:
+        raise SingleAgentResearchError("DYNAMIC_UPDATE_PRIOR_CYCLE_INVALID")
+    narrative_cycle_refs = {
+        int(value)
+        for pattern in (r"\bcycle\s*[-#:]?\s*(\d+)\b", r"第\s*(\d+)\s*轮")
+        for value in re.findall(pattern, dynamic_update_summary, flags=re.IGNORECASE)
+    }
+    if narrative_cycle_refs and narrative_cycle_refs != {expected_prior_cycle}:
+        raise SingleAgentResearchError("DYNAMIC_UPDATE_PRIOR_CYCLE_LABEL_CONFLICT")
     return {
         "symbol": symbol,
         "market_conclusion": market_conclusion,
+        "dynamic_update_from_cycle_index": expected_prior_cycle,
         "dynamic_update_summary": dynamic_update_summary,
+        "position_truth": position_truth,
         "analysis_trace": normalized_trace,
         "sentiment_assessment": {
             "summary": sentiment_summary,
@@ -3246,7 +3384,7 @@ def _normalize_agent_decision(
 ) -> dict[str, Any]:
     if (
         decision.get("schema_id") != "single_strategy_agent_decision"
-        or decision.get("schema_version") != "1.2.0"
+        or decision.get("schema_version") != AGENT_DECISION_SCHEMA_VERSION
         or decision.get("evidence_label") != AGENT_JUDGMENT_EVIDENCE_LABEL
     ):
         raise SingleAgentResearchError("DECISION_SCHEMA_INVALID")
@@ -3268,7 +3406,7 @@ def _normalize_agent_decision(
         raise SingleAgentResearchError("DECISION_SYMBOL_SET_INVALID")
     normalized = {
         "schema_id": "single_strategy_agent_decision",
-        "schema_version": "1.2.0",
+        "schema_version": AGENT_DECISION_SCHEMA_VERSION,
         "run_id": agent_context["run_id"],
         "cycle_index": agent_context["cycle_index"],
         "decision_at": agent_context["decision_at"],
