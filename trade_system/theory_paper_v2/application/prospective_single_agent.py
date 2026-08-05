@@ -1642,6 +1642,7 @@ def interrupt_prospective_research(
     reason = str(reason_code or "").strip()
     if not reason:
         raise ProspectiveResearchError("INTERRUPTION_REASON_MISSING")
+    user_review_suspension = reason == "USER_PAUSED_FOR_THEORY_ROOT_CAUSE_REDESIGN"
     receipt = self_digest(
         {
             "schema_id": "prospective_run_interruption_receipt",
@@ -1653,9 +1654,13 @@ def interrupt_prospective_research(
             "failure_time_status": "CONTROLLER_RECORDED_AT_ONLY;FAILURE_ORIGIN_TIME_NOT_ASSERTED",
             "reason_code": reason,
             "failure_stage": (
-                "POST_ACCEPT_WRITE_ONCE_TRUTH_CONFLICT"
-                if reason.startswith("ACCEPTED_")
-                else "UNCLASSIFIED_FAIL_CLOSED"
+                "USER_AUTHORIZED_RESEARCH_SUSPENSION"
+                if user_review_suspension
+                else (
+                    "POST_ACCEPT_WRITE_ONCE_TRUTH_CONFLICT"
+                    if reason.startswith("ACCEPTED_")
+                    else "UNCLASSIFIED_FAIL_CLOSED"
+                )
             ),
             "status": "INTERRUPTED_OUTCOMES_SEALED",
             "completed_cycles": completed,
@@ -1671,8 +1676,17 @@ def interrupt_prospective_research(
             "pending_agent_context_path": None,
             "future_context_or_outcome_collected_by_close": False,
             "resume_allowed": False,
-            "required_successor": "NEW_RUN_NEW_CHRONOLOGY_NEW_FROZEN_CONTRACT",
-            "automatic_recovery_disposition": "SEAL_PREDECESSOR_THEN_PREPARE_BOUND_FRESH_SUCCESSOR",
+            "successor_creation_authorized": not user_review_suspension,
+            "required_successor": (
+                "NONE_UNTIL_EXPLICIT_USER_REAUTHORIZATION_AFTER_THEORY_REVIEW"
+                if user_review_suspension
+                else "NEW_RUN_NEW_CHRONOLOGY_NEW_FROZEN_CONTRACT"
+            ),
+            "automatic_recovery_disposition": (
+                "DISABLED_USER_REVIEW_REQUIRED"
+                if user_review_suspension
+                else "SEAL_PREDECESSOR_THEN_PREPARE_BOUND_FRESH_SUCCESSOR"
+            ),
             "system_mode": SYSTEM_MODE,
             "external_execution_authority": EXECUTION_AUTHORITY,
             "executable": False,
@@ -1698,6 +1712,8 @@ def _validate_successor_recovery_contract(
         raise ProspectiveResearchError("PREDECESSOR_NOT_INTERRUPTED")
     if interruption.get("resume_allowed") is not False:
         raise ProspectiveResearchError("PREDECESSOR_RESUME_BOUNDARY_INVALID")
+    if interruption.get("successor_creation_authorized") is False:
+        raise ProspectiveResearchError("SUCCESSOR_NOT_AUTHORIZED")
     recovery = template.get("automatic_recovery")
     if not isinstance(recovery, Mapping):
         raise ProspectiveResearchError("AUTOMATIC_RECOVERY_CONTRACT_MISSING")

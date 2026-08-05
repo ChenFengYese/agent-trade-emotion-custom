@@ -395,6 +395,28 @@ class ProspectiveSingleAgentTests(unittest.TestCase):
                 interruption=interruption,
             )
 
+    def test_user_theory_review_suspension_forbids_automatic_successor(self) -> None:
+        predecessor_manifest = {
+            "run_id": "predecessor-run",
+            "manifest_digest": "a" * 64,
+        }
+        checkpoint = {"status": "INTERRUPTED_OUTCOMES_SEALED"}
+        interruption = {
+            "resume_allowed": False,
+            "successor_creation_authorized": False,
+            "interruption_digest": "b" * 64,
+            "reason_code": "USER_PAUSED_FOR_THEORY_ROOT_CAUSE_REDESIGN",
+        }
+        with self.assertRaisesRegex(
+            ProspectiveResearchError, "SUCCESSOR_NOT_AUTHORIZED"
+        ):
+            _validate_successor_recovery_contract(
+                template={"automatic_recovery": {}},
+                predecessor_manifest=predecessor_manifest,
+                predecessor_checkpoint=checkpoint,
+                interruption=interruption,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

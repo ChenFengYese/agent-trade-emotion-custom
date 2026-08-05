@@ -1478,3 +1478,46 @@
 ### 需求变更记录
 
 - 2026-08-05：用户认为 Cycle 4 的一句式完成播报信息严重不足，无法确认 Agent 是否遵循理论和系统，也看不到严格事件记录，要求审查项目是否已经严重偏离方向。
+
+## 二十八、暂停实验、根因重构与完整研究理论审查稿
+
+### 用户最终需要的交付结果
+
+- 立即暂停唯一 ACTIVE 的 `v1-4` heartbeat，保持 Cycle 5 零采集、零打开，并把 v1.4 Cycle 1–4 原样封存为诊断前缀；
+- 在全部已知问题得到根因级解决和验证前，不启动、恢复、准备或调度任何新实验、successor、paper/live 或外部执行；
+- 不再通过增加自然语言门禁、字段数量或报告长度掩盖问题，而是重做决策形成顺序、连续 belief 更新、仓位尺度比较、过程事件链、报告绑定和四周期复盘主链；
+- 整理一份单一、完整、可供用户逐条审查的当前研究理论，明确市场假设、证据层级、多周期职责、竞争路径、情绪解释、连续状态、动作/仓位、风险成本、事件记录、实验流程和失败裁决，并说明其与 V1 已知问题的对应关系。
+
+### 验收标准
+
+1. `/Users/wt/.codex/automations/v1-4/automation.toml` 精确由 `ACTIVE` 改为 `PAUSED` 并复核；checkpoint 保持 `completed=4 / next=5 / no pending`，Cycle 5 不创建任何 context/raw/decision/state/receipt/report；
+2. v1.4 形成独立停止/封存收据，绑定 manifest、checkpoint、Cycle 4 accepted state、暂停原因和“不得续跑”结论；不修改 Cycle 1–4 任一 accepted 工件；
+3. 删除“先指定 selected、后生成比较”的决策中心：未来候选动作及仓位尺度先形成 sealed evaluation set，最终选择只能引用已存在的候选与评价摘要，评价生成不得读取 selected action；
+4. 动作比较不再依赖自然语言查重门禁。确定性代码负责逐候选真实数量、成交成本、剩余风险、最坏损失和可行性；Agent 必须对 lead、runner-up、OTHER 的不同市场过程给出具体差异，并解释次优动作和仓位尺度未选原因；
+5. 路径 support 不再由 Agent 任意覆写。状态 reducer 从上一 accepted active evidence state 加本轮 `ADD / SUPERSEDE / EXPIRE / SOFT_CONTRADICTION / HARD_FALSIFIER` 事件计算独立路径支持；缺失和静默不降低支持，任一变化均可重放；
+6. 每轮形成单一追加式 event chain，至少覆盖 collection、PIT admission、barrier/funding replay、Agent context、Agent proposal/attempt、deliberation、selection、risk decision、state accept、comparator、report、review 和 completion；每个事件带 sequence、prev digest、payload digest、actor、时间和 evidence boundary；
+7. checkpoint 只有在 cycle completion receipt 同时绑定 decision/state/action receipt、comparator result、完整中文报告及到期 review 后才推进；accept 后报告失败只能从已封存输入确定性恢复，不能重做市场判断；
+8. 四周期复盘必须由结构化工件计算预测前缀、路径捕获、动作忠实度、机会差、加仓利用、退出/重入延迟、费用/funding 和回撤，报告只是该工件的展示，不得用概括表冒充完成；
+9. 完整理论审查稿必须清楚区分 Agent 自由与确定性代码边界；不得创建 Agent 集群、Critic、transport、插件/指标平台或第二决策中心；固定外部数据适配器只服务 PIT 研究；
+10. 聚焦验证必须包含真实非模板多标的样本、selected 字段注入不影响 evaluation、support 转移可复算、事件链断裂失败、报告/comparator 未绑定不得推进、四周期复盘缺项失败、旧 Cycle 1–4 摘要不变；只有用户审查理论并再次明确授权，才可另建 fresh genesis 实验。
+
+### 当前范围与明确不做
+
+- 当前只暂停/封存 v1.4、重构现有单 Agent 研究主链、补充直接相关测试并提交一份完整理论审查稿；
+- 不读取 Cycle 5 或其他 future outcome，不修改 v1.4 决策、仓位、风险、成本、比较政策或评价，不从 Cycle 4 后价格调整任何市场规则；
+- 不建设通用 Agent 平台、插件系统、消息 transport、角色集群、独立指标模块或新数据平台；一个真实阻塞只允许一个最小抽象；
+- 本节完成只证明理论和研究流程可审查、状态转换可复算、事件链完整；不证明预测有效、盈利、paper/live 或生产就绪。
+
+### 当前主要任务与状态
+
+- 冷启动权威文档、HEAD、工作树、v1.4 checkpoint 与 automation：**已复核**；起点 HEAD=`a7f07d361079d60c7a203015e7af19efa67c0a86`，工作树干净；暂停前 checkpoint=`RUNNING_OUTCOMES_SEALED / completed=4 / next=5 / no pending`；
+- 暂停 heartbeat 与写入封存收据：**已完成**。`v1-4` 已精确改为 `PAUSED`；v1.4 checkpoint=`INTERRUPTED_OUTCOMES_SEALED / completed=4 / next=5 / no pending`，interruption digest=`0a7326be0fb2f750c753c80552ea64d5e065fafede1d5564c088c3cf7372c7e1`，明确 `successor_creation_authorized=false / resume_allowed=false / DISABLED_USER_REVIEW_REQUIRED`；Cycle 5 的 context/raw/decision/state/receipt/report 均不存在；
+- 根因架构、决策/belief/event/completion 主链实现：**已完成本地非执行切片**。`domain/research_integrity.py` 由 active evidence lifecycle 事件确定性计算 belief，且 selection 字段不能进入 evaluation phase；逐候选复算数量、成交成本、risk/cap、最坏损失和 25/50/75/100 尺度。`infrastructure/research_cycle_store.py` 形成固定单链事件、post-accept deterministic tail 与 completion 后 checkpoint advance；`application/continuous_cycle.py` 只编排该单链；没有集群、Critic、transport、插件或指标平台；
+- 四周期复盘和用户播报：**已完成本地合同**。structured review 计算 lead prefix、action fidelity、path capture、opportunity difference、add utilization、reentry delay、fees/funding 和 drawdown；`presentation/continuous_cycle_report.py` 要求每轮直接展示采集、理论来源、推论链、路径、动作尺度、仓位交易、风险成本、对照、问题与证据，不接受一句式“已完成”；
+- 完整研究理论审查稿：**已完成**。路径=`CURRENT_RESEARCH_THEORY_v3_DRAFT_FOR_REVIEW.md`，SHA-256=`b353274dc90ae7af1493577b872032b00a845553db6f2512d6cce709cbaa86ef`；明确 D/L/C/F/R/K、情绪、多时间尺度、竞争路径、belief reducer、episode/CORE/TACTICAL/reentry、两阶段单 Agent 选择、风险成本、执行语义、事件链、三政策、复盘、失败归因和用户审查项；状态仍为 `DRAFT_FOR_USER_REVIEW / NONE_UNTIL_EXPLICIT_USER_REAUTHORIZATION`；
+- 聚焦验证：**已完成**。SNDK/ETH Cycle 4 已发生事实驱动的非模板多标的候选样本、selection 注入拒绝、support 静默保持/替代/反证/硬失效与 digest 重放、event chain 断裂、report/comparator/review 未绑定失败关闭、completion 幂等恢复、完整用户摘要均通过；Theory Paper V2 范围共 `257` 项回归通过；Cycle 1–4 的 context/pre-state/decision/state/receipt 摘要逐轮回绑，Cycle 5 八类候选路径仍全部不存在；
+- 定向提交与工作树清理：**进行中**。本节完成后仍不得运行实验；唯一外部下一步是用户审查理论稿并决定是否修改/接受。
+
+### 需求变更记录
+
+- 2026-08-05：用户明确授权暂停实验，要求所有问题未解决前不得继续实验；要求从市场金融、理论形式化和 Agent 决策形成的根因解决，而不是继续增加门禁；同时要求整理当前完整研究理论供人工审查。
