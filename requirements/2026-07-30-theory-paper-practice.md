@@ -1516,7 +1516,7 @@
 - 四周期复盘和用户播报：**已完成本地合同**。structured review 计算 lead prefix、action fidelity、path capture、opportunity difference、add utilization、reentry delay、fees/funding 和 drawdown；`presentation/continuous_cycle_report.py` 要求每轮直接展示采集、理论来源、推论链、路径、动作尺度、仓位交易、风险成本、对照、问题与证据，不接受一句式“已完成”；
 - 完整研究理论审查稿：**已完成**。路径=`CURRENT_RESEARCH_THEORY_v3_DRAFT_FOR_REVIEW.md`，SHA-256=`b353274dc90ae7af1493577b872032b00a845553db6f2512d6cce709cbaa86ef`；明确 D/L/C/F/R/K、情绪、多时间尺度、竞争路径、belief reducer、episode/CORE/TACTICAL/reentry、两阶段单 Agent 选择、风险成本、执行语义、事件链、三政策、复盘、失败归因和用户审查项；状态仍为 `DRAFT_FOR_USER_REVIEW / NONE_UNTIL_EXPLICIT_USER_REAUTHORIZATION`；
 - 聚焦验证：**已完成**。SNDK/ETH Cycle 4 已发生事实驱动的非模板多标的候选样本、selection 注入拒绝、support 静默保持/替代/反证/硬失效与 digest 重放、event chain 断裂、report/comparator/review 未绑定失败关闭、completion 幂等恢复、完整用户摘要均通过；Theory Paper V2 范围共 `257` 项回归通过；Cycle 1–4 的 context/pre-state/decision/state/receipt 摘要逐轮回绑，Cycle 5 八类候选路径仍全部不存在；
-- 定向提交与工作树清理：**进行中**。本节完成后仍不得运行实验；唯一外部下一步是用户审查理论稿并决定是否修改/接受。
+- 定向提交：**已完成**。核心交付 commit=`d4c5e77`；实验仍保持暂停，唯一外部下一步是用户审查理论稿并决定修改或接受。
 
 ### 需求变更记录
 
