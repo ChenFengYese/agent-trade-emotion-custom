@@ -42,6 +42,9 @@ from ..infrastructure.fresh_market.okx_public import (
     OkxPublicFreshCollector,
     _decode_json,
 )
+from ..infrastructure.authority.current_research import (
+    assert_current_research_start_authorized,
+)
 from .single_agent_research import (
     FUNDING_PROXY_STATUS,
     EXECUTION_AUTHORITY,
@@ -1373,6 +1376,12 @@ def prepare_prospective_research(
     """Collect genesis, freeze the final contract, and create a write-once run."""
 
     project = Path(project_root).resolve(strict=True)
+    assert_current_research_start_authorized(
+        project_root=project,
+        operation="PREPARE_PROSPECTIVE",
+        run_id=run_id,
+        template_path=template_path,
+    )
     runtime = Path(runtime_root).resolve()
     template = load_json_strict(template_path)
     if template.get("evidence_class") != PROSPECTIVE_EVIDENCE_CLASS:

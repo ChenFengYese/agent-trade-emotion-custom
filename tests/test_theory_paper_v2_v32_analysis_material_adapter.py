@@ -1,0 +1,373 @@
+from __future__ import annotations
+
+from copy import deepcopy
+import hashlib
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from tests import test_theory_paper_v2_v32_agent_lifecycle as lifecycle_fixture
+from tests.test_theory_paper_v2_v32_current_research_authority import (
+    LOADER_MODULE,
+    TARGET_RUN,
+    build_fixture,
+    fixture_capability_verifiers,
+)
+from trade_system.theory_paper_v2.domain.contracts.canonical import (
+    canonical_bytes,
+    load_json_strict,
+    self_digest,
+    verify_self_digest,
+)
+from trade_system.theory_paper_v2.domain.governance.v32_experiment_contract import (
+    DIGEST_FIELD as EXPERIMENT_CONTRACT_DIGEST_FIELD,
+)
+from trade_system.theory_paper_v2.domain.v32_agent_lifecycle import (
+    AGENT_INPUT_CONTEXT_DIGEST_FIELD,
+    AGENT_INPUT_CONTEXT_SCHEMA_ID,
+    PROPOSAL_PACKET_DIGEST_FIELD,
+    PROPOSAL_PACKET_SCHEMA_ID,
+    build_v32_agent_input_context_v1,
+    verify_v32_proposal_canonical_packet_v1,
+)
+from trade_system.theory_paper_v2.domain.v32_cycle_source_admission import (
+    build_v32_active_authority_projection,
+)
+from trade_system.theory_paper_v2.domain.v32_current_root_agent_mailbox import (
+    CHECKPOINT_DIGEST_FIELD as MAILBOX_CHECKPOINT_DIGEST_FIELD,
+)
+from trade_system.theory_paper_v2.infrastructure.authority.v32_current_research import (
+    load_v32_current_research_authority,
+)
+from trade_system.theory_paper_v2.infrastructure.v32_analysis_material_adapter import (
+    LocalV32AnalysisMaterialAdapter,
+    read_current_v32_strategy_agent_request_v1,
+)
+from trade_system.theory_paper_v2.infrastructure.v32_current_root_agent_mailbox import (
+    LocalV32CurrentRootAgentMailbox,
+)
+from trade_system.theory_paper_v2.infrastructure.v32_local_analysis_lane import (
+    build_v32_required_data_gap_escalations_v1,
+)
+
+
+_MANIFEST_TO_AGENT = {
+    "association_preregistration_digest": "association_preregistration",
+    "authorized_revision_support_bundle_digest": (
+        "authorized_revision_support_bundle"
+    ),
+    "clock_policy_digest": "clock_and_tick_policy",
+    "evaluation_contract_digest": "evaluation_contract",
+    "outcome_adapter_contract_digest": "outcome_adapter_contract",
+    "recovery_supervision_policy_digest": "recovery_supervision_policy",
+    "twelve_axis_source_registry_digest": "twelve_axis_source_registry",
+}
+
+
+def _binding(relative_ref: str, document: dict) -> dict[str, str]:
+    digest_fields = [key for key in document if key.endswith("_digest")]
+    digest_field = digest_fields[-1]
+    return {
+        "relative_ref": relative_ref,
+        "schema_id": document["schema_id"],
+        "digest_field": digest_field,
+        "semantic_digest": verify_self_digest(document, digest_field),
+        "physical_sha256": hashlib.sha256(
+            canonical_bytes(document) + b"\n"
+        ).hexdigest(),
+    }
+
+
+class V32AnalysisMaterialAdapterTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.temporary = TemporaryDirectory()
+        cls.root = Path(cls.temporary.name)
+        cls.fixture = build_fixture(cls.root)
+        with patch(
+            f"{LOADER_MODULE}.load_v31_active_authorization_chain",
+            return_value=cls.fixture["legacy_chain"],
+        ), patch(
+            f"{LOADER_MODULE}.load_v311_legacy_failure_evidence_v2",
+            return_value=cls.fixture["legacy_failure"],
+        ):
+            cls.authority_bundle = load_v32_current_research_authority(
+                cls.root,
+                expected_run_id=TARGET_RUN,
+                capability_verifiers=fixture_capability_verifiers(),
+            )
+        authority_binding = cls.fixture["target_authority_binding"]
+        cls.active_projection = build_v32_active_authority_projection(
+            run_id=TARGET_RUN,
+            recorded_at="2026-08-07T00:13:00Z",
+            experiment_contract_digest=cls.fixture["contract"][
+                EXPERIMENT_CONTRACT_DIGEST_FIELD
+            ],
+            governing_authority_binding={
+                "relative_ref": authority_binding["path"],
+                **{
+                    key: authority_binding[key]
+                    for key in (
+                        "schema_id",
+                        "digest_field",
+                        "semantic_digest",
+                        "physical_sha256",
+                    )
+                },
+            },
+        )
+        cls.support_documents = {
+            _MANIFEST_TO_AGENT[key]: document
+            for key, document in cls.fixture["support_documents"].items()
+            if key in _MANIFEST_TO_AGENT
+        }
+        cls.support_bindings = {
+            _MANIFEST_TO_AGENT[key]: binding
+            for key, binding in cls.fixture[
+                "support_document_bindings"
+            ].items()
+            if key in _MANIFEST_TO_AGENT
+        }
+        for name, binding in cls.fixture[
+            "revision_component_bindings"
+        ].items():
+            cls.support_documents[name] = load_json_strict(
+                cls.root / binding["relative_ref"]
+            )
+            cls.support_bindings[name] = binding
+        cls.adapter = LocalV32AnalysisMaterialAdapter(
+            verified_target_authority_bundle=cls.authority_bundle,
+            active_authority_projection=cls.active_projection,
+            theory_semantic_document=cls.fixture["theory_semantic_document"],
+            theory_semantic_document_binding=cls.fixture[
+                "theory_semantic_document_binding"
+            ],
+            frozen_support_documents=cls.support_documents,
+            frozen_support_bindings=cls.support_bindings,
+        )
+        cls.market = lifecycle_fixture._formal_market_chain(
+            run_id=TARGET_RUN,
+            cycle=1,
+            decision_time="2026-08-07T00:15:00Z",
+            authority_projection=cls.active_projection,
+        )
+        cls.permit = {
+            "permit_kind": "ANALYSIS_TICK",
+            "run_id": TARGET_RUN,
+            "analysis_cycle_index": 1,
+            "analysis_decision_at": "2026-08-07T00:15:00Z",
+            "source_scope": "PUBLIC_NON_ACCOUNT_ONLY",
+            "external_execution_authority": "NONE_LOCAL_SIMULATION",
+            "executable": False,
+            "account_access": False,
+            "order_submission": False,
+        }
+        cls.timeframe = cls.adapter.build_timeframe_context(
+            permit=cls.permit,
+            public_market_analysis_bundle=cls.market["analysis_bundle"],
+            previous_timeframe_context=None,
+        )
+        current_artifacts = {
+            "active_authority_projection": cls.active_projection,
+            "timeframe_context_state": cls.timeframe,
+            "agent_market_graph_view": cls.market["market_view"],
+            "cycle_source_admission": cls.market["source_admission"],
+        }
+        current_bindings = {
+            "active_authority_projection": _binding(
+                "cycles/0001/active-authority-projection.json",
+                cls.active_projection,
+            ),
+            "timeframe_context_state": _binding(
+                "cycles/0001/timeframe-context.json", cls.timeframe
+            ),
+            "agent_market_graph_view": _binding(
+                "cycles/0001/agent-market-graph-view.json",
+                cls.market["market_view"],
+            ),
+            "cycle_source_admission": cls.market["source_admission_binding"],
+        }
+        empty_previous = {
+            "dynamic_state": None,
+            "action_plan": None,
+            "timeframe_context": None,
+        }
+        cls.proposal = cls.adapter.build_proposal_packet(
+            permit=cls.permit,
+            active_authority_projection=cls.active_projection,
+            current_artifacts=current_artifacts,
+            current_bindings=current_bindings,
+            previous_artifacts=empty_previous,
+            previous_bindings=empty_previous,
+            matured_outcome_receipts=[],
+            matured_outcome_receipt_bindings=[],
+        )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.temporary.cleanup()
+
+    def test_real_shaped_public_bundle_builds_complete_timeframe_and_proposal(self):
+        self.assertEqual(
+            self.timeframe["state_mode"], "FULL_CONTEXT"
+        )
+        self.assertEqual(
+            [row["role"] for row in self.timeframe["frames"]],
+            ["STRATEGIC_CONTEXT", "TACTICAL_DELTA", "TRIGGER"],
+        )
+        self.assertEqual(
+            verify_v32_proposal_canonical_packet_v1(self.proposal),
+            self.proposal[PROPOSAL_PACKET_DIGEST_FIELD],
+        )
+        self.assertEqual(
+            self.proposal["authority_document"],
+            self.authority_bundle["authority"],
+        )
+        self.assertEqual(
+            self.proposal["matured_outcome_receipt_bindings"], []
+        )
+        self.assertFalse(self.proposal["executable"])
+
+    def test_lossless_package_is_not_created_when_complete_packet_fits_inline(self):
+        proposal_binding = _binding(
+            "cycles/0001/proposal-packet.json", self.proposal
+        )
+        self.assertIsNone(
+            self.adapter.lossless_context_package(
+                stage="PROPOSAL",
+                canonical_packet=self.proposal,
+                canonical_packet_binding=proposal_binding,
+            )
+        )
+
+    def test_mailbox_reader_returns_complete_original_without_claiming(self):
+        proposal_binding = _binding(
+            "cycles/0001/proposal-packet.json", self.proposal
+        )
+        context = build_v32_agent_input_context_v1(
+            agent_stage="PROPOSAL",
+            canonical_packet=self.proposal,
+            canonical_packet_binding=proposal_binding,
+            created_at="2026-08-07T00:15:00Z",
+        )
+        context_binding = _binding(
+            "cycles/0001/proposal-agent-input.json", context
+        )
+        with TemporaryDirectory() as directory:
+            mailbox = LocalV32CurrentRootAgentMailbox(Path(directory))
+            checkpoint = mailbox.initialize_checkpoint(
+                mailbox_id=f"mailbox:{TARGET_RUN}:0001",
+                run_id=TARGET_RUN,
+                cycle_index=1,
+                created_at="2026-08-07T00:15:00Z",
+            )
+            opened = mailbox.enqueue_request(
+                run_id=TARGET_RUN,
+                cycle_index=1,
+                expected_checkpoint_digest=checkpoint[
+                    MAILBOX_CHECKPOINT_DIGEST_FIELD
+                ],
+                agent_input_context=context,
+                agent_input_context_binding=context_binding,
+                reserved_at="2026-08-07T00:15:01Z",
+            )
+            request = read_current_v32_strategy_agent_request_v1(
+                mailbox=mailbox, run_id=TARGET_RUN, cycle_index=1
+            )
+            after = mailbox.load_checkpoint(
+                run_id=TARGET_RUN, cycle_index=1
+            )
+        self.assertEqual(request["stage"], "PROPOSAL")
+        self.assertEqual(request["canonical_packet_original"], self.proposal)
+        self.assertIsNone(request["lossless_context_package"])
+        self.assertTrue(request["read_only"])
+        self.assertEqual(
+            after[MAILBOX_CHECKPOINT_DIGEST_FIELD],
+            opened["checkpoint"][MAILBOX_CHECKPOINT_DIGEST_FIELD],
+        )
+        self.assertEqual(after["stage_states"]["PROPOSAL"]["status"], "REQUESTED")
+
+    def test_objective_gaps_do_not_create_subjective_unknowns_and_schedule_is_fixed(self):
+        gaps = build_v32_required_data_gap_escalations_v1(
+            public_market_analysis_bundle=self.market["analysis_bundle"]
+        )
+        self.assertTrue(gaps)
+        selection_stub = {
+            "run_id": TARGET_RUN,
+            "cycle_index": 1,
+            "prepared_at": "2026-08-07T00:15:45Z",
+        }
+        registry_stub = self_digest(
+            {
+                "schema_id": "test_v32_authorized_revision_registry_v1",
+                "run_id": TARGET_RUN,
+                "cycle_index": 1,
+            },
+            "authorized_revision_cycle_registry_digest",
+        )
+        with patch(
+            "trade_system.theory_paper_v2.infrastructure."
+            "v32_analysis_material_adapter."
+            "verify_v32_selection_canonical_packet_v1",
+            return_value="a" * 64,
+        ), patch(
+            "trade_system.theory_paper_v2.infrastructure."
+            "v32_analysis_material_adapter."
+            "build_v32_authorized_revision_cycle_registry_v1",
+            return_value=registry_stub,
+        ) as build_registry, patch(
+            "trade_system.theory_paper_v2.infrastructure."
+            "v32_analysis_material_adapter."
+            "verify_v32_authorized_revision_cycle_registry_v1",
+            return_value=registry_stub[
+                "authorized_revision_cycle_registry_digest"
+            ],
+        ):
+            material = self.adapter.build_authorized_revision_cycle_registry(
+                permit=self.permit,
+                proposal_packet=self.proposal,
+                proposal_context_package=None,
+                selection_packet=selection_stub,
+                selection_context_package=None,
+                required_data_gap_escalations=gaps,
+            )
+        self.assertEqual(material["unknown_tracks"], [])
+        self.assertEqual(len(material["data_gap_entries"]), len(gaps))
+        self.assertEqual(
+            [row["escalation"] for row in material["data_gap_entries"]], gaps
+        )
+        self.assertEqual(build_registry.call_args.kwargs["unknown_tracks"], [])
+
+        plan = self_digest(
+            {
+                "schema_id": "test_non_executable_v32_action_plan_v1",
+                "run_id": TARGET_RUN,
+                "cycle_index": 1,
+                "external_execution_authority": "NONE_LOCAL_SIMULATION",
+                "executable": False,
+            },
+            "dynamic_action_plan_digest",
+        )
+        schedule = self.adapter.build_outcome_schedule_set(
+            permit=self.permit,
+            final_dynamic_action_plan=plan,
+            proposal_packet=self.proposal,
+        )
+        self.assertEqual(
+            [row["horizon"] for row in schedule["schedules"]],
+            ["15M", "1H", "4H"],
+        )
+        self.assertEqual(
+            [row["outcome_not_before"] for row in schedule["schedules"]],
+            [
+                "2026-08-07T00:30:00Z",
+                "2026-08-07T01:15:00Z",
+                "2026-08-07T04:15:00Z",
+            ],
+        )
+        self.assertFalse(schedule["executable"])
+
+
+if __name__ == "__main__":
+    unittest.main()

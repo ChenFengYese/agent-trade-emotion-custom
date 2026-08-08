@@ -14,6 +14,11 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping, Sequence
 
 from .contracts.canonical import canonical_decimal, self_digest, verify_self_digest
+from .portfolio_truth import (
+    PortfolioTruthError,
+    build_lot_position_truth,
+    candidate_lot_scope,
+)
 
 
 class ResearchIntegrityError(ValueError):
@@ -65,6 +70,7 @@ _BELIEF_EVENT_FIELDS = frozenset(
 _CANDIDATE_FIELDS = frozenset(
     {
         "candidate_id",
+        "source_cycle_index",
         "action_class",
         "sizing_id",
         "quantity_delta",
@@ -73,11 +79,17 @@ _CANDIDATE_FIELDS = frozenset(
         "evidence_refs",
         "rationale",
         "path_outcomes",
+        "wait_until",
+        "wait_for_observations",
+        "target_lot_ids",
+        "target_lot_role",
     }
 )
 _OUTCOME_FIELDS = frozenset(
     {
         "path_id",
+        "source_cycle_index",
+        "position_truth_digest",
         "process_id",
         "distinguishing_evidence_refs",
         "failure_trigger_refs",
@@ -87,6 +99,25 @@ _OUTCOME_FIELDS = frozenset(
         "failure_process",
         "opportunity_cost",
         "cost_risk_tradeoff",
+    }
+)
+_REDUCTION_SIZE_CONTRACTS = {
+    "REDUCE_25": ("REDUCE", Decimal("0.25")),
+    "REDUCE_50": ("REDUCE", Decimal("0.50")),
+    "REDUCE_75": ("REDUCE", Decimal("0.75")),
+    "PARTIAL_25": ("PARTIAL_TAKE_PROFIT", Decimal("0.25")),
+    "EXIT_100": ("EXIT", Decimal("1")),
+}
+_RISK_POLICY_FIELDS = frozenset(
+    {
+        "fee_rate",
+        "slippage_rate",
+        "initial_margin_rate",
+        "max_gross_leverage",
+        "portfolio_risk_cap_usdt",
+        "symbol_risk_cap_usdt",
+        "gross_notional_cap_usdt",
+        "symbol_notional_cap_usdt",
     }
 )
 
@@ -207,7 +238,8 @@ def reduce_path_beliefs(
             previous_digest = verify_self_digest(previous_state, "belief_state_digest")
         except ValueError as exc:
             raise ResearchIntegrityError("BELIEF_PRIOR_DIGEST_INVALID") from exc
-        if set(previous_state.get("path_beliefs", {})) != set(paths):
+        prior_path_ids = set(previous_state.get("path_beliefs", {}))
+        if not prior_path_ids or not prior_path_ids.issubset(set(paths)):
             raise ResearchIntegrityError("BELIEF_PATH_CONTINUITY_INVALID")
         revision = int(previous_state.get("revision", 0)) + 1
         for row in previous_state.get("active_evidence", []):
@@ -240,7 +272,11 @@ def reduce_path_beliefs(
         ):
             raise ResearchIntegrityError("BELIEF_PRIOR_ACTIVE_EVIDENCE_INVALID")
         prior_levels = {
-            path_id: str(previous_state["path_beliefs"][path_id]["support_level"])
+            path_id: (
+                str(previous_state["path_beliefs"][path_id]["support_level"])
+                if path_id in prior_path_ids
+                else "UNKNOWN"
+            )
             for path_id in paths
         }
 
@@ -371,7 +407,7 @@ def reduce_path_beliefs(
         }
     state = {
         "schema_id": "persistent_path_belief_state",
-        "schema_version": "1.0.0",
+        "schema_version": "1.1.0",
         "revision": revision,
         "decision_at": decision_at,
         "previous_belief_state_digest": previous_digest,
@@ -397,7 +433,11 @@ def reduce_path_beliefs(
 
 
 def _class_applicability(
-    action_class: str, current_quantity: Decimal, quantity_after: Decimal, delta: Decimal,
+    action_class: str,
+    current_quantity: Decimal,
+    target_quantity: Decimal,
+    target_quantity_after: Decimal,
+    delta: Decimal,
     *, reentry_contract_active: bool,
 ) -> tuple[str, ...]:
     vetoes: list[str] = []
@@ -406,16 +446,20 @@ def _class_applicability(
         vetoes.append("ZERO_DELTA_REQUIRED")
     elif action_class == "OPEN" and (has_exposure or delta <= 0):
         vetoes.append("OPEN_REQUIRES_FLAT_AND_POSITIVE_DELTA")
-    elif action_class == "ADD" and (not has_exposure or delta <= 0):
-        vetoes.append("ADD_REQUIRES_EXPOSURE_AND_POSITIVE_DELTA")
+    elif action_class == "ADD" and (
+        not has_exposure or target_quantity <= 0 or delta <= 0
+    ):
+        vetoes.append("ADD_REQUIRES_TARGET_EXPOSURE_AND_POSITIVE_DELTA")
     elif action_class in {"REDUCE", "PARTIAL_TAKE_PROFIT"} and (
-        not has_exposure or delta >= 0 or quantity_after <= 0
+        target_quantity <= 0 or delta >= 0 or target_quantity_after <= 0
     ):
-        vetoes.append("PARTIAL_REDUCTION_REQUIRES_REMAINING_EXPOSURE")
+        vetoes.append("PARTIAL_REDUCTION_REQUIRES_REMAINING_TARGET_EXPOSURE")
     elif action_class == "EXIT" and (
-        not has_exposure or delta != -current_quantity or quantity_after != 0
+        target_quantity <= 0
+        or delta != -target_quantity
+        or target_quantity_after != 0
     ):
-        vetoes.append("EXIT_REQUIRES_FULL_REDUCTION")
+        vetoes.append("EXIT_REQUIRES_FULL_TARGET_LOT_REDUCTION")
     elif action_class == "REENTER" and (
         has_exposure or delta <= 0 or not reentry_contract_active
     ):
@@ -436,6 +480,7 @@ def build_action_evaluation_set(
     position_truth: Mapping[str, Any],
     risk_policy: Mapping[str, Any],
     valid_evidence_refs: Sequence[str],
+    valid_failure_trigger_refs: Sequence[str],
     required_sizing_ids: Sequence[str],
     candidate_proposals: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
@@ -443,7 +488,7 @@ def build_action_evaluation_set(
 
     if not run_id or not symbol or cycle_index < 1:
         raise ResearchIntegrityError("ACTION_EVALUATION_IDENTITY_INVALID")
-    _timestamp(decision_at, "ACTION_EVALUATION_TIME_INVALID")
+    decision_time = _timestamp(decision_at, "ACTION_EVALUATION_TIME_INVALID")
     _digest(belief_state_digest, "ACTION_BELIEF_DIGEST_INVALID")
     path_ids = (
         operational_lead_path_id,
@@ -453,59 +498,73 @@ def build_action_evaluation_set(
     if any(not item for item in path_ids) or len(set(path_ids)) != 3:
         raise ResearchIntegrityError("ACTION_PATH_SET_INVALID")
     valid_evidence = set(_string_tuple(valid_evidence_refs, "ACTION_EVIDENCE_SET_INVALID"))
+    valid_failure_triggers = set(
+        _string_tuple(
+            valid_failure_trigger_refs,
+            "ACTION_FAILURE_TRIGGER_SET_INVALID",
+        )
+    )
     required_sizes = set(
         _string_tuple(required_sizing_ids, "ACTION_SIZING_SET_INVALID", allow_empty=True)
     )
 
-    side = str(position_truth.get("side") or "")
-    if side not in {"LONG", "SHORT"}:
-        raise ResearchIntegrityError("ACTION_POSITION_SIDE_INVALID")
-    mark = _decimal(position_truth.get("mark_price"), "ACTION_MARK_INVALID")
+    try:
+        position_document = build_lot_position_truth(
+            symbol=symbol, position_truth=position_truth
+        )
+    except PortfolioTruthError as exc:
+        raise ResearchIntegrityError(str(exc)) from exc
+    side = str(position_document["intended_side"])
+    mark = _decimal(position_document["mark_price"], "ACTION_MARK_INVALID")
+    multiplier = _decimal(
+        position_document["contract_multiplier"], "ACTION_MULTIPLIER_INVALID"
+    )
+    target_truth = position_document["target_symbol"]
+    account_truth = position_document["account"]
     current_quantity = _decimal(
-        position_truth.get("current_quantity"), "ACTION_QUANTITY_INVALID"
+        target_truth["current_quantity"], "ACTION_QUANTITY_INVALID"
+    )
+    current_symbol_pending_risk = _decimal(
+        target_truth["pending_order_risk_usdt"], "ACTION_RISK_INVALID"
     )
     current_symbol_risk = _decimal(
-        position_truth.get("current_symbol_risk_usdt"), "ACTION_RISK_INVALID"
+        target_truth["open_risk_usdt"], "ACTION_RISK_INVALID"
+    ) + current_symbol_pending_risk
+    current_symbol_pending_notional = _decimal(
+        target_truth["pending_open_notional_usdt"], "ACTION_NOTIONAL_INVALID"
     )
+    current_symbol_notional = _decimal(
+        target_truth["open_notional_usdt"], "ACTION_NOTIONAL_INVALID"
+    ) + current_symbol_pending_notional
     current_portfolio_risk = _decimal(
-        position_truth.get("current_portfolio_risk_usdt"), "ACTION_RISK_INVALID"
+        account_truth["committed_risk_usdt"], "ACTION_RISK_INVALID"
     )
     current_gross = _decimal(
-        position_truth.get("current_gross_notional_usdt"), "ACTION_NOTIONAL_INVALID"
+        account_truth["committed_gross_notional_usdt"],
+        "ACTION_NOTIONAL_INVALID",
     )
-    multiplier = _decimal(
-        position_truth.get("contract_multiplier", "1"), "ACTION_MULTIPLIER_INVALID"
+    account_equity = _decimal(
+        account_truth["equity_usdt"], "ACTION_ACCOUNT_INVALID"
     )
-    reentry_active = position_truth.get("reentry_contract_active") is True
-    if min(mark, multiplier) <= 0 or min(
-        current_quantity, current_symbol_risk, current_portfolio_risk, current_gross
-    ) < 0:
-        raise ResearchIntegrityError("ACTION_POSITION_TRUTH_INVALID")
-    if (
-        current_symbol_risk > current_portfolio_risk
-        or current_quantity * mark * multiplier > current_gross
-    ):
-        raise ResearchIntegrityError("ACTION_POSITION_TRUTH_INVALID")
-    position_document = self_digest(
-        {
-            "schema_id": "continuous_action_position_truth",
-            "schema_version": "1.0.0",
-            "symbol": symbol,
-            "side": side,
-            "mark_price": canonical_decimal(mark),
-            "current_quantity": canonical_decimal(current_quantity),
-            "current_symbol_risk_usdt": canonical_decimal(current_symbol_risk),
-            "current_portfolio_risk_usdt": canonical_decimal(current_portfolio_risk),
-            "current_gross_notional_usdt": canonical_decimal(current_gross),
-            "contract_multiplier": canonical_decimal(multiplier),
-            "reentry_contract_active": reentry_active,
-        },
-        "position_truth_digest",
+    current_margin_used = _decimal(
+        account_truth["margin_used_usdt"], "ACTION_ACCOUNT_INVALID"
     )
+    account_leverage_cap = _decimal(
+        account_truth["max_gross_leverage"], "ACTION_ACCOUNT_INVALID"
+    )
+    reentry_active = position_document["reentry_contract_active"] is True
 
+    if not isinstance(risk_policy, Mapping) or set(risk_policy) != _RISK_POLICY_FIELDS:
+        raise ResearchIntegrityError("ACTION_POLICY_INVALID")
     fee_rate = _decimal(risk_policy.get("fee_rate"), "ACTION_POLICY_INVALID")
     slippage_rate = _decimal(
         risk_policy.get("slippage_rate"), "ACTION_POLICY_INVALID"
+    )
+    initial_margin_rate = _decimal(
+        risk_policy.get("initial_margin_rate"), "ACTION_POLICY_INVALID"
+    )
+    policy_leverage_cap = _decimal(
+        risk_policy.get("max_gross_leverage"), "ACTION_POLICY_INVALID"
     )
     portfolio_cap = _decimal(
         risk_policy.get("portfolio_risk_cap_usdt"), "ACTION_POLICY_INVALID"
@@ -520,18 +579,23 @@ def build_action_evaluation_set(
         risk_policy.get("symbol_notional_cap_usdt"), "ACTION_POLICY_INVALID"
     )
     if (
-        min(fee_rate, slippage_rate) < 0
+        min(fee_rate, slippage_rate, initial_margin_rate) < 0
         or fee_rate >= 1
         or slippage_rate >= 1
+        or initial_margin_rate > 1
+        or policy_leverage_cap <= 0
+        or policy_leverage_cap > account_leverage_cap
         or min(portfolio_cap, symbol_cap, gross_cap, symbol_notional_cap) <= 0
     ):
         raise ResearchIntegrityError("ACTION_POLICY_INVALID")
     policy_document = self_digest(
         {
             "schema_id": "continuous_action_risk_policy",
-            "schema_version": "1.0.0",
+            "schema_version": "1.1.0",
             "fee_rate": canonical_decimal(fee_rate),
             "slippage_rate": canonical_decimal(slippage_rate),
+            "initial_margin_rate": canonical_decimal(initial_margin_rate),
+            "max_gross_leverage": canonical_decimal(policy_leverage_cap),
             "portfolio_risk_cap_usdt": canonical_decimal(portfolio_cap),
             "symbol_risk_cap_usdt": canonical_decimal(symbol_cap),
             "gross_notional_cap_usdt": canonical_decimal(gross_cap),
@@ -545,11 +609,13 @@ def build_action_evaluation_set(
     candidate_ids: set[str] = set()
     action_classes: set[str] = set()
     sizing_ids: set[str] = set()
+    all_process_ids: set[str] = set()
     evaluations: list[dict[str, Any]] = []
     for raw in candidate_proposals:
         if not isinstance(raw, Mapping) or set(raw) != _CANDIDATE_FIELDS:
             raise ResearchIntegrityError("SELECTION_FIELD_FORBIDDEN_IN_EVALUATION_PHASE")
         candidate_id = str(raw.get("candidate_id") or "")
+        source_cycle_index = raw.get("source_cycle_index")
         action_class = str(raw.get("action_class") or "")
         sizing_id = str(raw.get("sizing_id") or "")
         thesis_path_id = str(raw.get("thesis_path_id") or "")
@@ -557,17 +623,68 @@ def build_action_evaluation_set(
         if (
             not candidate_id
             or candidate_id in candidate_ids
+            or isinstance(source_cycle_index, bool)
+            or source_cycle_index != cycle_index
             or action_class not in ACTION_CLASSES
             or not sizing_id
             or thesis_path_id not in path_ids
             or not rationale
         ):
             raise ResearchIntegrityError("ACTION_CANDIDATE_INVALID")
+        try:
+            targets, target_role, target_quantity = candidate_lot_scope(
+                position_truth=position_document,
+                action_class=action_class,
+                target_lot_ids=raw.get("target_lot_ids"),
+                target_lot_role=raw.get("target_lot_role"),
+            )
+        except PortfolioTruthError as exc:
+            raise ResearchIntegrityError(str(exc)) from exc
+        target_rows = [
+            row for row in position_document["lots"] if row["lot_id"] in targets
+        ]
+        target_open_risk = sum(
+            (
+                _decimal(row["open_risk_usdt"], "ACTION_TARGET_TRUTH_INVALID")
+                for row in target_rows
+            ),
+            Decimal("0"),
+        )
+        target_open_notional = sum(
+            (
+                _decimal(row["notional_usdt"], "ACTION_TARGET_TRUTH_INVALID")
+                for row in target_rows
+            ),
+            Decimal("0"),
+        )
+        target_margin_used = sum(
+            (
+                _decimal(row["margin_used_usdt"], "ACTION_TARGET_TRUTH_INVALID")
+                for row in target_rows
+            ),
+            Decimal("0"),
+        )
         evidence_refs = _string_tuple(
             raw.get("evidence_refs"), "ACTION_CANDIDATE_EVIDENCE_INVALID"
         )
         if not set(evidence_refs).issubset(valid_evidence):
             raise ResearchIntegrityError("ACTION_CANDIDATE_EVIDENCE_INVALID")
+        wait_until = raw.get("wait_until")
+        wait_for_observations = _string_tuple(
+            raw.get("wait_for_observations"),
+            "ACTION_WAIT_OBSERVATIONS_INVALID",
+            allow_empty=True,
+        )
+        if action_class == "WAIT":
+            if (
+                wait_until is None
+                or _timestamp(wait_until, "ACTION_WAIT_REVIEW_TIME_INVALID")
+                <= decision_time
+                or not wait_for_observations
+            ):
+                raise ResearchIntegrityError("ACTION_WAIT_OBLIGATION_INCOMPLETE")
+        elif wait_until is not None or wait_for_observations:
+            raise ResearchIntegrityError("ACTION_WAIT_FIELDS_FOR_NON_WAIT")
         outcomes = raw.get("path_outcomes")
         if not isinstance(outcomes, list) or len(outcomes) != 3:
             raise ResearchIntegrityError("ACTION_PATH_OUTCOMES_INVALID")
@@ -578,6 +695,10 @@ def build_action_evaluation_set(
             if not isinstance(outcome, Mapping) or set(outcome) != _OUTCOME_FIELDS:
                 raise ResearchIntegrityError("ACTION_PATH_OUTCOME_SCHEMA_INVALID")
             path_id = str(outcome.get("path_id") or "")
+            outcome_cycle_index = outcome.get("source_cycle_index")
+            position_truth_digest = str(
+                outcome.get("position_truth_digest") or ""
+            )
             process_id = str(outcome.get("process_id") or "")
             distinguishing = _string_tuple(
                 outcome.get("distinguishing_evidence_refs"),
@@ -590,9 +711,15 @@ def build_action_evaluation_set(
             if (
                 path_id not in path_ids
                 or path_id in outcome_path_ids
+                or isinstance(outcome_cycle_index, bool)
+                or outcome_cycle_index != cycle_index
+                or position_truth_digest
+                != position_document["position_truth_digest"]
                 or not process_id
                 or process_id in process_ids
+                or process_id in all_process_ids
                 or not set(distinguishing).issubset(valid_evidence)
+                or not set(triggers).issubset(valid_failure_triggers)
                 or any(
                     not str(outcome.get(field) or "").strip()
                     for field in (
@@ -609,6 +736,8 @@ def build_action_evaluation_set(
             normalized_outcomes.append(
                 {
                     "path_id": path_id,
+                    "source_cycle_index": cycle_index,
+                    "position_truth_digest": position_truth_digest,
                     "process_id": process_id,
                     "distinguishing_evidence_refs": list(distinguishing),
                     "failure_trigger_refs": list(triggers),
@@ -622,16 +751,24 @@ def build_action_evaluation_set(
             )
             outcome_path_ids.add(path_id)
             process_ids.add(process_id)
+            all_process_ids.add(process_id)
         if outcome_path_ids != set(path_ids):
             raise ResearchIntegrityError("ACTION_PATH_OUTCOMES_INVALID")
 
         delta = _decimal(raw.get("quantity_delta"), "ACTION_DELTA_INVALID")
+        size_contract = _REDUCTION_SIZE_CONTRACTS.get(sizing_id)
+        if size_contract is not None:
+            expected_class, fraction = size_contract
+            if action_class != expected_class or delta != -(target_quantity * fraction):
+                raise ResearchIntegrityError("ACTION_SIZING_QUANTITY_MISMATCH")
         quantity_after = current_quantity + delta
+        target_quantity_after = target_quantity + delta
         vetoes = list(
             _class_applicability(
                 action_class,
                 current_quantity,
-                quantity_after,
+                target_quantity,
+                target_quantity_after,
                 delta,
                 reentry_contract_active=reentry_active,
             )
@@ -639,6 +776,9 @@ def build_action_evaluation_set(
         if quantity_after < 0:
             vetoes.append("NEGATIVE_POST_ACTION_QUANTITY")
             quantity_after = Decimal("0")
+        if target_quantity_after < 0:
+            vetoes.append("NEGATIVE_POST_ACTION_TARGET_QUANTITY")
+            target_quantity_after = Decimal("0")
         direction_factor = Decimal("1") if side == "LONG" else Decimal("-1")
         trade_factor = direction_factor if delta > 0 else -direction_factor
         fill_price = (
@@ -652,8 +792,20 @@ def build_action_evaluation_set(
         action_cost = fee + slippage_cost
         stop_raw = raw.get("stop_price_after")
         stop = None if stop_raw is None else _decimal(stop_raw, "ACTION_STOP_INVALID")
-        symbol_risk_after = Decimal("0")
-        if quantity_after > 0:
+        if action_class in {"HOLD", "WAIT"}:
+            if stop is not None:
+                vetoes.append("UNCHANGED_ACTION_STOP_OVERRIDE_FORBIDDEN")
+            target_risk_after = target_open_risk
+            target_notional_after = target_open_notional
+            target_margin_after = target_margin_used
+        elif action_class == "EXIT":
+            if stop is not None:
+                vetoes.append("EXIT_STOP_MUST_BE_NULL")
+            target_risk_after = Decimal("0")
+            target_notional_after = Decimal("0")
+            target_margin_after = Decimal("0")
+        else:
+            target_risk_after = Decimal("0")
             if stop is None:
                 vetoes.append("PROTECTIVE_STOP_REQUIRED")
             elif (side == "LONG" and stop >= mark) or (
@@ -661,18 +813,46 @@ def build_action_evaluation_set(
             ):
                 vetoes.append("PROTECTIVE_STOP_WRONG_SIDE")
             else:
-                symbol_risk_after = (
-                    quantity_after * abs(mark - stop) * multiplier
-                    + quantity_after * stop * multiplier * fee_rate
+                target_risk_after = (
+                    target_quantity_after * abs(mark - stop) * multiplier
                 )
-        symbol_notional_after = quantity_after * mark * multiplier
+            target_notional_after = target_quantity_after * mark * multiplier
+            if action_class == "ADD":
+                target_margin_after = target_margin_used + (
+                    max(Decimal("0"), delta)
+                    * mark
+                    * multiplier
+                    * initial_margin_rate
+                )
+            elif action_class in {"REDUCE", "PARTIAL_TAKE_PROFIT"}:
+                target_margin_after = (
+                    Decimal("0")
+                    if target_quantity == 0
+                    else target_margin_used
+                    * target_quantity_after
+                    / target_quantity
+                )
+            else:
+                target_margin_after = (
+                    target_notional_after * initial_margin_rate
+                )
+        symbol_risk_after = (
+            current_symbol_risk - target_open_risk + target_risk_after
+        )
+        symbol_notional_after = (
+            current_symbol_notional
+            - target_open_notional
+            + target_notional_after
+        )
         portfolio_risk_after = (
             current_portfolio_risk - current_symbol_risk + symbol_risk_after
         )
-        gross_after = (
-            current_gross - current_quantity * mark * multiplier
-            + symbol_notional_after
+        gross_after = current_gross - current_symbol_notional + symbol_notional_after
+        margin_used_after = (
+            current_margin_used - target_margin_used + target_margin_after
         )
+        margin_available_after = account_equity - margin_used_after
+        gross_leverage_after = gross_after / account_equity
         if symbol_risk_after > symbol_cap:
             vetoes.append("SYMBOL_RISK_CAP")
         if portfolio_risk_after > portfolio_cap:
@@ -681,20 +861,32 @@ def build_action_evaluation_set(
             vetoes.append("SYMBOL_NOTIONAL_CAP")
         if gross_after > gross_cap:
             vetoes.append("GROSS_NOTIONAL_CAP")
+        if margin_used_after < 0 or margin_available_after < 0:
+            vetoes.append("MARGIN_CAPACITY_EXCEEDED")
+        if gross_leverage_after > policy_leverage_cap:
+            vetoes.append("GROSS_LEVERAGE_CAP")
         evaluation = {
             "candidate_id": candidate_id,
+            "source_cycle_index": cycle_index,
+            "position_truth_digest": position_document["position_truth_digest"],
             "action_class": action_class,
             "sizing_id": sizing_id,
             "thesis_path_id": thesis_path_id,
+            "target_lot_ids": list(targets),
+            "target_lot_role": target_role,
             "rationale": rationale,
             "evidence_refs": list(evidence_refs),
+            "wait_until": wait_until,
+            "wait_for_observations": list(wait_for_observations),
             "path_outcomes": sorted(
                 normalized_outcomes, key=lambda row: path_ids.index(row["path_id"])
             ),
             "economics": {
                 "quantity_before": canonical_decimal(current_quantity),
+                "target_quantity_before": canonical_decimal(target_quantity),
                 "quantity_delta": canonical_decimal(delta),
                 "quantity_after": canonical_decimal(quantity_after),
+                "target_quantity_after": canonical_decimal(target_quantity_after),
                 "estimated_fill_price": canonical_decimal(fill_price),
                 "turnover_notional_usdt": canonical_decimal(turnover),
                 "estimated_fee_usdt": canonical_decimal(fee),
@@ -702,7 +894,13 @@ def build_action_evaluation_set(
                 "estimated_action_cost_usdt": canonical_decimal(action_cost),
                 "symbol_notional_after_usdt": canonical_decimal(symbol_notional_after),
                 "symbol_open_risk_after_usdt": canonical_decimal(symbol_risk_after),
+                "symbol_committed_risk_after_usdt": canonical_decimal(
+                    symbol_risk_after
+                ),
                 "portfolio_open_risk_after_usdt": canonical_decimal(
+                    portfolio_risk_after
+                ),
+                "portfolio_committed_risk_after_usdt": canonical_decimal(
                     portfolio_risk_after
                 ),
                 "remaining_symbol_risk_budget_usdt": canonical_decimal(
@@ -712,6 +910,11 @@ def build_action_evaluation_set(
                     portfolio_cap - portfolio_risk_after
                 ),
                 "gross_notional_after_usdt": canonical_decimal(gross_after),
+                "margin_used_after_usdt": canonical_decimal(margin_used_after),
+                "margin_available_after_usdt": canonical_decimal(
+                    margin_available_after
+                ),
+                "gross_leverage_after": canonical_decimal(gross_leverage_after),
                 "worst_case_symbol_loss_after_cost_usdt": canonical_decimal(
                     symbol_risk_after + action_cost
                 ),
@@ -732,7 +935,7 @@ def build_action_evaluation_set(
         raise ResearchIntegrityError("ACTION_SIZING_COMPARISON_INCOMPLETE")
     result = {
         "schema_id": "sealed_action_evaluation_set",
-        "schema_version": "1.0.0",
+        "schema_version": "1.2.0",
         "run_id": run_id,
         "cycle_index": cycle_index,
         "decision_at": decision_at,
@@ -744,6 +947,7 @@ def build_action_evaluation_set(
         "runner_up_path_id": runner_up_path_id,
         "residual_path_id": residual_path_id,
         "required_sizing_ids": sorted(required_sizes),
+        "valid_failure_trigger_refs": sorted(valid_failure_triggers),
         "selection_fields_admitted": False,
         "probability_status": "ORDINAL_ONLY_NO_NUMERIC_EV",
         "candidates": sorted(evaluations, key=lambda row: row["candidate_id"]),
@@ -824,6 +1028,8 @@ def make_agent_invocation_receipt(
     thread_id: str | None,
     authoring_mode: str = "CODEX_SINGLE_STRATEGY_AGENT",
     platform_model_receipt: str | None = None,
+    input_plan_digest: str | None = None,
+    delivery_receipt_digest: str | None = None,
 ) -> dict[str, Any]:
     """Record practical Agent provenance without claiming unavailable attestation."""
 
@@ -833,10 +1039,16 @@ def make_agent_invocation_receipt(
         raise ResearchIntegrityError("AGENT_INVOCATION_INVALID")
     _digest(input_context_digest, "AGENT_INPUT_DIGEST_INVALID")
     _digest(proposal_digest, "AGENT_PROPOSAL_DIGEST_INVALID")
+    if platform_model_receipt is not None:
+        _digest(platform_model_receipt, "PLATFORM_MODEL_RECEIPT_DIGEST_INVALID")
+    if input_plan_digest is not None:
+        _digest(input_plan_digest, "AGENT_INPUT_PLAN_DIGEST_INVALID")
+    if delivery_receipt_digest is not None:
+        _digest(delivery_receipt_digest, "AGENT_DELIVERY_RECEIPT_DIGEST_INVALID")
     return self_digest(
         {
             "schema_id": "single_strategy_agent_invocation_receipt",
-            "schema_version": "1.0.0",
+            "schema_version": "1.2.0",
             "run_id": run_id,
             "cycle_index": cycle_index,
             "attempt_id": attempt_id,
@@ -844,12 +1056,14 @@ def make_agent_invocation_receipt(
             "automation_id": automation_id,
             "thread_id": thread_id,
             "input_context_digest": input_context_digest,
+            "input_plan_digest": input_plan_digest,
             "proposal_digest": proposal_digest,
+            "delivery_receipt_digest": delivery_receipt_digest,
             "started_at": started_at,
             "ended_at": ended_at,
             "platform_model_receipt": platform_model_receipt,
             "model_identity_evidence": (
-                "PLATFORM_ATTESTED"
+                "PLATFORM_RECEIPT_DIGEST_BOUND_IDENTITY_SCOPE_UNVERIFIED"
                 if platform_model_receipt
                 else "PRACTICAL_CODEX_PROVENANCE_NOT_MODEL_ATTESTED"
             ),

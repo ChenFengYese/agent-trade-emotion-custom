@@ -11,6 +11,11 @@ from .adapter import (
     ValidatedE0Authority,
     build_e0_authority_receipt,
 )
+from .current_research import (
+    CURRENT_RESEARCH_AUTHORITY_PATH,
+    assert_current_research_start_authorized,
+    load_current_research_authority,
+)
 
 __all__ = [
     "AuthorityAdapterError",
@@ -22,4 +27,7 @@ __all__ = [
     "TrustedTimestampInput",
     "ValidatedE0Authority",
     "build_e0_authority_receipt",
+    "CURRENT_RESEARCH_AUTHORITY_PATH",
+    "assert_current_research_start_authorized",
+    "load_current_research_authority",
 ]

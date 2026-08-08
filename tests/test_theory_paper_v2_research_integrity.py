@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import tempfile
 import unittest
 from decimal import Decimal
@@ -8,18 +9,29 @@ from pathlib import Path
 from trade_system.theory_paper_v2.application.continuous_cycle import (
     ContinuousResearchCycleCoordinator,
 )
-from trade_system.theory_paper_v2.domain.contracts.canonical import write_once_json
+from trade_system.theory_paper_v2.domain.contracts.canonical import (
+    self_digest,
+    write_once_json,
+)
+from trade_system.theory_paper_v2.domain.portfolio_truth import (
+    build_lot_position_truth,
+)
 from trade_system.theory_paper_v2.domain.research_integrity import (
     ACTION_CLASSES,
     ResearchIntegrityError,
     build_action_evaluation_set,
     build_four_cycle_review,
+    make_agent_invocation_receipt,
     reduce_path_beliefs,
     select_from_evaluation_set,
 )
 from trade_system.theory_paper_v2.infrastructure.research_cycle_store import (
+    EVENT_ACTORS,
+    EVENT_ARTIFACT_BINDINGS,
+    PRE_EVIDENCE_RECEIPT_EVENT_TYPES,
     PRE_COMPLETION_EVENT_TYPES,
     REQUIRED_ARTIFACT_BINDINGS,
+    REQUIRED_EVIDENCE_ARTIFACT_BINDINGS,
     ResearchCycleStore,
     ResearchCycleStoreError,
 )
@@ -56,10 +68,12 @@ def belief_event(
     }
 
 
-def path_outcomes(prefix: str) -> list[dict]:
+def path_outcomes(prefix: str, *, position_truth_digest: str) -> list[dict]:
     return [
         {
             "path_id": "path:trend",
+            "source_cycle_index": 4,
+            "position_truth_digest": position_truth_digest,
             "process_id": f"{prefix}:continuation",
             "distinguishing_evidence_refs": ["ev:trend"],
             "failure_trigger_refs": ["trigger:trend-break"],
@@ -72,6 +86,8 @@ def path_outcomes(prefix: str) -> list[dict]:
         },
         {
             "path_id": "path:pullback",
+            "source_cycle_index": 4,
+            "position_truth_digest": position_truth_digest,
             "process_id": f"{prefix}:pullback",
             "distinguishing_evidence_refs": ["ev:pullback"],
             "failure_trigger_refs": ["trigger:pullback-deepens"],
@@ -84,6 +100,8 @@ def path_outcomes(prefix: str) -> list[dict]:
         },
         {
             "path_id": "path:other",
+            "source_cycle_index": 4,
+            "position_truth_digest": position_truth_digest,
             "process_id": f"{prefix}:residual",
             "distinguishing_evidence_refs": ["ev:other"],
             "failure_trigger_refs": ["trigger:unknown-expands"],
@@ -105,16 +123,113 @@ def candidate(
     *,
     stop: str | None = "90",
 ) -> dict:
+    target_ids = (
+        []
+        if action_class in {"OPEN", "REENTER"}
+        else ["lot:SNDKUSDT:core"]
+    )
+    truth_digest = build_lot_position_truth(
+        symbol="SNDKUSDT", position_truth=portfolio_truth()
+    )["position_truth_digest"]
     return {
         "candidate_id": candidate_id,
+        "source_cycle_index": 4,
         "action_class": action_class,
         "sizing_id": sizing_id,
         "quantity_delta": delta,
-        "stop_price_after": stop,
+        "stop_price_after": (
+            None if action_class in {"HOLD", "WAIT", "EXIT"} else stop
+        ),
+        "target_lot_ids": target_ids,
+        "target_lot_role": "CORE",
         "thesis_path_id": "path:trend",
         "evidence_refs": ["ev:trend", "ev:pullback"],
         "rationale": f"evaluate {action_class} at {sizing_id} against all three paths",
-        "path_outcomes": path_outcomes(candidate_id),
+        "path_outcomes": path_outcomes(
+            candidate_id, position_truth_digest=truth_digest
+        ),
+        "wait_until": "2026-08-05T12:00:00Z" if action_class == "WAIT" else None,
+        "wait_for_observations": (
+            ["observe:next-closed-15m-bar"] if action_class == "WAIT" else []
+        ),
+    }
+
+
+def portfolio_truth(
+    *,
+    symbol: str = "SNDKUSDT",
+    mark: str = "100",
+    quantity: str = "1",
+    stop: str = "90",
+    portfolio_gross: str = "500",
+    portfolio_risk: str = "50",
+) -> dict:
+    mark_value = Decimal(mark)
+    quantity_value = Decimal(quantity)
+    stop_value = Decimal(stop)
+    gross_value = Decimal(portfolio_gross)
+    risk_value = Decimal(portfolio_risk)
+    target_notional = quantity_value * mark_value
+    target_risk = quantity_value * abs(mark_value - stop_value)
+    ballast_notional = gross_value - target_notional
+    ballast_risk = risk_value - target_risk
+    if ballast_notional <= 0 or ballast_risk < 0:
+        raise AssertionError("test portfolio ballast must remain positive")
+    ballast_stop = Decimal("1") - ballast_risk / ballast_notional
+    target_margin = target_notional * Decimal("0.5")
+    ballast_margin = ballast_notional * Decimal("0.5")
+    margin_used = target_margin + ballast_margin
+    return {
+        "intended_side": "LONG",
+        "mark_price": mark,
+        "contract_multiplier": "1",
+        "reentry_contract_active": False,
+        "account": {
+            "equity_usdt": "10000",
+            "margin_used_usdt": str(margin_used),
+            "margin_available_usdt": str(Decimal("10000") - margin_used),
+            "max_gross_leverage": "2",
+        },
+        "lots": [
+            {
+                "lot_id": f"lot:{symbol}:core",
+                "symbol": symbol,
+                "side": "LONG",
+                "role": "CORE",
+                "quantity": quantity,
+                "entry_price": mark,
+                "mark_price": mark,
+                "stop_price": stop,
+                "contract_multiplier": "1",
+                "margin_used_usdt": str(target_margin),
+            },
+            {
+                "lot_id": "lot:OTHERUSDT:core",
+                "symbol": "OTHERUSDT",
+                "side": "LONG",
+                "role": "CORE",
+                "quantity": str(ballast_notional),
+                "entry_price": "1",
+                "mark_price": "1",
+                "stop_price": str(ballast_stop),
+                "contract_multiplier": "1",
+                "margin_used_usdt": str(ballast_margin),
+            },
+        ],
+        "pending_orders": [],
+    }
+
+
+def risk_policy() -> dict:
+    return {
+        "fee_rate": "0.0005",
+        "slippage_rate": "0.001",
+        "initial_margin_rate": "0.5",
+        "max_gross_leverage": "2",
+        "portfolio_risk_cap_usdt": "300",
+        "symbol_risk_cap_usdt": "100",
+        "gross_notional_cap_usdt": "2000",
+        "symbol_notional_cap_usdt": "1000",
     }
 
 
@@ -133,7 +248,9 @@ def candidates() -> list[dict]:
     ]
 
 
-def evaluation_set(symbol: str = "SNDKUSDT") -> dict:
+def evaluation_set(
+    symbol: str = "SNDKUSDT", candidate_rows: list[dict] | None = None
+) -> dict:
     return build_action_evaluation_set(
         run_id="research-run",
         cycle_index=4,
@@ -143,27 +260,16 @@ def evaluation_set(symbol: str = "SNDKUSDT") -> dict:
         operational_lead_path_id="path:trend",
         runner_up_path_id="path:pullback",
         residual_path_id="path:other",
-        position_truth={
-            "side": "LONG",
-            "mark_price": "100",
-            "current_quantity": "1",
-            "current_symbol_risk_usdt": "10",
-            "current_portfolio_risk_usdt": "50",
-            "current_gross_notional_usdt": "500",
-            "contract_multiplier": "1",
-            "reentry_contract_active": False,
-        },
-        risk_policy={
-            "fee_rate": "0.0005",
-            "slippage_rate": "0.001",
-            "portfolio_risk_cap_usdt": "300",
-            "symbol_risk_cap_usdt": "100",
-            "gross_notional_cap_usdt": "2000",
-            "symbol_notional_cap_usdt": "1000",
-        },
+        position_truth=portfolio_truth(symbol=symbol),
+        risk_policy=risk_policy(),
         valid_evidence_refs=("ev:trend", "ev:pullback", "ev:other"),
+        valid_failure_trigger_refs=(
+            "trigger:trend-break",
+            "trigger:pullback-deepens",
+            "trigger:unknown-expands",
+        ),
         required_sizing_ids=("REDUCE_25", "REDUCE_50", "REDUCE_75", "EXIT_100"),
-        candidate_proposals=candidates(),
+        candidate_proposals=candidates() if candidate_rows is None else candidate_rows,
     )
 
 
@@ -209,21 +315,53 @@ def actual_cycle4_evaluation(symbol: str) -> dict:
         ("reenter", "REENTER", "REENTER_PROBE", quantity * Decimal("0.1")),
         ("wait", "WAIT", "WAIT_REVIEW", Decimal("0")),
     )
+    truth_input = portfolio_truth(
+        symbol=symbol,
+        mark=facts["mark"],
+        quantity=facts["quantity"],
+        stop=facts["stop"],
+        portfolio_gross="3728.793249938890187783010549",
+        portfolio_risk="64.82756294319230385598988562",
+    )
+    truth_digest = build_lot_position_truth(
+        symbol=symbol, position_truth=truth_input
+    )["position_truth_digest"]
     rows = []
     for candidate_id, action_class, sizing_id, delta in specifications:
         rows.append(
             {
                 "candidate_id": f"{symbol}:{candidate_id}",
+                "source_cycle_index": 4,
                 "action_class": action_class,
                 "sizing_id": sizing_id,
                 "quantity_delta": str(delta),
-                "stop_price_after": None if action_class == "EXIT" else facts["stop"],
+                "stop_price_after": (
+                    None
+                    if action_class in {"HOLD", "WAIT", "EXIT"}
+                    else facts["stop"]
+                ),
+                "target_lot_ids": (
+                    []
+                    if action_class in {"OPEN", "REENTER"}
+                    else [f"lot:{symbol}:core"]
+                ),
+                "target_lot_role": "CORE",
                 "thesis_path_id": "path:lead",
                 "evidence_refs": list(facts["evidence"][:2]),
                 "rationale": f"{symbol} 用本轮真实仓位比较 {sizing_id}",
+                "wait_until": (
+                    "2026-08-05T12:17:50.781Z" if action_class == "WAIT" else None
+                ),
+                "wait_for_observations": (
+                    [f"{symbol}:next-closed-15m-bar"]
+                    if action_class == "WAIT"
+                    else []
+                ),
                 "path_outcomes": [
                     {
                         "path_id": "path:lead",
+                        "source_cycle_index": 4,
+                        "position_truth_digest": truth_digest,
                         "process_id": f"{symbol}:{candidate_id}:lead",
                         "distinguishing_evidence_refs": [facts["evidence"][0]],
                         "failure_trigger_refs": [f"{symbol}:lead-fails"],
@@ -236,6 +374,8 @@ def actual_cycle4_evaluation(symbol: str) -> dict:
                     },
                     {
                         "path_id": "path:runner",
+                        "source_cycle_index": 4,
+                        "position_truth_digest": truth_digest,
                         "process_id": f"{symbol}:{candidate_id}:runner",
                         "distinguishing_evidence_refs": [facts["evidence"][1]],
                         "failure_trigger_refs": [f"{symbol}:runner-fails"],
@@ -248,6 +388,8 @@ def actual_cycle4_evaluation(symbol: str) -> dict:
                     },
                     {
                         "path_id": "path:other",
+                        "source_cycle_index": 4,
+                        "position_truth_digest": truth_digest,
                         "process_id": f"{symbol}:{candidate_id}:other",
                         "distinguishing_evidence_refs": [facts["evidence"][2]],
                         "failure_trigger_refs": [f"{symbol}:unknown-expands"],
@@ -270,25 +412,23 @@ def actual_cycle4_evaluation(symbol: str) -> dict:
         operational_lead_path_id="path:lead",
         runner_up_path_id="path:runner",
         residual_path_id="path:other",
-        position_truth={
-            "side": "LONG",
-            "mark_price": facts["mark"],
-            "current_quantity": facts["quantity"],
-            "current_symbol_risk_usdt": facts["symbol_risk"],
-            "current_portfolio_risk_usdt": "64.82756294319230385598988562",
-            "current_gross_notional_usdt": "3728.793249938890187783010549",
-            "contract_multiplier": "1",
-            "reentry_contract_active": False,
-        },
+        position_truth=truth_input,
         risk_policy={
             "fee_rate": "0.0005",
             "slippage_rate": "0.001",
+            "initial_margin_rate": "0.5",
+            "max_gross_leverage": "2",
             "portfolio_risk_cap_usdt": "297.2384229803607176177045565",
             "symbol_risk_cap_usdt": "99.07947432678690587256818551",
             "gross_notional_cap_usdt": "10000",
             "symbol_notional_cap_usdt": "2000",
         },
         valid_evidence_refs=facts["evidence"],
+        valid_failure_trigger_refs=(
+            f"{symbol}:lead-fails",
+            f"{symbol}:runner-fails",
+            f"{symbol}:unknown-expands",
+        ),
         required_sizing_ids=("REDUCE_25", "REDUCE_50", "REDUCE_75", "EXIT_100"),
         candidate_proposals=rows,
     )
@@ -434,28 +574,98 @@ class ResearchIntegrityTests(unittest.TestCase):
                 operational_lead_path_id="path:trend",
                 runner_up_path_id="path:pullback",
                 residual_path_id="path:other",
-                position_truth={
-                    "side": "LONG",
-                    "mark_price": "100",
-                    "current_quantity": "1",
-                    "current_symbol_risk_usdt": "10",
-                    "current_portfolio_risk_usdt": "50",
-                    "current_gross_notional_usdt": "500",
-                    "contract_multiplier": "1",
-                    "reentry_contract_active": False,
-                },
-                risk_policy={
-                    "fee_rate": "0.0005",
-                    "slippage_rate": "0.001",
-                    "portfolio_risk_cap_usdt": "300",
-                    "symbol_risk_cap_usdt": "100",
-                    "gross_notional_cap_usdt": "2000",
-                    "symbol_notional_cap_usdt": "1000",
-                },
+                position_truth=portfolio_truth(),
+                risk_policy=risk_policy(),
                 valid_evidence_refs=("ev:trend", "ev:pullback", "ev:other"),
+                valid_failure_trigger_refs=(
+                    "trigger:trend-break",
+                    "trigger:pullback-deepens",
+                    "trigger:unknown-expands",
+                ),
                 required_sizing_ids=("REDUCE_25", "REDUCE_50", "REDUCE_75", "EXIT_100"),
                 candidate_proposals=rows,
             )
+
+    def test_failure_triggers_wait_obligation_and_size_are_registered(self) -> None:
+        unknown_trigger = candidates()
+        unknown_trigger[0]["path_outcomes"][0]["failure_trigger_refs"] = [
+            "trigger:invented"
+        ]
+        with self.assertRaisesRegex(
+            ResearchIntegrityError, "ACTION_PATH_OUTCOME_INVALID"
+        ):
+            build_action_evaluation_set(
+                run_id="research-run",
+                cycle_index=4,
+                decision_at="2026-08-05T11:17:50Z",
+                symbol="SNDKUSDT",
+                belief_state_digest="a" * 64,
+                operational_lead_path_id="path:trend",
+                runner_up_path_id="path:pullback",
+                residual_path_id="path:other",
+                position_truth=portfolio_truth(),
+                risk_policy=risk_policy(),
+                valid_evidence_refs=("ev:trend", "ev:pullback", "ev:other"),
+                valid_failure_trigger_refs=(
+                    "trigger:trend-break",
+                    "trigger:pullback-deepens",
+                    "trigger:unknown-expands",
+                ),
+                required_sizing_ids=(
+                    "REDUCE_25",
+                    "REDUCE_50",
+                    "REDUCE_75",
+                    "EXIT_100",
+                ),
+                candidate_proposals=unknown_trigger,
+            )
+
+        missing_wait = candidates()
+        missing_wait[-1]["wait_for_observations"] = []
+        with self.assertRaisesRegex(
+            ResearchIntegrityError, "ACTION_WAIT_OBLIGATION_INCOMPLETE"
+        ):
+            evaluation_set(candidate_rows=missing_wait)
+
+        wrong_size = candidates()
+        wrong_size[3]["quantity_delta"] = "-0.1"
+        with self.assertRaisesRegex(
+            ResearchIntegrityError, "ACTION_SIZING_QUANTITY_MISMATCH"
+        ):
+            evaluation_set(candidate_rows=wrong_size)
+
+    def test_platform_receipt_digest_does_not_overclaim_model_attestation(self) -> None:
+        with self.assertRaisesRegex(
+            ResearchIntegrityError, "PLATFORM_MODEL_RECEIPT_DIGEST_INVALID"
+        ):
+            make_agent_invocation_receipt(
+                run_id="run",
+                cycle_index=1,
+                attempt_id="attempt-1",
+                input_context_digest="a" * 64,
+                proposal_digest="b" * 64,
+                started_at="2026-08-05T11:00:00Z",
+                ended_at="2026-08-05T11:01:00Z",
+                automation_id=None,
+                thread_id=None,
+                platform_model_receipt="unverified string",
+            )
+        receipt = make_agent_invocation_receipt(
+            run_id="run",
+            cycle_index=1,
+            attempt_id="attempt-1",
+            input_context_digest="a" * 64,
+            proposal_digest="b" * 64,
+            started_at="2026-08-05T11:00:00Z",
+            ended_at="2026-08-05T11:01:00Z",
+            automation_id=None,
+            thread_id=None,
+            platform_model_receipt="c" * 64,
+        )
+        self.assertEqual(
+            "PLATFORM_RECEIPT_DIGEST_BOUND_IDENTITY_SCOPE_UNVERIFIED",
+            receipt["model_identity_evidence"],
+        )
 
     def test_non_template_multisymbol_evaluations_remain_symbol_specific(self) -> None:
         sndk = actual_cycle4_evaluation("SNDKUSDT")
@@ -512,96 +722,144 @@ class ResearchIntegrityTests(unittest.TestCase):
 
 class ResearchCycleStoreTests(unittest.TestCase):
     @staticmethod
-    def digest(number: int) -> str:
-        return format(number, "064x")
+    def physical_sha256(path: Path) -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    def append_until_state(
-        self, store: ResearchCycleStore, bindings: dict[str, str]
+    def fixtures(
+        self, root: Path, *, cycle_index: int
+    ) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+        bindings: dict[str, str] = {}
+        refs: dict[str, str] = {}
+        digests: dict[str, str] = {}
+        fixture_event_types = PRE_EVIDENCE_RECEIPT_EVENT_TYPES + ("REPORT_SEALED",)
+        for event_type in fixture_event_types:
+            ref = (
+                f"states/state-{cycle_index:04d}.json"
+                if event_type == "STATE_ACCEPTED"
+                else f"artifacts/cycle-{cycle_index:04d}/{event_type}.json"
+            )
+            path = root / ref
+            write_once_json(
+                path,
+                {
+                    "schema_id": "research_cycle_store_test_payload",
+                    "cycle_index": cycle_index,
+                    "event_type": event_type,
+                },
+            )
+            digest = self.physical_sha256(path)
+            refs[event_type] = ref
+            digests[event_type] = digest
+            artifact_name = EVENT_ARTIFACT_BINDINGS.get(event_type)
+            if artifact_name is not None:
+                bindings[artifact_name] = digest
+        self.assertEqual(
+            REQUIRED_EVIDENCE_ARTIFACT_BINDINGS | {"report_sha256"},
+            set(bindings),
+        )
+        return bindings, refs, digests
+
+    @staticmethod
+    def append_events(
+        store: ResearchCycleStore,
+        event_types: tuple[str, ...],
+        refs: dict[str, str],
+        digests: dict[str, str],
+        *,
+        recorded_at: str,
     ) -> None:
-        event_digests = {
-            "COLLECTION_SEALED": bindings["market_context_digest"],
-            "AGENT_CONTEXT_SEALED": bindings["agent_context_digest"],
-            "AGENT_PROPOSAL_ATTEMPT_SEALED": bindings[
-                "agent_invocation_receipt_digest"
-            ],
-            "AGENT_PROPOSAL_SEALED": bindings["agent_proposal_digest"],
-            "BELIEF_UPDATE_SEALED": bindings["belief_state_digest"],
-            "ACTION_EVALUATION_SEALED": bindings["action_evaluation_digest"],
-            "DELIBERATION_SEALED": bindings["deliberation_digest"],
-            "ACTION_SELECTION_SEALED": bindings["action_selection_digest"],
-            "RISK_DECISION_SEALED": bindings["risk_decision_digest"],
-            "STATE_ACCEPTED": bindings["accepted_state_digest"],
-            "COMPARATOR_SEALED": bindings["comparator_digest"],
-            "REPORT_SEALED": bindings["report_sha256"],
-        }
-        state_boundary = PRE_COMPLETION_EVENT_TYPES.index("STATE_ACCEPTED") + 1
-        for index, event_type in enumerate(PRE_COMPLETION_EVENT_TYPES[:state_boundary]):
+        for event_type in event_types:
             store.append_event(
                 event_type=event_type,
-                payload_ref=f"artifacts/{event_type}.json",
-                payload_digest=event_digests.get(event_type, self.digest(100 + index)),
-                actor="TEST_ACTOR",
-                recorded_at="2026-08-05T11:00:00Z",
+                payload_ref=refs[event_type],
+                payload_digest=digests[event_type],
+                actor=EVENT_ACTORS[event_type],
+                recorded_at=recorded_at,
                 evidence_boundary="TEST_PIT_BOUNDARY",
             )
-
-    def bindings(self) -> dict[str, str]:
-        return {
-            name: self.digest(index + 1)
-            for index, name in enumerate(sorted(REQUIRED_ARTIFACT_BINDINGS))
-        }
 
     def test_completion_binds_report_comparator_review_then_advances(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            bindings = self.bindings()
+            bindings, refs, digests = self.fixtures(root, cycle_index=4)
+            store = ResearchCycleStore(root, run_id="run", cycle_index=4)
             coordinator = ContinuousResearchCycleCoordinator(
-                root, run_id="run", cycle_index=4
+                store, run_id="run", cycle_index=4
             )
-            store = coordinator.store
-            self.append_until_state(store, bindings)
+            post_accept_boundary = (
+                PRE_EVIDENCE_RECEIPT_EVENT_TYPES.index("ACTION_RECEIPT_SEALED") + 1
+            )
+            self.append_events(
+                store,
+                PRE_EVIDENCE_RECEIPT_EVENT_TYPES[:post_accept_boundary],
+                refs,
+                digests,
+                recorded_at="2026-08-05T11:00:00Z",
+            )
             checkpoint_path = root / "checkpoint.json"
             write_once_json(
                 checkpoint_path,
-                {
+                self_digest({
                     "run_id": "run",
                     "status": "AWAITING_SINGLE_AGENT_DECISION_OUTCOMES_SEALED",
                     "completed_cycles": 3,
                     "next_cycle_index": 4,
-                },
+                }, "checkpoint_digest"),
             )
             coordinator.enter_post_accept_finalization(
                 checkpoint_path=checkpoint_path,
-                accepted_state_path="states/state-0004.json",
+                accepted_state_path=refs["STATE_ACCEPTED"],
                 accepted_state_digest=bindings["accepted_state_digest"],
             )
-            state_boundary = PRE_COMPLETION_EVENT_TYPES.index("STATE_ACCEPTED") + 1
-            for event_type in PRE_COMPLETION_EVENT_TYPES[state_boundary:]:
-                digest = {
-                    "COMPARATOR_SEALED": bindings["comparator_digest"],
-                    "REPORT_SEALED": bindings["report_sha256"],
-                }[event_type]
-                store.append_event(
-                    event_type=event_type,
-                    payload_ref=f"artifacts/{event_type}.json",
-                    payload_digest=digest,
-                    actor="TEST_ACTOR",
-                    recorded_at="2026-08-05T11:01:00Z",
-                    evidence_boundary="SEALED_ACCEPTED_PREFIX_ONLY",
-                )
-            review_digest = self.digest(99)
+            self.append_events(
+                store,
+                PRE_EVIDENCE_RECEIPT_EVENT_TYPES[post_accept_boundary:],
+                refs,
+                digests,
+                recorded_at="2026-08-05T11:01:00Z",
+            )
+            pre_evidence_recovery = coordinator.recovery_status()
+            self.assertEqual(
+                "CYCLE_EVIDENCE_RECEIPT_SEALED",
+                pre_evidence_recovery["next_required_event_type"],
+            )
+            self.assertTrue(pre_evidence_recovery["agent_reinvocation_forbidden"])
+            evidence = coordinator.seal_cycle_evidence(
+                artifact_bindings={
+                    key: value
+                    for key, value in bindings.items()
+                    if key in REQUIRED_EVIDENCE_ARTIFACT_BINDINGS
+                },
+                recorded_at="2026-08-05T11:01:30Z",
+            )
+            bindings["cycle_evidence_receipt_digest"] = evidence[
+                "cycle_evidence_receipt_digest"
+            ]
+            self.append_events(
+                store,
+                ("REPORT_SEALED",),
+                refs,
+                digests,
+                recorded_at="2026-08-05T11:01:45Z",
+            )
+            review_ref = "reviews/cycle-0004.json"
+            write_once_json(
+                root / review_ref,
+                {"schema_id": "test_review", "through_cycle": 4},
+            )
+            review_digest = self.physical_sha256(root / review_ref)
             store.append_event(
                 event_type="REVIEW_SEALED",
-                payload_ref="reviews/cycle-0004.json",
+                payload_ref=review_ref,
                 payload_digest=review_digest,
-                actor="DETERMINISTIC_REVIEW",
+                actor=EVENT_ACTORS["REVIEW_SEALED"],
                 recorded_at="2026-08-05T11:02:00Z",
                 evidence_boundary="CYCLES_1_TO_4_ONLY",
             )
             result = coordinator.complete_cycle(
                 checkpoint_path=checkpoint_path,
                 artifact_bindings=bindings,
-                accepted_state_path="states/state-0004.json",
+                accepted_state_path=refs["STATE_ACCEPTED"],
                 recorded_at="2026-08-05T11:03:00Z",
                 review_digest=review_digest,
             )
@@ -610,7 +868,7 @@ class ResearchCycleStoreTests(unittest.TestCase):
             self.assertEqual("CYCLE_COMPLETED", store.read_events()[-1]["event_type"])
             retry = store.seal_completion(
                 artifact_bindings=bindings,
-                accepted_state_path="states/state-0004.json",
+                accepted_state_path=refs["STATE_ACCEPTED"],
                 recorded_at="2026-08-05T11:04:00Z",
                 review_digest=review_digest,
             )
@@ -625,35 +883,33 @@ class ResearchCycleStoreTests(unittest.TestCase):
     def test_missing_report_binding_and_chain_break_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            bindings = self.bindings()
+            bindings, refs, digests = self.fixtures(root, cycle_index=1)
             store = ResearchCycleStore(root, run_id="run", cycle_index=1)
-            for index, event_type in enumerate(PRE_COMPLETION_EVENT_TYPES):
-                payload_digest = {
-                    "COLLECTION_SEALED": bindings["market_context_digest"],
-                    "AGENT_CONTEXT_SEALED": bindings["agent_context_digest"],
-                    "AGENT_PROPOSAL_ATTEMPT_SEALED": bindings[
-                        "agent_invocation_receipt_digest"
-                    ],
-                    "AGENT_PROPOSAL_SEALED": bindings["agent_proposal_digest"],
-                    "BELIEF_UPDATE_SEALED": bindings["belief_state_digest"],
-                    "ACTION_EVALUATION_SEALED": bindings[
-                        "action_evaluation_digest"
-                    ],
-                    "DELIBERATION_SEALED": bindings["deliberation_digest"],
-                    "ACTION_SELECTION_SEALED": bindings["action_selection_digest"],
-                    "RISK_DECISION_SEALED": bindings["risk_decision_digest"],
-                    "STATE_ACCEPTED": bindings["accepted_state_digest"],
-                    "COMPARATOR_SEALED": bindings["comparator_digest"],
-                    "REPORT_SEALED": bindings["report_sha256"],
-                }.get(event_type, self.digest(200 + index))
-                store.append_event(
-                    event_type=event_type,
-                    payload_ref=f"artifact/{event_type}",
-                    payload_digest=payload_digest,
-                    actor="TEST",
-                    recorded_at="2026-08-05T11:00:00Z",
-                    evidence_boundary="TEST",
-                )
+            self.append_events(
+                store,
+                PRE_EVIDENCE_RECEIPT_EVENT_TYPES,
+                refs,
+                digests,
+                recorded_at="2026-08-05T11:00:00Z",
+            )
+            evidence = store.seal_evidence_receipt(
+                artifact_bindings={
+                    key: value
+                    for key, value in bindings.items()
+                    if key in REQUIRED_EVIDENCE_ARTIFACT_BINDINGS
+                },
+                recorded_at="2026-08-05T11:00:30Z",
+            )
+            bindings["cycle_evidence_receipt_digest"] = evidence[
+                "cycle_evidence_receipt_digest"
+            ]
+            self.append_events(
+                store,
+                ("REPORT_SEALED",),
+                refs,
+                digests,
+                recorded_at="2026-08-05T11:00:45Z",
+            )
             missing = dict(bindings)
             missing.pop("report_sha256")
             with self.assertRaisesRegex(
@@ -661,28 +917,96 @@ class ResearchCycleStoreTests(unittest.TestCase):
             ):
                 store.seal_completion(
                     artifact_bindings=missing,
-                    accepted_state_path="state.json",
+                    accepted_state_path=refs["STATE_ACCEPTED"],
                     recorded_at="2026-08-05T11:01:00Z",
                     review_digest=None,
                 )
 
         with tempfile.TemporaryDirectory() as directory:
-            store = ResearchCycleStore(Path(directory), run_id="run", cycle_index=1)
-            for index, event_type in enumerate(PRE_COMPLETION_EVENT_TYPES[:2]):
-                store.append_event(
-                    event_type=event_type,
-                    payload_ref=f"artifact/{event_type}",
-                    payload_digest=self.digest(index + 1),
-                    actor="TEST",
-                    recorded_at="2026-08-05T11:00:00Z",
-                    evidence_boundary="TEST",
-                )
+            root = Path(directory)
+            _, refs, digests = self.fixtures(root, cycle_index=1)
+            store = ResearchCycleStore(root, run_id="run", cycle_index=1)
+            self.append_events(
+                store,
+                PRE_EVIDENCE_RECEIPT_EVENT_TYPES[:2],
+                refs,
+                digests,
+                recorded_at="2026-08-05T11:00:00Z",
+            )
             first = sorted(store.events_root.glob("*.json"))[0]
             first.unlink()
             with self.assertRaisesRegex(
                 ResearchCycleStoreError, "CYCLE_EVENT_CHAIN_BROKEN"
             ):
                 store.read_events()
+
+    def test_payload_actor_and_missing_decision_binding_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = ResearchCycleStore(root, run_id="run", cycle_index=1)
+            first_event_type = PRE_EVIDENCE_RECEIPT_EVENT_TYPES[0]
+            with self.assertRaisesRegex(
+                ResearchCycleStoreError, "CYCLE_EVENT_PAYLOAD_REF_INVALID"
+            ):
+                store.append_event(
+                    event_type=first_event_type,
+                    payload_ref="missing.json",
+                    payload_digest="a" * 64,
+                    actor=EVENT_ACTORS[first_event_type],
+                    recorded_at="2026-08-05T11:00:00Z",
+                    evidence_boundary="TEST",
+                )
+
+            bindings, refs, digests = self.fixtures(root, cycle_index=1)
+            with self.assertRaisesRegex(
+                ResearchCycleStoreError, "CYCLE_EVENT_FIELDS_INVALID"
+            ):
+                store.append_event(
+                    event_type=first_event_type,
+                    payload_ref=refs[first_event_type],
+                    payload_digest=digests[first_event_type],
+                    actor="UNREGISTERED_ACTOR",
+                    recorded_at="2026-08-05T11:00:00Z",
+                    evidence_boundary="TEST",
+                )
+
+            self.append_events(
+                store,
+                PRE_EVIDENCE_RECEIPT_EVENT_TYPES,
+                refs,
+                digests,
+                recorded_at="2026-08-05T11:00:00Z",
+            )
+            evidence = store.seal_evidence_receipt(
+                artifact_bindings={
+                    key: value
+                    for key, value in bindings.items()
+                    if key in REQUIRED_EVIDENCE_ARTIFACT_BINDINGS
+                },
+                recorded_at="2026-08-05T11:00:30Z",
+            )
+            bindings["cycle_evidence_receipt_digest"] = evidence[
+                "cycle_evidence_receipt_digest"
+            ]
+            self.append_events(
+                store,
+                ("REPORT_SEALED",),
+                refs,
+                digests,
+                recorded_at="2026-08-05T11:00:45Z",
+            )
+            wrong = dict(bindings)
+            wrong["decision_digest"] = "f" * 64
+            with self.assertRaisesRegex(
+                ResearchCycleStoreError,
+                "CYCLE_EVENT_ARTIFACT_BINDING_MISMATCH:decision_digest",
+            ):
+                store.seal_completion(
+                    artifact_bindings=wrong,
+                    accepted_state_path=refs["STATE_ACCEPTED"],
+                    recorded_at="2026-08-05T11:01:00Z",
+                    review_digest=None,
+                )
 
 
 class CycleSummaryTests(unittest.TestCase):

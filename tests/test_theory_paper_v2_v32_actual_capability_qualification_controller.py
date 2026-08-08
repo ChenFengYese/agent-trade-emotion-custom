@@ -1,0 +1,835 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from tests import test_theory_paper_v2_v32_agent_lifecycle as lifecycle_fixture
+from tests import test_theory_paper_v2_v32_public_source_collector as source_fixture
+from tests.test_theory_paper_v2_v32_actual_capability_qualification import (
+    SequenceClock,
+    write_authority,
+)
+from trade_system.theory_paper_v2.application import (
+    v32_actual_capability_qualification_controller as controller_module,
+)
+from trade_system.theory_paper_v2.application.v32_actual_capability_qualification_controller import (
+    LocalV32ActualCapabilityQualificationControllerStore,
+    advance_v32_actual_capability_qualification_controller_once,
+    build_v32_actual_capability_controller_genesis_v1,
+)
+from trade_system.theory_paper_v2.application.v32_outcome_tick_composition import (
+    initialize_v32_outcome_tick_runtime,
+)
+from trade_system.theory_paper_v2.domain.contracts.canonical import canonical_digest
+from trade_system.theory_paper_v2.domain.v32_actual_capability_attempt_progress import (
+    V32ActualCapabilityAttemptProgressError,
+    verify_v32_actual_capability_attempt_progress_v1,
+)
+from trade_system.theory_paper_v2.domain.governance.v32_authorization import (
+    AUTHORITY_DIGEST_FIELD,
+)
+from trade_system.theory_paper_v2.domain.v32_agent_lifecycle import (
+    V32_QUALIFICATION_CONTEXT_PROFILE,
+)
+from trade_system.theory_paper_v2.domain.v32_outcome_tick import (
+    build_v32_outcome_schedule_set,
+)
+from trade_system.theory_paper_v2.domain.v32_qualification_monitor_probe import (
+    build_v32_qualification_monitor_probe_v1,
+)
+from trade_system.theory_paper_v2.domain.v32_tick_supervisor import (
+    CHECKPOINT_DIGEST_FIELD as SUPERVISOR_CHECKPOINT_DIGEST_FIELD,
+    build_v32_analysis_tick_permit,
+    build_v32_tick_supervisor_checkpoint,
+)
+from trade_system.theory_paper_v2.infrastructure.authority.v32_actual_capability_attempt_ports import (
+    V32ActualCapabilityAttemptAdapterError,
+    V32CurrentCodexQualificationAttemptPort,
+    V32OutcomeMonitorQualificationAttemptPort,
+    V32PublicSourceQualificationAttemptPort,
+    verify_v32_current_codex_attempt_time_v1,
+)
+from trade_system.theory_paper_v2.infrastructure.authority.v32_actual_capability_replay import (
+    EVIDENCE_ROOT_SPECS,
+    LocalV32ActualCapabilityEvidenceStore,
+)
+from trade_system.theory_paper_v2.infrastructure.v32_outcome_tick_store import (
+    LocalV32OutcomeTickStore,
+    build_v32_outcome_tick_checkpoint,
+)
+from trade_system.theory_paper_v2.infrastructure.v32_tick_supervisor_store import (
+    LocalV32TickSupervisorStore,
+)
+from trade_system.theory_paper_v2.infrastructure.authority.v32_qualification_monitor_probe_store import (
+    LocalV32QualificationMonitorProbeStore,
+)
+
+
+def iso(value: datetime) -> str:
+    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+class PendingPort:
+    def __init__(self) -> None:
+        self.calls = 0
+        self.digest = canonical_digest({"pending": "same-logical-attempt"})
+
+    def advance_once(self, **kwargs):
+        self.calls += 1
+        return {
+            "capability": kwargs["reservation"]["capability"],
+            "status": "PENDING",
+            "state_changed": False,
+            "pending_reason": "WAITING_EXTERNAL_DELIVERY",
+            "resume_token": None,
+            "resume_requested_at": None,
+            "observed_state_digest": self.digest,
+            "evidence_root": None,
+            "evidence_root_binding": None,
+            "attempt_count": 1,
+            "retry_performed": False,
+            "source_scope": "PUBLIC_NON_ACCOUNT_ONLY",
+            "external_execution_authority": "NONE_LOCAL_SIMULATION",
+            "executable": False,
+        }
+
+
+class MalformedCompletePort:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def advance_once(self, **kwargs):
+        self.calls += 1
+        digest = "a" * 64
+        return {
+            "capability": kwargs["reservation"]["capability"],
+            "status": "COMPLETE",
+            "state_changed": True,
+            "pending_reason": None,
+            "resume_token": None,
+            "resume_requested_at": None,
+            "observed_state_digest": digest,
+            "evidence_root": {
+                "capability": kwargs["reservation"]["capability"]
+            },
+            "evidence_root_binding": {"semantic_digest": digest},
+            "attempt_count": 1,
+            "retry_performed": False,
+            "source_scope": "PUBLIC_NON_ACCOUNT_ONLY",
+            "external_execution_authority": "NONE_LOCAL_SIMULATION",
+            "executable": False,
+        }
+
+
+class ForgedFullShapeCompletePort(MalformedCompletePort):
+    def advance_once(self, **kwargs):
+        result = super().advance_once(**kwargs)
+        result["evidence_root_binding"] = {
+            "path": "runtime/missing-evidence-root.json",
+            "schema_id": "forged-root-schema",
+            "digest_field": "forged_root_digest",
+            "semantic_digest": "a" * 64,
+            "physical_sha256": "c" * 64,
+        }
+        return result
+
+
+class CapturePort:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def capture_public_mark(self, *, attempt, requested_at):
+        self.calls += 1
+        observed = datetime(2026, 8, 7, 1, 0, 1, tzinfo=UTC)
+        raw = json.dumps(
+            {
+                "code": "0",
+                "msg": "",
+                "data": [
+                    {
+                        "instType": "SWAP",
+                        "instId": "BTC-USDT-SWAP",
+                        "markPx": "65000.1",
+                        "ts": str(int(observed.timestamp() * 1000)),
+                    }
+                ],
+            },
+            separators=(",", ":"),
+        ).encode()
+        return {
+            "transport_status": "RESPONSE_CAPTURED",
+            "source_request_id": attempt["source_request_id"],
+            "received_at": "2026-08-07T01:00:02Z",
+            "raw_payload": raw,
+        }
+
+
+class V32ActualCapabilityQualificationControllerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.packet = lifecycle_fixture._proposal_packet(
+            profile=V32_QUALIFICATION_CONTEXT_PROFILE
+        )
+
+    def setUp(self) -> None:
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.project = Path(self.temp.name)
+        self.authority = self.packet["authority_document"]
+        self.authority_binding = write_authority(self.project, self.authority)
+        self.evidence = LocalV32ActualCapabilityEvidenceStore(
+            self.project, "qualification-evidence"
+        )
+
+    def reserve(self, capability: str, at: str):
+        return self.evidence.reserve_attempt(
+            capability=capability,
+            qualification_run_id=self.authority["run_id"],
+            target_run_id=self.authority["target_run_id"],
+            qualification_authority_digest=self.authority[
+                AUTHORITY_DIGEST_FIELD
+            ],
+            reserved_at=at,
+        )
+
+    def _advance_controller(
+        self,
+        *,
+        controller,
+        ports,
+        clock,
+        controller_id="progress-failure-controller",
+        qualification_id="progress-failure-qualification",
+    ):
+        return advance_v32_actual_capability_qualification_controller_once(
+            controller_store=controller,
+            evidence_store=self.evidence,
+            controller_id=controller_id,
+            qualification_id=qualification_id,
+            qualification_authority=self.authority,
+            qualification_authority_binding=self.authority_binding,
+            attempt_ports=ports,
+            clock=clock,
+        )
+
+    def test_malformed_complete_binding_fails_closed_without_adapter_retry(self):
+        controller = LocalV32ActualCapabilityQualificationControllerStore(
+            self.project, "malformed-progress-controller"
+        )
+        port = MalformedCompletePort()
+        ports = {
+            capability: port
+            for capability in ("PUBLIC_SOURCE", "CURRENT_CODEX", "OUTCOME_MONITOR")
+        }
+        clock = SequenceClock(
+            [
+                "2026-08-07T00:13:30Z",
+                "2026-08-07T00:13:59Z",
+                "2026-08-07T00:14:01Z",
+            ]
+        )
+        self._advance_controller(
+            controller=controller,
+            ports=ports,
+            clock=clock,
+            controller_id="malformed-progress-controller",
+        )
+        self._advance_controller(
+            controller=controller,
+            ports=ports,
+            clock=clock,
+            controller_id="malformed-progress-controller",
+        )
+        failed = self._advance_controller(
+            controller=controller,
+            ports=ports,
+            clock=clock,
+            controller_id="malformed-progress-controller",
+        )
+        terminal = self._advance_controller(
+            controller=controller,
+            ports=ports,
+            clock=clock,
+            controller_id="malformed-progress-controller",
+        )
+        self.assertEqual(1, port.calls)
+        self.assertEqual("FAILED_CLOSED", failed["runtime_status"])
+        self.assertEqual("FAILED_CLOSED", failed["checkpoint"]["status"])
+        self.assertEqual("NO_ADVANCE_TERMINAL", terminal["boundary_kind"])
+        self.assertEqual(failed["checkpoint"], terminal["checkpoint"])
+
+    def test_resume_fields_are_paired_and_complete_clears_resume_state(self):
+        pending = PendingPort().advance_once(
+            reservation={"capability": "PUBLIC_SOURCE"}
+        )
+        pending["resume_token"] = "b" * 64
+        with self.assertRaises(V32ActualCapabilityAttemptProgressError):
+            verify_v32_actual_capability_attempt_progress_v1(
+                pending,
+                evidence_root_verifier=self.evidence.verify_evidence_root,
+            )
+        complete = MalformedCompletePort().advance_once(
+            reservation={"capability": "PUBLIC_SOURCE"}
+        )
+        complete["evidence_root_binding"] = {
+            "path": "runtime/root.json",
+            "schema_id": "root-schema",
+            "digest_field": "root_digest",
+            "semantic_digest": "a" * 64,
+            "physical_sha256": "c" * 64,
+        }
+        complete["resume_token"] = "b" * 64
+        complete["resume_requested_at"] = "2026-08-07T00:14:00Z"
+        with self.assertRaises(V32ActualCapabilityAttemptProgressError):
+            verify_v32_actual_capability_attempt_progress_v1(
+                complete,
+                evidence_root_verifier=lambda _: "a" * 64,
+            )
+
+    def test_forged_full_shape_root_binding_fails_closed_before_next_capability(self):
+        controller = LocalV32ActualCapabilityQualificationControllerStore(
+            self.project, "forged-root-controller"
+        )
+        port = ForgedFullShapeCompletePort()
+        ports = {
+            capability: port
+            for capability in ("PUBLIC_SOURCE", "CURRENT_CODEX", "OUTCOME_MONITOR")
+        }
+        clock = SequenceClock(
+            [
+                "2026-08-07T00:13:30Z",
+                "2026-08-07T00:13:59Z",
+                "2026-08-07T00:14:01Z",
+            ]
+        )
+        self._advance_controller(
+            controller=controller,
+            ports=ports,
+            clock=clock,
+            controller_id="forged-root-controller",
+        )
+        self._advance_controller(
+            controller=controller,
+            ports=ports,
+            clock=clock,
+            controller_id="forged-root-controller",
+        )
+        with patch.object(
+            self.evidence, "verify_evidence_root", return_value="a" * 64
+        ) as root_verifier:
+            failed = self._advance_controller(
+                controller=controller,
+                ports=ports,
+                clock=clock,
+                controller_id="forged-root-controller",
+            )
+        terminal = self._advance_controller(
+            controller=controller,
+            ports=ports,
+            clock=clock,
+            controller_id="forged-root-controller",
+        )
+        self.assertEqual(1, port.calls)
+        self.assertEqual(1, root_verifier.call_count)
+        self.assertEqual("FAILED_CLOSED", failed["runtime_status"])
+        self.assertEqual(
+            "READY",
+            failed["checkpoint"]["capability_states"]["CURRENT_CODEX"]["status"],
+        )
+        self.assertEqual("NO_ADVANCE_TERMINAL", terminal["boundary_kind"])
+        self.assertEqual(failed["checkpoint"], terminal["checkpoint"])
+
+    def test_post_progress_checkpoint_failure_is_permanently_failed_closed(self):
+        controller = LocalV32ActualCapabilityQualificationControllerStore(
+            self.project, "post-progress-failure-controller"
+        )
+        port = PendingPort()
+        ports = {
+            capability: port
+            for capability in ("PUBLIC_SOURCE", "CURRENT_CODEX", "OUTCOME_MONITOR")
+        }
+        clock = SequenceClock(
+            [
+                "2026-08-07T00:13:30Z",
+                "2026-08-07T00:13:59Z",
+                "2026-08-07T00:14:01Z",
+            ]
+        )
+        self._advance_controller(
+            controller=controller,
+            ports=ports,
+            clock=clock,
+            controller_id="post-progress-failure-controller",
+        )
+        self._advance_controller(
+            controller=controller,
+            ports=ports,
+            clock=clock,
+            controller_id="post-progress-failure-controller",
+        )
+        real_next = controller_module._next_checkpoint
+
+        def fail_normal_progress(*args, **kwargs):
+            if kwargs.get("boundary") == "ATTEMPT_PENDING:PUBLIC_SOURCE":
+                raise ValueError("injected post-progress checkpoint failure")
+            return real_next(*args, **kwargs)
+
+        with patch.object(
+            controller_module,
+            "_next_checkpoint",
+            side_effect=fail_normal_progress,
+        ):
+            failed = self._advance_controller(
+                controller=controller,
+                ports=ports,
+                clock=clock,
+                controller_id="post-progress-failure-controller",
+            )
+        terminal = self._advance_controller(
+            controller=controller,
+            ports=ports,
+            clock=clock,
+            controller_id="post-progress-failure-controller",
+        )
+        self.assertEqual(1, port.calls)
+        self.assertEqual("FAILED_CLOSED", failed["runtime_status"])
+        self.assertEqual("FAILED_CLOSED", controller.load()["status"])
+        self.assertEqual("NO_ADVANCE_TERMINAL", terminal["boundary_kind"])
+        self.assertEqual(failed["checkpoint"], terminal["checkpoint"])
+
+    def test_controller_persists_pending_without_reserving_a_second_attempt(self):
+        controller = LocalV32ActualCapabilityQualificationControllerStore(
+            self.project, "qualification-controller"
+        )
+        port = PendingPort()
+        ports = {capability: port for capability in (
+            "PUBLIC_SOURCE", "CURRENT_CODEX", "OUTCOME_MONITOR"
+        )}
+        clock = SequenceClock(
+            [
+                "2026-08-07T00:13:30Z",
+                "2026-08-07T00:13:59Z",
+                "2026-08-07T00:14:01Z",
+            ]
+        )
+        first = advance_v32_actual_capability_qualification_controller_once(
+            controller_store=controller,
+            evidence_store=self.evidence,
+            controller_id="qualification-controller-test",
+            qualification_id="qualification-controller-test",
+            qualification_authority=self.authority,
+            qualification_authority_binding=self.authority_binding,
+            attempt_ports=ports,
+            clock=clock,
+        )
+        second = advance_v32_actual_capability_qualification_controller_once(
+            controller_store=controller,
+            evidence_store=self.evidence,
+            controller_id="qualification-controller-test",
+            qualification_id="qualification-controller-test",
+            qualification_authority=self.authority,
+            qualification_authority_binding=self.authority_binding,
+            attempt_ports=ports,
+            clock=clock,
+        )
+        third = advance_v32_actual_capability_qualification_controller_once(
+            controller_store=controller,
+            evidence_store=self.evidence,
+            controller_id="qualification-controller-test",
+            qualification_id="qualification-controller-test",
+            qualification_authority=self.authority,
+            qualification_authority_binding=self.authority_binding,
+            attempt_ports=ports,
+            clock=clock,
+        )
+        fourth = advance_v32_actual_capability_qualification_controller_once(
+            controller_store=controller,
+            evidence_store=self.evidence,
+            controller_id="qualification-controller-test",
+            qualification_id="qualification-controller-test",
+            qualification_authority=self.authority,
+            qualification_authority_binding=self.authority_binding,
+            attempt_ports=ports,
+            clock=clock,
+        )
+        self.assertEqual("CONTROLLER_INITIALIZED", first["boundary_kind"])
+        self.assertEqual("ATTEMPT_RESERVED:PUBLIC_SOURCE", second["boundary_kind"])
+        self.assertEqual("ATTEMPT_PENDING:PUBLIC_SOURCE", third["boundary_kind"])
+        self.assertEqual("NO_ADVANCE_NOT_DUE", fourth["boundary_kind"])
+        self.assertEqual(2, port.calls)
+        self.assertEqual(2, controller.load()["revision"])
+        self.assertEqual(
+            1,
+            len(list((self.project / "qualification-evidence/attempts").glob("*.json"))),
+        )
+
+    def _ready_to_seal_checkpoint(
+        self,
+    ) -> tuple[LocalV32ActualCapabilityQualificationControllerStore, dict]:
+        controller = LocalV32ActualCapabilityQualificationControllerStore(
+            self.project, "seal-failure-controller"
+        )
+        checkpoint = build_v32_actual_capability_controller_genesis_v1(
+            controller_id="seal-failure-controller",
+            qualification_id="seal-failure-qualification",
+            qualification_authority=self.authority,
+            qualification_authority_binding=self.authority_binding,
+            evidence_store_root=self.evidence.root_relative_ref,
+            created_at="2026-08-07T00:13:30Z",
+        )
+        controller.append(checkpoint)
+        times = {
+            "PUBLIC_SOURCE": ("2026-08-07T00:13:59Z", "2026-08-07T00:14:10Z"),
+            "CURRENT_CODEX": ("2026-08-07T00:15:59Z", "2026-08-07T00:17:20Z"),
+            "OUTCOME_MONITOR": ("2026-08-07T00:59:59Z", "2026-08-07T01:00:02Z"),
+        }
+        for capability in ("PUBLIC_SOURCE", "CURRENT_CODEX", "OUTCOME_MONITOR"):
+            reserved_at, completed_at = times[capability]
+            reserved = self.reserve(capability, reserved_at)
+            states = {
+                name: dict(checkpoint["capability_states"][name])
+                for name in ("PUBLIC_SOURCE", "CURRENT_CODEX", "OUTCOME_MONITOR")
+            }
+            states[capability] = {
+                "status": "PENDING",
+                "reservation_binding": reserved["reservation_binding"],
+                "evidence_root_binding": None,
+                "resume_token": None,
+                "resume_requested_at": None,
+                "observed_state_digest": None,
+                "pending_reason": "ATTEMPT_RESERVED_NOT_STARTED",
+                "adapter_advances": 0,
+            }
+            checkpoint = controller_module._next_checkpoint(
+                checkpoint,
+                updated_at=reserved_at,
+                states=states,
+                boundary=f"ATTEMPT_RESERVED:{capability}",
+            )
+            controller.append(checkpoint)
+            schema_id, digest_field = EVIDENCE_ROOT_SPECS[capability]
+            root_binding = {
+                "path": self.evidence.root_ref(capability),
+                "schema_id": schema_id,
+                "digest_field": digest_field,
+                "semantic_digest": "d" * 64,
+                "physical_sha256": "e" * 64,
+            }
+            states = {
+                name: dict(checkpoint["capability_states"][name])
+                for name in ("PUBLIC_SOURCE", "CURRENT_CODEX", "OUTCOME_MONITOR")
+            }
+            states[capability] = {
+                "status": "COMPLETE",
+                "reservation_binding": reserved["reservation_binding"],
+                "evidence_root_binding": root_binding,
+                "resume_token": None,
+                "resume_requested_at": None,
+                "observed_state_digest": "f" * 64,
+                "pending_reason": None,
+                "adapter_advances": 1,
+            }
+            checkpoint = controller_module._next_checkpoint(
+                checkpoint,
+                updated_at=completed_at,
+                states=states,
+                boundary=f"ATTEMPT_COMPLETED:{capability}",
+            )
+            controller.append(checkpoint)
+        self.assertEqual("READY_TO_SEAL", checkpoint["status"])
+        return controller, checkpoint
+
+    def test_seal_failure_is_permanent_failed_closed_and_never_retried(self):
+        controller, ready = self._ready_to_seal_checkpoint()
+        ports = {
+            capability: PendingPort()
+            for capability in ("PUBLIC_SOURCE", "CURRENT_CODEX", "OUTCOME_MONITOR")
+        }
+        recovered = {
+            "evidence_root": {},
+            "evidence_root_binding": {},
+        }
+        with patch.object(
+            self.evidence, "load_evidence_root", return_value=recovered
+        ), patch.object(
+            controller_module,
+            "seal_v32_actual_capability_qualification_from_completed_attempts",
+            side_effect=RuntimeError("injected seal failure"),
+        ) as seal:
+            failed = advance_v32_actual_capability_qualification_controller_once(
+                controller_store=controller,
+                evidence_store=self.evidence,
+                controller_id="seal-failure-controller",
+                qualification_id="seal-failure-qualification",
+                qualification_authority=self.authority,
+                qualification_authority_binding=self.authority_binding,
+                attempt_ports=ports,
+                clock=SequenceClock(["2026-08-07T01:00:03Z"]),
+            )
+            terminal = advance_v32_actual_capability_qualification_controller_once(
+                controller_store=controller,
+                evidence_store=self.evidence,
+                controller_id="seal-failure-controller",
+                qualification_id="seal-failure-qualification",
+                qualification_authority=self.authority,
+                qualification_authority_binding=self.authority_binding,
+                attempt_ports=ports,
+                clock=SequenceClock([]),
+            )
+        self.assertEqual("FAILED_CLOSED", failed["runtime_status"])
+        self.assertEqual(
+            "QUALIFICATION_SEAL_FAILED_CLOSED", failed["boundary_kind"]
+        )
+        self.assertEqual(ready["revision"] + 1, failed["checkpoint"]["revision"])
+        self.assertEqual("FAILED_CLOSED", terminal["runtime_status"])
+        self.assertEqual("NO_ADVANCE_TERMINAL", terminal["boundary_kind"])
+        self.assertEqual(failed["checkpoint"], terminal["checkpoint"])
+        self.assertEqual(1, seal.call_count)
+        self.assertEqual(
+            ready["revision"] + 2,
+            len(list(controller.events.glob("*.json"))),
+        )
+
+    def test_current_codex_adapter_exposes_external_mailbox_boundary(self):
+        reserved = self.reserve("CURRENT_CODEX", "2026-08-07T00:15:59Z")
+        adapter = V32CurrentCodexQualificationAttemptPort(
+            project_root=self.project,
+            evidence_store=self.evidence,
+            mailbox_store_root="runtime/qualification-mailbox",
+        )
+        first = adapter.advance_once(
+            qualification_authority=self.authority,
+            reservation=reserved["reservation"],
+            reservation_binding=reserved["reservation_binding"],
+            resume_token=None,
+            resume_requested_at=None,
+        )
+        second = adapter.advance_once(
+            qualification_authority=self.authority,
+            reservation=reserved["reservation"],
+            reservation_binding=reserved["reservation_binding"],
+            resume_token=None,
+            resume_requested_at=None,
+        )
+        self.assertEqual("PENDING", first["status"])
+        self.assertEqual("MAILBOX_READY_FOR_PROPOSAL", first["pending_reason"])
+        self.assertEqual(first["observed_state_digest"], second["observed_state_digest"])
+        self.assertFalse(second["state_changed"])
+
+    def test_public_source_adapter_captures_once_and_recovers_root(self):
+        base = datetime(2026, 8, 7, 0, 14, tzinfo=UTC)
+        reserved = self.reserve("PUBLIC_SOURCE", "2026-08-07T00:13:59Z")
+        values = [
+            iso(base + timedelta(seconds=value))
+            for value in (1, 2, 4, 5, 5.5, 7)
+        ]
+        with patch.object(source_fixture, "BASE", base), patch.object(
+            source_fixture,
+            "SERVER_MS",
+            int((base + timedelta(seconds=3)).timestamp() * 1000),
+        ):
+            transport = source_fixture.BundleTransport(source_fixture.raw_bundle())
+            adapter = V32PublicSourceQualificationAttemptPort(
+                project_root=self.project,
+                evidence_store=self.evidence,
+                source_store_root="runtime/qualification-public-source",
+                run_store_root="runtime/qualification-public-run",
+                source_qualification_id="v32-controller-public-source",
+                active_authority_projection=self.packet["support_documents"][
+                    "active_authority_projection"
+                ],
+                transport=transport,
+                clock=SequenceClock(values),
+            )
+            first = adapter.advance_once(
+                qualification_authority=self.authority,
+                reservation=reserved["reservation"],
+                reservation_binding=reserved["reservation_binding"],
+                resume_token=None,
+                resume_requested_at=None,
+            )
+            second = adapter.advance_once(
+                qualification_authority=self.authority,
+                reservation=reserved["reservation"],
+                reservation_binding=reserved["reservation_binding"],
+                resume_token=None,
+                resume_requested_at=None,
+            )
+        self.assertEqual("COMPLETE", first["status"])
+        self.assertEqual("COMPLETE", second["status"])
+        self.assertEqual(1, transport.calls)
+        self.assertFalse(second["state_changed"])
+
+    def test_current_codex_attempt_expiry_fails_before_mailbox_mutation(self):
+        reserved = self.reserve("CURRENT_CODEX", "2026-08-07T00:15:00Z")
+        adapter = V32CurrentCodexQualificationAttemptPort(
+            project_root=self.project,
+            evidence_store=self.evidence,
+            mailbox_store_root="runtime/expired-qualification-mailbox",
+            clock=SequenceClock(["2026-08-07T00:26:01Z"]),
+        )
+        with self.assertRaisesRegex(
+            V32ActualCapabilityAttemptAdapterError, "ATTEMPT_EXPIRED"
+        ):
+            adapter.advance_once(
+                qualification_authority=self.authority,
+                reservation=reserved["reservation"],
+                reservation_binding=reserved["reservation_binding"],
+                resume_token=None,
+                resume_requested_at=None,
+            )
+        self.assertFalse(
+            (self.project / "runtime/expired-qualification-mailbox").exists()
+        )
+        self.assertEqual(
+            verify_v32_current_codex_attempt_time_v1(
+                qualification_authority=self.authority,
+                reservation=reserved["reservation"],
+                observed_at="2026-08-07T00:26:00Z",
+            ),
+            "2026-08-07T00:26:00Z",
+        )
+
+    def _outcome_runtime(self, runtime_root: str) -> None:
+        physical = self.project / runtime_root
+        physical.mkdir(parents=True, exist_ok=True)
+        outcome_store = LocalV32OutcomeTickStore(physical)
+        outcome_genesis = build_v32_outcome_tick_checkpoint(
+            run_id=self.authority["run_id"], created_at="2026-08-07T00:45:00Z"
+        )
+        supervisor_genesis = build_v32_tick_supervisor_checkpoint(
+            run_id=self.authority["run_id"],
+            experiment_contract_digest=self.authority[
+                "experiment_contract_binding"
+            ]["semantic_digest"],
+            active_authority_digest=self.authority[AUTHORITY_DIGEST_FIELD],
+            research_checkpoint_digest="c" * 64,
+            outcome_checkpoint_digest=outcome_genesis["checkpoint_digest"],
+            timeframe_cache_digest="e" * 64,
+            created_at="2026-08-07T00:45:00Z",
+        )
+        supervisor = LocalV32TickSupervisorStore(physical)
+        supervisor.initialize_checkpoint(checkpoint=supervisor_genesis)
+        initialize_v32_outcome_tick_runtime(
+            store=outcome_store,
+            run_id=self.authority["run_id"],
+            created_at="2026-08-07T00:45:00Z",
+            supervisor_checkpoint=supervisor_genesis,
+        )
+        schedule = build_v32_outcome_schedule_set(
+            run_id=self.authority["run_id"],
+            decision_id="qualification-decision:0001",
+            cycle_index=1,
+            decision_time="2026-08-07T00:45:00Z",
+            scheduled_at="2026-08-07T00:45:01Z",
+            sealed_decision_digest="1" * 64,
+            evaluation_contract_digest="2" * 64,
+        )
+        before = supervisor.load_checkpoint(run_id=self.authority["run_id"])
+        schedules_before = outcome_store.load_schedule_sets(
+            run_id=self.authority["run_id"]
+        )
+        permit = build_v32_analysis_tick_permit(
+            checkpoint=before,
+            schedule_sets=schedules_before,
+            analysis_decision_at="2026-08-07T00:45:00Z",
+            issued_at="2026-08-07T00:45:01Z",
+            research_checkpoint_digest=before["current_research_checkpoint_digest"],
+            outcome_checkpoint_digest=before["current_outcome_checkpoint_digest"],
+            timeframe_cache_digest=before["current_timeframe_cache_digest"],
+            prior_dynamic_state_digest=None,
+        )
+        opened = supervisor.open_permit(
+            permit=permit,
+            schedule_sets=schedules_before,
+            expected_checkpoint_digest=before[SUPERVISOR_CHECKPOINT_DIGEST_FIELD],
+            opened_at="2026-08-07T00:45:01Z",
+        )
+        outcome_after = outcome_store.register_schedule_set(
+            schedule_set=schedule, registered_at="2026-08-07T00:45:02Z"
+        )
+        supervisor.complete_analysis_tick(
+            permit=permit,
+            completion={
+                "schedule_sets_before": schedules_before,
+                "new_schedule_set": schedule,
+                "accepted_state_digest": "3" * 64,
+                "shadow_decision_bundle_digest": "4" * 64,
+                "source_admission_digest": "5" * 64,
+                "source_admission_physical_sha256": "6" * 64,
+                "proposal_lifecycle_digest": "7" * 64,
+                "selection_lifecycle_digest": "8" * 64,
+                "final_action_plan_digest": "9" * 64,
+                "commit_envelope_digest": "a" * 64,
+                "new_research_checkpoint_digest": "b" * 64,
+                "new_outcome_checkpoint_digest": outcome_after["checkpoint_digest"],
+                "new_timeframe_cache_digest": "c" * 64,
+                "new_dynamic_state_digest": "d" * 64,
+                "completed_at": "2026-08-07T00:45:03Z",
+            },
+            expected_checkpoint_digest=opened[SUPERVISOR_CHECKPOINT_DIGEST_FIELD],
+        )
+
+    def test_outcome_adapter_resumes_same_permit_and_captures_once(self):
+        probe_root = "runtime/qualification-monitor-probe"
+        reserved = self.reserve("OUTCOME_MONITOR", "2026-08-07T00:59:59Z")
+        capture = CapturePort()
+        clock = SequenceClock(
+            [
+                "2026-08-07T01:00:01Z",
+                "2026-08-07T01:00:01Z",
+                "2026-08-07T01:00:02Z",
+                "2026-08-07T01:00:03Z",
+            ]
+        )
+        probe_store = LocalV32QualificationMonitorProbeStore(
+            self.project / probe_root, capture_port=capture, clock=clock
+        )
+        probe_store.initialize(
+            build_v32_qualification_monitor_probe_v1(
+                probe_id="qualification-monitor-probe:0001",
+                qualification_authority=self.authority,
+                final_action_plan_digest=canonical_digest(
+                    {"kind": "qualification-final-plan", "cycle": 1}
+                ),
+                selection_consumption_digest=canonical_digest(
+                    {"kind": "qualification-selection-consumption", "cycle": 1}
+                ),
+                decision_time="2026-08-07T00:45:01Z",
+            )
+        )
+        adapter = V32OutcomeMonitorQualificationAttemptPort(
+            project_root=self.project,
+            evidence_store=self.evidence,
+            probe_store_root=probe_root,
+            capture_port=capture,
+            clock=clock,
+        )
+        resume_token = None
+        resume_requested_at = None
+        rows = []
+        for _ in range(5):
+            row = adapter.advance_once(
+                qualification_authority=self.authority,
+                reservation=reserved["reservation"],
+                reservation_binding=reserved["reservation_binding"],
+                resume_token=resume_token,
+                resume_requested_at=resume_requested_at,
+            )
+            rows.append(row)
+            resume_token = row["resume_token"]
+            resume_requested_at = row["resume_requested_at"]
+        self.assertEqual(
+            ["PENDING", "PENDING", "PENDING", "PENDING", "COMPLETE"],
+            [row["status"] for row in rows],
+        )
+        self.assertEqual(1, capture.calls)
+        self.assertEqual({None}, {row["resume_token"] for row in rows})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -4,25 +4,32 @@ from __future__ import annotations
 
 import argparse
 import json
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable
 
 from ..application.single_agent_research import (
-    accept_research_decision,
-    evaluate_seen_v1_research,
-    finalize_research_run,
-    open_research_cycle,
-    prepare_seen_v1_research,
     research_status,
 )
+from ..application.research_authority import research_authority_status
 from ..application.prospective_single_agent import (
     comparator_results,
-    collect_next_prospective_cycle,
-    evaluate_prospective_research,
-    interrupt_prospective_research,
-    prepare_prospective_research,
-    prepare_prospective_successor,
+)
+from ..infrastructure.legacy_v1.read_only import read_existing_evaluation
+from .continuous_fixture_composition import run_continuous_fixture
+
+
+LEGACY_MUTATION_DISABLED = "LEGACY_MUTATION_DISABLED_USE_CONTINUOUS_FIXTURE"
+_LEGACY_MUTATION_COMMANDS = frozenset(
+    {
+        "prepare-seen-v1",
+        "prepare-prospective",
+        "recover-prospective",
+        "collect-prospective-cycle",
+        "interrupt-prospective",
+        "open-cycle",
+        "accept",
+        "finalize",
+    }
 )
 
 
@@ -88,64 +95,47 @@ def _parser() -> argparse.ArgumentParser:
 
     status = sub.add_parser("status")
     status.add_argument("--run-root", type=Path, required=True)
+    authority_status = sub.add_parser("authority-status")
+    authority_status.add_argument("--project-root", type=Path, required=True)
+    fixture = sub.add_parser("run-continuous-fixture")
+    fixture.add_argument("--runtime-root", type=Path, required=True)
+    fixture.add_argument("--run-id", required=True)
+    fixture.add_argument("--through-cycle", type=int, default=4)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.command in _LEGACY_MUTATION_COMMANDS:
+        _print(
+            {
+                "status": "DENIED",
+                "error": LEGACY_MUTATION_DISABLED,
+                "command": args.command,
+                "mutation_performed": False,
+            }
+        )
+        return 2
     handlers: dict[str, Callable[[], dict[str, Any]]] = {
-        "prepare-seen-v1": lambda: prepare_seen_v1_research(
-            project_root=args.project_root,
-            source_root=args.source_root,
-            runtime_root=args.runtime_root,
-            contract_path=args.contract,
-            run_id=args.run_id,
-            prepared_at=datetime.now(UTC),
-        ),
-        "prepare-prospective": lambda: prepare_prospective_research(
-            project_root=args.project_root,
-            runtime_root=args.runtime_root,
-            template_path=args.template,
-            run_id=args.run_id,
-            prepared_at=datetime.now(UTC),
-        ),
-        "recover-prospective": lambda: prepare_prospective_successor(
-            project_root=args.project_root,
-            runtime_root=args.runtime_root,
-            predecessor_run_root=args.predecessor_run_root,
-            template_path=args.template,
-            run_id=args.run_id,
-            prepared_at=datetime.now(UTC),
-        ),
-        "collect-prospective-cycle": lambda: collect_next_prospective_cycle(
-            run_root=args.run_root,
-            cycle_index=args.cycle_index,
-        ),
         "prospective-comparators": lambda: comparator_results(
             run_root=args.run_root,
             through_cycle=args.through_cycle,
         ),
-        "evaluate-prospective": lambda: evaluate_prospective_research(
+        "evaluate-prospective": lambda: read_existing_evaluation(
             run_root=args.run_root,
         ),
-        "interrupt-prospective": lambda: interrupt_prospective_research(
+        "evaluate-seen-v1": lambda: read_existing_evaluation(
             run_root=args.run_root,
-            reason_code=args.reason_code,
-            recorded_at=datetime.now(UTC),
-        ),
-        "open-cycle": lambda: open_research_cycle(
-            run_root=args.run_root, cycle_index=args.cycle_index
-        ),
-        "accept": lambda: accept_research_decision(
-            run_root=args.run_root, decision_path=args.decision
-        ),
-        "finalize": lambda: finalize_research_run(run_root=args.run_root),
-        "evaluate-seen-v1": lambda: evaluate_seen_v1_research(
-            run_root=args.run_root,
-            artifact_root=args.artifact_root,
-            evaluated_at=datetime.now(UTC),
         ),
         "status": lambda: research_status(run_root=args.run_root),
+        "authority-status": lambda: research_authority_status(
+            project_root=args.project_root
+        ),
+        "run-continuous-fixture": lambda: run_continuous_fixture(
+            runtime_root=args.runtime_root,
+            run_id=args.run_id,
+            through_cycle=args.through_cycle,
+        ),
     }
     _print(handlers[args.command]())
     return 0

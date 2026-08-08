@@ -5,17 +5,22 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Mapping
 
-from ..infrastructure.research_cycle_store import ResearchCycleStore
+from ..domain.contracts.canonical import self_digest
+from ..domain.research_integrity import build_four_cycle_review
+from .ports import FourCycleReviewSourcePort, ResearchCycleStorePort
 
 
 class ContinuousResearchCycleCoordinator:
     """Coordinate one cycle without owning market judgment or execution policy."""
 
-    def __init__(self, run_root: Path, *, run_id: str, cycle_index: int) -> None:
-        self.store = ResearchCycleStore(
-            run_root, run_id=run_id, cycle_index=cycle_index
-        )
-        self.run_root = Path(run_root).resolve()
+    def __init__(
+        self,
+        store: ResearchCycleStorePort,
+        *,
+        run_id: str,
+        cycle_index: int,
+    ) -> None:
+        self.store = store
         self.run_id = run_id
         self.cycle_index = cycle_index
 
@@ -53,6 +58,19 @@ class ContinuousResearchCycleCoordinator:
             accepted_state_digest=accepted_state_digest,
         )
 
+    def seal_cycle_evidence(
+        self,
+        *,
+        artifact_bindings: Mapping[str, str],
+        recorded_at: str,
+    ) -> dict[str, Any]:
+        """Seal all accepted evidence before report or review can be built."""
+
+        return self.store.seal_evidence_receipt(
+            artifact_bindings=artifact_bindings,
+            recorded_at=recorded_at,
+        )
+
     def complete_cycle(
         self,
         *,
@@ -80,3 +98,26 @@ class ContinuousResearchCycleCoordinator:
         """Resume the deterministic tail; never regenerate an accepted judgment."""
 
         return self.store.post_accept_recovery_status()
+
+
+def build_source_bound_four_cycle_review(
+    *,
+    review_sources: FourCycleReviewSourcePort,
+    run_id: str,
+    through_cycle: int,
+) -> dict[str, Any]:
+    """Compute a review only from four verified evidence receipts."""
+
+    rows, receipt_digests = review_sources.load_verified_cycle_rows(
+        run_id=run_id,
+        through_cycle=through_cycle,
+    )
+    review = build_four_cycle_review(
+        run_id=run_id,
+        through_cycle=through_cycle,
+        cycle_rows=rows,
+    )
+    review.pop("review_digest")
+    review["source_evidence_receipt_digests"] = list(receipt_digests)
+    review["source_binding"] = "FOUR_VERIFIED_CYCLE_EVIDENCE_RECEIPTS"
+    return self_digest(review, "review_digest")

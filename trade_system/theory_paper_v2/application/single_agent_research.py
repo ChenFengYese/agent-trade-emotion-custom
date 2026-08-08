@@ -43,6 +43,9 @@ from ..domain.contracts.canonical import (
 )
 from ..domain.position import LotRole
 from ..infrastructure.legacy_v1 import legacy_tree_digest
+from ..infrastructure.authority.current_research import (
+    assert_current_research_start_authorized,
+)
 from ..infrastructure.offline_portfolio import (
     Attribution,
     FillRecord,
@@ -1041,6 +1044,12 @@ def prepare_seen_v1_research(
     """Freeze point-in-time Agent contexts without reading recorded decisions."""
 
     project = Path(project_root).resolve(strict=True)
+    assert_current_research_start_authorized(
+        project_root=project,
+        operation="PREPARE_SEEN_V1",
+        run_id=run_id,
+        template_path=contract_path,
+    )
     source = Path(source_root).resolve(strict=True)
     contract = load_json_strict(contract_path)
     if contract.get("evidence_class") != EVIDENCE_CLASS:

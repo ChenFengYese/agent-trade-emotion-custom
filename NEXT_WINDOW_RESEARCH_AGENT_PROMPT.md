@@ -1,6 +1,10 @@
 # 下一窗口研究总控提示词
 
-用途：在新的 Codex 窗口打开本项目后，将下方“提示词正文”直接交给总控 Agent。它是研究路线约束，不授予 paper/live、账户、订单、凭据或资金权限。
+> **2026-08-08 废止覆盖：**本文正文保留为 2026-08-02 历史迁移说明，不再是当前启动指令。新窗口必须从 `AGENTS.md`、`requirements/2026-07-30-theory-paper-practice.md`、`CURRENT_RESEARCH_THEORY_v3_2_DYNAMIC_AGGRESSIVE.md`、`V3_2_SYSTEM_AND_EXPERIMENT_DESIGN_2026-08-07.md` 和最新实现/实验日志恢复；运行状态始终以 durable current loader、checkpoint、receipt 和物理摘要为准，不用本文的 V1 路线、历史静态状态或聊天摘要覆盖它们。loader 未确认 authority 时禁止启动；即使 authority 后续存在，也必须按其精确 checkpoint 推进。paper/live、账户、订单、凭据和资金权限为零。
+
+历史用途：曾用于 2026-08-02 的新窗口迁移；当前不得直接执行下方正文。它从未授予 paper/live、账户、订单、凭据或资金权限。
+
+状态：`HISTORICAL_SUPERSEDED_DO_NOT_EXECUTE_BODY`
 
 ## 提示词正文
 

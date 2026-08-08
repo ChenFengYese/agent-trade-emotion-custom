@@ -1,8 +1,8 @@
 # Agent Trade Emotion
 
-> **2026-08-02 当前研究入口：**先读 [项目核心目标重载](./PROJECT_CORE_GOAL_RELOAD_2026-08-02.md) 和 [当前需求记录](./requirements/2026-07-30-theory-paper-practice.md)，新窗口再按 [研究总控提示词](./NEXT_WINDOW_RESEARCH_AGENT_PROMPT.md) 工作。当前 P0 是用 V1 点时记录恢复真实市场、情绪、竞争路径和连续仓位研究；不再启动固定指标、固定三路径、预筛动作的 seen-V1/continuous runner。`CURRENT_SYSTEM_STATUS.md` 只代表 2026-08-01 的机器与证据快照。冻结理论、配置、实验和事故证据仍保持原始语义。
+> **2026-08-08 当前研究入口：**先读 [当前需求记录](./requirements/2026-07-30-theory-paper-practice.md)、[V3.2 动态进攻理论](./CURRENT_RESEARCH_THEORY_v3_2_DYNAMIC_AGGRESSIVE.md) 和 [V3.2 系统/实验设计](./V3_2_SYSTEM_AND_EXPERIMENT_DESIGN_2026-08-07.md)。V3.2.1 的三档支持、typed 混沌、全局 reentry 防磨损、hot-path 优化及 2026-08-08 治理合同已进入本地主路径；提交前 V3.2 回归 `502/502`、Theory Paper V2 全量回归 `1187/1187` 均通过。当前工作仍处于最终字节复核、显式提交与 exact-commit replay 边界。旧 V1、seen-V1、s3、E0/E0B 不恢复；失败的 V3.1 run 保持只读。V3.2 qualification、authority 和目标实验尚未启动，市场有效性仍未知，paper/live、账户、订单、凭据和资金权限仍为零。`CURRENT_SYSTEM_STATUS.md` 只代表 2026-08-01 的机器与证据快照。
 
-下文保留了 [核心理论](./CORE_TRADING_THEORY.md)、[总计划与动态治理](./PROGRAM_GOVERNANCE.md)、[四层系统架构](./SYSTEM_ARCHITECTURE.md) 与 [系统路线图](./SYSTEM_DESIGN_ROADMAP.md) 的历史实现索引；它们不再覆盖上述当前 P0，也不能作为继续扩张平台、集群或协议的授权。
+下文保留了 [核心理论](./CORE_TRADING_THEORY.md)、[总计划与动态治理](./PROGRAM_GOVERNANCE.md)、[四层系统架构](./SYSTEM_ARCHITECTURE.md) 与 [系统路线图](./SYSTEM_DESIGN_ROADMAP.md) 的历史实现索引；它们不再覆盖上述当前 V3.2.1 边界，也不能作为继续扩张平台、集群或协议的授权。
 
 2026-08-01 的机械状态快照见 [CURRENT_SYSTEM_STATUS.md](./CURRENT_SYSTEM_STATUS.md)，此前版本化边界见 [WORKSPACE_CHECKPOINT_2026-07-31.md](./WORKSPACE_CHECKPOINT_2026-07-31.md)，机器可验证覆盖层是 [current_system_status.v1.json](./config/current_system_status.v1.json)。历史 challenger、审计、gate 和终态文件保留其当时语义；若文件头与后续决策不同，以覆盖层所绑定的后续精确 gate 解释为准。
 

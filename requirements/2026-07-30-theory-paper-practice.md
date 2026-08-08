@@ -1,9 +1,178 @@
-# 新理论六市场分析与纸面交易实践
+# 理论演化、系统修复与实验实践需求记录
 
-状态：原 V1 纸面实验已终止且未达到验收标准；其历史数据、顺序记录和结果获授权作为已见诊断材料。后续 seen-V1 与 OKX 连续 runner 虽产生了原始结果，但其 Agent 被固定指标、固定三路径和预筛动作集合限制，未完成真实市场情绪研究或开放式竞争路径分析；当前政策不获支持，两个 runner 不再作为研究主线。项目仍无预测有效、成本后 alpha 或真实交易证据；本地离线研究及诊断通过后的不可执行纸面研究获准，但本轮不启动，且不包含 private account、automation、live 或真实执行权限。
-当前主要任务：保持 V1、seen-V1、OKX、E0/E0B 原始记录和既有冻结裁决不可变，退役错误的 seen-V1/continuous 决策中心及其启动入口；保留可复用的公开数据、点时边界、状态、风险、成本和账本组件。下一研究基线必须先让 Agent 对历史 V1 记录进行多时间尺度市场、情绪代理、竞争路径和连续仓位分析，再由确定性代码复算硬边界，不能重复固定动作排序器。
+状态：历史 V1、seen-V1、OKX、s3、E0/E0B 均按既有裁决冻结；项目仍无预测有效、成本后 alpha、校准、盈利或生产就绪证据。唯一 V3.1 public/non-account/local/non-executable `BTC-USDT-SWAP` 前瞻实验 `v31-prospective-btcusdt-20260806t183742z` 完成 `1/8` 个 accepted cycle 后，在 Cycle 1 唯一 outcome 请求中因 `V31_OUTCOME_PUBLIC_VALUE_INVALID` 永久 `FAILED_CLOSED`；attempt=`1`、outcome=`0`、`resume_allowed=false`，不得重试或推进 Cycle 2。账户、paper/live、订单、凭据和资金权限始终为零。
+当前主要任务：保留该 run、attempt、failure checkpoint 和缺失 raw 的原始事实，停止重复 heartbeat；在不修改冻结 run 与 `74` 个冻结 runtime 字节的前提下，以版本化 V3.2 successor 完成 raw-before-parse、时钟政策、统一 Supervisor、动态假说/风险、六臂 shadow 和正式接纳闭环。用户已于 2026-08-08 明确批准唯一 `BTC-USDT-SWAP / public-data-only / local / non-executable` V3.2 前瞻实验，并追加上下文压缩、逐轮文字审计、UNKNOWN 有依据主观评估、人工数据缺口方案、环境本地化、工作树先提交及监督 Agent 的要求。当前必须先版本化实现并验证这些授权内修订、完成有界提交，再生成 V3.2 qualification authority；提交成功前不得采集正式资格数据或启动实验。不得用二次请求补造旧 Cycle 1 outcome，也不得把失败 run 的 `1/8` 计入 successor。
 
-## 一、最终交付结果
+2026-08-07 的 V3.2 `306/306`、Theory Paper V2 `991/991` 与 27 组件结果只保留为历史快照。2026-08-08 当前工作树已扩展为 28 组件正式接纳、32 个 production roots 与 186 个本地可达路径；五项易碎复杂性修订、可逆压缩/UNKNOWN/manual/environment/audit/supervision、资格分层和 durable-binding 修复均已进入本地链。最新提交候选（结果记录前）V3.2 全量回归为 `502/502 PASS / 975.434s`，Theory Paper V2 全量回归为 `1187/1187 PASS / 1258.374s`。这些结果仍早于 explicit commit 与 exact-commit post-commit replay；V3.2 authority、fresh qualification、target authority/genesis 和目标实验均未开始，不能把本地 PASS 误报为实际资格或实验完成。详细证据回指 `CURRENT_RESEARCH_THEORY_v3_2_DYNAMIC_AGGRESSIVE.md`、`V3_2_SYSTEM_AND_EXPERIMENT_DESIGN_2026-08-07.md` 与 `V3_2_IMPLEMENTATION_AND_PREEXPERIMENT_LOG_2026-08-07.md`。
+
+当前状态分解：
+
+- 已完成：旧失败证据冻结；五问题裁决与 V3.2.1 理论修订；三档主观确信、typed 混沌、每 instrument 全局 24h reentry ledger、hot-path 优化、future-only 物理逃生合同；可逆压缩、UNKNOWN 双轨、人工缺口、环境、审计、只读监督、恢复、28 组件正式接纳与 actual-capability durable-binding 修复；当前字节 V3.2 `502/502` 与 Theory Paper V2 `1187/1187` 回归通过，旧 Q0–Q8/74 路径只读重放及静态检查通过。
+- 进行中：最终文档字节复核、可重建缓存清理、显式 staging、exact commit 和 post-commit replay。未冻结、不发布 V3.2 authority。
+- 未开始：V3.2 authority、qualification run 正式采集/当前 Codex 资格 cycle、qualification retirement、唯一 target run 的预注册目标实验。
+- 受阻：没有仍被确认未修复的内部 P0/P1。authority/qualification/experiment 仍被机械门阻断，原因是 exact commit 与 post-commit replay 尚未完成；这是尚未越过的发布顺序边界，不是市场能力已资格化。上述 compaction、UNKNOWN chronology、资格先验自证、历史 batch 污染、current-authority 工作区循环、typed audit chronology、commit-tail chronology、mailbox identity、schema 漂移与 wake 互斥故障均已保留为历史根因并在当前实现中失败关闭；任何最终字节或 post-commit 回归新故障会重新恢复为内部阻塞。
+
+### 2026-08-08 V3.2 授权、上下文压缩、审计与本地化修订
+
+#### 用户最终需要的交付结果
+
+- 在不扩大到 paper/live、账户、订单、凭据或资金的前提下，提交当前 V3.2 相关工作树，再建立唯一 `BTC-USDT-SWAP` 公开数据、本地、不可执行前瞻实验；
+- 当 Agent context、对象或输出逼近硬上限时，先进行确定性去重、结构化压缩、分片与耐久引用，不因原始对象过大直接拒绝；完整原件仍须保留并由正式接受链全量重放；
+- 每个 qualification、analysis、acceptance、outcome 和 recovery 边界都生成 append-only 的中文压缩文字记录，便于人工审查完整流程、UNKNOWN、选择、告警和修复；文字记录不是 authority，不能替代 typed 工件；
+- 客观数据采集不到时保持 `UNKNOWN`，同时生成明确的人工处理方案；人工处理不得静默填值或改变正式 PIT 历史；
+- UNKNOWN 可由 Agent 形成有依据的主观评估，但必须与客观 UNKNOWN 并存，引用可用事实/机制、列反向解释、证伪条件、有效期和主观序数档位，不能冒充观测值、校准概率、连续权重或因果事实；
+- 在当前 macOS/Codex/公开网络能力内建立冻结的 `EnvironmentCapabilityProfile`，只通过 adapter/port 做本地化，不修改理论核心、评价终点、数据时点或权限边界来迁就环境；
+- 实验期间优先自动执行已预注册的确定性恢复，并由独立只读监督 Agent 检查状态、日志、权限、未来 outcome 隔离和恢复合法性；监督 Agent 不充当第二 Strategy Agent，也不直接写正式 store。
+
+#### 验收标准
+
+1. **压缩不是删证据**：完整 raw、public bundle、PIT registry、图、availability、Agent input/output 和 acceptance 继续 write-once 保存。新增 compaction manifest 必须绑定原件摘要、压缩策略、保留字段、被折叠成员全集摘要、计数和可逆/不可逆边界；正式 acceptance 同时重放原件与 compact view。
+2. **渐进容量处理**：顺序固定为 canonical 去重与字典化 → 重复时间序列/元数据的 typed compaction → 按依赖闭包确定性分片 → 当前 Agent 按 manifest 读取必要分片。禁止任意 top-k、静默丢 UNKNOWN/冲突/反证/hazard 或用聊天摘要补齐。只有上述路径均无法在物理 context 限制内完整交付时，才记录 `CONTEXT_CAPACITY_UNRESOLVED` 并进入人工处理，不得截断后假装成功。
+3. **UNKNOWN 双轨**：`objective_status=UNKNOWN` 不可被 Agent 改写；可附加 `subjective_assessment`，但至少绑定一个当前 PIT 事实或已登记机制引用，并包含 rationale、相反假说、falsifier、expires_at、dependency group 与三档 `subjective_plausibility_tier`。无依据时必须保持 `directional_view=UNKNOWN` 且档位为 `EXTREME_UNCERTAINTY`（确定性风险上限为零）。
+4. **数据缺口人工方案**：每个不可获取字段生成 `DataGapEscalation`，记录请求、时间、错误、影响、claim ceiling、允许的官方人工来源、截图/导出/raw 保存步骤、时间核验、双摘要和重新准入步骤。人工数据只可作为标记为 `MANUAL_PUBLIC_EVIDENCE` 的新 revision，在验证后进入未来周期；不得回填旧周期或伪装成自动采集。
+5. **逐轮文字审计**：`CycleAuditNarrative` 必须由 sealed 工件确定性生成，至少记录 run/cycle、stage chronology、source coverage、客观 UNKNOWN、主观评估、hypothesis/zone/modifier 变化、所有合法动作比较、selected/runner-up、risk envelope、shadow arms、schedule、告警、恢复、摘要和限制；单条有字节上限，超限时按章节分片并生成目录，禁止漏项。
+6. **自动修复分级**：已封存字节的 deterministic tail/recovery 可在同一 run 自动执行；网络/环境适配只能在 qualification 或新 successor run 前版本化并重新资格；正式 accepted cycle 或已预留 outcome 的语义失败必须保持 fail closed，禁止同 attempt 重试、改规则、改历史或提前读取 outcome。若修复改变理论、评价、权限或数据语义，必须重新请求用户批准。
+7. **监督 Agent**：只读读取 durable checkpoint、permit、acceptance、audit narrative 和已到期 outcome 状态；不得访问未到期 outcome、调用市场/Agent 第二尝试、修改正式文件、恢复旧 run 或提交交易。发现异常只能产出 append-only alert，由唯一 controller 按冻结恢复合同处理。
+8. **环境本地化**：资格前冻结 Python、操作系统、Codex delivery、网络来源、存储、时间、automation 和可用工具能力；每个偏离理想设计的适配必须记录原因、claim ceiling、测试和回滚。缺失能力保持 UNKNOWN/人工处理，不得降低核心验收标准。
+9. **先提交后实验**：先盘点 branch/HEAD/status/未跟踪文件/敏感信息和历史证据；只按明确清单 staging，不使用 `git add .`。提交后重放 V3.2、全 Theory Paper V2、旧 Q0–Q8/74 路径及格式检查。authority 生成前工作树必须 clean，或只剩经明确列名、与运行闭包无关的用户保留文件；提交摘要进入 qualification subject。
+10. **完成定义不变**：16 个正式 analysis cycle 和 48 个事前 schedule/outcome 全部完成只证明流程与短窗判别 pilot；预测增量、校准、成本后收益、真实执行及跨 regime 泛化在足量证据前继续为 `UNKNOWN_NOT_EVALUATED`。
+11. **资格不得先验自证**：qualification Phase A 的 Q2/Q3/Q6 只能证明版本化代码、契约和本地 preflight 就绪，不能作为实际能力收据；fresh source、当前 Codex 单次两阶段耐久交付与固定 public outcome monitor 必须在 qualification authority 之后各执行一次并生成 typed、write-once、可物理重放的 capability receipt。qualification retirement 与 target Phase A 必须绑定这些后置收据；full loader 必须调用 owning verifier 重放其原件、时间、attempt/network 计数和非执行边界，禁止 generic self-digest subject 或聊天 PASS 关闭 target gate。
+
+#### 当前范围与明确不做
+
+- 当前范围：V3.2 版本化压缩/审计/UNKNOWN/manual-gap/environment/supervision 合同、本地实现、测试、Git 提交、fresh qualification 和唯一不可执行 pilot；
+- 明确不做：修改旧 V3.1 run 或 74 个冻结路径，删除历史失败，访问私人/账户数据，连接 paper/live，发送订单，触及凭据/资金，把主观 UNKNOWN 变成客观值，事后更改评价，或者让监督 Agent 成为第二决策者；
+- 外部边界：官方来源不可用、物理模型 context 不足或 Codex/automation 能力缺失时，先完成所有合法压缩/本地替代与人工方案；仍不可行则如实停止在资格或当前 run 的 failure boundary，不伪造实验完成。
+
+#### 当前主要任务与状态
+
+- 新授权与修订需求：**已登记**；
+- 上下文 compaction、逐轮审计、UNKNOWN 主观附加、人工缺口与环境 profile 合同：**本地正式链接线与全量回归已完成，待 exact commit/post-commit replay 与实际资格**；
+- read-only supervisor、same-run recovery 白名单和 workspace freeze 合同：**本地 production composition、formal acceptance 与全量回归已完成，待实际 target/qualification 证据**；
+- 工作树范围审查、测试、提交和 clean 边界：**最终字节检查进行中，随后显式 staging/commit；不得使用 `git add .`**；
+- V3.2 qualification authority/fresh qualification：**未开始**；
+- 唯一 16-cycle/48-schedule pilot：**未开始**；
+- 当前门：**没有仍被确认未修复的内部 P0/P1；但在最终静态/全量检查、exact commit 与 post-commit replay完成前，authority/qualification/experiment 仍被机械禁止。任何后续回归新故障会恢复为阻塞并先失败关闭。**
+
+#### 需求变更记录
+
+- 2026-08-08：用户给出精确 V3.2 实验批准，并要求达到上下文/输出硬上限时先整理压缩、每轮保存压缩文字全流程、允许有依据的 UNKNOWN 主观评估、客观数据缺失附人工方案、工作树先提交、实验中优先自动修复并由监督 Agent 监控，以及按当前部署环境做不改变理论核心的本地化。该批准不授权截断证据、回填客观数据、修补已封存结果或扩大交易权限；所有新增条件必须在 authority 前实现、测试并进入提交摘要。
+- 2026-08-08：实现复核新增两项必须在提交前关闭的 P0：Agent lifecycle 的超限路径没有实际无损分片消费闭环；outcome store 会用后来登记的 schedule set 污染历史 batch 重放。二者均属于用户已要求的容量可靠性与 16-cycle/48-outcome 主路径，不改变理论、评价、权限或实验范围。
+- 2026-08-08：工作区复核新增一项必须在提交前关闭的 P0：固定的 `config/theory_paper_v32.current_research_authority.v1.json` 是提交后才生成的运行期授权物，若未精确 ignore，workspace-freeze 会拒绝自己刚生成的 authority。修复只能 ignore 该精确路径，不得像测试 fixture 那样忽略整个 `config/`，且必须用真实 Git 状态回归证明其他配置漂移仍会失败关闭。
+- 2026-08-08：合同复核新增一项必须在 authority 前关闭的 P0：`authorized_revision_policy.cycle_audit_narrative_stage=POST_ACCEPTANCE_DERIVED` 只能表达 acceptance 审计，无法合法表达用户要求的 qualification/analysis/outcome/recovery 边界记录。修复必须冻结为“每份 narrative 晚于其对应 typed boundary”，并保留 acceptance narrative 只能晚于 acceptance、acceptance audit completion 控制下一 analysis permit 的更严格子规则。
+- 2026-08-08：实际 commit-tail recovery 重放新增一项时间链 P0：恢复路径曾用较早的 `commit.sealed_at` 回填新建 acceptance 的 `accepted_at`，从而使 acceptance 早于本次恢复才完成的 authorized-revision registry。修复必须使用不早于全部被接纳证据与 recovery boundary 的真实恢复时间，禁止回填或伪造较早验收时间；正常提交与恢复提交都必须由同一 chronology verifier 重放。
+- 2026-08-08：完整 Proposal→Selection 主链新增一项来源身份 P0：Selection packet 曾使用 dynamic-store 对 Agent delivery/consumption 的二次绑定，而 current-root mailbox 的 owning verifier 要求其自身 write-once receipt 的 exact binding，终态因 `V32_MAILBOX_STORE_SELECTION_PROPOSAL_CHAIN_INVALID` 正确失败关闭。修复必须从 mailbox 的完整 stage chain 取得并回传原始 delivery/consumption receipt binding，禁止用内容相同但物理身份不同的副本替代。
+- 2026-08-08：analysis completion 映射新增一项 schema 漂移 P0：本地 lane 曾硬编码读取不存在的 `analysis_cycle_acceptance_digest`，而 owning acceptance 合同的实际字段为 `analysis_cycle_acceptance_receipt_digest`，使前序 Proposal/Selection/commit/acceptance/schedule 均成功后仍在最终 completion 失败。修复必须导入 owning `DIGEST_FIELD` 常量并由新根目录全链复验，禁止在跨层映射中复制字段名字符串。
+- 2026-08-08：production wake 路由新增一项时限/互斥 P0：一个跨多次 wake 保持打开的 ANALYSIS permit 会阻止 OUTCOME lane 抢占；若其内部逐 artifact 推进超过首个 `15m` outcome 到期点，简单“恢复 active permit 优先”会把已到期 outcome 推迟到宽限期外。修复不得静默延期或并行打开第二 permit；必须把同一分析边界内连续、无外部副作用的确定性步骤合并为有上限且可从 write-once tail 恢复的 burst，只在 Proposal/Selection 外部 Agent 交付点暂停，并冻结 permit deadline/下一 outcome deadline 检查。若仍无法在宽限期内合法收口，则在读取 outcome 前明确失败关闭；无 active permit 时仍严格 OUTCOME 优先。
+- 2026-08-08：用户在正式提交和实验前新增五项“易碎复杂性”复核要求，实验继续保持未开始，直至逐项裁决并关闭真实缺陷：
+  1. 禁止把未校准的 `0..100` 主观确信权重经连续公式直接映射为风险或仓位；改为少数有序确信档位、实质观测机制差异门槛和离散风险上限，并加入跨周期滞回，主观判断只能在客观可用风险上限内降档或选择，不能凭单一分数放大风险；该门不声称统计独立。
+  2. 复核 15 分钟节拍下的真实关键路径时延。保留防止重复计数所必需的依赖闭包语义，但静态闭包、候选全集和高周期材料必须首轮预计算并耐久缓存；Cycle 2–16 只增量更新新证据与受影响子图。冻结运行时预算、超时降级和 `UNKNOWN` 路径，禁止通过删除证据或跳过验收换速度。
+  3. 冻结 `TREND_UP/TREND_DOWN/NEUTRAL/RANGE/CHOPPY/VOLATILITY_WITHOUT_DIRECTION/TRANSITION/OTHER/UNKNOWN` 市场状态。`NEUTRAL/CHOPPY/VOLATILITY_WITHOUT_DIRECTION/TRANSITION/OTHER/UNKNOWN` 强制当前方向新增风险为零；`TRANSITION` 通过方向转换证据门后才可进入 `TREND_UP/TREND_DOWN`。`RANGE` 必须与无序震荡分离，在结构化边界、成本和失效条件完整时可保留条件性均值回归路径。不得为了成对反假说强制形成方向仓，相反假说是可证伪性要求，不是多空下注义务；本实验不创建双边订单。
+  4. 为 reentry 冻结 instrument 全局防磨损状态机：同一 instrument、绝对 24h 窗口、同方向的 `REENTER/OPEN_PROBE/REVERSE` 共享尝试次数与累计参考风险；cluster、regime、hypothesis ID 或动作名变化均不得开第二本账。达到上限后原窗口终点前禁止 RESET；窗口到期后仍须实质不同的新证据簇、可验证 regime 迁移和新 tranche 三门。禁止把“义务”解释为必须开仓。
+  5. 区分当前不可执行研究 pilot 与未来执行层。当前 pilot 只能输出物理故障情景和非执行 shadow 动作，绝不能发送市价单；未来执行设计必须定义独立于 Strategy Agent 的预授权应急执行舱，按可验证持仓真值、交易场所状态和 kill-switch policy 执行 `CANCEL/REDUCE/CLOSE`，同时承认市价清仓也可能失败或产生无限滑点，不能把“核按钮”写成必然成交保证。
+  6. 对用户提出的“删除依赖闭包”和“上下同时挂突破单”不直接照单执行：前者会重新引入相关证据重复计数，后者属于订单/撤单竞态且超出本实验权限。必须采用保留语义、移出关键路径的增量缓存，以及非执行条件路径/影子候选作为替代。
+  7. 验收新增：理论、domain contract、Agent schema、runtime/material adapter 与测试必须使用同一离散确信/混沌/reentry 冷却语义；任何仍以连续主观分数直接决定风险、把 neutral 自动变成方向候选、允许同一簇无限重入、或声称异常市价单必然清仓的路径均为 P0。完成当前字节回归并重新取得与最终摘要一致的 V3.2 successor authority 后方可实验。
+- 2026-08-08：进一步清除风险可用性中的主观数字入口（本条以最终修正语义取代早期“三类质量档”方案）。Agent 只能提交 hypothesis 的 `EXTREME_UNCERTAINTY/LOW/HIGH` 主观支持；coverage 只允许由 builder 形成 hypothesis evidence-chain `COMPLETE/INCOMPLETE` 诊断，不进入风险算术。dynamic state 未携带 source-admission coverage 时必须明确 `UNKNOWN_NOT_IN_DYNAMIC_STATE`，不得以 hypothesis refs 冒充。regime、流动性、成本与 geometry 只作 typed 硬可行性门，不再映射 `DEGRADED=50` 等客观吸引力标量；experiment contract、Agent evaluation/compiler binding、fixture 与回归必须同构。
+- 2026-08-08：路径 modifier 同样只使用冻结的 `ZERO/HALF/NORMAL` 三态治理上限：`SUPPORTS_PATH=NORMAL` 仅表示不进一步降档，绝不放大；`MODULATES_PATH/OPPOSES_PATH/UNKNOWN=HALF`；`INVALIDATES_PATH=ZERO`。对 Agent 和审计界面不暴露连续数值，也禁止任何中间魔法数字或开放数值输入。
+- 2026-08-08：当前不可执行 pilot 的 raw reference envelope 固定为精确 `1`，Agent 不得传入 `0.4`、`90` 或任何其他值；总风险只由最高主观支持上限与 OTHER/UNKNOWN residual cap 决定，随后受 path modifier 非膨胀 cap 约束。非方向、UNKNOWN_MAX_LOSS、流动性/成本/geometry 不合法均通过 typed hard gate 归零，不使用额外 HALF/NORMAL 客观标量。未来真实 portfolio 的账户风险映射必须来自另行授权的客观账户风险 adapter，不属于本实验。
+- 2026-08-08：当前无执行资格，禁止用任意正整数伪造网络/API 延迟能力。hazard 必须保存 `future_latency_bound_ms=null`、`latency_qualification_status=UNKNOWN_NOT_QUALIFIED`、空 latency refs，并保持 execution gate blocked；只有未来另行执行授权且完成真实测量资格后，才可在新版本合同中封存非空界限。
+- 2026-08-08：当前不可执行 pilot 的 reentry attempt 只计上一 accepted plan 选中的正风险、合格同方向 `REENTER`、恢复性 `OPEN_PROBE` 或 `REVERSE` research tranche，不表示实际成交或真实仓位；三类动作共享每 instrument 的同一本 24h ledger。初始 source tranche 止损/退出后创建的观察预算必须为 `AVAILABLE / attempts=0 / consecutive_failures=0 / cumulative=0`，仍绑定 failure cluster、滚动窗口、累计上限与失败证据，且 obligation 永不强制入场。禁止把初始退出偷算成第一次 reentry；未来 executor 必须另以 fill/position truth 计数。
+- 2026-08-08：future-only physical escape 合同必须可操作且保持非承诺：未来另行取得执行授权后，仅当 venue 支持原子 attached protection 时才允许与入场同请求，并独立确认保护最终状态；不支持原子附带保护的执行模式默认禁止新开仓，不能假设零持仓时先挂 reduce-only。若发生 fill→保护确认间隙，立即标记 `UNPROTECTED_EXPOSURE`、冻结新增风险，按预授权 reduce-only close/reconciliation 处理；只有另行授权才可进入 market fallback。venue 不可用时保留 unresolved exposure、告警并人工升级，绝不保证成交价或最终清仓。当前 pilot 仍无订单能力。
+- 2026-08-08：上述第 1、3、4 项已经进入最小闭合实现：旧连续主观数字字段不保留兼容别名；三档确信、严格市场 regime 与耐久 reentry 防磨损状态由各自 owning domain contract 管理，并贯穿 Agent 编译、跨周期 continuity 和聚焦测试。当前仍须完成最终全量回归、提交和 post-commit replay，不能据局部 PASS 生成 authority。
+- 2026-08-08：正式 analysis lane 新增材料端口接线要求：production `V32AnalysisMaterialPort` 必须只从 full-loader 已验证的 target authority projection、冻结理论/支持文档、当前公开 bundle 和耐久前序工件构造 timeframe、完整 Proposal canonical packet、必要时的无损 context package、七类 authorized-revision material 与固定 `15m/1h/4h` 绝对 outcome schedule；不得依赖测试 fixture、伪造 Strategy Agent 的主观 UNKNOWN/Proposal/Selection 输出或联网。必须提供只读 Proposal/Selection mailbox canonical request，供当前唯一 Strategy Agent 人工生成语义输出。当前状态：材料端口、只读 mailbox、理论语义双重绑定及 outcome receipt material 接线已完成；真实形态小型公开 fixture 回放 `4/4 PASS`，authority/full-loader 聚焦回归 `22/22 PASS`。本项未生成正式 authority/run；在整个 V3.2 工作树完成验证并提交前仍不得开始实验。
+- 2026-08-08：target run 新增可信 genesis 与 production composition P0：初始 timeframe 必须是 owning verifier 可重放的 typed entity，禁止任意 64hex；write-once genesis receipt 必须由 composition 内部完整 loader 返回的五份 target projection 构造并绑定各自 exact local copy 的 semantic/physical identity、`16/48` 实验范围、初始 timeframe 以及 dynamic/outcome/supervisor 三份 revision-0 immutable checkpoint。全部 copy/readback/replay 成功后才可原子发布唯一 current-run pointer；相同调用幂等，run 或 pointer 冲突失败关闭。调用者不得注入 authority 文档、authority digest 或 wall clock，composition 只能使用 System UTC 且保持 public/local/non-executable。本项只实现和离线验证生产路径，不联网、不创建真实 authority/run；当前状态：可信 genesis、唯一 pointer、内部 System UTC composition、pre-source timeframe 与 cycle-0 audit 阻断已完成，联合聚焦回归 `40/40 PASS`。未生成真实 authority/run，未联网，未提交。
+- 2026-08-08：可信 genesis 还必须把 `cycle_index=0` qualification boundary audit 冻结为首个 analysis permit 的硬前置。Genesis 不得自称 audit 已完成；必须耐久暴露 full-loader 已验证的 qualification retirement、target authority local copy 与 run-genesis binding，供独立 audit owner 在 genesis 后生成 typed completion。current-run pointer 必须明确保持 `BLOCKED_PENDING_QUALIFICATION_BOUNDARY_AUDIT`，直至 Application permit gate 重放该 completion；无 audit 不得开始 cycle 1。
+- 2026-08-08：初始 timeframe 时序纠正：target composition 不得接受调用者提供的 cycle-1 `FULL_CONTEXT`、market payload 或 bare digest，因为正式来源资格尚未发生。完整 loader 通过后只能由 production composition 内部构造封闭 typed `UNINITIALIZED_PENDING_FIRST_FORMAL_SOURCE` genesis entity（run/cycle 1、无市场值、无 payload/digest 占位），并由 Supervisor genesis 绑定其真实 self-digest；首个 analysis source lane 后续才可生成真实 `FULL_CONTEXT`。
+- 2026-08-08：新增独立最小 cycle-0 qualification audit owner：production API 仅允许 `project_root`、`expected_run_id`，必须先完整 loader，再只读重放 sole current-run pointer/genesis，从封存 binding 精确读回 qualification retirement、target-authority local copy 与 run-genesis，使用内部 System UTC 通过 `LocalV32BoundaryAuditLane` 生成或重放 `QUALIFICATION / cycle_index=0` 中文压缩审计。缺件、错 run、摘要或物理漂移均失败关闭；重复调用幂等。不得修改 genesis/pointer、不得联网、不得创建真实 run、不得启动或打开 cycle 1 permit；只有 audit bundle 耐久存在后，router 才具备允许首个 permit 的必要条件。
+- 2026-08-08：cycle-0 qualification audit owner 已完成最小生产接线，并新增非创建型 `replay_v32_target_run_from_current_authority_v1(project_root, expected_run_id)` 供 wake owner 在不调用 genesis initializer 的前提下完整重放唯一 pointer/genesis。聚焦回归 `4/4 PASS`：审计前 router 拒绝首次分析；审计后只满足 permit 必要门槛且测试 runner 未实际开 permit；三源中文 13 节 bundle 耐久存在；重复调用不再读取时钟；genesis/pointer 字节不变；missing/wrong-run/local-copy tamper 与 caller time/docs 注入均失败关闭。未创建真实 authority/run、未联网、未开始实验。
+- 2026-08-08：V3.2 新冻结清单新增 production-entrypoint AST/local-import closure 要求：必须以 current-authority loader、actual-capability qualification controller、target genesis/qualification audit composition 与 target wake composition 为根，冻结所有本地可达路径；不得只枚举少数 helper，也不得修改旧 V3.1 `74` 路径清单或字节。实测发现 `presentation/__init__.py` 的 legacy report eager import 会把动态 bootstrap 错误带入 V3.2 闭包，已收敛为 side-effect-free namespace；仓内无 package-level legacy report 消费者，legacy API 仍可从 `presentation.report` / `presentation.formal_report` 直接导入。加入 Application capability ports 与 Domain attempt-progress 合同后，当前 `32` 个 production roots 的真实 AST/local-import closure 为 `186` 路径，包含两份新增分层文件；最小 fresh-trace roots 重建的 frozen binding key set 与 closure 精确相等。本项未修改旧 V3.1 `74` 路径清单/字节，未生成 authority/run，未联网，未开始实验。
+- 2026-08-08：真实 clean-workspace 演练发现，用户明确要求保留的未跟踪副本 `THEORY_AND_EXPERIMENT_EVOLUTION_AUDIT_2026-08-05_副本.md` 与 Phase A 的“status 必须全空”冲突。允许范围只能是这一条精确路径：状态必须为 `??`、普通非 symlink 文件，并把当时物理 SHA-256 写入 workspace-freeze receipt；任何其他未跟踪、tracked/index/config/code 漂移继续失败关闭。不得将该文件删除、提交或泛化为 ignore 规则。
+- 2026-08-08：风险可用性最终复核确认，哪怕只保留三档，若 `coverage/regime-liquidity/geometry` 仍形成 0/50/100 风险标量，它们仍是离散“魔法旋钮”。最终设计只确定性派生 hypothesis evidence-chain 诊断并由 verifier 重算；source admission 不在 dynamic state 中则保持 UNKNOWN；regime、流动性、成本和 geometry 只作 typed hard gate。主观形态吸引力只存在于三档 hypothesis tier。其后以真实 formal OKX 图复核发现 `605/605` 条 closure 共同含 `VENUE:OKX`，旧“完整 closure 全不相交”会令 HIGH 结构性不可达。修正后，初始 `HIGH` 或 `LOW→HIGH` 至少需要两个 fresh refs、明确方向性反证与 `mechanism-distinct evidence`：完整 dependency/provenance closure 不删除，只在配对判定时忽略共同 `VENUE/PROJECTION`，同时要求其余物质依赖不相交、不同 `REQUEST` 和不同方向性 `OBSERVABLE_FAMILY`。`TICKER/MARK/CANDLES` 同属 `PRICE_ACTION`，metadata/spec 不得作为方向支持或反证；该门不等于统计独立。非方向 regime 恢复为方向 regime 同样需要该双机制差异证据，或冻结的连续两根闭合 15m bar 机械证明。
+- 2026-08-08：性能 P0 的旧证据为 core 长测 `>5m` 尚未完成、fixture≈`216s`、receipt body≈`32s`，测试体累计 `59,018` 次 canonical serialization 与 `28,822,997` 次 normalize；根因是同一不可变对象在 lifecycle/acceptance 级联中重复完整规范化。最终 memo 使用同一递归精确内建对象快照完成 key 与 verifier，custom Mapping 不缓存，owner 同时绑定 thread/asyncio task，scope 退出清空，失败不缓存且不跨调用/线程/task/process；context shard 可用精确增量 size，但最终仍完整 build/self-digest/actual-byte replay。严格复测为 affected core `73/73 PASS / 154.221s`、目标慢测 `44.255s`、独立 TOCTOU/custom-Mapping/thread-task/shard `4/4 PASS / 42.327s`。这些仅关闭本地重复计算缺陷，不证明 fresh process/跨唤醒、真实 Codex/网络、15 分钟端到端资格、预测或实盘能力。
+- 2026-08-08：actual-capability 端到端演练新增 production qualification P0：现有底层 controller/ports 未形成固定 production composition；CURRENT_CODEX 没有真实 Proposal materializer/交付入口；OUTCOME_MONITOR 测试用任意 digest 和普通 `16/48` schedule 伪装资格；target production loader 又未固定 owning replay registry。修复必须增加只接收 project root/expected run IDs 的固定入口，从 PUBLIC_SOURCE 的真实 durable replay 物化 `V32_QUALIFICATION_CONTEXT_PROFILE` packet，由当前 Codex 完成一次 Proposal/Selection，另用显式授权的单次 `QUALIFICATION_MONITOR_PROBE` 在绝对 15m 到期点读取一次公开 mark。该 probe 不属于、也不得计入正式 48 个 outcome，qualification authority 继续保持 `outcome_schedules=0`。
+- 2026-08-08：actual-capability 最终 seal 发现失败原子性 P0：旧路径在验证循环中逐份写三张 capability receipt，任一 duration/full-replay/后续写入失败会留下部分文件并让 `READY_TO_SEAL` 再次进入同一逻辑。正式修复必须先完成全部内存验证、owning full replay 和目标路径 preflight，再单批次封存；任何异常只允许 controller 追加一次永久 `FAILED_CLOSED`，后续 wake 禁止重试。Current Codex 的 `>660s` 端到端硬门保持不放宽。
+- 2026-08-08：最终分层回归先发现 actual-capability Application 直接导入 Infrastructure。已拆为 Application-owned Protocol、Domain 纯 attempt-progress verifier 与 Infrastructure 固定 EvidenceStore/replay 实现；22 个 Application V3.2 根、48 个递归可达本地模块的反向 Infrastructure/Presentation 边为零，公开 production API 未增加 registry、adapter、路径或时钟注入口。
+- 2026-08-08：两次独立资格复核又发现并关闭两个 P1。其一，畸形短 binding 可在 progress 后、checkpoint 构造前逃逸而不耐久失败；其二，字段完整但路径不存在或物理身份不成立的 binding 可凭匹配 semantic digest 推进 capability。最终合同要求 exact 五字段 binding、resume token/time 成对、`COMPLETE` 清空 resume；controller 在 `ATTEMPT_COMPLETED` 前经固定 EvidenceStore 和 owning verifier 物理重开，核对规范路径、schema、digest field、语义/物理摘要、canonical bytes、完整 root 与 capability 专属 `root_ref`。任一异常只追加一次永久 `FAILED_CLOSED`，后续 wake 不再调用 adapter、也不推进下一 capability；独立复核 `5/5 PASS`。
+
+### 2026-08-07 V3.2 P0-8/P0-9 耐久监督与单边界组合需求
+
+- 最终交付：让研究 store 只能接受经过完整重放的实际 V3.2 cycle acceptance；新增 write-once/CAS Supervisor store；由唯一 Application coordinator 在一次 wake 中只打开并完成一个 `ANALYSIS_TICK` 或 `OUTCOME_TICK` 边界。
+- 验收标准：analysis acceptance 不得缺失或使用旧 schema；必须从耐久原件重放 proposal/selection 语义输出与编译收据、compiled state、sealed evaluation、两类 continuity、Supervisor permit、commit 和 schedule。任何缺件、摘要/物理绑定漂移或重放失败均失败关闭。
+- 崩溃恢复：只有已耐久的 two-stage commit 及其确定性嵌入对象可用于恢复；恢复必须构造并重放与正常路径相同的 acceptance。无法确定性重建时必须把 research store 标为 `FAILED`，不得把 `acceptance=None` 降级接受。
+- Supervisor store：持久化 genesis/current checkpoint、permit、completion checkpoint 和 failure；所有状态推进使用 predecessor digest CAS，permit/failure/历史 checkpoint write-once，stale CAS 和第二 active lane 必须拒绝。
+- Coordinator：依赖注入 analysis/outcome 子流程与各 store port；exact permit 必须传入子流程，子 store 成功提交后才允许 Supervisor complete。一次 wake 最多一个状态边界，不得同轮分析和 outcome、不得重试、不得并行推进。
+- Outcome：正式组合入口必须验证 exact Supervisor predecessor/open checkpoint/permit，不能独立绕开 Supervisor；runtime 初始化必须绑定合法 Supervisor genesis/current outcome digest，不能凭空创建 `ACTIVE`。
+- 故障注入：覆盖无 acceptance、commit-tail 崩溃、stale CAS、双 lane、同 wake 双边界、permit 篡改、子 store 已成功但 Supervisor 尚未 complete 的确定性恢复。
+- 当前范围：仅本地、公开数据、不可执行；不联网、不生成 authority/run，不修改冻结实验，不接触账户、订单、凭据、资金、fill 或 PnL。
+- 当前状态：已实现并通过 V3.2 `306/306` 与 Theory Paper V2 `991/991` 回归；V3.2 authority/qualification/experiment 仍未开始。
+- 需求变更记录：2026-08-07 用户在 V3.2 实验前要求关闭 P0-8/P0-9，取消旧 dynamic store 的可空 acceptance 和 outcome runtime 的独立 ACTIVE 路径，并以单 Supervisor/单 wake/单 boundary 作为唯一正式组合入口。
+
+### 2026-08-07 历史 V3.1.1 后继实验授权与验收冻结（已被 V3.2 取代）
+
+本节保留 V3.1.1 在当时获得的授权与 `8/8` 完成标准，只作为历史谱系；它不授权 V3.2，也不是 V3.2 的现行验收。V3.2 已改变行为域、周期数、outcome 数量和 runtime 摘要，必须在最终理论与实现摘要确定后取得新的明确批准。现行候选为 `16` 个 analysis cycle、每轮 `15m/1h/4h` 三个事前 schedule（共 `48` 个），仍只构成流程与短窗判别 pilot。
+
+- 用户授权当前 Codex 作为同一 Strategy Agent 持续完成下一步，直至目标实验完成；授权只覆盖公开市场数据、本地研究、不可执行的后继实验，不覆盖 paper/live、账户、订单、凭据或资金。
+- 旧 run `v31-prospective-btcusdt-20260806t183742z` 永久保持 `FAILED_CLOSED`、`attempt=1`、`outcome=0`、`resume_allowed=false`，不重试、不修补、不改写、不作为后继实验已完成样本。
+- successor 必须与旧冻结 runtime 并存：新增版本化合同、适配器、监督门、资格和 authority；旧 `74` 个 runtime 路径及其摘要保持可重放。
+- 当时目标实验的完成标准冻结为：同一 V3.1.1 successor run 内 `8/8` 个正式 accepted cycle 与对应 `8/8` 个合法 outcome 全部耐久完成。该标准已被 V3.2 变更取代，不得用于生成 V3.2 authority 或完成声明。
+- 任一 outcome 必须先 write-once 保存 transport/raw capture，再做 schema、数值和时间语义解析；无 HTTP 响应时也必须保存 transport-failure receipt。解析失败不得丢失原始证据，也不得对同一 sealed attempt 重试。
+- provider timestamp 与本地 receive time 必须原样保存；允许范围、超界行为和质量语义须在新 authority 前冻结，禁止静默夹取或事后修改规则。
+- 统一 supervisor 是进入 source qualification、formal prepare 和 Agent 阶段的机械前置门：上一 accepted cycle 无合法 outcome、monitor 为 `FAILED_CLOSED`、checkpoint 不一致或 run 已终局时，下一周期必须拒绝。
+- 若 successor 暴露新的内部设计缺陷，只能保留失败证据、版本化纠正、重新资格并取得新的唯一 run；外部 403、网络长期不可用或合法数据源限制等不可控边界则如实报告，不绕过权限或伪造完成。
+
+### 2026-08-07 全部已知缺口的新增收口范围
+
+用户要求在 P0 设计缺陷与实验故障之外，继续收口十二轴、关联预注册、fresh 资格和评价证据，并在完成后全面检查、记录日志和清理工作区。具体边界冻结如下：
+
+- 十二轴原生外部来源：为十二个市场情绪轴分别建立“直接公开来源、可计算代理、推断、UNKNOWN”四级来源矩阵；每个周期保存 source/available-at/missingness/quality，不得把缺失轴迁移值冒充原生来源。
+- 十二轴图投影：信息事件、PIT datum、轴状态、轴变化、假说、预期、路径与动作之间必须形成 typed edge 和 projection receipt；同一证据对多个轴的贡献须保留共享来源，不得复制成独立证据。
+- portfolio/reentry 决策（历史 V3.1.1 边界，已被下方 V3.2 变更取代）：当时 successor 为无账户、无持仓、不可执行的 public-data-only 研究，故标为 `EXCLUDED_NO_CLAIM`。当前 V3.2 已把 `HOLD/REDUCE/CLOSE/REENTER` 纳入条件研究计划及影子比较，但仍不创建账户持仓、成交、PnL 或组合写回接口；任何真实或 paper 执行仍须独立合同与新授权，不能借当前 run 暗接。
+- 关联预注册：Phase A 前必须显式冻结候选变量全集、pair family、方向性/非方向性用途、滚动窗口、滞后、最小有效样本、缺失处理、多重检验、效应量/不确定区间与版本；观察结果后不得删候选、换窗口、换 lag 或改校正方法。相关只用于描述与假说发现，不直接充当因果、概率或动作信号。
+- fresh 资格：新 run 必须重新完成公开来源的单次耐久采集、当前 Codex proposal→compile→post-seal selection 的真实交付、capture-only fixed outcome monitor 及 crash/no-retry/时钟边界资格；旧 Q6/Q7/Q8 不得代替 successor 新能力资格。
+- 评价证据：新增预注册评价合同和可复算日志，但在样本不足前继续标记 `UNKNOWN_NOT_EVALUATED`。当前系统不输出未校准数值概率，因此 Brier/ECE 不得伪算；只有后续存在事前定义、互斥完备且样本足够的概率预测时，才可进入校准评价。成本后收益和跨 regime 泛化同样只能由足量数据证明。
+- 全面检查：完成 focused failure-injection、完整 successor suite、旧冻结回放、authority/import closure、artifact tamper、单 active automation 和全链状态一致性检查；报告测试范围与未覆盖外部边界，不以测试数量代替实验结果。
+- 日志与清理：写一份可追溯实施/资格/实验日志，记录每个已知问题、根因、版本化修复、验证和剩余证据状态。工作区只做非破坏性清理：移除本任务明确生成且可重建的临时文件，停止过期自动化，保留失败 run、资格证据、用户文件和既有未提交改动；任何既有文件删除必须先列精确路径、影响与恢复方式。
+
+### 2026-08-07 实验前 V3.2 激进动态变更
+
+用户要求去掉把 WAIT 当作默认正确答案的过度保守倾向，并在实验前完成以下理论与系统变更。该变更优先于既有 successor 实验启动；任何资格或正式样本都必须使用变更后冻结版本：
+
+- 核心目标由“证据充分后才承担风险”改为“在证据不完备但风险可定义时尽早获取小额、可撤销的方向暴露，并用后续证据持续扩仓、减仓、退出或反转”。UNKNOWN 仍必须保留，但 UNKNOWN 不自动等于 WAIT；只有损失边界、数据真实性或动作合法性未知时才强制 WAIT。
+- 历史形态、密集成交区、前高前低、整数关口和反复测试点位纳入反身性与流动性假说：它们可能因为参与者共同关注、挂单、止损和仓位调整而产生磁吸、阻力、支撑或突破加速度；不得预设“60% 的交易者都在看”或把相关形态直接写成因果，必须同时保留突破/假突破/失效的竞争路径。
+- 假说体系固定区分现状假说、归因假说、预测假说和行为规划；每个方向性主观假说必须有至少一个方向相反的竞争假说，并始终保留 OTHER/UNKNOWN。参与者动机只能作为可检验的行为一致性推断，不能伪造主力、机构或人群身份。
+- 主观确信度允许影响研究动作优先级，但不得伪装成已校准的市场发生概率。系统只使用有依据、可修订的三档 `subjective_plausibility_tier`；档位仅能作为客观可用风险的离散上限，必须先按同源证据、相关方向和共同失效条件去重/聚类，同簇或同向档位均取最大而不相加。
+- 动作空间扩展为 `OPEN_PROBE / ADD / HOLD / REDUCE / CLOSE / REENTER / REVERSE / WAIT` 的研究规划。`HOLD` 必须与 flat `WAIT` 分离，避免重现历史上把有敞口维持误判为等待义务的已知故障；`OPEN_CORE` 归入有新增证据的 `ADD/promote`，`PARTIAL_HARVEST` 归入 `REDUCE` 管理事件。当前授权仍是 public-data-only、local、non-executable：只生成可审计的条件动作计划和风险预算，不连接真实账户、不发送订单、不把计划当作成交或收益；若要建立带撮合和资金曲线的 shadow/paper portfolio，须另行明确授权并冻结独立实验合同。
+- 仓位不再固定为永远 2%，而由总风险预算、失效距离、波动、流动性、假说确信档位、相关暴露和已有浮盈共同决定。先行试探仓必须较小；只有新增证据到达且原假说未被否证才允许金字塔加仓；禁止亏损摊平伪装成加仓，禁止用“市场赚来的钱”否认浮盈回撤仍是账户损失。
+- 退出由结构失效、波动尺度、流动性、时间止损、事件风险和成本共同驱动。`+3% 即移动到成本、+8% 移到 +5%` 等只能作为待检验候选，不是跨资产硬规则；移动保护不得因短周期噪声、价差或跳空制造必然被扫，也不得向扩大风险方向移动。
+- 多时间框架采用分层缓存：慢变量和宏观/日线状态在首轮或发生事件时重算，后续 15 分钟/事件轮只更新新数据、轴变化、假说确信档位和动作计划。日线用于方向先验和风险不对称，不使用“日线上涨绝不做空/下跌绝不做多”的绝对禁令；15 分钟触发可以抢跑，但必须绑定更高周期冲突惩罚和较小初始风险。
+- RSI 纳入短周期状态证据和背离/失效候选，但优先级必须由 regime、趋势强度、波动和前向实验决定；超买不直接等于做空、超卖不直接等于做多，也不得因用户偏好预先保证其排名靠前。
+- 现有用户给出的月度/年度收益区间没有前向数据、费用模型和分布证据，记录为未经验证的直觉估计，不进入理论事实或验收承诺。V3.2 的六臂比较冻结为 `V32_SELECTED_PLAN / V31_CONSERVATIVE_WAIT_BIASED_REFERENCE / WAIT_ONLY / SIMPLE_15M_TREND / NO_RSI_REFERENCE / ALWAYS_LONG_PUBLIC_MARK_REFERENCE`；当前只有终点方向一致性和 coverage 可算，路径、MFE/MAE、fill、position、PnL、数值概率和 EV 均保持 UNKNOWN/禁止。样本不足时预测增量、成本后收益与跨 regime 结果仍为 `UNKNOWN_NOT_EVALUATED`。
+- 当前目标实验的样本数、周期频率、outcome 定义和完成标准必须在 V3.2 行为合同完成后重新冻结。不得沿用为了 V3.1.1 设计的 `8/8+8/8` 就宣称已经评价动态加减仓、再入场或收益；如继续以八个周期做首轮，只能称为流程与短窗判别 pilot，不能证明盈利、校准或泛化。
+
+### 2026-08-07 V3.2 第二轮风险缺口与需求变更
+
+用户在 V3.2 实验启动前新增五项必须处理的问题：流动性幻觉/假突破、权重归一分母陷阱、长期无动作造成的机会成本与模型休眠、未来执行中的 API/网络延迟，以及假说路径依赖和过期。它们继续优先于 qualification 和正式实验；处理方式冻结如下：
+
+- **磁区不是主力护盘事实**：历史区域只证明参与者可能聚集注意力和条件订单，不能识别挂单归属、隐藏流动性或机构意图。每个 zone 必须同时保留 rejection、absorption/break、false-break/stop-run 和 no-effect 路径，并新增 typed `ExternalPathModifier/MarketHazard` 表示假突破、止损级联、流动性真空、跨场错位和 venue disruption。modifier 只影响与其共享 zone、数据或执行依赖的假说/计划，禁止用一个模糊“庄家收割”故事无差别改变全部确信档位。
+- **禁止相对归一放大全部风险，也禁止把独立证据误算成胜率相加**：cluster 内及同一方向均按三档确信取最大档，不做数值求和；`EXTREME_UNCERTAINTY / LOW / HIGH` 对 Agent 与审计界面只表达 `off / probe / normal` 的离散上限，其中 HIGH 也不能放大覆盖、regime、流动性、几何或最大损失所给出的客观上限。LONG/SHORT 对立分支不得相加；OTHER/UNKNOWN 的最高档位反向限制总风险。确定性内核可以用冻结的离散 tranche 单位切分已经获批的包络，但不暴露连续分数，候选数量或分母变小不能提高总预算。
+- **方向候选完整不等于强制交易**：方向性分析应维护 LONG/SHORT 竞争候选，但允许一侧或两侧为 `EXTREME_UNCERTAINTY`、不可行动或仅为 residual template。禁止为了满足“总有做多假说”而伪造正证据、最低仓位或强制开仓；长期无动作通过分析/影子计划/基线 outcome 持续验证，而不是用本金购买样本。
+- **无动作监督而非仓位下限**：每轮仍更新假说、磁区、机会成本和 shadow baselines；使用两只互不替代的耐久时钟：风险计划时钟只由合格且有正风险预算的 probe/reentry 重置，模型适应时钟只由新鲜 PIT 证据绑定的实质性状态、zone、假说或阈值变化重置。任一连续 `8` 个周期或 `7200` 秒（任一先到）触发对应 `INACTIVITY_REVIEW`，且两类计数必须从 durable previous action plan 推进，Agent 不得自行重置；普通市场变化、换 ID、改写文字和无关新引用均不能洗掉计数。复核要求重检 regime、阈值、数据覆盖、替代市场/时间框架候选和 WAIT 的机会成本。它可以生成只对未来生效的方法候选，但不得看 outcome 后改旧规则，也不得强制产生交易。现金/通胀机会成本只有在基准资产、计价单位和可比收益被冻结后才能量化。
+- **止损是触发器，不是成交保证**：当前 public-only run 只建模未来执行 hazard，不连接 API。计划风险必须包含 stop-through、gap、排队、限频、网络/venue 不可用、cancel/replace 竞态和保护 ACK 未确认分支；任何止损价都不得被描述为保证成交价。未来若另行授权执行，仅允许支持原子 attached protection 的模式随入场同请求并独立确认；不支持则默认禁止新开仓。fill→保护确认间隙属于 `UNPROTECTED_EXPOSURE`，必须冻结新增并按预授权 reduce-only close/reconciliation；只有独立未来授权才可降级为 market fallback。venue 不可用时保留 unresolved exposure、告警并人工升级；交易所级故障无法由本地系统完全消除，也不得保证成交价或最终清仓。
+- **期限终止旧假说的行动权**：每个假说已有 absolute expiry；到期未证实/未证伪时不得原样继续 ACTIVE，也不得靠改时间戳洗白。运行状态必须转为 `EXPIRED` 并撤销依赖它的未触发计划；`STALE` 只允许作为触发复核的原因标签。若继续研究，必须以新的 revision、新 evidence、重新检查 regime/zone 和新的 expiry 重新立项。固定“到期降权 50%”作为待比较 policy arm，而非通用真理；不同假说类型和时间框架须预注册 TTL/衰减规则。
+- **假突破后的恢复**：为避免紧止损被扫后永久错过方向，退出与父 thesis 分离；若 false-break 路径成立且父 thesis 未失效，系统必须建立新的 `ReentryObligation`，重新计算当前 zone、成本、风险和证据后才能再入场，不得回写旧 tranche 或自动报复性加仓。
+- **重入防磨损参数不得由 Agent 注入**：当前 pilot 的 `ReentryBudgetState` 是每个 instrument 唯一的全局 churn breaker，固定使用精确 `1` 的累计 reference-risk envelope 与精确 `24h` 滚动窗口；`cumulative<=1`。上一 accepted plan 选择正风险、合格的同方向 `REENTER`、恢复性 `OPEN_PROBE` 或 `REVERSE` research tranche 时都必须进入同一本账；cluster、regime、hypothesis ID 或动作标签变化不得清零或建立第二 ledger。达到两次或累计上限后必须进入耐久 `EXHAUSTED`，其 cooldown 精确等于原 24h rolling window 的绝对终点；更短或更长都拒绝，且原窗口终点前禁止 RESET。窗口到期后仍须实质不同的新 cluster、可验证 regime 转换和新 tranche 三门，不能自动解锁。这里的 attempt 只是不可执行 pilot 中的 accepted research-tranche 防重复计数，不是成交、真实止损或账户磨损；未来 executor 必须另以 fill/position truth 计数。
+- **客观质量不得成为主观旋钮**：不再维护 coverage、regime-liquidity 或 geometry 的可选风险档位，也不存在跨轮“相邻变档”。hypothesis evidence-chain coverage 是 builder 重算的诊断；source-admission 缺失保持 UNKNOWN；regime、流动性、成本与 geometry 由 typed validator 决定通过或阻断。初始 HIGH/LOW→HIGH 的双 fresh `mechanism-distinct evidence`、显式方向性反证，以及非方向→方向的同门证据/连续两根闭合 15m bar 是跨轮提升的硬门。完整 closure 保留；配对门只忽略共同 `VENUE/PROJECTION`，要求其余物质依赖不相交、不同 REQUEST 与不同方向性 OBSERVABLE_FAMILY。价格家族内部不能自证，metadata/spec 不能充当方向证据；“机制不同”不声称统计独立。
+- **双看门狗阈值冻结**：当前 pilot 只能使用精确 `8 cycles / 7200s`，首轮和后续轮均不得由 Agent 或 fixture 覆盖；跨轮仍须重放 durable previous action plan 防漂移。
+
+新增验收：至少加入绝对风险缩放的单假说低权重反例、zone false-break/modifier 依赖范围、inactivity review、假说 expiry/renewal 防洗白、stop-not-fill/venue-unavailable 压力分支的确定性测试；这些测试只能证明合同和恢复行为，不能证明真实交易所可用或策略盈利。
+
+验收标准：先交付 V3.2 理论文档、用户建议逐条“采纳/修正/拒绝”表、行为规划与风险预算合同、时间框架缓存合同、历史磁区/RSI 假说合同和更新后的实验设计；完成代码实现、故障注入和全链回归后，才允许冻结新 authority 并开始 qualification。实验启动前不得产生正式市场 outcome。
+
+## 以下为历史 V1 六市场纸面实验需求（已废止，不是 V3.2 当前范围）
+
+以下“纸面账户、六市场、72 小时”等内容保留为需求演化证据，已被文件顶部的 V3.2 `BTC-USDT-SWAP / PUBLIC_NON_ACCOUNT_ONLY / LOCAL / NONE_LOCAL_SIMULATION` 当前范围取代。后续 Agent 不得据此建立账户、订单、成交、PnL 或恢复旧实验。
+
+## 一、最终交付结果（历史）
 
 交付一个仅使用公开数据、本地纸面账户运行的 Agent：
 
@@ -1560,3 +1729,385 @@
 
 - 2026-08-05：用户要求记录全部系统实验的正确与错误信息、完整理论迭代、原始理论变化过程和当前最终理论，汇总为一份完整文档供人工审查。
 - 2026-08-05：完成统一审查报告并确认最终裁决：Core v2.1 仍是当前理论权威；v3 是待用户批准的最终理论候选；根因重构只有结构性证据，尚无新的完整未见 terminal 市场结果；所有旧运行继续封存，不授权续跑或新实验。
+
+## 三十、基于 V3 候选的当前系统全面审查、目标设计与纠正
+
+### 用户最终需要的交付结果
+
+- 以本需求记录、`THEORY_AND_EXPERIMENT_EVOLUTION_AUDIT_2026-08-05.md` 和 `CURRENT_RESEARCH_THEORY_v3_DRAFT_FOR_REVIEW.md` 为直接输入，冻结当前代码、配置、测试和耐久工件快照，对“理论 → 证据 → 状态 → 候选评价 → 选择 → 风险/执行 → 事件/收据 → 复盘”的当前系统做端到端审查；
+- 找出仍然存在的不合理设计、历史失败残留、理论与实现不一致、重复或错误的决策中心、数据所有权和模块边界问题，并区分理论失败、形式化失败、Agent 失败、数据失败、执行/账本失败与评价失败；
+- 形成可落地的四层模块化目标设计、公开契约、数据所有权、事件流、扩展边界、旧系统兼容/退役路径和三阶段迁移路线；
+- 在不启动实验、不读取 future outcome、不接触账户/订单/资金的前提下，纠正当前范围内能够由本地事实证明的问题，并以聚焦回归和工件一致性检查验证。
+
+### 验收标准
+
+1. 审查前锁定工作区、分支、HEAD、未提交用户文件、理论/配置版本和所有 ACTIVE/PAUSED/封存状态；不得覆盖用户已有修改，也不得把历史摘要当作当前运行事实；
+2. 三份指定输入完整阅读并交叉核对当前理论权威：Core v2.1 仍为已批准边界，V3 仅为 `DRAFT_FOR_USER_REVIEW` 候选；本轮可以纠正实现和设计缺陷，但不得静默批准理论参数或授权新实验；
+3. 映射当前主入口、应用编排、领域对象、基础设施适配器、数据所有权、公开调用、事件/工件写入和测试覆盖，明确当前真实主链及仍在旁路的 legacy 路径；
+4. 每项问题必须有文件/调用链/工件/测试依据、影响、根因、失败类型、优先级和处置结果；UNKNOWN 保持 UNKNOWN，不以字段存在、mock/PASS 或报告长度替代有效性；
+5. 目标设计严格采用 Presentation / Application / Domain / Infrastructure 四层；模块只通过版本化 API、事件或 schema 交互，每个共享对象有唯一 owner，每个模块可独立运行或具备 mock，并给出架构图、模块表、IO 契约、事件流、数据 schema、扩展结构、三阶段路线、验证门和 legacy 兼容策略；
+6. 纠正优先覆盖会改变决策结果或研究可信度的 P0/P1：理论 authority 漂移、selected-first/双决策中心、belief 非确定性写入、合法动作或仓位尺度静默缺失、WAIT 无义务、数据时间边界/UNKNOWN 漂移、执行成本/成交语义不一致、event/completion 未绑定、评价与报告反向成为权威；
+7. 不因“全面”扩建通用 Agent 平台、新数据平台、插件市场、消息中间件或新权限系统；扩展点只形成当前设计和最小契约，除非现有核心纠正必须，不新增运行依赖；
+8. 修改后运行与风险相称的聚焦测试及现有相关回归；必须验证 selected 字段不能污染评价、reducer 可重放、完整合法动作集/尺度比较、UNKNOWN/available_at 边界、事件链断裂失败关闭、完成收据绑定、legacy 入口只作兼容适配；
+9. 交付单一主审查/设计/纠正文档和必要代码/契约/测试修改，回写本节状态；明确“已纠正的结构问题”和“仍需未来未见实验回答的市场问题”，不得声称预测有效、盈利、paper/live 或生产就绪；
+10. 所有 v1.4 Cycle 1–4 accepted 工件、checkpoint、interruption receipt 和 E0/E0B 冻结权威保持不可变；不创建/恢复 automation，不进行网络采集或任何外部正式写入。
+
+### 当前范围与明确不做
+
+- 当前范围：本地三份权威输入、当前 `trade_system/theory_paper_v2` 主链及其直接配置/测试/工件绑定、仍能进入主流程的 legacy 适配层，以及对研究结论有直接影响的相邻模块；
+- 明确不做：运行或恢复任何 E0/E0B/prospective/paper/live 实验，读取 v1.4 Cycle 5 或其他 future outcome，访问账户、凭据、订单和资金，改变既有 accepted 决策/状态/收据；
+- 明确不做：为了形式完整而全仓重构、引入新框架/服务/付费依赖、建设通用插件平台或并行 Agent 集群；
+- 本轮结构性纠正只证明契约、状态转换和研究流程与候选理论更一致，不证明 V3 的市场机制、参数映射、跨 regime 泛化或盈利能力。
+
+### 当前主要任务与状态
+
+- 需求边界、非目标与验收标准：**已登记**；
+- 三份指定文档完整读取与理论权威冻结：**已完成**。Core v2.1 仍是当前理论权威但不附带新实验授权；V3 SHA-256=`b353274dc90ae7af1493577b872032b00a845553db6f2512d6cce709cbaa86ef`，继续保持 `DRAFT_FOR_USER_REVIEW`；
+- 当前模块、调用链、数据所有权、事件链、legacy 路径和测试证据映射：**已完成**。真实 CLI 仍由约 `5411 + 2391` 行旧应用模块支配；`continuous_cycle / research_integrity / research_cycle_store / continuous_cycle_report` 的直接消费者仍只有测试，v1.4 冻结运行中新增 process event/completion receipt 数量为 `0`；
+- 问题总账、根因裁决与四层目标设计：**已完成**。主报告=`SYSTEM_REVIEW_AND_V3_CORRECTION_DESIGN_2026-08-06.md`，`482` 行，SHA-256=`1680d3e797b627b31ce4ea575f06a2d6356bb596293f94c00b6fd322d8c55056`；登记 `R-01` 至 `R-30`，给出严格 Presentation / Application / Domain / Infrastructure 四层、对象 owner、模块 IO、事件流、最小 registry、legacy 只读兼容、动态开放边界、新窗口可靠性与三阶段迁移；
+- 范围内 P0/P1 纠正：**第一批当时已完成；后续继续需求已完成其余本地项**。新增 current research authority，历史模板的 `start_authorized=true` 不再构成当前授权；prepare 只有在冻结理论、精确 operation/run/template digest 和授权收据同时匹配时才能通过。动作原型新增 registered failure trigger、25/50/75/100 数量一致、WAIT 复查义务、跨候选 process identity 与不夸大模型身份；事件原型新增真实文件 containment、物理 SHA、语义 digest、固定 actor 及 pre-state/decision/action-receipt 显式绑定；
+- 原待完成核心纠正：**已由下方“解决全部已知问题”继续需求关闭**。新 coordinator 已接管合成 CLI；旧 mutation CLI 已收敛；position truth 已补全 lot/role/order/margin/leverage；四周期指标只从 receipt-bound artifact 推导。V3 理论冻结与新市场实验仍未授权；
+- 聚焦验证与回归：**已完成**。旧历史授权模板在进入 collector 或创建 run root 前失败关闭；selected 注入、belief reducer 重放、动作/尺度、registered trigger、WAIT、平台收据、真实 artifact、actor、链断裂、decision/action receipt 完成绑定、post-accept deterministic tail 与 authority status 均覆盖；Theory Paper V2 全范围 `264` 项测试通过，`compileall`、`git diff --check` 通过；
+- 主审查/设计/纠正文档和本需求状态回写：**已完成**；
+- 实验、automation、future outcome、paper/live、账户、订单和资金操作：**明确不做**。
+
+### 需求变更记录
+
+- 2026-08-06：用户要求根据本需求记录、8 月 5 日理论与实验演化审计及最新 V3 理论，对当前系统做全面审查和设计，找出不合理与失败之处并进行纠正。
+- 2026-08-06：完成端到端审查和四层目标设计，并实施第一批失效关闭纠正。当前裁决为 `NO_GO_NEW_RESEARCH_RUN / PARTIAL_CORRECTION_COMPLETE`：结构契约已有本地证据，真实入口迁移、lot 级状态与来源绑定 review 尚未完成；V3 未经用户冻结前不继续 Phase 2 或任何实验。
+- 2026-08-06：用户继续要求“解决全部已知问题”。本变更沿用同一主线，授权完成剩余本地系统纠正，但不等于批准 V3 理论、授权新市场实验、恢复 automation 或授予 paper/live/账户/订单/资金权限。
+
+### “解决全部已知问题”继续需求
+
+#### 用户最终需要的交付结果
+
+- 让新连续周期核心成为可由真实 CLI 调用、可独立运行的本地主路径；旧 v1.4 入口只保留明确的只读兼容能力，所有旧 mutation 命令失败关闭；
+- 将聚合 `position_truth` 升级为 lot/role/stop/order/margin/leverage/account-equity 完整状态，动作必须指向具体 lot，CORE/TACTICAL 的减仓、退出和重入语义可验证；
+- 四周期 review 只能从物理 SHA 与语义 digest 均已绑定的 accepted artifacts 推导，不再接受调用方任意填写指标；
+- 消除新主路径中的层间反向依赖和双重数据 owner，形成 Presentation / Application / Domain / Infrastructure 四层的真实实现、公共 ports、mock 和独立测试；
+- 用一个全新临时目录中的离线 fixture chronology，通过真实 CLI 完成一轮及四周期边界，不访问网络、不调用模型、不读取冻结 future outcome，并证明完整 event/completion/checkpoint/recovery 主链。
+
+#### 验收标准
+
+1. 新 CLI use case 只能通过 Application ports 调用 Domain；Presentation 不直接访问 store，Domain 不访问文件/网络，Infrastructure 不导入 Application；新增自动化依赖边界测试防止回退；
+2. 新主路径按固定顺序生成真实 artifact、事件和 completion receipt；checkpoint 仅在 comparator、report、到期 review 全部绑定后推进，post-accept 恢复不重新调用 Agent；
+3. action evaluation 输入包含唯一 lot、`CORE/TACTICAL` role、逐 lot quantity/stop/risk、pending orders、account equity、margin used/available、gross/net exposure、leverage cap；任何数量、role、stop、order 或风险汇总不一致均失败关闭；
+4. 每个减仓/止盈/退出候选必须声明 `target_lot_ids`，确定性计算按 lot 数量验证 25/50/75/100 尺度；OPEN/ADD/REENTER 必须声明目标 role 和 post-action leverage/margin；
+5. 每轮先生成不推进 checkpoint 的 `cycle evidence receipt`，绑定当轮 decision/state/action/comparator/review-source 等事实；structured review builder 读取并验证四个 evidence receipts 及其 artifact refs/SHA/digests，再计算 action fidelity、prefix、capture、opportunity difference、add utilization、reentry、fees/funding、drawdown；最终 completion receipt 再绑定当轮 evidence receipt、report 和到期 review并推进 checkpoint。不得让 review 依赖一个又反向绑定 review 的最终 receipt，也不得允许调用方直接注入最终指标；
+6. legacy `prepare/collect/open/accept/finalize/interrupt/recover` mutation commands 默认拒绝并给出 `LEGACY_MUTATION_DISABLED_USE_CONTINUOUS_FIXTURE`；`status/evaluate/comparator` 只读能力保留，冻结 run 不迁移、不补事件、不改 checkpoint；
+7. 新主路径使用 mock collector、mock single-Agent adapter、mock comparator 与 canonical local stores 独立运行；扩展 registry 只允许冻结 manifest 中显式注册的实现，不做动态扫描或通用插件平台；
+8. 至少覆盖 CLI 四周期集成、lot/role/order/margin/leverage 不变量、review 来源篡改、artifact 物理漂移、actor/事件顺序、legacy mutation 拒绝、依赖方向和完整回归；
+9. `CURRENT_RESEARCH_THEORY_v3_DRAFT_FOR_REVIEW.md`、Core v2.1、v1.4 Cycle 1–4、E0/E0B 与所有 automation 保持原样；current authority 继续 suspended；
+10. 完成只表示已知本地结构与流程问题关闭。没有 fresh unseen terminal 时，市场机制、预测力、跨 regime 泛化、收益和生产就绪继续标记 `UNKNOWN_NOT_EVALUATED`。
+
+#### 当前主要任务与状态
+
+- 继续需求、边界和验收标准：**已登记**；
+- 起点快照：**已锁定**。分支=`codex/s0-research-foundation`，HEAD=`e400b64b8a986ceeb3312e4dd7e6749dc4239268`；保留用户未跟踪文件 `THEORY_AND_EXPERIMENT_EVOLUTION_AUDIT_2026-08-05_副本.md`，并继续承接上一轮尚未提交的审查/纠正修改；
+- 新主路径 ports、lot truth、source-bound review 与 CLI fixture use case：**已完成**。真实 `run-continuous-fixture` CLI 在全新临时目录完成四周期 chronology；checkpoint=`completed_cycles=4 / next_cycle_index=5`；
+- legacy mutation 收敛、层间依赖门、四周期集成与全量回归：**已完成**。旧 mutation commands 统一返回 `LEGACY_MUTATION_DISABLED_USE_CONTINUOUS_FIXTURE`；旧 evaluation 改为只读；新 Application/Domain 依赖门、来源与嵌套 raw 数据物理漂移、actor/顺序、两阶段收据、公开推论和四周期来源绑定均覆盖；追加确认后的 Theory Paper V2 `275` 项测试、`compileall` 与 `git diff --check` 通过；
+- 理论文档、冻结运行、automation、future outcome、网络、模型、paper/live、账户、订单和资金操作：**明确不做**。
+
+### 最初 MSTA-HED 方向一致性与动态研究能力追加需求
+
+#### 用户最终需要的交付结果
+
+- 以用户提供的《基于 MSTA-HED 1.0 的自动化行情分析与半自动自动交易系统技术规范报告》、原始论述、当前 V3 理论文档和实际系统为同一证据链，审查当前系统是否偏离最初“多周期状态识别、有限假说竞争、证据持续更新、条件触发决策”的方向；
+- 事实核验系统是否真正具备动态能力，而不是只有固定路径、固定指标、固定候选或模板化文本；
+- 在确定性风险、事实和提交边界不下放给 Agent 的前提下，扩大 Agent 对市场机制发现、竞争假说生成、假说修订/失效/新增方向、预期形成与持续累积的有效判断空间；
+- 建立完整、可追溯的市场信息记录与市场情绪分析标准：每轮保存原始分析数据、来源、时间、可用性、推导过程、情绪维度、量化结果、不确定性、关联假说和后续验证结果，供跨轮复盘。
+
+#### 验收标准
+
+1. 给出“最初目标 → 当前 V3 → 当前实现 → 偏离/缺口 → 纠正动作”的逐项事实矩阵，不能用文档存在或本地测试通过代替动态能力已实现；
+2. 假说集合支持在每轮基于新证据新增、合并、拆分、降级、失效和恢复，不强制固定方向数；每个变化都必须有唯一 ID、父子/替代关系、证据与反证、发生时间、Agent 理由和确定性校验收据；
+3. “预期不断增加”落实为可追加但不可静默覆盖的 expectation ledger；每条预期必须绑定假说、条件、观察窗口、可证伪结果、置信语义、失效条件和实际结果，重复内容去重，过期内容显式关闭，不能退化成无边界文本堆积；
+4. Agent 负责开放式机制发现、假说竞争、解释和可行集合内选择；PIT、来源真实性、数值复算、风险/保证金/杠杆、状态 reducer、事件顺序和提交继续由确定性内核拥有，以“最大化有效认知功能”而非最大化权限；
+5. 建立版本化市场信息与情绪记录 schema，至少覆盖价格/波动、趋势/结构、成交与主动买卖、订单簿/流动性、持仓量/杠杆、资金费率/基差、清算、跨市场/宏观、新闻/事件、数据质量和缺失项；每项保存 raw fact、derived feature、source、available_at、observed_at、lineage、quality 与 UNKNOWN 语义；
+6. 情绪量化必须是多维、来源可追溯、区间/序数优先且带覆盖率与分歧，不输出未经校准的单一“多空概率”；至少记录方向、强度、拥挤、流动性压力、杠杆压力、风险偏好、事件冲击、跨周期一致/冲突和总体操作性状态，并绑定具体输入数据；
+7. 每轮必须形成 market information snapshot、sentiment state、hypothesis registry delta、expectation ledger delta、Agent deliberation、action evaluation/selection 和 review source，全部进入周期 evidence receipt；缺数据保持 UNKNOWN，不得补零或用叙述替代；
+8. 使用一个全新本地合成 fixture 证明：四周期内可新增至少一个原先不存在的假说方向、更新/关闭至少一条预期、记录市场数据和情绪维度，并让四周期复盘从绑定来源重建；该验证不证明真实市场预测或盈利；
+9. 原始 DOCX、附件文本、V3/Core、冻结历史实验和 automation 保持只读；本轮不启动网络采集、模型调用、prospective/paper/live 或真实账户执行。
+
+#### 当前主要任务与状态
+
+- 追加需求、边界和验收标准：**已登记**；
+- 原始 MSTA-HED 文档、原始论述、当前 V3 与代码一致性核对：**已完成并冻结基线与纠正结果**。审查报告=`MSTA_HED_ORIGINAL_DIRECTION_ALIGNMENT_AUDIT_2026-08-06.md`，`317` 行，SHA-256=`b2b584f38aa7fd01ab6ca85c2632b559ed021d9e78fc0be779df80a52ba2d14a`；基线裁决为部分一致，追加确认后的裁决=`ORIGINAL_DIRECTION_RESTORED / OPEN_CANDIDATE_RESEARCH_WITH_FINITE_OPERATIONAL_WINDOW / PUBLIC_INFERENCE_SOURCE_BOUND / REAL_MARKET_VALIDITY_UNKNOWN_NOT_EVALUATED`；
+- 动态假说 registry、expectation ledger、市场信息/情绪 schema 与周期证据接入：**已完成**。Cycle 2 创建新方向 `hypothesis:event-liquidity-vacuum-reversal`；Cycle 1–3 创建、更新并 `FULFILLED` 关闭预期；Cycle 4 再新增预期；每轮保存 RAW/DERIVED/UNKNOWN 市场事实和十维 sentiment vector，并全部进入 evidence receipt；
+- lot truth、两阶段周期收据和四层主路径修复：**已完成并按追加验收重新验证**。主报告=`SYSTEM_REVIEW_AND_V3_CORRECTION_DESIGN_2026-08-06.md`，`474` 行，SHA-256=`b88f66f93f4e79ab704456f4778a1d834c9b493f62036e88098ac06218a2b90a`；
+- 网络、模型、实验、自动化、paper/live、账户、订单和资金操作：**明确不做**。
+
+#### 需求变更记录
+
+- 2026-08-06：用户补充最初理论建设材料，要求检查当前系统是否偏离原始方向，并明确要求真实动态能力、充分发挥 Agent 的认知功能、可新增方向的实时假说更新、持续 expectation 记录、完整市场信息留痕以及可复盘的市场情绪量化标准与逐轮数据。本追加要求扩大本地理论/系统纠正验收，但不扩大外部采集、实验或交易权限。
+- 2026-08-06：完成追加需求与“解决全部已知问题”的本地范围验收。新四层真实 CLI 合成主链、动态假说、预期账本、市场/情绪记录、lot 真值、来源绑定 review、legacy 收敛和回归均完成；当前裁决=`LOCAL_KNOWN_STRUCTURE_AND_PROCESS_ISSUES_CLOSED / NO_GO_NEW_MARKET_RESEARCH_RUN`。真实市场机制、预测力、收益和生产就绪继续为 `UNKNOWN_NOT_EVALUATED`。
+
+### 动态开放主导、完整推论与 Agent 能力边界确认
+
+#### 用户最终需要的交付结果
+
+- 在当前 Core v2.1 已批准理论边界和 V3 待审候选基础上，正式确认“动态性与开放性是研究主导原则”，避免系统重新退化为固定指标、固定方向、固定剧本或模板化结论；
+- 最大化 Agent 的有效认知能力：Agent 可以发现新机制、提出新方向、形成和修订假说/预期、解释相互矛盾证据，并在完整可行动作集合内作比较；确定性内核只拥有事实时点、来源与数值校验、金融/仓位计算、风险边界、状态归约、事件顺序和提交权限；
+- 将可审计的完整推论落实为独立结构化工件，公开记录“事实/未知 → 派生量 → 推断主张 → 支持与反证 → 金融机制 → 假说/预期影响 → 动作含义 → 失效条件 → 局限 → 下一观察”，并绑定当轮 evidence receipt；不得要求、保存或伪造模型的私有思维链；
+- 形成一份可供人工确认的核心方向与四层系统边界文档，并以本地合成 fixture 证明开放新方向、结构化推论和来源绑定可以共同工作。
+
+#### 验收标准
+
+1. 明确区分“开放研究空间”和“有限操作窗口”：`FACT / MEASURE / INFERENCE / HYPOTHESIS / FORECAST / POLICY / RISK` 等认识论类型及 `PATH / MECHANISM / TRADE` 对象类型保持固定，但研究假说的语义、机制家族、方向、时间尺度和预期内容不设白名单，注册表总历史不设固定数量上限；每轮 ACTIVE budget 与 `lead / runner-up / OTHER` 仅用于有限注意力、可行动作比较和复查义务，不得阻止新方向以 `CANDIDATE/WATCH` 进入注册表或经证据与治理后晋升；
+2. Agent 输入必须包含或不可歧义绑定当轮 PIT 市场信息、UNKNOWN/缺口、情绪状态、上一 accepted 假说/预期、portfolio truth、完整合法动作集合、金融/风险约束和可用扩展能力；不能只给摘要文本后声称 Agent 能力已最大化；
+3. 结构化推论的每个推断主张必须有唯一 ID、类型、支持事实引用、反证/冲突引用、适用时间尺度、金融机制说明、假说/预期影响、动作含义、可证伪条件、局限和下一判别观察；所有引用必须指向本轮已接纳事实或显式 UNKNOWN；
+4. 结构化推论只保存可公开审计的结论与证据路径，不保存自由文本私有思维链；确定性代码只校验引用、PIT、完整性、枚举/数值和状态约束，不替 Agent 编造市场解释；
+5. 事实、派生量、推断、假说、预期、政策/动作和风险保持不同认识论层级；公共 OI、订单簿、清算、新闻或情绪代理不得被解释为个体身份、真实开平仓角色或人类心理事实；缺失清算不能补零，单次订单簿快照不能证明严格韧性；
+6. 不输出未经校准的概率、sum-to-100、EV 或伪精确总分；允许序数、区间、覆盖率、分歧、lead/runner-up/OTHER 和明确 UNKNOWN，并要求说明何种新增证据会改变排序；
+7. 每轮事件链新增独立推论工件事件，cycle evidence receipt 同时绑定 market snapshot、sentiment、hypothesis registry、expectation ledger、Agent context/proposal、结构化推论、评价/选择、状态、comparator 和 review source；任一物理或语义漂移失败关闭；
+8. 本地四周期 fixture 至少证明：原不存在的新机制可进入注册表并成为操作 lead；推论可引用支持、反证及 UNKNOWN，能影响假说/预期并声明失效条件和下一观察；四周期 review 能从绑定收据重建；
+9. 目标设计严格保持 Presentation / Application / Domain / Infrastructure 四层、ports、对象唯一 owner、mock 和独立测试；Agent/模型、数据源、存储和交易接口只作为 Infrastructure adapter，不新增第五层或通用 Agent 平台；
+10. 本轮不批准 V3、不启动网络/模型/新市场实验、不读取 future outcome、不恢复 automation、不访问账户/凭据/订单/资金；本地合成验证不证明真实市场预测、增量价值、收益或生产就绪。
+
+#### 当前范围与明确不做
+
+- 当前范围：动态研究领域契约、连续周期应用主链、Agent/collector/store ports、本地 fixture、事件/收据绑定、聚焦测试，以及面向人工确认的核心方向文档；
+- 明确不做：修改 Core/V3 冻结理论正文，扩大交易权限，建设多 Agent 平台或插件市场，接入真实模型/行情/账户，运行任何 E0/E0B/prospective/paper/live；
+- “最大化 Agent 能力”在本轮仅指扩大并完整提供其合法认知输入、开放研究操作和可审计输出空间，不等于取消确定性金融/risk guardrail，也不等于当前合成 Agent 已具备真实市场判断力。
+
+#### 当前主要任务与状态
+
+- 方向确认、边界与验收标准：**已完成**。当前原则为“开放发现、有限注意、严格晋升、受控行动”；已批准 primitive mechanism library 与开放研究候选 registry 分层，V3 权威和外部权限均未扩大；
+- 开放研究空间与有限操作窗口复核：**已完成**。合成 Cycle 2 创建无语义白名单的新方向，Cycle 3 将其晋升为 operational lead；ACTIVE budget 和 `lead / runner-up / OTHER` 仅限制当轮注意，不限制候选历史增长；
+- 结构化公开推论契约、事件/收据绑定和 fixture 验证：**已完成**。新增 `public_epistemic_inference_trace` 与 `PUBLIC_INFERENCE_TRACE_SEALED`；支持、反证、UNKNOWN、金融机制、假说/预期影响、动作含义、falsifier、局限和下一观察均由 proposal、accepted state、evidence receipt、report、review source 绑定并可重放；明确 `private_chain_of_thought_recorded=false`；
+- 完整 Agent 输入绑定：**已完成**。`AgentContext v2` 将完整 PIT snapshot、上一 registry/ledger/belief/accepted state、lot 级 portfolio、risk policy、合法动作集和研究能力边界封存在单一 digest；传给 Agent adapter 的对象不再包含 digest 外额外输入；
+- 核心方向与四层边界确认文档：**已完成**。文档=`DYNAMIC_OPEN_AGENT_CORE_CONFIRMATION_2026-08-06.md`，`382` 行，SHA-256=`07b6eaa4b2ff8a1a538b34d0be5fe81aa5d7c836f21fb59f0b612a50c5532f3e`；包含理论/金融推论、四层架构、模块/IO、事件流、扩展结构、数据 schema、三阶段路线、验证门和 legacy 策略；
+- 验证：**已完成**。Theory Paper V2 全范围 `275` 项测试通过；公开推论、动态领域、四周期主链与既有完整性聚焦 `23` 项通过；`compileall` 与 `git diff --check` 通过；
+- 网络、真实模型、市场实验、automation、paper/live、账户、订单和资金操作：**明确不做**。
+
+#### 需求变更记录
+
+- 2026-08-06：用户进一步确认当前核心方向，要求以动态性和开放性为主导，分析谨慎且具有完整推论，符合理论与金融基础，并尽可能最大化 Agent 的有效能力。本变更强化研究认知契约和可审计推论，但不扩大外部数据、实验或交易授权。
+- 2026-08-06：完成方向确认和本地纠正。新增完整封存 Agent context 与来源绑定的公开推论 trace；新方向从候选进入 operational lead 的四周期合成链通过。当前裁决=`DIRECTION_CONFIRMED / LOCAL_CONTRACT_CORRECTION_COMPLETE / CORE_V2_1_AUTHORITY_UNCHANGED / V3_DRAFT_NOT_APPROVED / NO_GO_NEW_MARKET_RESEARCH_RUN`。
+
+## 三十一、新窗口 Agent 可靠性、恢复性与实验取消根因复核
+
+### 用户最终需要的交付结果
+
+- 从系统设计、可行性与稳定性角度复核“切换新窗口后大量 bug 导致实验取消”的完整故障链，不把它归因于单次模型输出或操作偶发失误；
+- 对新窗口冷启动、跨窗口状态交接、Agent 输入体积与完整性、当轮事实绑定、接受前语义校验、write-once 提交、失败恢复和控制器停机逐项给出根因与纠正；
+- 在新的四层连续研究核心中解决所有已经有本地事实依据的同类问题，使窗口迁移只依赖耐久工件，超限和当轮事实冲突在 Agent 调用或 `STATE_ACCEPTED` 前失败关闭；
+- 保持已取消的 v1.3 Cycle 17 run 与 E0B sample 163 永久封存，不用修复工作追溯改写、继续或美化历史实验结果。
+
+### 验收标准
+
+1. 分别还原 v1.3 Cycle 17 和 E0B sample 163 的故障链，区分上下文交付失败、旧周期事实污染、验证器盲区、接收边界错误、恢复策略和控制面失效；不得读取封存 future outcome 或恢复两项实验；
+2. 新窗口恢复必须使用机器生成、内容寻址且自带 digest 的 `resume capsule`，绑定 run/manifest/checkpoint、精确 next cycle、上一 accepted state、允许/禁止读取集合和当前 authority；聊天摘要、旧窗口上下文和人工抄写不得成为权威状态；
+3. 每次 Agent 调用前生成确定性的 `agent input plan`，逐节记录必需性、传递模式、语义 digest、物理/规范字节数与预算；必需输入超限必须在调用前失败关闭，历史内容使用内容寻址引用或有界快照，不得把逐轮全文无限复制进新窗口；
+4. Agent 输出与公开推论中的周期标签、lot ID、数量、mark、名义、mark-to-stop risk、动作尺度和候选引用必须由当前 `pre_state / evaluation_set` 机械复算；上一周期标签或数值即使结构合法也必须被拒绝；
+5. `STATE_ACCEPTED` 之前必须形成 `preaccept validation receipt`，同时绑定 context、proposal、public inference、evaluation、deliberation、selection、risk、decision、当前周期 grounding 和全部接收不变量；报告或 review 不得成为首次发现关键事实冲突的环节；
+6. 接收前所有工件只属于候选 staging，不得推进 accepted head；任一接收前失败都保持 checkpoint 在当前 cycle 且无 accepted partial state。只有验证收据通过后才能写入 accepted state；接收后的尾部必须完全确定性且恢复时禁止重新调用 Agent；
+7. 失败状态必须类型化：输入预算失败、Agent 交付不完整、当前周期 grounding 冲突、接收前工件冲突、接收后确定性尾失败和控制器失联分别记录；不可恢复实验保持 `resume_allowed=false`，可恢复的接收前失败仅从已封存输入继续；
+8. 控制器/heartbeat 设计必须有耐久 lease、kill switch、期望状态与实际状态分离、幂等 pause/delete；本轮只实现和验证本地契约/模拟适配器，不访问或修改任何真实 Codex automation；
+9. 至少用本地测试复现并失败关闭：上下文超预算、缺失必需输入、输出截断/不完整、上一周期标签复用、旧 lot 数值/风险叙述复用、接收前部分写入、新窗口由 capsule 恢复、接收后恢复禁止 Agent 重入、控制器期望停止但实际仍活跃；
+10. 目标设计继续严格采用 Presentation / Application / Domain / Infrastructure 四层，定义 ports、唯一 owner、事件流、数据 schema、扩展结构、三阶段路线、验证门和 frozen legacy 策略；不建立第五层、通用 Agent 平台或新消息系统；
+11. Core v2.1、V3 草案、v1.3/v1.4、E0/E0B、历史 accepted 工件和用户未跟踪文件保持不变；不启动网络、模型、实验、automation、paper/live，不访问账户、凭据、订单或资金；
+12. 本轮完成只证明已知跨窗口结构与流程故障在新核心中被机械阻断；真实模型长上下文表现、市场预测力、收益、跨 regime 泛化和生产稳定性仍为 `UNKNOWN_NOT_EVALUATED`。
+
+### 当前范围与明确不做
+
+- 当前范围：新四层连续研究主路径的窗口恢复契约、输入预算、当前周期 grounding、接收前验证、事件/收据/检查点绑定、本地控制器状态契约、故障注入测试及系统复核文档；
+- 明确不做：修补、重放或恢复 v1.3 Cycle 17、E0B sample 163 或任何被冻结 run；读取其 future outcome；修改 automation；接入真实模型、网络行情、账户或交易；
+- 不在旧 prospective 巨型应用中继续叠加修补；历史实现只作为只读事故证据和兼容边界，新纠正进入当前四层 successor；
+- 不以 synthetic PASS 声称真实窗口、模型 transport、预测、盈利或生产稳定性已验证。
+
+### 当前主要任务与状态
+
+- 新需求、非目标与验收标准：**已登记**；
+- 两条取消故障链和当前主路径映射：**已完成**。E0B sample 163 已还原为 full-packet/context-budget/receipt-gap/recovery-contract 共同失效；v1.3 Cycle 17 已还原为 current lot/cycle 语义未在 write-once accept 前交叉绑定；历史 run 均保持永久失败关闭；
+- 四层可靠性设计、最小本地纠正和故障注入测试：**已完成**。新增 checkpoint self-digest、跨窗口 capsule、有界历史 view、精确 Agent input plan、完整 delivery receipt、adapter 返回前 durable transport record 及其语义/物理绑定校验、current-cycle/lot grounding、preaccept atomic receipt、typed pre/post-accept failure、sealed-stage resume、postaccept Agent 禁止重入、本地独占 lease 与 desired/actual controller reconciliation；
+- 审查与设计报告：**已完成**。`NEW_WINDOW_AGENT_RELIABILITY_AUDIT_AND_CORRECTION_2026-08-06.md` 共 `527` 行，SHA-256=`7482138717576bdefed7c8f2e2731d581aa5fd96a348ea8a76f736051c010741`；主系统报告已追加第 20 节；
+- 验证：**已完成**。新窗口故障注入 `17` 项、窗口可靠性与连续主链 `22` 项、Theory Paper V2 全范围 `292` 项通过；新增 transport binding 篡改注入在 proposal attempt 与 accept 前被拒绝，恢复不重复生成 proposal；`compileall`、四层依赖门与 `git diff --check` 通过；当前裁决=`KNOWN_NEW_WINDOW_FAILURE_MODES_CLOSED_IN_LOCAL_SUCCESSOR / REAL_MODEL_AND_MARKET_VALIDITY_UNKNOWN_NOT_EVALUATED`；
+- 冻结实验、future outcome、automation、网络、模型和交易权限：**保持关闭**。
+
+### 需求变更记录
+
+- 2026-08-06：用户指出当前 Agent 系统在新窗口中出现大量 bug 并导致实验被迫取消，要求从系统设计角度复核可行性与稳定性并解决已知问题。本变更只授权本地 successor 的可靠性纠正，不授权恢复历史实验或扩大外部权限。
+- 2026-08-06：完成本地 successor 可靠性纠正与复核。新窗口恢复不再依赖聊天；Agent adapter 在返回前先持久化 transport delivery，proposal/deliberation 直接嵌入并绑定完整 delivery receipt，Application 在任何 proposal attempt/event 前复核记录内容、语义 digest 与物理 SHA-256；controller 即使在收到输出后、写 proposal event 前崩溃，也从同一 input digest 恢复而不重复生成；已封存采集/proposal/deliberation 不重复调用；接收前旧周期、旧 lot 数值、transport 绑定漂移和部分提交失败关闭；接收后只恢复确定性尾部；同 run 并发窗口由本地 lease 拒绝。真实模型 transport 与真实 automation 控制面仍需另行授权的无市场 dry run，不能由本地合成 PASS 推定。
+
+## 三十二、全新周期实验、持续监控与失败后重设计
+
+### 用户最终需要的交付结果
+
+- 在已纠正的新四层 successor 上启动一个全新周期研究实验，以实际运行检验动态假说、持续预期、完整市场/情绪记录、公开推论、动作比较、风险约束和跨窗口恢复；
+- 持续监控数据、Agent transport、事件链、checkpoint、accepted state、报告、控制器和周期时钟；发现范围内软件问题时先失败关闭、保留原始证据，再修复并从合法耐久边界继续；
+- 如果真实模型、公开数据源、窗口容量或控制面存在无法在当前边界内可靠解决的外部限制，停止原方案并基于已封存失败证据重新设计更简单、稳定的方案和框架，不降低理论、金融、PIT、来源或 write-once 验收标准；
+- 历史失败实验继续不可变；本次只能创建新 run、新 manifest、新 chronology 和新控制收据。
+
+### 验收标准
+
+1. 启动前冻结并记录精确理论版本、实现摘要、模板摘要、数据/PIT 计划、周期数与 cadence、比较基准、成本/风险、终止规则、run ID 和授权收据；旧模板或聊天指令不能单独成为运行凭据；
+2. 在任何新鲜市场周期前先通过 native Codex Agent transport dry run：当前 Codex 任务是唯一 Strategy Agent；固定非市场 synthetic payload、登记可观察的上下文/工件限制、完整文件邮箱交付收据、proposal/deliberation/postaccept 三处中断恢复、零重复 Agent 产出；无法机器证明服务模型与精确 token 时必须标记 `PRACTICAL_CODEX_NATIVE_AGENT_TRANSPORT`，不得伪称 provider-attested；失败则不得进入市场阶段；
+3. 市场阶段默认仅使用公开数据和本地不可执行纸面状态；禁止真实账户、凭据、订单、资金与 LIVE/broadcast。用户本次指令不授予真实交易权限；
+4. 每次只推进 checkpoint 指定且已到期的一个周期；先验证 lease、authority、manifest、上一 accepted state、event chain 和 resume capsule，再采集或调用 Agent；并发窗口、错周期、未到期和摘要漂移全部拒绝；
+5. 每轮市场输入满足 PIT，保留原始响应、来源、available_at、覆盖率和显式 UNKNOWN；不得把失败请求、缺失清算、旧慢字段或单次订单簿快照补成已知事实；
+6. Agent 可以新增、修订、降级和关闭假说与预期，必须产出来源绑定的公开推论和完整合法动作比较；不记录私有思维链，不输出未校准概率、sum-to-100、EV 或伪精确情绪总分；
+7. `STATE_ACCEPTED` 前必须通过 delivery、current-cycle/lot grounding、金融复算、risk、完整动作集与 preaccept receipt；accept 后只允许确定性尾部恢复，不改写 accepted 工件；
+8. 监控必须持久记录当前实际状态，而不是把期望状态当实际状态；每轮检查控制 lease、kill switch、采集/模型延迟、重试、数据覆盖、事件链、checkpoint、未完成 stage、重复调用、周期迟到与停止门；
+9. 可修复的软件问题必须先保存 failure receipt、复现测试并完成相邻回归，只有原冻结理论/评价/市场输入未改变且恢复合同允许时才继续；否则原 run 永久失败关闭并另建 successor；
+10. 连续外部失败、真实 provider 无耐久结果查询、数据覆盖无法满足硬门、控制状态无法确认或修复需改变冻结规则时，停止推进并产出重设计：问题证据、不可行假设、简化架构、迁移边界、新验证门和新 run 条件；
+11. 周期报告逐轮记录市场信息、十维情绪、事实/测量/推论、假说与预期 delta、全部动作、选择、逐 lot 成本与风险、WAIT 机会成本、异常和下一复核；阶段性评价不反向修改冻结理论或规则；
+12. “完成”必须区分 transport 通过、运行稳定、流程可信、市场增量、预测有效、收益和生产就绪；任何前一层通过不得替代后一层证据。
+
+### 当前范围与明确不做
+
+- 当前范围：先完成新实验的 authority/manifest/transport 启动门，再在通过后创建全新、公开数据、本地不可执行的周期研究 run，并配置附着于当前任务的持续监控；
+- 在用户未明确批准 V3 正文前，Core v2.1 仍是唯一理论 authority；V3 只作为待审设计候选，不能被本次“开始实验”默认为已批准；
+- 明确不做：恢复 v1.3/v1.4/E0/E0B，读取其 future outcome，修改历史 accepted 工件；连接账户、下单、转账、LIVE/broadcast；遇到外部限制时绕过授权、许可、付费或安全边界；
+- 监控与周期推进必须使用同一 durable run 状态，不创建多个相互竞争的 heartbeat 或并行 advance。
+
+### 当前主要任务与状态
+
+- 新需求、默认安全边界和分阶段验收：**已登记**；
+- 当前 authority、可运行入口、native Agent transport 能力、数据源与既有 automation 状态复核：**已完成**。旧 `automation-2/v1-3/v1-4` 均保持 PAUSED，旧 prospective mutation 继续拒绝；当前 authority 在市场 manifest 冻结前保持 suspended；新核心此前只有 synthetic Agent，因此新增独立 native Codex 文件邮箱而未恢复 legacy controller；
+- Phase B 非市场 native Codex Agent transport dry run：**已完成并在 v1.2 最终冻结后重新通过**。最终 run=`native-codex-transport-phase-b-v12-20260806t094036z`，manifest digest=`b828d85836afc9b73daab31e2bfdaf2fabb37702e40ce05923711540c0bce37c`，final checkpoint=`COMPLETED / revision=4 / 55e7b6cdebd4d41f61aff5121a35a5539d5ba1b5f931d2dd5289623291a6d3dd`，accepted=`4edb08b84967048750f1cd504e9a9bbd406a68f40bd53501e58ee51ccc1269ac`，completion=`f78967b67688fec905784dc71551da4092c6e0d8465f96441f6b00b3cf09d632`；proposal/deliberation/postaccept 三处独立进程恢复均通过，Agent 重入、市场访问、模型 API 和交易均为 `0`，证据标签=`PRACTICAL_CODEX_NATIVE_AGENT_TRANSPORT`；
+- 首个市场 pilot `native-codex-btc-pilot-20260806t0834z`：**完成 1 个周期后永久失败关闭，未来周期未启动**。实际暴露三项设计失败：新情绪合同丢失已有 coverage/dependency/conflict/timeframe 能力、controller 只校验冻结授权副本而未检查当前撤权、资金费生效时间被错误记录为观察时间。halt receipt digest=`1fc2330011ffdf269e3a460364827430d272c64f16a9c5953562c14b125ca770`，已接受工件未改写，`order_sent=false`；该 run 不得恢复；
+- 失败纠正：**已完成**。情绪输入恢复到既有 `dynamic_research` 十轴、依赖组去重、覆盖率、冲突和多周期状态；完整 `market_information_snapshot` 保留原始字节、来源、PIT、缺失原因和十类市场信息；所有 CLI 动作重新校验当前 authority；资金费观察时间改为采集/服务器时间并保守处理时钟偏差；source anchor 禁止成为情绪或候选动作证据。冻结标准=`MARKET_SENTIMENT_ORDINAL_STANDARD_v1_0.md`，SHA-256=`ec7bf2cc4e57b3deacf5c3676e27b7d563652df5e394e01df4075858e54d56fc`；Theory Paper V2 全范围 `303` 项通过；
+- 纠正版 manifest、授权和 config：**已完成**。唯一 successor run=`native-codex-btc-pilot-v2-20260806t0856z`；config semantic digest=`3d39c0c832bd1a4d116e4def968b801aea95907304fe51800f1817371656c83e`、physical SHA-256=`6e6d7a1b43c768afa975dad63a830d9dec425b3b6f4b4e7e27ccfed64b854d2f`；authorization receipt digest=`2cebba2db9509139f5550de35cf7969ea12cdcb475db9f6ba195cc6d772ad9a7`；manifest digest=`c5a17673d7586831394d9576950119a846dd0ff147b317039355e9f69943f4a6`。Core v2.1 保持 `FROZEN_APPROVED`，V3 保持 `DRAFT_NOT_AUTHORITY`；公开 OKX、4 周期、每小时、250 USDT 影子比较、fee=`0.0005`、slippage=`0.001`、风险上限=`10 USDT`、最低净 RR=`1.5`；
+- successor 第 1/4 周期：**已完成并通过完整验收**。market snapshot digest=`84b26dc9694c0a6830eccaf747078ba4bfefbb644d77eae9e272953baea412c6`，完整市场信息 digest=`38773d3e2a2a43d1a7bc1aa6ca54a5ea9cebe79fdfe681c67031fb02d675911a`，proposal delivery digest=`2562714c994499e100f462f369f6c2309727cea0bdb396292fe0a2a5c2c57c93`，sentiment digest=`5f78309c62c817b556c0ed36ecb7180f8e198211acedf46ddd2126f5242f0774`，deterministic evaluation digest=`97212767102a91359add585a7d0be6c6ed47127b0e7b9f1ba581f6668f73edd0`，deliberation delivery digest=`e336c1948e179c6bdb41c55779bac104e27d03dc56e6a3ce265c6e432c260007`，accepted digest=`25ca9ed623d46f835196d5ce7c10d977dfd9762122ec1a3c7881e69e0a8f07da`，cycle completion digest=`9c6930990ca354aaaa4326def028d7ba7eb457c81f3cc6d5d0eb50716b6c8c26`，report digest=`15cb8bc490c0d115372a798d413c4ddb87244fc284019e98f788194c3d0b76b1`；proposal/deliberation consume 后 Agent 重入均为 `0`；
+- 第 1 周期理论/金融结果：**已记录，非预测结论**。路径排序为 `h-mixed-consolidation` → `h-downside-reversal` → `h-upside-resolution`；选择=`WAIT`。价格压力=`-1/CONTRADICTORY`，结构=`0/CONTRADICTORY`，参与与流量=`-2`，拥挤方向=`+1/PARTIAL`，杠杆变化与流动性韧性=`UNKNOWN`，波动压力=`0/PARTIAL` 但不代表低波动，跨市场风险偏好和事件反应=`UNKNOWN`，周期一致性=`0/CONTRADICTORY`；多、空候选均通过固定费用/滑点/风险复算，净风险分别约 `2.7444/2.7559 USDT`、净 RR 分别约 `1.9078/1.9102`，但证据不足以选择方向；`order_sent=false`、`account_accessed=false`；
+- successor 语义复核：**第 1 周期写入后发现新的 P0 理论一致性失败，run 已永久停止**。`PARTICIPATION_AND_FLOW` 的正负语义是卖方/买方参与主导，但第 1 周期把“成交量低于中位数”错误作为负向 contributor，产生 `-2/STRONG_NEGATIVE`，同时公开文字却判断“弱参与、方向未确认”；此外下一周期所需同源 OI 前向变化尚未物化为当前周期、来源绑定 fact。halt digest=`79896b0dc827ba8abad4c077c98b1a37c936c651c672fe63604f72d32d6dc290`，第 2 周期未启动，accepted 工件未改写，`order_sent=false`；
+- v1.1 第二 successor `native-codex-btc-pilot-s2-20260806t0928z`：**在首周期 proposal 提交前永久失败关闭，accepted 周期数为 0**。冻结依赖组、参与/流量语义门和跨周期 OI fact 已通过 `305` 项回归及两次真实公开预检，但首轮新鲜输入暴露通用加法仍会把 `3` 个上向周期与 `1` 个下向周期误算为强正向 `TIMEFRAME_COHERENCE`，且非零 contributor 的符号尚未由确定性内核与数值 fact 对齐。halt digest=`94cd269d8a2cb93d913a31ef0641d092261e5867ed1ff5157cd62756744421b7`；未提交 proposal、未 accept、未启动未来周期、未下单；
+- v1.2 纠正、配置与全量验证：**已完成**。累计标准=`MARKET_SENTIMENT_ORDINAL_STANDARD_v1_2.md`，SHA-256=`b67bc8fc24e5c5bef1f47a25eca31be7e994e9b7cc2354a6b1fb31dc0348a4ea`；矛盾轴强标签上限、`TIMEFRAME_COHERENCE` 关系型聚合、直接数值同号门和精确四周期状态绑定均已落地。Theory Paper V2 全范围 `307` 项通过；最新 OKX 公开预检实际命中 `15m<0 / 1h,4h,1d>0`，得到 `0/CONTRADICTORY`，强矛盾违规=`0`；
+- 最终 config、授权与 successor：**已冻结并启动**。run=`native-codex-btc-pilot-s3-20260806t0942z`；config semantic digest=`8de86115c2ec6a627409ff52d13676b05ddfa0e1d69010b797f6cd950516383f`、physical SHA-256=`624e1cfa0c146739366e0d549542b954662ef54225c663d27326c09493c72ef3`；authorization receipt=`ff00f872fb3bbf20804fd181c4ef8fcbb4c0b595d1ab0def759c27419c75a2e7`；manifest=`53d6a65f1f222416040cb1bbd7fed41e6c1c9bd46c28d9c0866e6b52c346f2f8`；Core v2.1 保持唯一 authority，V3 仍为 `DRAFT_NOT_AUTHORITY`；
+- 最终 successor 第 1/4 周期：**已完成、接受并通过后置语义复核**。snapshot=`9edea443b940a1b3353d91ec2c3ab53f778ba9b830f40a5c90348b52573429d6`，sentiment=`bc777140c6f3ad4b88a81322cd0453ac8db8e0a19b83cbf7834f8ab7af55eae8`，proposal payload=`75ab70ae72049b9c9f6bb0b3e744d8cf4a23ad6c814157fce44e363b1455b0b2`，evaluation=`5724576bb5c9d938d9dfd5825c4fc912320c764d56c7555a0138ac4dadf9c6bf`，accepted=`451eae1db96897a7d89e734a4df30a1774ba2414ae389a05283039b13d3d96bc`，report=`840724992070aed6c1bb97716a356c3c247044acc973f0ff51ef1d9cd9560fd8`，completion=`8c2f457f254e9f4278deccb3d23a07858dc9cd07360e1f9bd5ecd97583762827`；选择非执行 `WAIT`，3 个假说与 3 条预期进入 registry；所有直接数值同号、成交量贡献为零、矛盾轴无强标签、OI change 保持首周期 UNKNOWN、摘要链一致、Agent 重入为零，`order_sent=false/account_accessed=false`；
+- 第 1 周期理论/金融结果：**已记录，非预测结论**。lead=`h-mixed-horizon-pullback`，runner-up=`h-upside-resumption`，OTHER=`h-downside-break`；价格压力=`+1/CONTRADICTORY`，结构=`+1/CONTRADICTORY`，参与/流量=`+1`，拥挤方向=`+1/PARTIAL`，杠杆变化与严格流动性韧性=`UNKNOWN`，波动压力=`0/PARTIAL`，跨市场与事件=`UNKNOWN`，周期一致性=`0/CONTRADICTORY`；多空候选净风险约 `2.7443/2.7558 USDT`、净 RR 约 `1.9079/1.9103`；
+- 持续监控：**已恢复 ACTIVE**。唯一 heartbeat=`btc-agent` 仅绑定最终 successor，按每小时到期状态最多推进一个周期，任何数据、语义、摘要、authority、金融或后置复核异常会停止并自暂停；旧 `automation-2/v1-3/v1-4` 继续 PAUSED。当前 checkpoint=`READY_FOR_CYCLE 2 / fc18847d32db0bd09582c644d3643c4101eb9de675706830a076453dc51f912c`，next due=`2026-08-06T10:42:00Z`；
+- 尚未完成：**周期 2–4 与 terminal 全链复核**。当前最高裁决=`CYCLE_1_PROCESS_AND_SEMANTIC_GATE_PASS / 1_OF_4 / MONITORING_ACTIVE`；预测有效性、收益和生产就绪仍为 `UNKNOWN_NOT_EVALUATED`。
+
+### 需求变更记录
+
+- 2026-08-06：用户授权开展新的周期实验并要求持续监控；发现问题时修复，若外部限制过多或问题无法可靠解决，则重新设计更好的方案和框架来完成理论实践。本记录将该授权解释为公开数据、本地不可执行研究，不包含真实交易权限；同时保留 V3 尚未明确批准这一理论 authority 边界。
+- 2026-08-06：用户明确拒绝 OpenAI API key 路线，指定由当前 Codex 任务直接作为项目唯一 Agent。系统因此采用内容寻址的 native Codex 文件邮箱、阶段 claim/receipt 与 heartbeat 唤醒，不把聊天历史当权威，不创建子 Agent；模型身份与精确 token 若不可机器证明则如实保留 practical evidence 标签。
+- 2026-08-06：native Codex transport 合同、四层模块、CLI 与 7 项故障测试落地；专项相邻验证 `29` 项通过。真实 Phase B run 完成三个显式中断边界，证明当前 Codex 可以通过耐久邮箱交接且 controller 不重复调用；该结果只解除 market pilot 的 transport 门，不构成市场或理论结果。
+- 2026-08-06：首个市场 pilot 在第 1 周期后发现情绪合同降级、当前撤权未复核和资金费时点错误；立即写入 halt receipt、永久封存且未启动未来周期。未修改其 accepted 工件，也未发送订单；旧 run 不得在修补后续跑。
+- 2026-08-06：在不改变 Core v2.1 authority 的前提下冻结十维序数量化情绪标准，纠正完整市场信息/PIT/current-authority/source-anchor 门，完成 `303` 项回归和最终 Phase B 重跑；随后创建唯一纠正版 successor、全新 config/授权/manifest。
+- 2026-08-06：当前 Codex 作为唯一 Strategy Agent 完成 successor 第 1/4 周期 proposal、假说/预期创建、十维情绪、三动作比较和 deliberation；controller 验收后选择不可执行 `WAIT` 并形成 completion/report。唯一 `btc-agent` heartbeat 已绑定 successor 并恢复 ACTIVE，负责按到期时间一次推进一个周期；本阶段只证明首轮实践链路可信，不证明预测、收益或生产能力。
+- 2026-08-06：对第 1 周期进行后置理论语义复核时发现 `PARTICIPATION_AND_FLOW` 将低成交量误计为卖方负向贡献，数值 `-2` 与“方向未确认”的公开推论冲突；同时跨周期 OI delta 缺少当前事实合同。该轮从“通过”改判为永久失败关闭，`btc-agent` 立即 PAUSED，第 2 周期未启动。修复必须建立 v1.1 标准和全新 successor，不得回写或续跑 `0856z`。
+- 2026-08-06：v1.1 已冻结依赖组、参与/流量规则与跨周期 OI 谱系并通过 305 项回归；但在第二 successor 首轮提交前发现 `TIMEFRAME_COHERENCE` 不能沿用通用加法，矛盾轴也不应产生强标签，且 contributor 符号需与当前数值 fact 机器对齐。该 run 在 accepted=0 时失败关闭，当前 authority 悬停；继续修复不授权续跑该 run。
+- 2026-08-06：用户再次确认由当前 Codex 本身担任项目唯一 Agent。v1.2 修正与最终 successor 继续禁止 API 模型、子 Agent、旧聊天状态补齐和人工伪造 transport 收据；验收新增“矛盾输入不得形成强方向、周期一致性必须由四个绑定收益率关系推导、直接数值 contributor 必须精确同号”三项失败关闭门，并要求首周期通过后再恢复唯一 heartbeat。
+- 2026-08-06：完成 v1.2 修正、307 项回归、真实公开预检和最终 Phase B；创建且只授权最终 successor `s3`。当前 Codex 完成第 1 周期 proposal/deliberation，controller 接受 `WAIT` 并完成 report/completion；独立后置语义复核通过后恢复同一个 `btc-agent`。本阶段只证明首周期流程与已知语义门可信，剩余 3 个周期继续由耐久状态驱动。
+
+## 三十三、V3.1 信息—数据—假说—路径—行为规划理论与系统升级（历史快照，已被 V3.2 取代）
+
+本节的“当前范围”“实验进行中”和 V3.1 权限表述均只描述当时状态；现行状态以文件顶部 V3.2 段落为准。V3.1 run 已永久 `FAILED_CLOSED`，V3.2 尚无 authority、qualification、run 或 outcome。
+
+### 用户最终需要的交付结果
+
+- 在保留 Core v2.1、V3 草案、原始 MSTA-HED 方向和全部历史实验事实的前提下，先全面整理“当前系统实际能力—V2.1 理论—V3 草案—失败与纠正—尚未实现能力”，再形成一份自洽、可审查、可证伪的 `V3.1` 最新理论候选文档；
+- `V3.1` 必须把动态性与开放性作为主导，同时用严格的认识论边界约束 Agent：开放发现信息、机制、假说与路径，不开放事实伪造、伪概率、风险计算、状态提交或真实交易权限；
+- 新增完整的信息层：按信息主体的制度地位、经济职能、传播机制、受众、作用范围与时效分类，覆盖规则/政策制定者、中央银行与监管者、流动性与金融中介、发行人/公司/项目治理者、政治议程与舆论参与者、注意力/流量与社区影响者、专业交易者及其他内生参与者；同时区分可观察表达、可验证行动、推测动机、受众行为反应和市场传导机制，禁止把心理推测写成事实；
+- 新增完备的数据层：统一建模原始信息、事件、市场微观结构、宏观与跨市场数据、主体/受众、时间点可得性、来源与谱系、单位与频率、覆盖率、质量、缺失、修订、潜在因子、市场状态、相关性及其变化；
+- 建立“信息层 → 数据层 → 机制/相关性图 → 假说层 → 预期与未来路径 → 行为规划 → 结果与复盘”的动态图结构，使节点、边、证据、反证、相关性、状态和假说权重可以随新证据新增、修订、分裂、合并、降级、失效和恢复；
+- 建立概率云与不确定性体系，允许心理学和机制分析形成明确标注的主观可信区间/序数可能性，但不得冒充经过校准的概率；把经验频率、市场隐含概率、模型后验和主观可能性分层记录，并保留 `OTHER`、`UNKNOWN`、模型不确定性、数据不确定性和冲突证据；
+- 建立完整的市场分析、未来趋势、严格“如果…则…”路径和行为规划体系；每条路径都必须包含触发条件、守门条件、中间状态、可观察结果、时间窗口、反证条件、备选路径、风险与动作含义；
+- 从权威经济学、金融学、市场微观结构、行为金融、宏观金融、网络与时变相关性、预测校准和稳健决策原始论文中提炼可用机制，明确论文结论、系统借鉴和不可外推边界，不用论文名称为未经验证的系统能力背书；
+- 理论文档完成并审查后，再按 `V3.1` 契约全面更新现有四层系统、修复全部可复现已知问题，最后只在全量验证通过后启动一个全新的不可执行周期实验；旧 `s3` 只作为 1/4 原始基线保留，不续跑、不回写、不伪造终局。
+
+### 验收标准
+
+1. 在任何理论或代码修改前，暂停唯一 `btc-agent` heartbeat、撤销旧 `s3` 的当前研究运行权限，并以内容摘要冻结其 Cycle 1、checkpoint、manifest、授权、配置与完成收据；暂停是需求变更导致的基线冻结，不得篡改为市场失败或补造 halt receipt；
+2. 形成逐项证据矩阵：`V2.1 定义 / V3 新增 / 当前代码实际实现 / 历史实验暴露 / V3.1 保留或纠正 / 验证方法`；文档存在、本地测试通过、API 可达、单周期 accepted 或 WAIT 均不得表述为动态能力、预测力、盈利或生产就绪；
+3. 信息分类使用多轴而非互斥人物标签，至少包括主体身份与权限、经济职能、信息类型、可验证行动、受众分群、传播渠道、影响范围、时间尺度、可信度、利益冲突和市场传导；同一主体可同时承担多种角色，分类随事件变化；对“暗藏行为”的分析只能保存为有证据引用、替代解释和反证条件的 `INFERRED_MOTIVE` 或 `BEHAVIOR_RESPONSE_HYPOTHESIS`；
+4. 数据对象至少拥有 `as_of / observed_at / available_at / effective_at / source / source_type / raw_ref / lineage / revision / unit / frequency / instrument / venue / actor / audience / quality / coverage / missingness / uncertainty / regime`；缺失保持 `UNKNOWN`，修订不得静默覆盖，点时可得性（PIT）和来源物理/语义摘要必须失败关闭；
+5. 相关性模型必须区分无条件、条件、偏相关、领先—滞后、滚动/时变、跨周期、跨资产和 regime 条件相关；相关性边保存方向、符号、强度区间、样本/窗口、稳定性、滞后、数据质量和版本。相关性不是因果性，Granger 型预测关系也不得命名为结构因果；
+6. 动态图至少包含 `InformationSource / Communication / ObservableAction / Audience / MarketFact / DerivedMeasure / LatentFactor / Regime / Mechanism / Hypothesis / Expectation / ScenarioPath / Action / Outcome` 节点，以及可版本化、可撤销的支持、反驳、传导、相关、领先、条件依赖、替代、继承和失效边；所有图更新必须产生 delta 与证据引用，禁止覆盖历史；
+7. 概率云使用三层证据并区分四类对象：`SUBJECTIVE_PLAUSIBILITY`（未校准主观区间或序数，只供研究排序）、`EMPIRICAL_OR_MODEL_CONDITIONAL`（有明确样本/识别/模型合同）、`MARKET_IMPLIED_BELIEF`（有明确合约、流动性与风险溢价边界）、`CALIBRATED_PREDICTIVE_DISTRIBUTION`（经过样本外校准验证）。任何点概率、sum-to-100、EV、margin 或 entropy 只有在相应校准与完整互斥穷尽事件合同成立时才允许；否则使用区间/序数、`lead / runner-up / OTHER / UNKNOWN`，并进行敏感性与冲突说明；
+8. 假说必须由信息、数据、机制与图路径共同引用生成，并保存来源、父子/替代关系、适用市场/周期、支持与反证、先验类型、概率云、关键相关边、可证伪预测、晋升/降级规则和生命周期；Agent 可新增方向，确定性内核只验证合同、谱系、引用、金融约束和提交顺序；
+9. 每条未来路径采用严格合同：`IF triggers AND guards, THEN expected transition, BECAUSE mechanism, OBSERVE indicators BY horizon, INVALIDATE WHEN falsifier, OTHERWISE branch, ACTION implication, RISK/opportunity cost, NEXT review`。条件不满足时必须显式 WAIT/保持观察，不得把条件预测写成无条件预言；
+10. 行为规划比较完整合法动作集合，包含不行动的机会成本、目标 lot/role、触发、失效、风险预算、费用/滑点/资金费、流动性、替代动作和复查时间；未经校准的主观可能性不得直接驱动仓位、EV 或风险预算；
+11. `V3.1` 理论文档必须先于实现冻结，包含公理、认识论类型、信息分类、数据本体、动态图、概率云、相关性、假说生命周期、趋势/路径、行为规划、Agent/确定性边界、实验与证伪、已知错误路径禁令、论文依据及适用边界；在用户批准前其状态为候选理论，不静默覆盖 Core v2.1；
+12. 系统继续严格采用 Presentation / Application / Domain / Infrastructure 四层；新契约优先在 Domain 定义，Application 编排，Infrastructure 实现数据/模型/存储 adapter，Presentation 仅组合与展示；不得扩建第五层、通用 Agent 平台或无关插件体系；
+13. 更新后必须通过 schema/不变量、PIT/谱系、图 delta、概率类型、相关性退化、假说开放新增、路径 if–then、完整动作比较、恢复/幂等、依赖方向和既有回归；任何失败先修复再实验，不得修改评价标准适应结果；
+14. 新实验使用全新 run、冻结理论/配置/输入/评价、公开或本地非账户数据、不可执行动作和耐久 checkpoint；先完成合成/历史不窥视验证，再开始有限 prospective 周期。不得恢复任何旧失败 run，不访问账户/凭据，不发订单，不触及资金；
+15. 完成仅表示 `V3.1` 文档、当前范围实现和已知可复现问题关闭。真实市场机制、预测增量、校准质量、跨 regime 泛化、收益和生产就绪必须由新实验另行证明，未验证项保持 `UNKNOWN_NOT_EVALUATED`。
+
+### 当前范围与明确不做
+
+- 当前范围：保持旧实验安全冻结，继续唯一已创建的 V3.1 非执行实验，逐周期完成公开 PIT source、Agent 开放分析、确定性准入、accepted state、延迟 outcome 与阶段评价；
+- 明确不做：回写或续跑 `native-codex-btc-pilot-s3-20260806t0942z`，修改旧 accepted 工件，读取冻结 future outcome，建设多 Agent 产品平台，使用心理推测伪造事实或校准概率，访问私人账户/凭据，发送订单或使用资金；
+- 文档、Q0–Q8 与独立授权门已经完成；后续只允许在同一四层核心、同一 frozen manifest 和同一 run 内推进，不得重开资格、修改冻结规则或另建平行市场 run。
+
+### 当前主要任务与状态
+
+- 新需求理解、交付边界和验收标准：**已登记**；
+- 旧 `s3` Cycle 1 原始证据与当前工作树快照：**已冻结**。冻结记录=`V3_1_REDESIGN_BASELINE_FREEZE_2026-08-06.md`；run 保持 `1/4`，checkpoint 语义摘要=`fc18847d32db0bd09582c644d3643c4101eb9de675706830a076453dc51f912c`，未补造失败收据；
+- 旧 `btc-agent` 暂停与 predecessor 撤权：**继续有效**。旧 heartbeat=`PAUSED`；V2 predecessor authority=`FROZEN_V3_1_QUALIFICATION_PENDING`，旧 s3 仍无恢复权限。新的 V3.1 current authority 已独立冻结为 `ACTIVE_FROZEN_RESEARCH`，只授权唯一不可执行 run；
+- V2.1/V3/当前实现/历史失败能力矩阵：**已完成**。主审查=`V3_1_THEORY_AND_SYSTEM_DESIGN_AUDIT_2026-08-06.md`；已区分 V2.1 认识论宪法、V3 连续运行理论、当前合成/公开行情双 schema 现状及 V3.1 纠正；
+- 权威原始论文检索与理论映射：**已完成**。已覆盖信息经济学、市场微观结构、央行沟通、政治/披露、行为与注意力、中介流动性、动态相关、金融网络、预测校准、歧义决策及币市结构；每项均记录系统用途和不可外推边界；
+- `V3.1` 理论文档与系统设计审查：**已完成并获用户冻结批准**。获批物理文件=`CURRENT_RESEARCH_THEORY_v3_1_DRAFT_FOR_REVIEW.md`，获批 SHA-256=`ceee2b5fdb6962e4ae42ba32cdf980e44830b69a2c833289e472593cf3d92553`；文件名保留历史的 `DRAFT_FOR_REVIEW` 只是为了不改写已批准字节，后续权威状态由独立 approval/authority receipt 表达。该批准不构成预测、盈利或生产能力证明；
+- 系统更新与已知问题修复：**冻结实验所需边界已闭合，整体研究能力仍部分完成**。统一信息/PIT 数据、累计修订、动态图、冻结 Pearson/Fisher 关联、开放假说/预期、概率云、三值路径、完整研究动作、金融复算、十二轴情绪、两阶段 Agent、六阶段 chronology、跨周期继承、source admission 和 public outcome monitor 已组成同一正式主链。高级因果/关联、一般 credal set、连续真实组合、广覆盖新闻/宏观来源等不在本实验能力声明中；未知缺陷不能由现有回归关闭；
+- 本地全量验证：**激活前最终范围已通过**。V3.1 聚焦 `245/245`、Theory Paper V2 全范围 `555/555`，并通过编译、JSON、理论摘要、实现摘要和变更格式检查；测试只证明冻结合同与本地回归一致，不证明真实来源语义、Agent 增量、预测或收益；
+- V3.1 实验资格与启动（历史快照）：**当时已完成并进入实验；随后在首个 outcome 永久 FAILED_CLOSED**。当时 Q0–Q8、唯一 manifest、authorization receipt、active authority 和 run genesis 已冻结，Cycle 1 已 accepted 且 outcome 尚未读取；其后续终局以文件顶部和本节后续失败记录为准。旧 s3 继续停在 `1/4`，账户/paper/live、订单、凭据、资金权限始终为零。
+
+### 需求变更记录
+
+- 2026-08-06：用户要求先全面理解并更新需求记录，再整理当前系统能力、V2.1 与 V3，在 V3 基础上形成 V3.1；新增严谨信息层、完备数据建模、时变相关性、动态图与概率云、开放假说挖掘、未来路径、严格 if–then 与行为规划，并要求从权威经济学/金融学原始论文吸收可验证机制。文档完成后再全面更新、审查、修复系统并开展新一轮实验。
+- 2026-08-06：本变更取代“继续推进旧 s3 周期 2–4”的执行顺序。旧 s3 在 1/4 处冻结为原始基线；暂停不构成实验失败，也不授权改写任何旧工件。新的理论、实现和实验必须使用新版本、新摘要与新 run。
+- 2026-08-06：完成 V2.1/V3/现实现状/历史失败证据矩阵、原始论文映射、V3.1 候选理论和四层系统设计。概率云进一步把模型条件分布与市场隐含信念分开，避免把模型输出、期权/预测市场价格和校准预测静默混为一类。文档先行门完成，开始按统一 Domain 合同实施；旧 s3 继续冻结。
+- 2026-08-06：完成 V3.1 当前实现子集与对抗复核。新增严格来源采集边界、数据质量两级准入、累计 revision registry、PIT 关联数值绑定、假说/预期无环谱系、概率云时间与成员迁移、三值路径—动作绑定、Agent exact inputs/candidates、金融复算及六文档语义重放；已复现的绕过路径均加入失败关闭回归。
+- 2026-08-06：完成恢复边界的第二次收口：严格白名单 typed assembly bundle 已先于六阶段正式对象内容寻址落盘，checkpoint 1.1.0 逐周期绑定 bundle；全新 Python 解释器只接收 durable run root、run ID 与 cycle index，即可重建 dataset/graph/cloud/path/action evaluation 和六阶段对象并重新执行 semantic admission。缺失、歧义、篡改、重签替换与 schema/signature drift 均失败关闭；该结论仅是本地确定性跨进程恢复，不证明 Codex、网络或 automation 长时可靠。
+- 2026-08-06：完成 V3.1 十二轴情绪本地合同收口：旧十轴必须显式映射，强制去杠杆与注意力/受众两项无直接数据时保持 UNKNOWN；每个 contributor 与同一 PIT dataset 的 exact datum digest、值、单位、窗口、来源、原始摘要、时间和 dependency group 逐项绑定，完整 state/change 进入 inputs、proposal、preselection、accepted、completion 与 checkpoint。信息层 intent/behavior 只能作为 hypothesis seed 或主观 plausibility，不能升级为 empirical/calibrated probability 或动作证据。
+- 2026-08-06：Q2 情绪本地合同门与 Q4 耐久重放门已局部关闭；V3.1 仍为 `DRAFT_FOR_USER_REVIEW_PARTIALLY_IMPLEMENTED_NOT_AUTHORITY`，Core v2.1 保持当前权威，研究 authority 继续 suspended。新实验仍未创建，等待用户审阅冻结、实验范围与统计合同事前登记、fresh source/Agent 交付验证、固定评价以及独立授权。
+- 2026-08-06：最终全量回归先复现 18 项同源兼容错误：legacy synthetic proposal 只有 evidence ID，没有新合同要求的 exact digest binding，因而在假说 delta schema 处失败。修复仅更新 Infrastructure fixture adapter，为 hypothesis、hypothesis delta 和 expectation result 绑定对应 snapshot fact 的 canonical digest，并在后续修订中继承旧绑定、追加新绑定；未放宽 Domain schema，也未回填旧 run。修复后 V3.1 核心/authority `120/120`、Theory Paper V2 全范围 `426/426`、编译、JSON、理论摘要绑定、Markdown 围栏和变更格式均通过。
+- 2026-08-06：用户明确回复“我批准，并授权实验”。该消息批准冻结 SHA-256=`ceee2b5fdb6962e4ae42ba32cdf980e44830b69a2c833289e472593cf3d92553` 的 V3.1 候选内容，并授权 readiness 文件所定义的唯一 fresh、公开数据、不可执行 `BTC-USDT` prospective 实验。授权不恢复任何旧 run，不授予账户、paper/live、订单、凭据或资金权限；必须先机械清零 Q0–Q8，并在唯一 run ID、manifest 与授权 receipt 摘要绑定后才可启动。
+
+### 实验授权后的资格收口、正式首周期与监控追加状态
+
+#### 用户最终需要的交付结果
+
+- 在上述已批准 V3.1 内容与唯一非执行实验范围内，关闭全部当前已知且会破坏实验有效性、恢复性或金融一致性的阻塞问题；
+- 由当前 Codex 任务担任唯一 Strategy Agent，使用完整公开 PIT 信息自行提出开放假说、预期、图变化、概率云、条件路径和完整动作候选，不使用测试 fixture 或预制最终提案冒充 Agent 能力；
+- 完成唯一 fresh run 的冻结 manifest、Q0–Q8 typed receipts、实验授权、active authority、run genesis 和至少一个正式 accepted cycle；
+- 每个 accepted cycle 生成不可提前读取的 1H outcome monitor plan，由耐久监控在到期后只读公开数据、记录 raw/UNKNOWN/outcome receipt 并推进独立 checkpoint；异常永久 failure-close，不恢复旧实验。
+
+#### 追加验收标准
+
+1. Q6 必须由 fresh、单次、公开非账户 OKX `BTC-USDT-SWAP` GET 采集形成完整 raw/request/response/PIT/UNKNOWN 耐久证据；历史失败资格保留，修复必须使用不同 qualification ID，不改写失败记录；
+2. Q7 资格与正式运行分离：资格 packet 只能绑定批准与实验 subject，`experiment_start_authorized=false`；正式 packet 才能绑定 active authority。开放分析交付后必须停在 `READY_FOR_COMPILATION`，生产 semantic compiler 全量重放后才可进入 post-seal selection；旧 final-proposal fixture 不得关闭 RUN_READY；
+3. Agent authoring packet 必须绑定并使 Agent 可读取真实 information events、PIT dataset、关联收据、上一状态头和权限；Agent 输出开放语义，确定性 compiler 只能补结构、摘要和金融复算，不得替 Agent 编造解释、假说、概率或选择；
+4. 财务影子假设在 run 前一次冻结：`10000 USDT` 静态 FLAT shadow、费用/滑点/保证金/杠杆/风险与名义上限、唯一 entry scale/role、OKX `ctVal/ctMult/lotSz/minSz/tickSz`、保护位公式、取整和 minimum-size 规则。调用者不得周期中更改；funding 未形成 PIT settlement 合同时保持 UNKNOWN，不静默当零；
+5. `portfolio_truth` 必须原生表达 FLAT，不得用 `intended_side=LONG` 的空对象冒充；合约数量按公开 step 向下取整，价格按 tick 保守取整，低于 minimum size 判不可行而非向上扩大；
+6. source qualification 仍然不是 experiment start authority。正式周期只能在 active authority 后将新的 source completion 全量重放并 write-once 导入 run store，绑定 authority/contract/run/cycle/raw/snapshot/event/dataset；旧 `NONE_E0` 语义事件不得静默重签进入 V3.1；
+7. 1H outcome 采用“决策后 elapsed 1H 的首个公开 PIT mark observation”，不得把任意秒决策错误等同于整点 closed candle；`not_before` 前只读状态，到期先耐久预留唯一尝试，再调用严格白名单 OKX public mark-price GET；
+8. monitor raw、source record、observation、outcome receipt 和前序 receipt 链全部 write-once/CAS；UNKNOWN 计 coverage loss，超时、崩溃、篡改或已预留未交付均禁止重试并 failure-close；
+9. manifest 和 active authority 只有在 Q0–Q8 全部为可重建 typed PASS 且外部证据物理重放成功后才能生成；任意 opaque 64-hex、generic PASS 或聊天摘要不能通过；
+10. 完成首周期和监控启用只证明一次受控前瞻研究链已经开始，不证明预测增量、校准、盈利、跨 regime 稳定或生产就绪；八周期与全部 outcome 未结束前，实验总体状态不得写成完成。
+
+#### 当前主要任务与状态
+
+- 用户理论批准与实验边界：**已完成**。approval receipt 已冻结；旧 s3/E0/E0B 不可恢复，账户/paper/live/订单/凭据/资金权限继续为零；
+- Q6 source qualification：**最终 fresh 资格已完成，历史两次记录保持不可变**。首个 ID 因等价 UTC 时间字符串精度比较失败而永久封存；第二个 ID=`v31-source-qualification-20260806t161918z` 虽 SEALED，但其信息事件仍使用旧 `NONE_E0` 内层标签，只保留为历史资格证据，不进入正式 V3.1 cycle。最终新 ID=`v31-source-qualification-20260806t172611z` 单次完成并 SEALED，12 个公开 GET 全部保存、读取回验，PIT dataset 共 44 条记录、5 条 UNKNOWN、`missing_is_zero=false`；completion semantic digest=`440a418c61f4c9e2aae4072f20a172d752c7909efe56614208f25a653d8d3f97`，physical SHA-256=`66be067ff05c74ffcb62f61064b8569b1072879ab49239b743e3c05b23a101fa`，checkpoint digest=`96c8a00f5215847d9c35d888a3a9df60cdb9a10d647d07ef35218248d02b4bfe`；新 external verifier 同时重放记录层与内层事件摘要并递归拒绝任意 `NONE_E0`；
+- checkpoint/genesis 与权限 chronology：**正式冻结并启用**。唯一 run=`v31-prospective-btcusdt-20260806t183742z`；contract digest=`a3d66ed528f13089d05b12655de0065c835f23016c6511fee2da38ffdc72ae73`，manifest digest=`f75a37c7a6a910b30ca452b45b4ef086a17f1251b7affd60e0496109ba9017b8`，authorization digest=`034fead618a731aa47ba4ca9897a84bd46dc333bc3252672f14455d25b412579`，active authority digest=`e11ece4ce46aba8902fbe93373ed24941eab659e6177be1f07f53eac1d7a32fc`，run genesis digest=`766497fe894fa0ee827670eefd98986479f5773a81adea98d37d20db6b265531`；authority=`ACTIVE_FROZEN_RESEARCH`，执行权限仍为零；
+- Q0–Q8 typed gates：**全部由最终 receipt 关闭**。每个 gate 都绑定冻结 subject；Q6 重放单次公开 source 物理证据，Q7 重放当前 Codex 两阶段耐久交付，完整 authority loader 同时验证 Q0–Q8 和 `74` 个冻结 runtime 路径。qualification digest 依次为 Q0=`fd1491ca...`、Q1=`e4379a68...`、Q2=`0d47e2e4...`、Q3=`8c32d39b...`、Q4=`4168d1ed...`、Q5=`61f58a11...`、Q6=`4316a3f0...`、Q7=`a27696ea...`、Q8=`6a91c675...`；
+- Agent authoring/transport：**资格与正式 Cycle 1 均已完成**。Q7 前两个独立 root 分别因 stdin EOF 和 canonical PTY 行缓冲限制永久失败关闭，第三个 root 使用 non-canonical/no-echo byte transport 并为 proposal/selection 分别启动新 worker 后完成；正式 Agent envelope 由真实 PIT packet 产生，先停在 `READY_FOR_COMPILATION / SELECTION_BLOCKED`，生产 compiler 全量重放后才完成 post-seal selection，未使用 fixture 或预制 final proposal；
+- outcome monitor runtime：**Cycle 1 唯一请求已失败关闭**。在合法窗口 `2026-08-06T19:57:31.967000Z` 先耐久预留 attempt digest=`64ce943d9840ba564ef7e178c56cb0e81ff84f10a6a7e28b9bfd157b8aba0132`，随后公开 OKX adapter 返回 `V31_OUTCOME_PUBLIC_VALUE_INVALID`；monitor checkpoint=`FAILED_CLOSED`、digest=`6745fea805fcabd5a36224792bbb7864e0431ff3dfdfcee51e367255607e8b60`，failure digest=`440e5714c2f10e2c8b5ba31582addc86c5c69b523cbf3356568c18b6879a5616`，outcome receipt 不存在且禁止重试；
+- public contract specification 与 FLAT truth：**已完成本地实现**。新 snapshot 1.1 保存 `ctVal/ctMult/lotSz/minSz/tickSz` 并贯穿 market information/PIT；旧 snapshot 1.0 只读仍可重放。FLAT 只允许无目标 lot/order；
+- frozen financial shadow、离散 quantity/tick 复算：**已完成本地实现与聚焦验证**。静态 FLAT `10000 USDT`、公开合约乘数/数量步长/最小数量/tick、向下取整、保守价格取整与 `funding=UNKNOWN_NOT_INCLUDED` 已进入生产复算；低于 minimum size 必须判不可行，不得向上扩张；
+- 正式 source admission：**Cycle 1 已完成，Cycle 2–8 本地继承门已在 authority 前验证**。正式 source ID=`v31-source-qualification-formal-cycle1-20260806t185222z`，只执行一次公开网络采集，12 个 request、44 条 PIT datum、UNKNOWN 和 source completion 全量导入；非法 ID `...185157z` 在 plan/checkpoint/network 前被拒绝，仅留锁目录，不复用、不删除；后续周期必须精确回传 previous admission、prior snapshot 和 prior OI datum digest；
+- 正式首周期：**accepted state 保持不可变，但实验已在 outcome 阶段失败关闭**。Cycle 1 decision mark=`64366.1`；lead=`SHORT`，runner-up=`LONG`，选择=`WAIT`，accepted digest=`118d5acceb71d8daf5759c4076fd668e190a931a60c9a9743d575fe9d7101ad7`。research checkpoint 仍显示 `READY_FOR_CYCLE / next=2 / completed=1`，而 monitor=`FAILED_CLOSED / resume_allowed=false`；当前控制器以 monitor 为终局并已暂停 heartbeat，因此 Cycle 2 不得启动。两个 store 未形成同一机械 supervisor gate 是新增设计缺陷，successor 必须在任何 prepare/source/Agent 前统一验证 monitor 非失败且上一 outcome 已合法解析；
+- 已知冻结适配问题：**有界规避，未在活动 run 中修改代码**。presentation helper 会把 Q7 typed compiled AST 中合法的 `{kind: STRING, value: NONE_LOCAL_SIMULATION}` 深扫描为 legacy 权限而误报；处理顺序固定为先用完整 loader 验证全部授权、外部证据与冻结 runtime，再只向 Application 传入五份已验证授权语义文档。该方案不跳过完整验证、不改变值、不修改 frozen bytes；代码修正只能在本 run 结束后以新 authority 完成；
+- 监控自动化：**唯一 heartbeat 在终局失败后停止**。automation ID=`v3-1-btc` 此前每 5 分钟附着当前任务并只推进一个边界；Cycle 1 outcome failure durable 后应切换为 `PAUSED`，防止重复唤醒。旧 `btc-agent/automation-2/automation-3/automation-4/flap-live/g1/v1-3/v1-4` 始终保持 `PAUSED`。
+- outcome 失败根因边界：**已定位到适配器值/时间校验，但精确输入不可恢复**。异常只能来自 `mark` 非有限/非正或 OKX `ts > local received_at`；正常市场价格下后者更可能，但 raw response 未被保存，不能把推测升级为事实。结构缺陷一是 raw 仅在 adapter 完成语义验证并返回后才写入 store，导致失败响应不可审计；二是 research 与 monitor checkpoint 分离，formal prepare 不拥有统一 terminal gate。successor 必须先 write-once 保存 HTTP raw/capture、再解析，预注册时钟偏差处理，并让统一 supervisor 在 source/Agent 前机械拒绝 monitor failure/outcome gap；
+
+#### 需求变更记录
+
+- 2026-08-06：用户在 V3.1 文档冻结后明确批准并授权唯一新实验，任务从“候选理论与本地实现”进入“资格清零—唯一正式 run—首周期—耐久监控”阶段；授权边界没有扩大到交易执行。
+- 2026-08-06：资格收口复核发现并登记五个新的真实阻塞：Agent 只收到摘要且 final proposal 由 fixture 预制；Q7 资格循环依赖 active authority；Q6 qualification-only 数据缺少正式周期准入；财务假设与合约最小步长未事前冻结；任意秒 1H horizon 被错误建模为 closed candle。纠正不得通过降低验收或复用旧结果完成。
+- 2026-08-06：完成最终 fresh Q6。新资格 ID=`v31-source-qualification-20260806t172611z` 只执行一次，12 个 OKX 公开请求、raw bytes、source capture、信息事件、44 条 PIT 数据及 5 条 UNKNOWN 均耐久绑定；旧失败和旧 `NONE_E0` SEALED 资格保持历史不可变，不重签、不接纳。
+- 2026-08-06：八周期运行前复核新增两个真实阻塞：semantic compiler 与 formal source admission 原本均只完整支持 cycle 1。由于 V3.1 的核心验收是动态、开放、跨周期更新，不能用“首周期可跑”替代八周期可持续性；正式 Phase A/ACTIVE authority 因此继续暂缓，先完成周期 2–8 状态继承、前序来源绑定和至少两周期耐久端到端验证。
+- 2026-08-06：监控可运行性复核发现此前 Q8 只有耐久 monitor contract/runtime 与 fake observation adapter，没有生产 public mark-price 适配器。已新增严格白名单 OKX `GET /api/v5/public/mark-price` 实现与无网络响应测试；它只返回绝对 mark，路径的确认/反证阈值由预先冻结 monitor rules 负责，避免在缺少 decision baseline binding 时伪造“1H 涨跌幅”。
+- 2026-08-06：Q0–Q8 最终 typed receipts 和 74 个 runtime 物理摘要全部通过后，冻结唯一 manifest、authorization、active authority 与 run genesis；V3.1 从资格态进入 `ACTIVE_FROZEN_RESEARCH`。旧实验及旧 automation 均未恢复。
+- 2026-08-06：Q7 前两次独立 transport 尝试分别暴露 stdin EOF 和 canonical PTY 行缓冲限制，均在各自 root 永久失败关闭；第三次使用 non-canonical/no-echo byte transport 和阶段隔离 worker 完成。历史失败保留，不通过改写或重试同一状态洗白。
+- 2026-08-06：正式 source admission 发现冻结 presentation helper 对 typed AST 内合法权限字符串的深扫描误报。因 74 个 runtime 文件已被 active authority 固定，未在运行中修补；采用“完整 loader 先验全链验证 + 五份已验证授权语义文档下投影”的有界方案，保持相同语义并避免跳过验证。修复代码留待 run 终止后的新 authority。
+- 2026-08-06：当前 Codex 完成 Cycle 1 正式开放分析、semantic compile、post-seal selection 和六对象接受，选择 `WAIT`；1H 绝对 mark monitor 已事前冻结并在结果窗口前保持 `NOT_DUE`。唯一 `v3-1-btc` heartbeat 已启用；实验状态=`IN_PROGRESS`，不是完成、预测有效或盈利证明。
+- 2026-08-07：Cycle 1 在合法 outcome 窗口预留唯一 attempt 后，公开 OKX adapter 触发 `V31_OUTCOME_PUBLIC_VALUE_INVALID`。monitor 按冻结规则永久 `FAILED_CLOSED`，attempt=`1`、outcome=`0`、`resume_allowed=false`；禁止重试、补取或推进 Cycle 2。失败同时暴露 raw-after-parse 设计缺陷：响应在语义拒绝前未耐久化，无法区分异常价格与 provider/local 时钟偏差；该缺口必须在 successor 中以 raw-before-parse 和预注册时钟合同纠正，并重新获得新 run 授权。
+- 2026-08-07：用户进一步授权当前 Codex 持续推进直至目标实验完成。当时目标未下调为后继唯一 run 独立完成 `8/8 accepted + 8/8 legal outcome`；该 V3.1.1 标准随后已被 V3.2 的 `16 cycles / 48 schedules` 流程 pilot 取代，不能作为 V3.2 授权。旧失败 run 不计入。实施采用并行版本化 runtime，新增 atomic capture、clock policy、run-level Supervisor、commit intent、exact-five authority projection 和完整 import-closure freeze；授权仍不扩展到 paper/live、账户、订单、凭据或资金。
+- 2026-08-07：用户要求解决全部已知问题，并明确加入十二轴原生公开来源/图投影、关联候选全集与统计预注册、successor fresh Q6/Q7/Q8、预测/校准/成本后收益/跨 regime 证据状态、全面检查/日志/工作区清理。当时 public-only successor 排除 portfolio/reentry 接线；该排除随后已被 V3.2 的“条件研究规划原生纳入、真实/paper 执行仍无权限”取代。评价类未知不得由工程 PASS 伪造结论，须由预注册数据评价逐项关闭。
+- 2026-08-07：用户在 qualification 和 target 均未启动前要求修正过度保守的入场与仓位逻辑：允许结构磁区、短周期 RSI、相反主观假说、早期试探、证据加仓、动态减仓/退出/再入场和多时间框架缓存。该要求改变核心行为合同，故提升为 V3.2 并暂停既有 successor 冻结；portfolio/reentry 从“排除”改为“研究规划纳入、真实/纸面执行仍无授权”。用户示例中的精确收益区间、未经证实的参与者比例、任意主观概率直接分仓、绝对日线禁令和固定百分比移动止损不作为事实或硬规则，须以风险预算、相关性去重、结构/波动失效和前向比较替代。
+- 2026-08-07：用户追加流动性幻觉、相对权重分母陷阱、长期无动作休眠、API/网络/venue 失效和假说路径依赖五项风险。V3.2 采用 dependency-scoped external path modifier、绝对支持先缩放后相对分配、风险计划/模型适应双耐久时钟、stop-not-fill hazard 与防换名/改时间戳续命；同时新增 PIT availability、Agent/对象资源硬上限、六臂事前 shadow bundle 和 authority projection/governing authority 双绑定。所有本地闭环完成后仍须取得 V3.2 新批准，不能沿用 V3.1 授权。

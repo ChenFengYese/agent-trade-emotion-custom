@@ -1,0 +1,1074 @@
+from __future__ import annotations
+
+from copy import deepcopy
+import unittest
+
+from tests import test_theory_paper_v2_v32_agent_lifecycle as lifecycle_fixture
+from tests import test_theory_paper_v2_v32_dynamic_action_plan as action_fixture
+from trade_system.theory_paper_v2.application.v32_agent_semantic_compiler import (
+    PROPOSAL_COMPILE_RECEIPT_DIGEST_FIELD,
+    PROPOSAL_SEMANTIC_OUTPUT_DIGEST_FIELD,
+    SELECTION_COMPILE_RECEIPT_DIGEST_FIELD,
+    SELECTION_SEMANTIC_OUTPUT_DIGEST_FIELD,
+    V32AgentSemanticCompilerError,
+    build_v32_proposal_semantic_output_v1,
+    build_v32_selection_semantic_output_v1,
+    canonical_v32_agent_semantic_json_v1,
+    compile_v32_proposal_delivery_v1,
+    compile_v32_selection_delivery_v1,
+    verify_v32_final_action_plan_exact_match_v1,
+    verify_v32_proposal_semantic_compile_receipt_v1,
+    verify_v32_selection_semantic_compile_receipt_v1,
+)
+from trade_system.theory_paper_v2.domain.contracts.canonical import (
+    canonical_digest,
+    self_digest,
+)
+from trade_system.theory_paper_v2.domain.v32_agent_lifecycle import (
+    ACTION_EVALUATION_DIGEST_FIELD,
+    ACTION_EVALUATION_SCHEMA_ID,
+    AGENT_CONSUMPTION_DIGEST_FIELD,
+    AGENT_CONSUMPTION_SCHEMA_ID,
+    AGENT_DELIVERY_DIGEST_FIELD,
+    AGENT_DELIVERY_SCHEMA_ID,
+    AGENT_INPUT_CONTEXT_DIGEST_FIELD,
+    AGENT_INPUT_CONTEXT_SCHEMA_ID,
+    PROPOSAL_PACKET_DIGEST_FIELD,
+    PROPOSAL_PACKET_SCHEMA_ID,
+    SELECTION_PACKET_DIGEST_FIELD,
+    SELECTION_PACKET_SCHEMA_ID,
+    build_v32_action_evaluation_v1,
+    build_v32_agent_consumption_v1,
+    build_v32_agent_delivery_v1,
+    build_v32_agent_input_context_v1,
+    build_v32_selection_canonical_packet_v1,
+)
+from trade_system.theory_paper_v2.domain.v32_dynamic_action_plan import (
+    build_v32_dynamic_action_plan_v1,
+)
+from trade_system.theory_paper_v2.domain import v32_dynamic_research as dynamic_domain
+from trade_system.theory_paper_v2.domain.v32_dynamic_research import (
+    build_v32_dynamic_research_state_v1,
+)
+
+
+def _context(stage: str, packet: dict, *, created_at: str) -> tuple[dict, dict]:
+    schema_id = (
+        PROPOSAL_PACKET_SCHEMA_ID if stage == "PROPOSAL" else SELECTION_PACKET_SCHEMA_ID
+    )
+    digest_field = (
+        PROPOSAL_PACKET_DIGEST_FIELD
+        if stage == "PROPOSAL"
+        else SELECTION_PACKET_DIGEST_FIELD
+    )
+    packet_binding = lifecycle_fixture._embedded(
+        f"semantic-{stage.lower()}-packet", packet, schema_id, digest_field
+    )
+    context = build_v32_agent_input_context_v1(
+        agent_stage=stage,
+        canonical_packet=packet,
+        canonical_packet_binding=packet_binding,
+        created_at=created_at,
+    )
+    binding = lifecycle_fixture._embedded(
+        f"semantic-{stage.lower()}-context",
+        context,
+        AGENT_INPUT_CONTEXT_SCHEMA_ID,
+        AGENT_INPUT_CONTEXT_DIGEST_FIELD,
+    )
+    return context, binding
+
+
+def _delivery_chain(
+    context: dict,
+    context_binding: dict,
+    payload: str,
+    *,
+    reserved_at: str,
+    delivered_at: str,
+    consumed_at: str,
+) -> tuple[dict, dict, dict, dict]:
+    stage = context["agent_stage"].lower()
+    delivery = build_v32_agent_delivery_v1(
+        agent_input_context=context,
+        agent_input_context_binding=context_binding,
+        reserved_at=reserved_at,
+        delivered_at=delivered_at,
+        payload_utf8=payload,
+    )
+    delivery_binding = lifecycle_fixture._embedded(
+        f"semantic-{stage}-delivery",
+        delivery,
+        AGENT_DELIVERY_SCHEMA_ID,
+        AGENT_DELIVERY_DIGEST_FIELD,
+    )
+    consumption = build_v32_agent_consumption_v1(
+        agent_input_context=context,
+        agent_input_context_binding=context_binding,
+        agent_delivery=delivery,
+        agent_delivery_binding=delivery_binding,
+        consumed_at=consumed_at,
+    )
+    consumption_binding = lifecycle_fixture._embedded(
+        f"semantic-{stage}-consumption",
+        consumption,
+        AGENT_CONSUMPTION_SCHEMA_ID,
+        AGENT_CONSUMPTION_DIGEST_FIELD,
+    )
+    return delivery, delivery_binding, consumption, consumption_binding
+
+
+def _risk_arithmetic() -> dict[str, str]:
+    return {
+        "reference_risk_upper_bound": "1",
+        "subjective_plausibility_tier": "HIGH",
+        "residual_uncertainty_quality": "QUALIFIED",
+        "agent_reference_risk_ceiling": "1",
+        "calculation_policy": (
+            "AGENT_CEILING_ONLY_UPPER_BOUND_TIMES_MIN_SUBJECTIVE_TIER_AND_"
+            "RESIDUAL_OBJECTIVE_QUALITY_DERIVED_BY_SEALED_PLAN"
+        ),
+    }
+
+
+def _candidate_rows(plan: dict | None = None) -> list[dict]:
+    risk_digest = canonical_digest(_risk_arithmetic())
+    rows = [
+        {
+            "candidate_id": "open-long",
+            "action_kind": "OPEN_PROBE",
+            "direction": "LONG",
+            "action_key": "OPEN_PROBE:LONG",
+            "feasibility": "ELIGIBLE",
+            "block_reasons": ["NONE"],
+            "evidence_refs": ["c-long", "h-long", "z-main"],
+            "risk_reference_units": "0.36",
+            "risk_arithmetic_digest": risk_digest,
+        },
+        {
+            "candidate_id": "open-short",
+            "action_kind": "OPEN_PROBE",
+            "direction": "SHORT",
+            "action_key": "OPEN_PROBE:SHORT",
+            "feasibility": "ELIGIBLE",
+            "block_reasons": ["NONE"],
+            "evidence_refs": ["c-short", "h-short", "z-main"],
+            "risk_reference_units": "0.24",
+            "risk_arithmetic_digest": risk_digest,
+        },
+        {
+            "candidate_id": "wait",
+            "action_kind": "WAIT",
+            "direction": "NONE",
+            "action_key": "WAIT:NONE",
+            "feasibility": "ELIGIBLE",
+            "block_reasons": ["NONE"],
+            "evidence_refs": [],
+            "risk_reference_units": "0",
+            "risk_arithmetic_digest": risk_digest,
+        },
+    ]
+    if plan is not None:
+        plan_candidates = {
+            row["candidate_id"]: row for row in plan["candidates"]
+        }
+        allocations = {
+            row["cluster_id"]: row["reference_risk"]
+            for row in plan["cluster_risk_allocations"]
+        }
+        for row in rows:
+            candidate = plan_candidates[row["candidate_id"]]
+            row["evidence_refs"] = sorted(
+                set(candidate["cluster_ids"])
+                | set(candidate["hypothesis_ids"])
+                | set(candidate["zone_ids"])
+            )
+            row["risk_reference_units"] = (
+                str(
+                    sum(
+                        (
+                            __import__("decimal").Decimal(
+                                allocations[cluster_id]
+                            )
+                            for cluster_id in candidate["cluster_ids"]
+                        ),
+                        __import__("decimal").Decimal("0"),
+                    )
+                )
+                if candidate["cluster_ids"]
+                else "0"
+            )
+    return rows
+
+
+def _market_bound_dynamic_state(proposal_packet: dict) -> dict:
+    """Bind the Agent fixture to exact citable PIT evidence and graph closure."""
+
+    chain = lifecycle_fixture._formal_market_chain(
+        run_id=proposal_packet["run_id"],
+        cycle=proposal_packet["cycle_index"],
+        decision_time=proposal_packet["decision_time"],
+        authority_projection=proposal_packet["support_documents"][
+            "active_authority_projection"
+        ],
+    )
+    original = deepcopy(action_fixture._dynamic_state())
+    closure_rows = [
+        row
+        for row in chain["graph_registry"]["evidence_dependency_closure"]
+        if row["evidence_digest"]
+        in chain["pit_registry"]["members"]
+        and not any(
+            group.startswith("AXIS:") for group in row["dependency_group_ids"]
+        )
+    ]
+    if len(closure_rows) < 8:
+        raise AssertionError("formal fixture lacks enough citable evidence")
+    closure_by_digest = {
+        row["evidence_digest"]: row for row in closure_rows
+    }
+    cursor = 0
+
+    def evidence(count: int) -> tuple[list[str], set[str]]:
+        nonlocal cursor
+        selected = [closure_rows[(cursor + index) % len(closure_rows)] for index in range(count)]
+        cursor += count
+        return (
+            sorted({row["evidence_digest"] for row in selected}),
+            set().union(*(set(row["dependency_group_ids"]) for row in selected)),
+        )
+
+    common_group = closure_rows[0]["dependency_group_ids"][0]
+    unknown_groups = sorted(
+        group
+        for group in chain["graph_registry"]["members"]
+        if group.startswith("AXIS:")
+    )
+    unknowns = deepcopy(original["unknowns"])
+    for index, row in enumerate(unknowns):
+        row["dependency_refs"] = [unknown_groups[index]]
+
+    zones = deepcopy(original["zones"])
+    zone_fields = (
+        "evidence_refs",
+        "touch_refs",
+        "reaction_refs",
+        "volume_at_price_refs",
+        "dwell_time_refs",
+        "round_number_refs",
+        "orderbook_flow_refs",
+        "leverage_refs",
+        "options_refs",
+    )
+    for row in zones:
+        groups = {common_group}
+        for field in zone_fields:
+            refs, required = evidence(len(row[field])) if row[field] else ([], set())
+            row[field] = refs
+            groups.update(required)
+        row["dependency_groups"] = sorted(groups)
+        row["semantic_fingerprint"] = dynamic_domain._zone_fingerprint(row)
+
+    hypotheses = deepcopy(original["hypotheses"])
+    hypothesis_fields = (
+        "source_refs",
+        "supporting_refs",
+        "opposing_refs",
+        "tier_update_refs",
+        "renewal_evidence_refs",
+    )
+    for row in hypotheses:
+        groups = {common_group}
+        for field in hypothesis_fields:
+            refs, required = evidence(len(row[field])) if row[field] else ([], set())
+            row[field] = refs
+            groups.update(required)
+        if row["hypothesis_id"] == "h-long":
+            # This is the sole HIGH fixture.  Bind it to genuinely different
+            # material observables rather than treating two timeframes from the
+            # same price-candle process as independent evidence.
+            admitted_datums = [
+                datum
+                for datum in chain["analysis_bundle"]["datums"]
+                if datum["status"] != "UNKNOWN"
+                and datum["pit_datum_digest"] in closure_by_digest
+            ]
+
+            def datum_for_family(family: str) -> str:
+                family_group = f"OBSERVABLE_FAMILY:{family}"
+                matches = sorted(
+                    datum["pit_datum_digest"]
+                    for datum in admitted_datums
+                    if family_group
+                    in closure_by_digest[datum["pit_datum_digest"]][
+                        "dependency_group_ids"
+                    ]
+                )
+                if not matches:
+                    raise AssertionError(
+                        f"formal fixture lacks admitted {family} evidence"
+                    )
+                return matches[0]
+
+            row["source_refs"] = sorted(
+                [
+                    datum_for_family("PRICE_ACTION"),
+                    datum_for_family("FUNDING_CROWDING"),
+                ]
+            )
+            row["supporting_refs"] = sorted(
+                [
+                    datum_for_family("POSITIONING"),
+                    datum_for_family("ORDERBOOK_LIQUIDITY"),
+                ]
+            )
+            row["opposing_refs"] = [datum_for_family("TRADE_FLOW")]
+            groups = {
+                common_group,
+                *(
+                    dependency
+                    for field in hypothesis_fields
+                    for evidence_ref in row[field]
+                    for dependency in closure_by_digest[evidence_ref][
+                        "dependency_group_ids"
+                    ]
+                ),
+            }
+        row["dependency_groups"] = sorted(groups)
+        row["semantic_fingerprint"] = dynamic_domain._hypothesis_fingerprint(row)
+
+    clusters = []
+    for direction, cluster_id in (
+        ("LONG", "c-long"),
+        ("SHORT", "c-short"),
+        ("NEUTRAL", "c-neutral"),
+    ):
+        members = sorted(
+            row["hypothesis_id"]
+            for row in hypotheses
+            if row["direction"] == direction
+        )
+        clusters.append(
+            {
+                "cluster_id": cluster_id,
+                "member_hypothesis_ids": members,
+                "direction": direction,
+                "shared_dependency_groups": [common_group],
+                "aggregate_tier": max(
+                    (
+                        row["subjective_plausibility_tier"]
+                        for row in hypotheses
+                        if row["hypothesis_id"] in members
+                    ),
+                    key={"EXTREME_UNCERTAINTY": 0, "LOW": 1, "HIGH": 2}.__getitem__,
+                ),
+                "aggregation_method": "MAX_ACTIONABLE_MEMBER_TIER_NO_SUM",
+            }
+        )
+    return build_v32_dynamic_research_state_v1(
+        run_id=proposal_packet["run_id"],
+        cycle_index=proposal_packet["cycle_index"],
+        as_of=proposal_packet["decision_time"],
+        frame_mode="FULL_CONTEXT",
+        previous_state_digest=None,
+        market_regime_state={
+            "regime": "TREND_UP",
+            "evidence_refs": [
+                next(row for row in hypotheses if row["hypothesis_id"] == "h-long")[
+                    "source_refs"
+                ][0]
+            ],
+            "counter_evidence_refs": [
+                next(row for row in hypotheses if row["hypothesis_id"] == "h-long")[
+                    "opposing_refs"
+                ][0]
+            ],
+            "expires_at": original["market_regime_state"]["expires_at"],
+            "previous_regime": None,
+            "transition_evidence_refs": [],
+        },
+        unknowns=unknowns,
+        zones=zones,
+        hypotheses=hypotheses,
+        path_modifiers=original["path_modifiers"],
+        dependency_clusters=clusters,
+    )
+
+
+def _plan_variants(
+    dynamic_state: dict,
+    *,
+    max_wait_cycles_before_review: int = 8,
+    max_inactivity_seconds: int = 7200,
+) -> list[dict]:
+    variants: list[dict] = []
+    candidate_order = ["open-long", "open-short", "wait"]
+    for selected in candidate_order:
+        args = deepcopy(action_fixture._flat_args(dynamic_state=dynamic_state))
+        args["wait_assessment"]["review_deadline"] = "2026-08-07T00:30:00Z"
+        args["inactivity_opportunity_watchdog"][
+            "next_watchdog_review_at"
+        ] = "2026-08-07T00:30:00Z"
+        args["inactivity_opportunity_watchdog"]["inactivity_since"] = (
+            dynamic_state["as_of"]
+        )
+        args["inactivity_opportunity_watchdog"][
+            "model_adaptation_inactivity_since"
+        ] = dynamic_state["as_of"]
+        clusters = {
+            row["cluster_id"]: row for row in dynamic_state["dependency_clusters"]
+        }
+        pit_refs = sorted(
+            {
+                ref
+                for row in dynamic_state["hypotheses"]
+                for field in ("source_refs", "supporting_refs", "opposing_refs")
+                for ref in row[field]
+            }
+            | {
+                ref
+                for row in dynamic_state["zones"]
+                for field in (
+                    "evidence_refs",
+                    "touch_refs",
+                    "reaction_refs",
+                    "volume_at_price_refs",
+                    "dwell_time_refs",
+                    "round_number_refs",
+                    "orderbook_flow_refs",
+                    "leverage_refs",
+                    "options_refs",
+                )
+                for ref in row[field]
+            }
+        )
+        for candidate in args["candidates"]:
+            if candidate["cluster_ids"]:
+                candidate["hypothesis_ids"] = sorted(
+                    {
+                        hypothesis_id
+                        for cluster_id in candidate["cluster_ids"]
+                        for hypothesis_id in clusters[cluster_id][
+                            "member_hypothesis_ids"
+                        ]
+                    }
+                )
+        for obligation in args["reentry_obligations"]:
+            obligation["parent_hypothesis_ids"] = sorted(
+                {
+                    hypothesis_id
+                    for cluster_id in obligation["supporting_cluster_ids"]
+                    for hypothesis_id in clusters[cluster_id][
+                        "member_hypothesis_ids"
+                    ]
+                }
+            )
+        args["inactivity_opportunity_watchdog"][
+            "max_wait_cycles_before_review"
+        ] = max_wait_cycles_before_review
+        args["inactivity_opportunity_watchdog"][
+            "max_inactivity_seconds"
+        ] = max_inactivity_seconds
+        args["selected_candidate_id"] = selected
+        args["alternative_candidate_rank"] = [
+            candidate_id for candidate_id in candidate_order if candidate_id != selected
+        ]
+        if selected == "wait":
+            args["wait_assessment"] = action_fixture._wait(
+                [
+                    {
+                        "candidate_id": candidate_id,
+                        "dominance_reason": (
+                            "INFORMATION_VALUE_DOMINATES_UNTIL_DEADLINE"
+                        ),
+                        "evidence_refs": [
+                            f"distinguishing-observation:{candidate_id}"
+                        ],
+                        "rationale": (
+                            "one bounded observation dominates immediate reference risk"
+                        ),
+                    }
+                    for candidate_id in ("open-long", "open-short")
+                ]
+            )
+            args["wait_assessment"]["review_deadline"] = (
+                "2026-08-07T00:30:00Z"
+            )
+        plan = build_v32_dynamic_action_plan_v1(**args)
+        variants.append(
+            {
+                "variant_id": f"variant::{selected}",
+                "candidate_id": selected,
+                "dynamic_action_plan": plan,
+                "dynamic_action_plan_digest": plan["dynamic_action_plan_digest"],
+            }
+        )
+    return sorted(variants, key=lambda row: row["candidate_id"])
+
+
+def _full_fixture(
+    *,
+    max_wait_cycles_before_review: int = 8,
+    max_inactivity_seconds: int = 7200,
+) -> dict:
+    proposal_packet = lifecycle_fixture._proposal_packet()
+    proposal_context, proposal_context_binding = _context(
+        "PROPOSAL", proposal_packet, created_at="2026-08-07T00:16:00Z"
+    )
+    dynamic = _market_bound_dynamic_state(proposal_packet)
+    variants = _plan_variants(
+        dynamic,
+        max_wait_cycles_before_review=max_wait_cycles_before_review,
+        max_inactivity_seconds=max_inactivity_seconds,
+    )
+    proposal_output = build_v32_proposal_semantic_output_v1(
+        proposal_input_context=proposal_context,
+        current_dynamic_research_state=dynamic,
+        reference_context="FLAT_RESEARCH_INTENT",
+        risk_arithmetic=_risk_arithmetic(),
+        candidate_rows=_candidate_rows(variants[0]["dynamic_action_plan"]),
+        sealed_plan_variants=variants,
+    )
+    proposal_payload = canonical_v32_agent_semantic_json_v1(proposal_output)
+    (
+        proposal_delivery,
+        proposal_delivery_binding,
+        proposal_consumption,
+        proposal_consumption_binding,
+    ) = _delivery_chain(
+        proposal_context,
+        proposal_context_binding,
+        proposal_payload,
+        reserved_at="2026-08-07T00:16:10Z",
+        delivered_at="2026-08-07T00:16:20Z",
+        consumed_at="2026-08-07T00:16:30Z",
+    )
+    proposal_receipt = compile_v32_proposal_delivery_v1(
+        proposal_input_context=proposal_context,
+        proposal_delivery=proposal_delivery,
+        proposal_consumption=proposal_consumption,
+        compiled_at="2026-08-07T00:16:40Z",
+    )
+    dynamic_binding = lifecycle_fixture._embedded(
+        "semantic-compiled-dynamic",
+        proposal_receipt["compiled_dynamic_research_state"],
+        "theory_paper_v32_dynamic_research_state_v1",
+        "dynamic_research_state_digest",
+    )
+    evaluation_binding = lifecycle_fixture._embedded(
+        "semantic-sealed-evaluation",
+        proposal_receipt["sealed_action_evaluation"],
+        ACTION_EVALUATION_SCHEMA_ID,
+        ACTION_EVALUATION_DIGEST_FIELD,
+    )
+    selection_packet = build_v32_selection_canonical_packet_v1(
+        proposal_input_context=proposal_context,
+        proposal_input_context_binding=proposal_context_binding,
+        proposal_delivery=proposal_delivery,
+        proposal_delivery_binding=proposal_delivery_binding,
+        proposal_consumption=proposal_consumption,
+        proposal_consumption_binding=proposal_consumption_binding,
+        compiled_dynamic_research_state=proposal_receipt[
+            "compiled_dynamic_research_state"
+        ],
+        compiled_dynamic_research_state_binding=dynamic_binding,
+        sealed_action_evaluation=proposal_receipt["sealed_action_evaluation"],
+        sealed_action_evaluation_binding=evaluation_binding,
+        prepared_at="2026-08-07T00:16:45Z",
+    )
+    selection_context, selection_context_binding = _context(
+        "SELECTION", selection_packet, created_at="2026-08-07T00:16:50Z"
+    )
+    selection_output = build_v32_selection_semantic_output_v1(
+        selection_input_context=selection_context,
+        selected_candidate_id="open-short",
+    )
+    selection_payload = canonical_v32_agent_semantic_json_v1(selection_output)
+    (
+        selection_delivery,
+        selection_delivery_binding,
+        selection_consumption,
+        selection_consumption_binding,
+    ) = _delivery_chain(
+        selection_context,
+        selection_context_binding,
+        selection_payload,
+        reserved_at="2026-08-07T00:17:00Z",
+        delivered_at="2026-08-07T00:17:10Z",
+        consumed_at="2026-08-07T00:17:20Z",
+    )
+    selection_receipt = compile_v32_selection_delivery_v1(
+        proposal_compile_receipt=proposal_receipt,
+        selection_input_context=selection_context,
+        selection_delivery=selection_delivery,
+        selection_consumption=selection_consumption,
+        compiled_at="2026-08-07T00:17:30Z",
+    )
+    return locals()
+
+
+class V32AgentSemanticCompilerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.fx = _full_fixture()
+
+    def _proposal_chain_for_payload(self, payload: str):
+        return _delivery_chain(
+            self.fx["proposal_context"],
+            self.fx["proposal_context_binding"],
+            payload,
+            reserved_at="2026-08-07T00:16:10Z",
+            delivered_at="2026-08-07T00:16:20Z",
+            consumed_at="2026-08-07T00:16:30Z",
+        )
+
+    def _selection_chain_for_payload(self, payload: str):
+        return _delivery_chain(
+            self.fx["selection_context"],
+            self.fx["selection_context_binding"],
+            payload,
+            reserved_at="2026-08-07T00:17:00Z",
+            delivered_at="2026-08-07T00:17:10Z",
+            consumed_at="2026-08-07T00:17:20Z",
+        )
+
+    def test_two_stage_round_trip_binds_exact_bytes_and_consumptions(self) -> None:
+        proposal_receipt = self.fx["proposal_receipt"]
+        selection_receipt = self.fx["selection_receipt"]
+        self.assertEqual(
+            proposal_receipt["proposal_semantic_output_digest"],
+            self.fx["proposal_output"][PROPOSAL_SEMANTIC_OUTPUT_DIGEST_FIELD],
+        )
+        self.assertEqual(
+            proposal_receipt["proposal_consumption_digest"],
+            self.fx["proposal_consumption"][AGENT_CONSUMPTION_DIGEST_FIELD],
+        )
+        self.assertEqual(selection_receipt["selected_candidate_id"], "open-short")
+        self.assertEqual(
+            selection_receipt["selection_consumption_digest"],
+            self.fx["selection_consumption"][AGENT_CONSUMPTION_DIGEST_FIELD],
+        )
+        self.assertEqual(
+            verify_v32_proposal_semantic_compile_receipt_v1(
+                proposal_receipt,
+                proposal_input_context=self.fx["proposal_context"],
+                proposal_delivery=self.fx["proposal_delivery"],
+                proposal_consumption=self.fx["proposal_consumption"],
+            ),
+            proposal_receipt[PROPOSAL_COMPILE_RECEIPT_DIGEST_FIELD],
+        )
+        self.assertEqual(
+            verify_v32_selection_semantic_compile_receipt_v1(
+                selection_receipt,
+                proposal_compile_receipt=proposal_receipt,
+                selection_input_context=self.fx["selection_context"],
+                selection_delivery=self.fx["selection_delivery"],
+                selection_consumption=self.fx["selection_consumption"],
+            ),
+            selection_receipt[SELECTION_COMPILE_RECEIPT_DIGEST_FIELD],
+        )
+
+    def test_every_eligible_candidate_has_exactly_one_variant(self) -> None:
+        receipt = self.fx["proposal_receipt"]
+        self.assertEqual(
+            sorted(row["candidate_id"] for row in receipt["sealed_plan_variants"]),
+            receipt["eligible_candidate_ids"],
+        )
+        self.assertEqual(len(receipt["sealed_plan_variants"]), 3)
+
+    def test_evaluation_and_plan_share_one_post_modifier_risk_truth(self) -> None:
+        evaluation_rows = {
+            row["candidate_id"]: row
+            for row in self.fx["proposal_receipt"]["sealed_action_evaluation"][
+                "candidate_rows"
+            ]
+        }
+        for variant in self.fx["proposal_receipt"]["sealed_plan_variants"]:
+            with self.subTest(candidate_id=variant["candidate_id"]):
+                plan = variant["dynamic_action_plan"]
+                self.assertEqual(
+                    plan["selected_candidate_reference_risk_budget"],
+                    evaluation_rows[variant["candidate_id"]][
+                        "risk_reference_units"
+                    ],
+                )
+                self.assertEqual(
+                    plan["current_executable_reference_risk_budget"], "0"
+                )
+
+    def test_evaluation_candidate_risk_cannot_drift_from_plan_allocations(
+        self,
+    ) -> None:
+        state = self.fx["proposal_output"]["current_dynamic_research_state"]
+        candidate_rows = deepcopy(_candidate_rows())
+        next(
+            row for row in candidate_rows if row["candidate_id"] == "open-long"
+        )["risk_reference_units"] = "0.35"
+
+        with self.assertRaisesRegex(
+            V32AgentSemanticCompilerError,
+            "V32_AGENT_CANDIDATE_BINDING_INVALID",
+        ):
+            build_v32_proposal_semantic_output_v1(
+                proposal_input_context=self.fx["proposal_context"],
+                current_dynamic_research_state=state,
+                reference_context="FLAT_RESEARCH_INTENT",
+                risk_arithmetic=_risk_arithmetic(),
+                candidate_rows=candidate_rows,
+                sealed_plan_variants=_plan_variants(state),
+            )
+
+    def test_resigned_state_cannot_exceed_contract_hypothesis_ttl(self) -> None:
+        state = deepcopy(
+            self.fx["proposal_output"]["current_dynamic_research_state"]
+        )
+        action_thesis = next(
+            row
+            for row in state["hypotheses"]
+            if row["hypothesis_id"] == "h-action-long"
+        )
+        action_thesis["expires_at"] = "2026-08-07T02:00:00Z"
+        state = self_digest(state, "dynamic_research_state_digest")
+
+        with self.assertRaisesRegex(
+            V32AgentSemanticCompilerError,
+            "V32_AGENT_HYPOTHESIS_TTL_POLICY_INVALID",
+        ):
+            build_v32_proposal_semantic_output_v1(
+                proposal_input_context=self.fx["proposal_context"],
+                current_dynamic_research_state=state,
+                reference_context="FLAT_RESEARCH_INTENT",
+                risk_arithmetic=_risk_arithmetic(),
+                candidate_rows=_candidate_rows(),
+                sealed_plan_variants=_plan_variants(state),
+            )
+
+    def test_noncanonical_proposal_json_is_rejected(self) -> None:
+        payload = " " + self.fx["proposal_payload"]
+        delivery, _, consumption, _ = self._proposal_chain_for_payload(payload)
+        with self.assertRaisesRegex(
+            V32AgentSemanticCompilerError,
+            "V32_AGENT_SEMANTIC_PAYLOAD_NOT_CANONICAL",
+        ):
+            compile_v32_proposal_delivery_v1(
+                proposal_input_context=self.fx["proposal_context"],
+                proposal_delivery=delivery,
+                proposal_consumption=consumption,
+                compiled_at="2026-08-07T00:16:40Z",
+            )
+
+    def test_duplicate_key_proposal_json_is_rejected(self) -> None:
+        payload = '{"schema_id":"duplicate",' + self.fx["proposal_payload"][1:]
+        delivery, _, consumption, _ = self._proposal_chain_for_payload(payload)
+        with self.assertRaisesRegex(
+            V32AgentSemanticCompilerError, "V32_AGENT_SEMANTIC_PAYLOAD_INVALID"
+        ):
+            compile_v32_proposal_delivery_v1(
+                proposal_input_context=self.fx["proposal_context"],
+                proposal_delivery=delivery,
+                proposal_consumption=consumption,
+                compiled_at="2026-08-07T00:16:40Z",
+            )
+
+    def test_future_outcome_or_account_field_cannot_be_laundered(self) -> None:
+        for field in ("future_outcome", "account_state", "fill", "pnl"):
+            output = deepcopy(self.fx["proposal_output"])
+            output[field] = {"claimed": True}
+            output = self_digest(output, PROPOSAL_SEMANTIC_OUTPUT_DIGEST_FIELD)
+            payload = canonical_v32_agent_semantic_json_v1(output)
+            delivery, _, consumption, _ = self._proposal_chain_for_payload(payload)
+            with self.subTest(field=field), self.assertRaisesRegex(
+                V32AgentSemanticCompilerError, "V32_AGENT_PROPOSAL_OUTPUT_INVALID"
+            ):
+                compile_v32_proposal_delivery_v1(
+                    proposal_input_context=self.fx["proposal_context"],
+                    proposal_delivery=delivery,
+                    proposal_consumption=consumption,
+                    compiled_at="2026-08-07T00:16:40Z",
+                )
+
+    def test_missing_eligible_variant_fails_closed(self) -> None:
+        output = deepcopy(self.fx["proposal_output"])
+        output["sealed_plan_variants"].pop()
+        output = self_digest(output, PROPOSAL_SEMANTIC_OUTPUT_DIGEST_FIELD)
+        delivery, _, consumption, _ = self._proposal_chain_for_payload(
+            canonical_v32_agent_semantic_json_v1(output)
+        )
+        with self.assertRaisesRegex(
+            V32AgentSemanticCompilerError,
+            "V32_AGENT_PLAN_VARIANT_COVERAGE_INVALID",
+        ):
+            compile_v32_proposal_delivery_v1(
+                proposal_input_context=self.fx["proposal_context"],
+                proposal_delivery=delivery,
+                proposal_consumption=consumption,
+                compiled_at="2026-08-07T00:16:40Z",
+            )
+
+    def test_valid_variant_with_different_plan_material_is_rejected(self) -> None:
+        output = deepcopy(self.fx["proposal_output"])
+        target = next(
+            row
+            for row in output["sealed_plan_variants"]
+            if row["candidate_id"] == "open-short"
+        )
+        # Keep the alternative intrinsically valid under the exact proposal
+        # state, then prove that semantic compilation still rejects different
+        # sealed material.  Reusing the generic action fixture here would now
+        # fail earlier (correctly) because its cluster/hypothesis lineage is a
+        # different state.
+        drifted = deepcopy(target["dynamic_action_plan"])
+        drifted["plan_id"] = "drifted-plan-id"
+        drifted = self_digest(drifted, "dynamic_action_plan_digest")
+        target["dynamic_action_plan"] = drifted
+        target["dynamic_action_plan_digest"] = drifted[
+            "dynamic_action_plan_digest"
+        ]
+        output = self_digest(output, PROPOSAL_SEMANTIC_OUTPUT_DIGEST_FIELD)
+        delivery, _, consumption, _ = self._proposal_chain_for_payload(
+            canonical_v32_agent_semantic_json_v1(output)
+        )
+        with self.assertRaisesRegex(
+            V32AgentSemanticCompilerError,
+            "V32_AGENT_PLAN_VARIANT_MATERIAL_DRIFT",
+        ):
+            compile_v32_proposal_delivery_v1(
+                proposal_input_context=self.fx["proposal_context"],
+                proposal_delivery=delivery,
+                proposal_consumption=consumption,
+                compiled_at="2026-08-07T00:16:40Z",
+            )
+
+    def test_selection_packet_cannot_replace_sealed_risk_material(self) -> None:
+        changed_risk = deepcopy(_risk_arithmetic())
+        changed_risk.update(
+            {
+                "subjective_plausibility_tier": "LOW",
+                "agent_reference_risk_ceiling": "0.5",
+            }
+        )
+        changed_rows = deepcopy(_candidate_rows())
+        changed_risk_digest = canonical_digest(changed_risk)
+        for row in changed_rows:
+            row["risk_arithmetic_digest"] = changed_risk_digest
+            if row["candidate_id"] == "open-long":
+                row["risk_reference_units"] = "0.3"
+            elif row["candidate_id"] == "open-short":
+                row["risk_reference_units"] = "0.2"
+        changed_evaluation = build_v32_action_evaluation_v1(
+            run_id=self.fx["proposal_context"]["run_id"],
+            cycle_index=1,
+            evaluated_at="2026-08-07T00:16:40Z",
+            proposal_consumption_digest=self.fx["proposal_consumption"][
+                AGENT_CONSUMPTION_DIGEST_FIELD
+            ],
+            compiled_dynamic_state_digest=self.fx["proposal_receipt"][
+                "compiled_dynamic_research_state_digest"
+            ],
+            reference_context="FLAT_RESEARCH_INTENT",
+            risk_arithmetic=changed_risk,
+            candidate_rows=changed_rows,
+        )
+        dynamic_binding = lifecycle_fixture._embedded(
+            "semantic-risk-drift-dynamic",
+            self.fx["proposal_receipt"]["compiled_dynamic_research_state"],
+            "theory_paper_v32_dynamic_research_state_v1",
+            "dynamic_research_state_digest",
+        )
+        evaluation_binding = lifecycle_fixture._embedded(
+            "semantic-risk-drift-evaluation",
+            changed_evaluation,
+            ACTION_EVALUATION_SCHEMA_ID,
+            ACTION_EVALUATION_DIGEST_FIELD,
+        )
+        selection_packet = build_v32_selection_canonical_packet_v1(
+            proposal_input_context=self.fx["proposal_context"],
+            proposal_input_context_binding=self.fx["proposal_context_binding"],
+            proposal_delivery=self.fx["proposal_delivery"],
+            proposal_delivery_binding=self.fx["proposal_delivery_binding"],
+            proposal_consumption=self.fx["proposal_consumption"],
+            proposal_consumption_binding=self.fx["proposal_consumption_binding"],
+            compiled_dynamic_research_state=self.fx["proposal_receipt"][
+                "compiled_dynamic_research_state"
+            ],
+            compiled_dynamic_research_state_binding=dynamic_binding,
+            sealed_action_evaluation=changed_evaluation,
+            sealed_action_evaluation_binding=evaluation_binding,
+            prepared_at="2026-08-07T00:16:45Z",
+        )
+        selection_context, _ = _context(
+            "SELECTION", selection_packet, created_at="2026-08-07T00:16:50Z"
+        )
+        with self.assertRaisesRegex(
+            V32AgentSemanticCompilerError,
+            "V32_AGENT_SELECTION_PACKET_MATERIAL_DRIFT",
+        ):
+            build_v32_selection_semantic_output_v1(
+                selection_input_context=selection_context,
+                selected_candidate_id="open-short",
+            )
+
+    def test_proposal_compile_receipt_self_digest_laundering_is_rejected(self) -> None:
+        receipt = deepcopy(self.fx["proposal_receipt"])
+        receipt["eligible_candidate_ids"].reverse()
+        receipt = self_digest(receipt, PROPOSAL_COMPILE_RECEIPT_DIGEST_FIELD)
+        with self.assertRaisesRegex(
+            V32AgentSemanticCompilerError, "RECONSTRUCTION_MISMATCH"
+        ):
+            verify_v32_proposal_semantic_compile_receipt_v1(
+                receipt,
+                proposal_input_context=self.fx["proposal_context"],
+                proposal_delivery=self.fx["proposal_delivery"],
+                proposal_consumption=self.fx["proposal_consumption"],
+            )
+
+    def test_selection_cannot_supply_rank_plan_weight_or_risk(self) -> None:
+        for field, value in (
+            ("alternative_candidate_rank", ["wait"]),
+            ("dynamic_action_plan", {}),
+            ("weight", 99),
+            ("risk_arithmetic", {}),
+        ):
+            output = deepcopy(self.fx["selection_output"])
+            output[field] = value
+            output = self_digest(output, SELECTION_SEMANTIC_OUTPUT_DIGEST_FIELD)
+            delivery, _, consumption, _ = self._selection_chain_for_payload(
+                canonical_v32_agent_semantic_json_v1(output)
+            )
+            with self.subTest(field=field), self.assertRaisesRegex(
+                V32AgentSemanticCompilerError, "V32_AGENT_SELECTION_OUTPUT_INVALID"
+            ):
+                compile_v32_selection_delivery_v1(
+                    proposal_compile_receipt=self.fx["proposal_receipt"],
+                    selection_input_context=self.fx["selection_context"],
+                    selection_delivery=delivery,
+                    selection_consumption=consumption,
+                    compiled_at="2026-08-07T00:17:30Z",
+                )
+
+    def test_selection_reason_is_derived_only_from_sealed_refs(self) -> None:
+        output = deepcopy(self.fx["selection_output"])
+        output["selection_reason_refs"].append("new-unsealed-evidence")
+        output["selection_reason_refs"].sort()
+        output = self_digest(output, SELECTION_SEMANTIC_OUTPUT_DIGEST_FIELD)
+        delivery, _, consumption, _ = self._selection_chain_for_payload(
+            canonical_v32_agent_semantic_json_v1(output)
+        )
+        with self.assertRaisesRegex(
+            V32AgentSemanticCompilerError,
+            "V32_AGENT_SELECTION_OUTPUT_RECONSTRUCTION_MISMATCH",
+        ):
+            compile_v32_selection_delivery_v1(
+                proposal_compile_receipt=self.fx["proposal_receipt"],
+                selection_input_context=self.fx["selection_context"],
+                selection_delivery=delivery,
+                selection_consumption=consumption,
+                compiled_at="2026-08-07T00:17:30Z",
+            )
+
+    def test_selection_of_unknown_candidate_fails_closed(self) -> None:
+        output = deepcopy(self.fx["selection_output"])
+        output["selected_candidate_id"] = "invented-candidate"
+        output["selected_variant_id"] = "variant::invented-candidate"
+        output = self_digest(output, SELECTION_SEMANTIC_OUTPUT_DIGEST_FIELD)
+        delivery, _, consumption, _ = self._selection_chain_for_payload(
+            canonical_v32_agent_semantic_json_v1(output)
+        )
+        with self.assertRaisesRegex(
+            V32AgentSemanticCompilerError,
+            "V32_AGENT_SELECTION_CANDIDATE_NOT_ELIGIBLE",
+        ):
+            compile_v32_selection_delivery_v1(
+                proposal_compile_receipt=self.fx["proposal_receipt"],
+                selection_input_context=self.fx["selection_context"],
+                selection_delivery=delivery,
+                selection_consumption=consumption,
+                compiled_at="2026-08-07T00:17:30Z",
+            )
+
+    def test_noncanonical_selection_json_is_rejected(self) -> None:
+        delivery, _, consumption, _ = self._selection_chain_for_payload(
+            self.fx["selection_payload"] + "\n"
+        )
+        with self.assertRaisesRegex(
+            V32AgentSemanticCompilerError,
+            "V32_AGENT_SEMANTIC_PAYLOAD_NOT_CANONICAL",
+        ):
+            compile_v32_selection_delivery_v1(
+                proposal_compile_receipt=self.fx["proposal_receipt"],
+                selection_input_context=self.fx["selection_context"],
+                selection_delivery=delivery,
+                selection_consumption=consumption,
+                compiled_at="2026-08-07T00:17:30Z",
+            )
+
+    def test_final_plan_is_exact_selected_variant_and_binds_consumption(self) -> None:
+        receipt = self.fx["selection_receipt"]
+        final_plan = receipt["final_dynamic_action_plan"]
+        digest = verify_v32_final_action_plan_exact_match_v1(
+            final_plan,
+            selection_consumption_digest=self.fx["selection_consumption"][
+                AGENT_CONSUMPTION_DIGEST_FIELD
+            ],
+            proposal_compile_receipt=self.fx["proposal_receipt"],
+            selection_compile_receipt=receipt,
+            selection_input_context=self.fx["selection_context"],
+            selection_delivery=self.fx["selection_delivery"],
+            selection_consumption=self.fx["selection_consumption"],
+        )
+        self.assertEqual(digest, final_plan["dynamic_action_plan_digest"])
+
+        other_plan = next(
+            row["dynamic_action_plan"]
+            for row in self.fx["proposal_receipt"]["sealed_plan_variants"]
+            if row["candidate_id"] == "open-long"
+        )
+        with self.assertRaisesRegex(
+            V32AgentSemanticCompilerError,
+            "V32_AGENT_FINAL_PLAN_NOT_EXACT_SELECTED_VARIANT",
+        ):
+            verify_v32_final_action_plan_exact_match_v1(
+                other_plan,
+                selection_consumption_digest=self.fx["selection_consumption"][
+                    AGENT_CONSUMPTION_DIGEST_FIELD
+                ],
+                proposal_compile_receipt=self.fx["proposal_receipt"],
+                selection_compile_receipt=receipt,
+                selection_input_context=self.fx["selection_context"],
+                selection_delivery=self.fx["selection_delivery"],
+                selection_consumption=self.fx["selection_consumption"],
+            )
+
+    def test_wrong_selection_consumption_digest_fails_final_match(self) -> None:
+        with self.assertRaisesRegex(
+            V32AgentSemanticCompilerError,
+            "V32_AGENT_FINAL_PLAN_NOT_EXACT_SELECTED_VARIANT",
+        ):
+            verify_v32_final_action_plan_exact_match_v1(
+                self.fx["selection_receipt"]["final_dynamic_action_plan"],
+                selection_consumption_digest="f" * 64,
+                proposal_compile_receipt=self.fx["proposal_receipt"],
+                selection_compile_receipt=self.fx["selection_receipt"],
+                selection_input_context=self.fx["selection_context"],
+                selection_delivery=self.fx["selection_delivery"],
+                selection_consumption=self.fx["selection_consumption"],
+            )
+
+    def test_selection_receipt_self_digest_laundering_is_rejected(self) -> None:
+        receipt = deepcopy(self.fx["selection_receipt"])
+        receipt["selected_candidate_id"] = "open-long"
+        receipt = self_digest(receipt, SELECTION_COMPILE_RECEIPT_DIGEST_FIELD)
+        with self.assertRaisesRegex(
+            V32AgentSemanticCompilerError, "RECONSTRUCTION_MISMATCH"
+        ):
+            verify_v32_selection_semantic_compile_receipt_v1(
+                receipt,
+                proposal_compile_receipt=self.fx["proposal_receipt"],
+                selection_input_context=self.fx["selection_context"],
+                selection_delivery=self.fx["selection_delivery"],
+                selection_consumption=self.fx["selection_consumption"],
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

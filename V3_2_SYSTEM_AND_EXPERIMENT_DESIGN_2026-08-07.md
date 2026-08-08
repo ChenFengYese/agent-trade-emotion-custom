@@ -1,0 +1,691 @@
+# V3.2 动态进攻系统与实验设计
+
+状态：`V3_2_1_LOCAL_IMPLEMENTATION_VERIFIED_PRECOMMIT / FINAL_STATIC_AND_EXACT_COMMIT_PENDING / NO_AUTHORITY / NO_QUALIFICATION / NO_EXPERIMENT`
+
+日期：2026-08-07（2026-08-08 两次授权修订）
+
+需求入口：`requirements/2026-07-30-theory-paper-practice.md`
+
+理论入口：`CURRENT_RESEARCH_THEORY_v3_2_DYNAMIC_AGGRESSIVE.md`
+
+建议裁决：`V3_2_USER_RECOMMENDATION_ADJUDICATION_2026-08-07.md`
+
+权限：`PUBLIC_NON_ACCOUNT_ONLY / LOCAL / NONE_LOCAL_SIMULATION / executable=false`。设计中的动作、仓位、限价、止损、止盈均为研究计划；不得连接 paper/live、账户、订单、凭据或资金。
+
+---
+
+## 1. 设计结论
+
+现有 V3.1.1 修复可以继续作为可靠性底座，但不能直接启动原目标实验。截至 2026-08-07 的基线修复改变了三个核心合同：
+
+1. `UNKNOWN → WAIT` 改为 typed UNKNOWN；正常方向/原因不确定允许有界 probe；
+2. flat 三动作实验改为完整动态行为规划，并原生记录 hypothesis→risk tranche→reentry；
+3. “每个 1H outcome 完成后才能下一轮”改为 15 分钟 AnalysisClock 与独立 OutcomeClock，未到期结果不阻塞新轮。
+
+2026-08-08 的两次授权修订又增加治理和运行收敛合同：容量走可逆 typed compaction；客观 UNKNOWN 与有依据主观评估并存；人工公开证据只进未来 revision；环境 profile、派生审计、只读监督、same-run recovery 白名单和 exact Git commit 进入正式授权链。同时删除 0–100 主观风险映射，增加 typed 混沌 regime、耐久 reentry 预算、依赖投影缓存和未来执行逃生舱边界。该组合同已进入本地 production composition、28 组件 acceptance、runtime closure 与 full loader；提交前 V3.2 回归 `502/502 PASS`、Theory Paper V2 全量回归 `1187/1187 PASS`。但 exact commit、post-commit replay 与实际 qualification 尚未完成，不能据此生成 authority 或声称实验能力。
+
+因此不能把 V3.1.1 的 `8 accepted + 8 outcome` authority 换个理论文件继续使用。V3.2 必须有新 schema、runtime closure、qualification、authority 和目标 run；旧失败 run 和 V3.1.1 未启动设计保留，不回写。
+
+---
+
+## 2. 已知失败与 V3.2 纠正
+
+| 已知问题 | 根因 | V3.2 纠正 |
+|---|---|---|
+| 大量 WAIT | 一般不确定、事实失败和风险未知未分型；probe 不在正式动作域 | typed UNKNOWN；`OPEN_PROBE` 成为一等动作；WAIT 必须证明相邻 probe 被支配 |
+| 固定止盈错失延续 | target 被实现成 episode 终局；无 runner/reentry | target 变为管理事件；partial harvest、runner 和 reentry obligation |
+| 历史形态被弱化 | 只允许 observation，未形成一等状态/机制节点 | `ReflexiveLiquidityZone` + rejection/absorption/false-break/OTHER 竞争路径 |
+| 主观分数伪精确 | 0–100 的语言判断被线性映射为风险 | 仅保留 `EXTREME_UNCERTAINTY/LOW/HIGH`，执行语义固定为 `off/probe/normal`；不公开连续数值输入，不允许插值、求和放大或冒充概率 |
+| 多个故事重复放大 | dependency group 只约束证据，不约束风险分配 | `HypothesisDependencyCluster` 默认 max 聚合；多个 cluster 只切分固定总包络，不能累加放大 |
+| 固定轻仓/名义分配 | 仓位比例未按失效距离和成本比较 | 先分配 worst-case risk，再反推 reference scale/未来 quantity |
+| 确认后追价 | UNKNOWN 路径不能支持 OPEN/ADD | anticipatory/reaction/break/retest 四种 entry mode，分别设风险层级 |
+| 15 分钟策略被 1H monitor 阻塞 | research/monitor 串行单 outstanding outcome | AnalysisClock/OutcomeClock 分离；共享观察 tick 解析多个已到期 outcome |
+| 公开 adapter 失败丢 raw | parse-before-persist | transport/raw capture write-once 后解析，已有 v2 底座复用 |
+| research READY 覆盖 monitor FAILED | 多 checkpoint 无统一所有权 | V3.2 TickSupervisor 统一检查 analysis lane、source lane、outcome lane 与 commit intent |
+| current Agent 未真正收到新理论与当前市场证据 | 文档只有摘要/路径，旧 packet 又可能只含全 UNKNOWN 的历史投影 | 完整 UTF-8 theory semantic document + 由当前完整来源/图/PIT 原件确定性生成的有界市场图视图直接进入当前 root Codex，耐久消费 receipt；超限调用前失败关闭 |
+| support role 可被任意 self-digest 冒充 | key→schema/digest 未冻结 | exact support role spec；错角色、错 schema、错 digest field 全部拒绝 |
+| 磁区被误认成主力护盘 | zone 路径只在报告内竞争，外在假突破/流动性事件未横切绑定 | typed `ExternalPathModifier`，仅影响共享 zone/dependency 的假说、计划和 reentry |
+| 弱假说分母越小风险越大 | 相对归一和连续主观分值都会制造风险 | 主观档位只降低风险上限；多个 cluster 不累加总包络，HIGH/LOW 用离散 tranche 单位切分既有预算 |
+| 多空成对挤掉混沌 | 非方向状态被迫摊成 LONG/SHORT | typed `NEUTRAL/CHOPPY/VOLATILITY_WITHOUT_DIRECTION/TRANSITION/OTHER/UNKNOWN`；当前方向风险为零，仅保留未触发突破条件计划；结构化 `RANGE` 可保留有边界的条件均值回归 |
+| reentry 反复接飞刀 | observation obligation 被误写成自动重开，cluster/动作改名可绕局部计数 | 每 instrument 单一全局 churn breaker；24h 内同方向 `REENTER/OPEN_PROBE/REVERSE` 共享次数和累计风险，cluster/regime/ID 变化不清零，原窗口到期前禁止 RESET |
+| 每个子阶段重复全图验证 | 依赖闭包、材料和 acceptance prefix 被反复重算 | 初始/资格全量重放；普通轮增量传播；进程内物理身份缓存，文件变化强制失效；Proposal/Selection 复用同一封存材料 |
+| 长期 WAIT 使模型休眠 | 有机会成本字段但无连续无动作监督，单一时钟又可能被普通市场变化错误重置 | 风险计划与模型适应两只耐久时钟分别触发 `INACTIVITY_REVIEW`，持续 shadow outcome 与方法重检，不强制仓位 |
+| stop 被当作退出成交价 | 保护几何未显式分离 trigger、fill、attached protection 与 venue 可用性 | 当前只研究且延迟上限为 `UNKNOWN_NOT_QUALIFIED`；未来只有 venue 原子 attached protection 模式可随入场同请求并独立确认，不支持则默认禁止新开仓；fill→保护确认间隙进入 `UNPROTECTED_EXPOSURE`，冻结新增并按预授权 reduce-only close/reconciliation；仍不保证成交 |
+| 旧假说只延长期限继续工作 | 有 expires_at、无 renewal 防洗白 | 到期撤销行动权；续期必须新 revision、新证据和 regime/zone 重检 |
+| 原件保留但 compact view 可删证据 | 调用者可自行传 `members/required roots`，原件重放不证明投影完整 | schema-specific extractor 从正式原件机械生成全部 typed members；冻结 StageRequiredRootPolicy；原件→member→shard→delivery 全链 round-trip |
+| 客观 UNKNOWN 被主观附件洗成“有数据” | 只校验引用摘要格式，不解析当前 PIT/mechanism registry 与 chronology | ObjectiveUnknown/UnknownSubjectiveAssessment 双命名空间；引用唯一解析、available-at、相反假说、expiry、零客观/coverage/硬门贡献 |
+| 人工数据事后回填 | 发布时间可被误当系统可得时间，截图可能覆盖旧 UNKNOWN/outcome | `MANUAL_PUBLIC_EVIDENCE` 使用实际接收时间，只作为未来 cycle 新 revision；旧 acceptance/outcome/failure 永不修改 |
+| 中文审计反向成为事实 | 报告若参与它所描述的 typed boundary 会形成自引用，若由模型自由摘要会漏项 | 每类 narrative 都由已 sealed 的对应 typed artifacts 确定性生成；acceptance narrative 只在 acceptance 后生成；AuditCompletionReceipt 只控制下一 permit，不改已封存语义 |
+| 监督 Agent 变成第二 controller/Strategy Agent | 直接读取 formal store、市场或未到期 outcome 会扩大能力并污染 run | 最小只读 projection、独立 alert store；无市场/Agent/formal-write/future-outcome capability；controller 只执行冻结恢复白名单 |
+| 本地化降低标准 | 为迁就 Codex/网络/OS 调小候选、horizon、样本或 freshness | 冻结 EnvironmentCapabilityProfile；缺 REQUIRED 能力资格失败；适配仅经 port/adapter，新版本重新 qualification |
+| dirty 工作树生成 authority | runtime 字节不属于 HEAD，提交/测试/授权证据不指向同一物理版本 | WorkspaceFreezeReceipt 绑定 branch/commit/tree/closure/status/敏感检查/post-commit tests；优先 clean qualification worktree |
+
+---
+
+## 3. 只保留四层
+
+### 3.1 Domain
+
+拥有纯类型、不变量和状态转移：
+
+- `V32UnknownClassification`；
+- `ObjectiveUnknown / UnknownSubjectiveAssessment` 与零客观贡献不变量；
+- `ContextCompactionPolicy / StageRequiredRootPolicy / reversible shard contract`；
+- `DataGapEscalation / ManualPublicEvidenceAdmission`；
+- `EnvironmentCapabilityProfile / EnvironmentConformanceReceipt`；
+- `AutoRecoveryWhitelist / RecoveryTraceRegistry`；
+- `ReflexiveLiquidityZone`；
+- `DynamicHypothesisSet` 与四类假说；
+- `SubjectivePlausibilityTierLedger / MarketRegimeState`；
+- `HypothesisDependencyCluster`；
+- `ExternalPathModifier / MarketExecutionHazard`；
+- `ConditionalActionPlan`、`RiskTranchePlan`、`ReentryObligation / ReentryBudgetState`；
+- `StrategicContextFrame / TacticalDeltaFrame / TriggerFrame`；
+- `OutcomeObservationTick / OutcomeResolutionBatch`；
+- 完整 legal action grid 与 WAIT dominance；
+- 离散支持上限、cluster tranche 单位、unit loss 和归因矩阵的纯复算；
+- hypothesis expiry/renewal 与 inactivity review 的纯状态转移。
+
+禁止：文件、网络、当前时间、Agent 调用、authority 加载。
+
+### 3.2 Application
+
+拥有 use case 和唯一流程：
+
+- prepare initial full-context cycle；
+- prepare 15m delta cycle；
+- persist full Agent context before proposal；
+- proposal→compile→selection→consumption；
+- seal dynamic plan/commit envelope；
+- ingest one public observation tick and resolve all due outcomes；
+- refresh/expire caches and hypotheses；
+- recovery from controller-owned intents without second Agent/network attempt；
+- 从正式 acceptance 原件确定性提取 typed members、计算强制 roots、构造 proposal/selection compaction 与全量 replay；
+- 在每个 typed boundary 封存后确定性生成该边界的 audit narrative/index；acceptance narrative 在 acceptance 后生成，并在下一 analysis permit 前验证 AuditCompletionReceipt；
+- 向独立监督端只发布 allowlisted read projection，消费 alert 时只匹配冻结 recovery action ID。
+
+Application 只接收完整 loader 投影后的 V3.2 authority；不自行解释 Q0–Q8。
+
+actual-capability 分层同样遵守该方向：Domain 拥有纯 `attempt-progress` 结构与不变量；Application 只依赖 capability/evidence-store Protocol 并拥有推进用例；Infrastructure 固定实现本地 EvidenceStore、物理 binding 重开和 owning full replay。Application 不得直接导入 Infrastructure，也不得允许公开 production API 注入 registry、adapter、路径或时钟。
+
+### 3.3 Infrastructure
+
+拥有外部边界：
+
+- OKX public data/raw capture；
+- write-once JSON/raw stores；
+- clock；
+- current Codex durable delivery；
+- monitor automation adapter；
+- strict UTF-8 theory reader；
+- exact import/runtime closure collector；
+- compaction shard、manual evidence、audit narrative、alert 与 workspace-freeze 的分权 write-once stores；
+- Environment profile collector 和 exact commit/tree qualification adapter。
+
+禁止：决定多空、假说权重、动作优劣或权限。
+
+### 3.4 Presentation
+
+只负责 status/report/automation 入口以及 sealed artifacts 的中文可读渲染。它不能深扫描已由 full loader 验证的业务值，不能决定 required roots、主观依据或恢复动作，也不能绕过 loader、直接写 checkpoint、读取未到期 outcome 或调用交易端点。
+
+---
+
+## 4. 核心文档与摘要关系
+
+一个 V3.2 analysis cycle 的 canonical bundle 至少包括：
+
+```text
+active_authority_projection
+active_authority_projection_digest
+governing_authority_digest
+governing_authority_binding
+theory_v3_2_semantic_document
+experiment_contract
+environment_capability_profile_binding
+workspace_freeze_receipt_binding
+clock_and_tick_policy
+strategic_context_frame
+tactical_delta_frame
+trigger_frame
+public_source_admission
+pit_dataset
+verified_pit_evidence_availability_registry
+objective_unknown_registry
+unknown_subjective_assessment_registry
+data_gap_escalation_registry
+manual_public_evidence_admission_registry
+twelve_axis_projection
+reflexive_liquidity_zones
+association_snapshot
+dynamic_graph_projection
+agent_market_graph_view
+proposal_context_compaction_manifest
+proposal_required_root_and_shard_plan
+proposal_compaction_replay_receipt
+previous_hypothesis_and_plan_heads
+dynamic_hypothesis_set
+subjective_plausibility_ledger
+hypothesis_dependency_clusters
+external_path_modifiers
+legal_action_grid
+risk_budget_contract
+agent_input_context
+proposal_transport_and_envelope
+sealed_deterministic_evaluation
+selection_transport_and_envelope
+selection_context_compaction_manifest
+selection_required_root_and_shard_plan
+selection_compaction_replay_receipt
+agent_context_consumption
+conditional_action_plan
+inactivity_review_state
+successor_commit_envelope
+shadow_decision_bundle
+environment_conformance_receipt
+recovery_trace_registry
+accepted_state
+outcome_schedule
+```
+
+`active_authority_projection_digest` 绑定 Application 可消费的最小权限投影；`governing_authority_digest` 与 `governing_authority_binding` 则绑定完整 V3.2 governing authority 的语义摘要和物理字节。两者必须同时成立，禁止用自摘要 projection 冒充 governing authority。旧 V3.1 loader 对 Q0–Q8 和 74 个冻结路径的只读通过只证明旧链未漂移，不生成或替代 V3.2 authority。
+
+Agent context 内嵌完整理论正文和必要的小型支持语义文档。完整来源分析工件和累计图投影继续作为接受、重放和审计原件；它们不直接逐字复制进 Agent 上下文。确定性系统必须按固定顺序构造交付：
+
+```text
+full write-once originals
+→ schema-specific member extraction with source-to-member coverage
+→ canonical dictionary/deduplication
+→ reversible typed series/metadata encoding
+→ build or reuse digest-bound dependency identity and closure shards
+→ StageRequiredRootPolicy computes mandatory roots
+→ exact shard-set delivery and durable consumption
+→ full-original + compact-view + delivery replay at acceptance
+```
+
+`StageRequiredRootPolicy` 是实验合同的一部分，不接受调用者传入任意 required member IDs。初始轮、资格、缓存失效和重大 regime 变化执行全量 closure；普通 15 分钟轮只传播新增/失效节点，并复用由原件摘要、cluster identity、策略版本和文件物理身份共同绑定的缓存。Proposal 与 Selection 复用同一份封存材料，不各自重算图。任何文件身份变化、谱系冲突或缓存版本不符都强制全量重放。任何 lossy summary、top-k、按档位删低项、聊天记忆或“先发部分再由第二次 Agent 补看”均禁止。
+
+Current Codex actual-capability 的 `120s` 只作为 SLO；从 seal 到 run 的总耗时超过 `660s` 必须确定性失败关闭，并在资格 receipt 中记录实际耗时。进程内缓存命中不证明 fresh process 或跨唤醒缓存有效，后两者在真实资格前保持 `UNKNOWN_NOT_QUALIFIED`，不得据此缩短输入、跳过原件重放或声称已满足 15 分钟节拍。
+
+本地旧性能证据显示，core 长测超过 `5m` 尚未完成：fixture 约 `216s`，receipt reconstruction 测试体约 `32s`，测试体发生 `59,018` 次 canonical serialization 与 `28,822,997` 次 normalize。根因是同一不可变完整对象沿 lifecycle/acceptance 反复验证，不是完整 closure 或 physical replay 应被删除。当前实现改为 request/receipt-scoped memo：key 与 verifier 使用同一递归精确内建对象快照；custom Mapping 不缓存；owner 同时绑定 thread 与 asyncio task；scope 退出清空；失败不缓存、不跨调用/线程/task/process、不信任 Agent digest。context shard 只对 growing candidate 做精确增量 size，最终对象仍完整 build/self-digest/actual-byte replay。严格修正后 affected core `73/73 PASS / 154.221s`、原慢测 `44.255s`，独立 TOCTOU/custom-Mapping/thread-task/shard 复核 `4/4 PASS / 42.327s`。这是本机测试级性能与等价性证据，不证明 fresh process/跨唤醒缓存、真实 Codex delivery、网络来源、15 分钟全周期资格、市场预测或执行可靠性；相关能力仍为 `UNKNOWN_NOT_QUALIFIED/UNKNOWN_NOT_EVALUATED`。
+
+2026-08-07 基线曾使用 `agent_market_graph_view=256 KiB`、`proposal packet=512 KiB`、`selection packet=768 KiB`、`Agent input context=1 MiB`、单次 `UTF-8 delivery=256 KiB`，以及 `unknowns/zones/hypotheses/modifiers/clusters/action candidates=32/64/256/128/256/16` 的局部硬上限。这些数字现在只是历史实现快照；最终上限必须由 `EnvironmentCapabilityProfile`、实验合同和真实 Codex qualification 共同冻结。达到上限时先执行上述可逆路径；完整强制根集合仍不能交付才写 `CONTEXT_CAPACITY_UNRESOLVED`，在 Agent 调用前停止并生成 DataGap/人工处理义务。
+
+`verified_pit_evidence_availability_registry` 是正式接纳对象：Cycle 1 必须有当前 registry；Cycle 2+ 必须同时重放当前与前一 registry。新增证据必须满足 `available_at <= current as_of`，且严格晚于前序 dynamic state cutoff 与前序 PIT cutoff 的较晚者；换 ID、改文案或附加无关引用不能伪造 freshness。
+
+十二轴投影必须绑定冻结来源 registry，并为每条轴证据保留 `source_kind / evidence_role(DIRECT|PROXY|DERIVED|UNKNOWN) / admission / observed_at / available_at / raw-or-input binding / quality / coverage / dependency group / claim ceiling`。图中应有十二轴和 `OTHER` 的完整节点，包括 UNKNOWN；但不得以节点数量推导 `native source coverage`。验收至少拒绝三类伪装：单次 order book 冒充 `LIQUIDITY_RESILIENCE` 直接证据、OI level 冒充 `LEVERAGE_CHANGE`、UNKNOWN 轴因存在 tombstone 节点而被计入原生覆盖。
+
+### 4.1 新增对象的所有权与授权位置
+
+| 对象 | Owner | 必须绑定的位置 | 权限含义 |
+|---|---|---|---|
+| `ContextCompactionPolicy / StageRequiredRootPolicy` | Domain | experiment contract + runtime manifest + authority Q3/Q7 | 定义可逆变换与不可裁剪根集合，不是市场事实 |
+| `EnvironmentCapabilityProfile / WorkspaceFreezeReceipt` | Domain schema，Infrastructure 采集 | experiment contract + runtime manifest + authority Q1/Q8 | 冻结运行环境与 exact commit/tree，不降低理论或评价 |
+| `UnknownSubjectivePolicy / DataGapManualEvidencePolicy` | Domain | experiment contract + authority Q2/Q4/Q7 | 约束主观附件和人工来源，不能授予客观事实地位 |
+| `ReadOnlySupervisorPolicy / AutoRecoveryWhitelist` | Domain | experiment contract + authority Q5/Q6/Q8 | 只授予观察投影和列举的确定性尾恢复 |
+| proposal/selection compaction manifest、required-root plan、shards、replay receipt | Application 组合，Infrastructure 保存 | formal cycle acceptance closure | 它们决定 Agent 实际看见什么，虽非 source authority 也必须接纳与重放 |
+| ObjectiveUnknown/SubjectiveAssessment/DataGap/ManualAdmission registries | Domain 对象，Application 聚合 | formal cycle acceptance closure，零项也显式 | 保持缺失、主观性和人工渠道可审计 |
+| `EnvironmentConformanceReceipt / RecoveryTraceRegistry` | Application | formal cycle acceptance closure | 证明本 cycle 未漂移、未越过恢复白名单 |
+| `CycleAuditNarrative / SupervisorAlert / 人工说明渲染` | Presentation/独立观察存储 | 各自 typed boundary 封存之后；acceptance narrative 另进入 AuditCompletion gate | 只供人审，不得成为 authority、事实或 Agent 输入 |
+
+现有 `COMPONENT_SPECS` 已扩展为 28 项，并原生包含 `authorized_revision_cycle_registry`。只有 28 项原件、binding、continuity、commit 与 owning full replay 全部一致，才可称为 2026-08-08 修订后的 acceptance；不能仅把文件放进 runtime path list，或只在 narrative 中提到它们。
+
+### 4.2 UNKNOWN 双轨与引用解析
+
+`ObjectiveUnknown` 保存 `objective_status=UNKNOWN / objective_value=null / zero_imputed=false`。`UnknownSubjectiveAssessment` 是独立对象，引用必须在当前 PIT 或冻结 mechanism registry 中唯一解析，满足 run/cycle/instrument 和 `available_at <= assessed_at`，且 assessment 不早于 UNKNOWN 的 detected time。有方向 assessment 必须有 rationale、typed opposing-hypothesis binding、falsifier、dependency group、expiry 和三档主观支持；无可解析依据只能是 `EXTREME_UNCERTAINTY`。跨轮档位只能相邻变化，必须绑定 PIT update refs。
+
+Compiler 和 action evaluator 必须硬编码以下零贡献：`objective_value_contribution=0 / source_coverage_contribution=0 / fact_integrity_guard_contribution=0 / permission_guard_contribution=0 / max_loss_guard_contribution=0`。主观档位只能参与已合法 hypothesis/action 的离散排序并降低上限；不能把 UNKNOWN 升为 DIRECT/PROXY/DERIVED，不能解除硬门或增加客观预算。
+
+### 4.3 DataGap 与人工公开来源
+
+每轮以 `DataGapEscalationRegistry` 覆盖全部不可获取字段。人工处理必须产生 raw screenshot/export、官方公开 URL、实际系统接收时间、提取映射、semantic/physical 摘要、操作者记录和 readmission receipt。`MANUAL_PUBLIC_EVIDENCE.available_at` 使用实际接收时刻，只能进入后续 cycle；同一自动 attempt 不得重试，旧 cycle/outcome/failure 不得回填。人工与自动证据依赖同一事实时共享 dependency group。
+
+### 4.4 Environment 与 workspace freeze
+
+`EnvironmentCapabilityProfile` 冻结 OS/arch、Python、Codex delivery 与实测容量、UTC/monotonic clock、文件系统 atomic/CAS、公开网络/TLS/DNS/代理、automation、存储、tool inventory 和 adapter 版本，并区分 REQUIRED/OPTIONAL/UNKNOWN。每个 cycle 的 `EnvironmentConformanceReceipt` 绑定 active profile；稳定能力漂移则停止并重新 qualification，瞬时来源不可用则保存 coverage failure。
+
+`WorkspaceFreezeReceipt` 至少绑定：branch、commit SHA、tree SHA、runtime closure digest、`git status --porcelain` 摘要、staged/unmerged/untracked 状态、symlink/realpath 边界、敏感信息检查、允许保留但在 closure 外的精确用户路径，以及 post-commit 测试收据。只按清单 staging，禁止 `git add .`。authority 与 qualification 必须从 exact commit 的 clean worktree，或可证明只剩 closure 外用户文件的等价边界生成。
+
+### 4.5 sealed-boundary 派生审计与只读监督
+
+每份 `CycleAuditNarrative` 必须从它所对应且已经封存的 typed boundary（qualification、analysis、acceptance、outcome 或 recovery）确定性生成中文章节及目录，不能参与或修改自己描述的边界。只有 acceptance narrative 在 acceptance 后生成专属 `AuditCompletionReceipt(acceptance_digest, policy_digest, section_bindings)`；下一 analysis permit 可以要求该 receipt 已存在，其他边界 narrative 不得伪造 acceptance completion。
+
+独立监督 Agent 只读取 `ReadOnlySupervisorProjection`：durable checkpoint、permit、acceptance、audit index、failure 和 due-status；它不获得 raw future outcome 路径、market adapter、Strategy Agent、formal store writer、authority builder、交易或凭据能力。告警只进入独立 append-only alert store；controller 必须用 alert 中的预注册 recovery action ID 匹配下述白名单，不能执行自然语言建议。
+
+### 4.6 same-run 自动恢复白名单
+
+仅允许：
+
+1. 已有 exact intent/bytes 的 write-once/CAS 尾提交；
+2. 已有 raw + batch intent 且没有语义失败时，用同一冻结 parser 完成 parse/write tail；
+3. Agent delivery 与 consumption 完整封存后完成固定 compiler/commit tail；
+4. accepted state 后从 sealed commit 补 exact schedule；
+5. child store 已提交后补 Supervisor completion/CAS；
+6. 从唯一 predecessor/successor 历史重建 current pointer/index；
+7. 对应 typed boundary 后用固定生成器重建 audit narrative/index；acceptance narrative 只能在 acceptance 后重建；
+8. Agent 前依据冻结 manifest/intention 重建摘要和物理字节完全相同的 compaction artifact。
+
+禁止项包括：网络重试或换源、人工补数、替换 parser、改变环境/压缩算法/required roots、第二 Agent、改 theory/risk/evaluation/clock、修补 accepted/outcome 语义、读取未到期 outcome。禁止项只能进入新 qualification 或 successor；已封存语义失败保持 fail closed。
+
+---
+
+## 5. 慢上下文与 15 分钟 delta
+
+### 5.1 首轮
+
+首轮重建：宏观/规则、日线/4H、跨市场、慢频基本面、完整十二轴、历史区域、关联快照、开放假说库和全部数据质量。允许较长处理，但必须在 contract 的最大时限内完成。
+
+### 5.2 后续轮
+
+后续只处理：
+
+- 新闭合 15m/1H bar；
+- mark、成交、盘口、OI、funding、basis、波动变化；
+- 新信息/注意力事件；
+- zone touch/reaction delta；
+- sentiment axis delta；
+- 假说序数档位迁移、新假说和失效；
+- 条件计划的新增、取消、加减仓或 reentry 变化。
+
+每个缓存对象保存 `created_at/as_of/available_at/expires_at/invalidation_events/semantic_digest`。重大政策、异常波动、schema/source drift、strategic TTL 到期会强制重建首轮；调用者不能用“delta”跳过失效慢变量。
+
+---
+
+## 6. Agent 两阶段生产路径
+
+```text
+TickSupervisor opens cycle permit
+→ source raw capture and admission
+→ cache replay/rebuild
+→ graph/zone/hypothesis/action pre-context
+→ extract complete typed members and build reversible proposal compaction
+→ mechanically derive mandatory proposal roots and exact shard set
+→ controller writes exact AgentInputContext + compaction bindings
+→ current root Codex proposal, one attempt
+→ deterministic semantic compile + full legal action/risk evaluation
+→ build reversible selection compaction and mandatory selection shard set
+→ current root Codex selection, one attempt
+→ controller writes AgentContextConsumption
+→ build dynamic action plan
+→ build V3.2 commit envelope
+→ deterministically build and seal six-arm shadow_decision_bundle
+→ full-original/compact-view/delivery replay and formal acceptance
+→ outcome schedule + Supervisor completion
+→ deterministic acceptance Chinese audit + AuditCompletionReceipt
+→ deterministic tail recovery if interrupted
+```
+
+qualification、source/analysis、outcome 与 recovery 的中文 narrative 分别紧随其对应 typed boundary 生成并绑定；上图最后一项仅表示 acceptance narrative，不代表其他记录被延迟到 acceptance 后。
+
+生产代码必须实际调用 context/consumption/commit builders 并由一个 controller owner write-once；纯 builder/test 不算接线。
+
+Agent proposal 必须覆盖所有 legal actions，并为 WAIT 和每个 probe 提供机会成本比较。`CHOPPY/VOLATILITY_WITHOUT_DIRECTION` 下，方向候选只能是 blocked/conditional zero-current-risk，不得被机会成本条款强迫开仓。Selection 阶段不能看到未来 outcome，也不能更改支持档位或动作算术。
+
+---
+
+## 7. 动态规划对象
+
+### 7.1 `ConditionalActionPlan`
+
+包含：
+
+```text
+plan_id, cycle, as_of, expires_at
+current_state_hypotheses
+attribution_hypotheses
+forecast_path_hypotheses
+action_theses
+legal_actions_considered
+selected_research_action
+alternative_action_rank
+wait_opportunity_cost
+next_review_or_event
+```
+
+### 7.2 `RiskTranchePlan`
+
+包含 entry mode、方向、条件 zone、固定 raw reference envelope=`1`、ordinal-support/residual cap、hypothesis evidence-chain 诊断、typed regime/liquidity/cost/geometry 硬门、effective reference risk、unit loss、支持 clusters、共同/独立失效、结构/波动/时间保护、partial/runner/reentry 计划。Agent 不得覆盖 raw envelope，也不得提交客观质量档。builder 只以主观支持上限与 residual 不确定性缩放 envelope；hypothesis evidence-chain coverage 仅为可重放诊断，dynamic state 不含 source-admission coverage 时必须写 `UNKNOWN_NOT_IN_DYNAMIC_STATE`。regime、流动性、成本与 geometry 不合法即硬阻断，合法时不产生 HALF/NORMAL 吸引力标量。cluster 只用 HIGH=2、LOW=1、EXTREME=0 的离散 tranche 单位切分已经缩放的预算，多个 cluster 不扩大总包络；path modifier 只允许 `ZERO/HALF/NORMAL` 非膨胀 cap。
+
+### 7.3 状态而非成交
+
+当前 run 只持久化 `PLANNED/CONDITIONAL/CANCELLED/EXPIRED/SUPERSEDED`。禁止 `FILLED/OPEN_POSITION/REALIZED_PNL` 等账户事实。市场后续触及计划价只属于 outcome 评价，不改变成真实持仓。
+
+### 7.4 期限与休眠监督
+
+假说到期会确定性取消依赖其支持的未触发 plan；续期只能写新 revision，不能覆盖旧 expiry。系统维护两只 durable 时钟：`testable_risk_plan_clock` 只有合格且具有正风险预算的 probe/reentry 才重置，`model_adaptation_clock` 只有由新鲜 PIT 证据绑定的实质性状态/zone/hypothesis/threshold 变化才重置。任一达到 `8` cycles 或 `7200` 秒（任一先到）就写相应 `INACTIVITY_REVIEW_DUE`；普通市场变化、换 ID、改写文字、无关新引用和 Agent 自述均不能洗掉计数。下一轮必须重建相关假说/阈值诊断和 shadow baselines；该状态不能自动生成仓位。
+
+### 7.5 外在路径与 stop-not-fill
+
+`ExternalPathModifier` 记录 false break、liquidity vacuum、forced liquidation、cross-venue dislocation、event shock 和 venue/network disruption。每个 modifier 必须与受影响 zone/hypothesis/plan 共享 dependency。`stop_touched/limit_touched` 只是 observation；outcome contract 永不产生 fill/PnL，且保存 `EXECUTION_NOT_OBSERVED` 或压力 hazard 分支。
+
+### 7.6 混沌、重入与未来执行隔离
+
+`MarketRegimeState` 原生覆盖 `TREND_UP/TREND_DOWN/NEUTRAL/RANGE/CHOPPY/VOLATILITY_WITHOUT_DIRECTION/TRANSITION/OTHER/UNKNOWN`。`NEUTRAL/CHOPPY/VOLATILITY_WITHOUT_DIRECTION/TRANSITION/OTHER/UNKNOWN` 令当前 directional new risk 为零，但保留突破后的条件候选；`TRANSITION` 只有通过方向转换门后才能成为 `TREND_UP/TREND_DOWN`。`RANGE` 不在强制零集合中，只有结构化边界、成本与失效条件完整时才保留条件性均值回归。当前实验不发送上下双向挂单，也不研究卖出期权。
+
+每个 instrument 只有一个耐久 `ReentryBudgetState` 全局 churn breaker。source tranche 首次退出只创建 `AVAILABLE` ledger，计数必须为 `attempts=0 / consecutive_failures=0 / cumulative=0`。当前 pilot 冻结 `rolling_window=24h`、`max_cumulative_reference_risk=1`、`max_attempts=2`，调用者不得覆盖。上一 accepted plan 选中正风险、合格同方向 `REENTER`、恢复性 `OPEN_PROBE` 或 `REVERSE` tranche 后，共享 ledger 精确累计；未选择则不增加。cluster、regime、hypothesis ID 或 action label 改变不能建立第二预算。达到次数/累计上限后 `EXHAUSTED` 持久锁定，cooldown 精确等于原 rolling window 的绝对终点且到期不自动解锁；原窗口终点前禁止 RESET，终点后仍须实质不同的新 cluster、可验证 regime 转换和新 tranche 三门。该 ledger 是不可执行 research-plan 防重复机制，不声称 fill、position 或实盘磨损；未来执行层必须另绑定真实成交/仓位真值。
+
+初始 `HIGH` 或 `LOW→HIGH` 至少需要两个 fresh refs、显式且当前可用的方向性反证，以及 `mechanism-distinct evidence` 门。真实 formal OKX 图的 `605/605` 条 closure 共享 `VENUE:OKX`，证明“完整 closure 必须全不相交”的旧门会令 HIGH 结构性不可达。系统不删除或缩短完整 provenance/dependency closure；仅在该门的配对判定中忽略共同 `VENUE/PROJECTION` lineage，其他物质依赖仍须不相交，并要求不同 `REQUEST` 与不同的方向性 `OBSERVABLE_FAMILY`。`TICKER/MARK/CANDLES` 统一归入 `PRICE_ACTION`，因此两个价格/K 线请求不构成双机制；`PRICE_ACTION` 与 `TRADE_FLOW/POSITIONING/FUNDING_CROWDING/ORDERBOOK_LIQUIDITY` 等实质观测机制不同的证据才可能成对，`PROVIDER_METADATA/CONTRACT_SPEC` 禁止充当方向支持或反证。这是反重复计数门，不是统计独立、因果识别或胜率证明。从非方向 regime 恢复到方向 regime 同样要求该双机制差异 fresh refs，或由系统从连续两根合格闭合 15m bar 机械判定；进入非方向 regime 可由一条 fresh hard evidence 支持。双 inactivity watchdog 在当前 pilot 精确冻结为 `8 cycles / 7200s`，genesis 与后续调用均不能覆盖。
+
+未来真实执行若另行授权，由独立 `EmergencyExecutionCapsule` 而非 Strategy Agent 负责：仅当 venue 支持原子 attached protection 时，保护才与入场同请求并独立确认；不支持该能力的执行模式默认禁止新增暴露，不能假设零持仓时先挂 reduce-only。若出现 fill→保护确认间隙，立即标记 `UNPROTECTED_EXPOSURE`、冻结新增风险，并按预授权幂等 reduce-only IOC/marketable close 与独立 position-truth reconciliation 处理；只有另行授权才允许 market fallback。venue 全不可用时记录 `EXPOSURE_UNRESOLVED_VENUE_UNAVAILABLE`、告警并转人工渠道。该设计不进入本次不可执行 authority，也不承诺保证价格、成交或最终清仓。
+
+---
+
+## 8. AnalysisClock 与 OutcomeClock
+
+### 8.1 对齐 tick
+
+建议 pilot 固定 UTC 15 分钟边界：`00/15/30/45`。每个 analysis cycle 使用边界后首次合格公开 PIT capture，记录计划边界、实际 capture、provider time 和 receive time。
+
+### 8.2 outcome horizon
+
+每个正式 decision 事前安排：
+
+```text
+T+15m  触发/抢跑质量
+T+1h   战术路径
+T+4h   结构延续/反转
+```
+
+三者共享未来 `OutcomeObservationTick`；同一未来 mark capture 可解析多个到期 decision/horizon，不为每个 outcome 重复请求。共享不改变各自的 baseline、规则、horizon 和 receipt。
+
+### 8.3 到期顺序
+
+一个 observation tick 的事务顺序：
+
+```text
+reserve unique tick attempt
+→ transport/raw write-once
+→ parse point-in-time mark/quality
+→ identify all due schedule IDs
+→ build one batch intent
+→ write one outcome receipt per schedule
+→ seal batch completion
+```
+
+崩溃后只从已有 raw/batch intent 恢复确定性尾部，禁止第二次网络请求。一个 schedule 最多一个 attempt。
+
+### 8.4 与新分析轮的关系
+
+同一 tick 如需新 Agent cycle，先封存已成熟 outcome，再构建新 Agent input；这样 Agent 可以合法学习 `available_at <= decision_time` 的结果。未到期结果不可见且不阻塞。
+
+---
+
+## 9. Supervisor 与失败分级
+
+### 9.1 lane
+
+```text
+AUTHORITY_LANE
+SOURCE_LANE
+ANALYSIS_LANE
+AGENT_LANE
+COMMIT_LANE
+OUTCOME_LANE
+AUTOMATION_LANE
+```
+
+### 9.2 可继续的覆盖损失
+
+网络无响应、合法 404/缺字段且 transport/raw failure receipt 已保存时：该 datum/outcome=`UNKNOWN_COVERAGE_LOSS`；不重试同一 attempt，但如果关键风险事实仍来自其他合格来源，后续 analysis 可继续。
+
+### 9.3 必须失败关闭
+
+摘要漂移、wrong run/cycle、未来数据、authority 不一致、同一 attempt 二次调用、raw 与解析不匹配、commit 状态冲突、Agent 超过一次、错 support role 或无可定义损失边界时，相应 lane 永久 fail closed。若影响状态完整性，整个 run 停止并保留证据。
+
+### 9.4 恢复边界
+
+恢复必须匹配 §4.6 的八项 action ID；未列入即禁止。permit 已开但后续没有任何冻结 intent/bytes 时不能重新采集或重新调用 Agent；Agent request 已发未完整交付时失败关闭；raw 只有在 batch intent 已封存且同一 parser 无语义失败时才能补尾；任一写入内容、摘要、物理字节或唯一 predecessor 不一致均永久 fail closed。监督 Agent 只能报警，不能直接执行或扩大这份白名单。
+
+---
+
+## 10. V3.2 版本化实现范围
+
+保留并复用：
+
+- V3.1.1 raw-first capture、outcome evidence、clock policy；
+- unified Supervisor 的状态校验思想；
+- twelve-axis source registry/projection；
+- 144 条 association 候选全集预注册与 UNKNOWN 评价边界；
+- fresh source/Codex/monitor qualification 的机制与代码；V3.2 必须在新 authority 前重新生成 fresh 资格证据，禁止复用旧资格结果；
+- direct full-theory Agent lifecycle、write-once commit、authority full loader；
+- 旧 v2 Q0–Q8 与 74 frozen paths 的只读重放。
+
+当前版本化实现按四层落在下列真实模块组中；禁止改旧 frozen bytes：
+
+```text
+Domain:
+  v32_dynamic_research.py
+  v32_dynamic_action_plan.py
+  v32_context_compaction.py
+  v32_unknown_assessment.py
+  v32_data_gap_escalation.py
+  v32_environment_capability.py
+  v32_cycle_audit_narrative.py
+  v32_recovery_supervision.py
+  v32_actual_capability_attempt_progress.py
+  governance/v32_experiment_contract.py
+
+Application:
+  v32_cycle_composition.py
+  v32_cycle_acceptance.py
+  v32_authorized_revision_orchestration.py
+  v32_actual_capability_ports.py
+  v32_actual_capability_qualification.py
+  v32_actual_capability_qualification_controller.py
+  v32_outcome_tick_composition.py
+  v32_prospective_runtime.py
+
+Infrastructure:
+  v32_dynamic_store.py
+  v32_local_analysis_lane.py
+  v32_local_outcome_lane.py
+  v32_local_audit_lane.py
+  v32_authorized_revision_store.py
+  v32_public_source_collector.py
+  v32_public_market_graph_projection.py
+  authority/v32_actual_capability_attempt_ports.py
+  authority/v32_actual_capability_replay.py
+  authority/v32_authority_lifecycle.py
+  authority/v32_current_research.py
+
+Presentation:
+  v32_qualification_composition.py
+  v32_target_run_composition.py
+  v32_target_wake_composition.py
+  v32_cycle_audit_presenter.py
+```
+
+以上是职责映射，不替代冻结清单。最终 authority 必须以 production entrypoint 的机械 AST/local-import closure 和物理摘要为准；任何手写文件表都不能单独证明 production composition、formal acceptance 或 full loader 已接线。
+
+当前分层修订后的机械结果为 `32` 个 production roots、`186` 个本地可达路径；新增的 Application capability ports 与 Domain attempt-progress verifier 已进入 closure。该数字只描述当前工作树，最终以 exact commit 的 WorkspaceFreezeReceipt 为准；旧 V3.1 的 `74` 个冻结路径与字节不作修改。
+
+---
+
+## 11. 资格实验
+
+资格 run 与目标 run 分离且永不计入目标。至少验证：
+
+1. 新 authority 后 fresh 单次公开 source；
+2. 完整 V3.2 正文、canonical packet 和 exact support roles 进入当前 root Codex；
+3. proposal→compile→selection→consumption→commit 生产 writer 真正接线；
+4. 首轮 full context 与一轮 15m delta；
+5. 至少两个 overlapping outcome schedule 共享一个 raw tick；
+6. raw-after-reserve crash、parse fail、batch partial write、重复 wake、clock skew、wrong role、wrong theory hash、Agent interruption、commit tail recovery；
+7. 单一 LOW、多个重复 HIGH、旧 0–100 字段、modifier 无依赖广播、expiry/reentry reset 洗白、inactivity 强制交易和 stop-touch→fill 冒充全部被拒绝；
+8. 原件含 UNKNOWN/反证/hazard 但 member inventory 或 required roots 故意遗漏时拒绝；closure digest/count、source→member coverage、exact shard delivery 和 round-trip 全部重算；
+9. 不存在的 PIT/mechanism 摘要、assessment 早于 UNKNOWN、人工证据倒填 available-at、人工回填旧 cycle/outcome 全部拒绝；
+10. EnvironmentCapabilityProfile 漂移、低容量、clock/TLS/storage 能力缺失只能资格失败或 UNKNOWN，不能降低理论/评价；
+11. Supervisor 无法访问未到期 outcome、market/Agent/formal writer；自然语言 alert 不能直接触发动作，非白名单恢复拒绝；
+12. 各 typed boundary 后 narrative 分片/index 可确定性重建；acceptance narrative 不存在 acceptance 自引用；
+13. WorkspaceFreezeReceipt 绑定 exact commit/tree/clean closure，post-commit 全回归收据与同一 commit 一致；
+14. qualification retirement 同时绑定 research/outcome/audit checkpoints 并禁止 automation/进一步 cycle。
+15. capability adapter 返回 `COMPLETE` 后，controller 必须经固定 EvidenceStore 与 owning verifier 物理重开 binding，重验 schema、digest field、语义摘要、物理 SHA-256、规范字节、完整 root 内容及 capability 专属规范路径；畸形、缺失或字段完整但物理身份不成立的 binding 必须在一次 attempt 后永久 `FAILED_CLOSED`，不得推进下一 capability或再次调用 adapter。
+
+任何使用 fixture 预制 Agent 最终语义的结果只能作为本地测试，不是当前 Codex 资格。
+
+---
+
+## 12. 推荐目标 pilot
+
+### 12.1 名称与规模
+
+推荐冻结为：`V32_DYNAMIC_AGGRESSIVE_BTCUSDT_15M_PROCESS_PILOT`
+
+- 标的：`BTC-USDT-SWAP`；
+- 公开数据、本地、不可执行；
+- `16` 个正式 analysis cycles；
+- Cycle 1 为 full context，Cycle 2–16 为 15m delta；
+- 每 cycle 安排 `15m/1h/4h` 三个 outcome；
+- 最后一个 Agent cycle 后继续 outcome-only ticks，直至 `48/48` schedules 终局；
+- qualification/旧失败/V3.1.1 样本均不计入。
+
+### 12.2 完成标准
+
+```text
+analysis_cycles = 16/16 accepted
+scheduled_outcomes = 48/48 terminal
+agent_attempts = exactly one proposal + one selection per cycle
+all raw/tick/batch/commit/checkpoint receipts replayable
+no future outcome leakage
+no paper/live/account/order/credential/funds interaction
+```
+
+`terminal` 可以是合法观察或预注册 `UNKNOWN_COVERAGE_LOSS`；内部完整性失败仍终止 run 且不得改称完成。
+
+### 12.3 该 pilot 能回答什么
+
+- Agent 是否能维护相反假说、非方向 regime 和三档主观支持；
+- 是否真的产生 probe/add/reduce/reentry/WAIT 的完整比较；
+- 15 分钟 delta、缓存、共享 outcome tick 和恢复是否可靠；
+- 历史磁区/RSI 是否在预先声明的短窗有描述性区分。
+
+### 12.4 不能回答什么
+
+- 稳定盈利、月收益或年收益；
+- 概率校准；
+- 真实成交、滑点、funding 或 PnL；
+- 跨 regime 泛化；
+- Agent 优于系统基线的统计显著性。
+
+这些继续为 `UNKNOWN_NOT_EVALUATED`。至少需要后续 `>=240` 点时 decision observations 和独立 episode/cost contract 才进入市场增量评价。
+
+---
+
+## 13. pilot 的事前比较
+
+同一 source/PIT/outcome 上确定性生成以下 shadow labels，不调用额外 Agent：
+
+```text
+V32_SELECTED_PLAN
+V31_CONSERVATIVE_WAIT_BIASED_REFERENCE
+WAIT_ONLY
+SIMPLE_15M_TREND
+NO_RSI_REFERENCE
+ALWAYS_LONG_PUBLIC_MARK_REFERENCE
+```
+
+本地 deterministic adapter 只允许由冻结规则生成各 arm：WAIT 和 always-long 是常量策略，简单趋势使用最后两根合格闭合 15m bar，selected 复制 sealed plan；没有同 PIT、同规则的 V3.1/no-RSI 计算时，两臂必须是 `UNKNOWN_NOT_COMPUTED`。当前 outcome 仅有 terminal mark，因此只比较终点方向一致性与 coverage；path alignment、MFE/MAE、机会错失、fill、position、PnL、数值概率和 EV 全部保持 UNKNOWN/禁止。只有未来冻结 horizon 内完整路径合同后，才可新增路径指标。
+
+历史 zone 候选、RSI arms、窗口和阈值必须在第一个 outcome 前冻结；不得看到结果后移动关口或更换 RSI 规则。
+
+---
+
+## 14. authority chronology
+
+```text
+final code + docs + revision contracts
+→ branch/HEAD/status/untracked/sensitive/history inventory
+→ explicit staging list and exact Git commit; never git add .
+→ clean qualification worktree + WorkspaceFreezeReceipt
+→ post-commit full regression/import closure/format/old Q0-Q8 and 74-path replay
+→ final user approval receipt bound to exact theory/contract/commit packet SHA
+→ freeze EnvironmentCapabilityProfile and all new support policies
+→ qualification Phase A + Q0-Q8
+→ qualification authority
+→ qualification genesis
+→ fresh source/current Codex/outcome-tick qualification
+→ qualification retirement
+→ target Phase A + Q0-Q8
+→ target authority and genesis
+→ target cycle 1
+→ reuse one existing paused automation with updated prompt/run
+→ 16 analysis cycles
+→ outcome-only tail until 48 terminal
+→ final loader/replay/report
+```
+
+任一 code/doc 修改都使后续 closure/authority 失效，必须在冻结前完成。旧 automation 不恢复为旧 run，也不创建第二个监控任务。
+
+---
+
+## 15. 测试与验收
+
+### 15.1 Domain
+
+- UNKNOWN 分类逐类行为；
+- 三档 support、相邻变档、PIT update refs 和非概率边界；拒绝所有旧 0–100 字段与兼容别名；
+- dependency cluster 重复证据不增风险；
+- opposing hypothesis/OTHER/UNKNOWN 完整；CHOPPY/方向未知不被强迫分配 directional risk；
+- zone 事后移动、错时点、错依赖拒绝；
+- risk-first allocation、不同 stop 距离、lot rounding；
+- ordinal support/residual 缩放先于离散 tranche 分配；coverage 只作可重放诊断且缺失 source-admission 保持 UNKNOWN；单一 LOW 和多个重复 HIGH 都不获满预算；
+- WAIT 不得用一般不确定性绕过 probe；
+- inactivity review 不得强制开仓；
+- add/average-down/reverse/reentry 状态不变量；instrument 全局 churn breaker、同方向动作别名、累计风险、原绝对窗口与非法 reset 对抗；
+- modifier 只能影响共享依赖对象，expiry/renewal 不能只改时间戳；
+- stop/limit touched 不得变成 fill、position 或 PnL；
+- RSI 不能直接改变 risk budget。
+- source→member 完整投影、可逆 round-trip、closure 重算和强制 roots 无遗漏；
+- 调用者伪造 member inventory、遗漏 UNKNOWN/hazard 或任意 required IDs 必须拒绝；
+- ObjectiveUnknown 不可被 subjective assessment 改写；引用解析、chronology、opposing binding、expiry 和零客观贡献；
+- manual evidence 实际 available-at、future-only revision 和 dependency 去重；
+- Environment profile required capability 与不降低理论/评价不变量。
+
+### 15.2 Application/Infrastructure
+
+- full→delta cache、TTL、event invalidation；
+- closure/artifact/accepted-prefix 缓存只在精确物理身份未变时命中；篡改、重启和版本变化触发全量重放；
+- exact theory/support context writer；
+- Agent single attempt；
+- consumption/commit full replay；
+- one raw tick resolves multiple schedules；
+- reserve/crash/partial batch/replay/no second GET；
+- due/overdue/clock skew/transport failure；
+- accepted/schedule deterministic tail；
+- full loader、tamper、import closure、wrong run/cycle；
+- actual-capability progress 的短缺 binding、字段完整但路径/物理摘要不成立的 binding、durable root 缺失、resume token/time 不成对和 post-progress checkpoint 构造失败；任一情况只允许一次 adapter 调用，永久 `FAILED_CLOSED`，后续 wake 不推进下一 capability。
+- proposal/selection full-original + compact-view + exact delivery replay；
+- DataGap/ManualAdmission/EnvironmentConformance/RecoveryTrace registries 进入 formal acceptance；
+- typed-boundary 后 audit 无自引用、章节分片完整；acceptance narrative 与下一 analysis permit audit gate；
+- read-only supervisor capability denial、future-outcome 隔离和 recovery whitelist 全拒绝测试。
+- 冻结机器端到端计时：初始轮不超过 15 分钟、普通 delta 轮目标 1–2 分钟，并至少为最早 outcome 宽限保留冻结余量；不达标保持 NO-GO。
+
+### 15.3 最终检查
+
+- project Python `/opt/homebrew/bin/python3.12`；
+- 旧 active authority、Q0–Q8、物理证据和 74 paths 只读重放；
+- V3.1/V3.1.1 focused/full suite；
+- V3.2 full suite；
+- JSON/Markdown/compile/diff check；
+- exact branch/commit/tree、clean qualification worktree、explicit staging 与敏感信息检查；
+- 新 support bindings、扩展后的 formal acceptance 和 authority Q1/Q2/Q3/Q5/Q6/Q7/Q8 全链重放；
+- 单一 automation、旧任务 PAUSED；
+- 无 paper/live/account/order/credential/funds 调用路径；
+- 非破坏性清理仅删除本任务可重建缓存。
+
+---
+
+## 16. 当前状态
+
+- 理论方向、五问题裁决与 V3.2.1 候选文档：已完成本地一致化；
+- 三档支持、typed 混沌、每 instrument 全局 24h reentry ledger、增量性能和 future-only 逃生合同：已进入 Domain、Agent compiler、continuity、formal acceptance 与聚焦回归；
+- 可逆 context delivery、UNKNOWN/DataGap/manual evidence、environment profile、typed-boundary 后 audit、read-only supervision、revision stores、workspace freeze：已进入 production composition、28 组件 acceptance、authority builder/runtime closure 与 full loader；
+- actual-capability 分层和 durable-binding 两次独立 P1：已修复并独立复核；Application 的 22 个 V3.2 根、48 个递归可达本地模块没有 Infrastructure/Presentation 反向依赖；
+- production closure：32 roots / 186 local reachable paths；旧 V3.1 74 路径保持不变；
+- 最终提交候选（结果记录前）V3.2 全量回归：`502/502 PASS / 975.434s`；
+- 当前字节 Theory Paper V2 全量回归：`1187/1187 PASS / 1258.374s`；
+- 进行中：最终文档字节复核、显式 staging、exact commit 和 post-commit replay；
+- V3.2 authority/qualification/target：未开始；
+- 正式 outcome：未读取；
+- 交易权限：零。
+
+因此当前不再有已确认未修复的内部 P0/P1，但仍有明确的 prequalification 完成门：最终静态/全量检查、Git commit 和 exact-commit replay 未完成前不得生成 authority。任何“文档已完成”、旧测试 PASS 或局部 builder 存在都不得改写为实验完成；后续回归若发现新故障，必须重新阻断。
