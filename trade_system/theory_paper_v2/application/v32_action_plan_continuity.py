@@ -23,6 +23,7 @@ from ..domain.contracts.canonical import (
 from ..domain.v32_dynamic_action_plan import (
     DIGEST_FIELD as ACTION_PLAN_DIGEST_FIELD,
     V32DynamicActionPlanError,
+    v32_action_consumes_instrument_churn_budget_v1,
     verify_v32_dynamic_action_plan_v1,
 )
 from ..domain.v32_dynamic_research import (
@@ -142,6 +143,8 @@ def _state_pit_refs(state: Mapping[str, Any]) -> set[str]:
     refs.update(str(item) for item in regime["evidence_refs"])
     refs.update(str(item) for item in regime["counter_evidence_refs"])
     refs.update(str(item) for item in regime["transition_evidence_refs"])
+    for assessment in regime["regime_feature_assessments"]:
+        refs.update(str(item) for item in assessment["evidence_refs"])
     for hypothesis in state["hypotheses"]:
         for field in (
             "source_refs",
@@ -250,10 +253,16 @@ def _material_market_change(
             changed_refs.update(str(item) for item in modifier["source_refs"])
     previous_regime = previous_state["market_regime_state"]
     current_regime = current_state["market_regime_state"]
-    if current_regime["regime"] != previous_regime["regime"]:
+    if (
+        current_regime["regime"] != previous_regime["regime"]
+        or current_regime["regime_feature_assessments"]
+        != previous_regime["regime_feature_assessments"]
+    ):
         changed_refs.update(
             str(item) for item in current_regime["transition_evidence_refs"]
         )
+        for assessment in current_regime["regime_feature_assessments"]:
+            changed_refs.update(str(item) for item in assessment["evidence_refs"])
     fresh_refs = sorted(changed_refs - previous_refs)
     return bool(fresh_refs), fresh_refs
 
@@ -342,6 +351,36 @@ def _cluster_dependencies(
     }
 
 
+def _selected_counted_instrument_churn_reference_risk(
+    plan: Mapping[str, Any],
+) -> Decimal:
+    """Return risk consumed by the selected action on the sole instrument ledger."""
+
+    selected = next(
+        row
+        for row in plan["candidates"]
+        if row["candidate_id"] == plan["selected_candidate_id"]
+    )
+    if (
+        not v32_action_consumes_instrument_churn_budget_v1(
+            action_kind=selected["action_kind"],
+            reentry_budget_status=plan["reentry_budget_state"]["status"],
+        )
+        or selected["feasibility"] != "ELIGIBLE"
+    ):
+        return Decimal("0")
+    consumed = Decimal(plan["selected_candidate_reference_risk_budget"])
+    return consumed if consumed > 0 else Decimal("0")
+
+
+def _selected_counted_reentry_reference_risk(
+    plan: Mapping[str, Any],
+) -> Decimal:
+    """Compatibility alias for the instrument-wide churn calculation."""
+
+    return _selected_counted_instrument_churn_reference_risk(plan)
+
+
 def _verify_reentry_budget_continuity(
     *,
     previous_state: Mapping[str, Any],
@@ -349,7 +388,13 @@ def _verify_reentry_budget_continuity(
     previous_plan: Mapping[str, Any],
     current_plan: Mapping[str, Any],
 ) -> None:
-    """Prevent counter resets and allow reset only on the three hard gates."""
+    """Prevent counter resets and allow reset only on the three hard gates.
+
+    Canonical REENTER keeps its original counted behavior.  While the sole
+    instrument ledger is active, a selected eligible positive-risk OPEN_PROBE
+    or REVERSE also consumes one attempt and its exact reference risk,
+    regardless of direction.  An initial OPEN_PROBE on INACTIVE remains free.
+    """
 
     previous = previous_plan["reentry_budget_state"]
     current = current_plan["reentry_budget_state"]
@@ -426,16 +471,8 @@ def _verify_reentry_budget_continuity(
         return
 
     if previous["status"] == "RESET":
-        selected = next(
-            row
-            for row in previous_plan["candidates"]
-            if row["candidate_id"] == previous_plan["selected_candidate_id"]
-        )
-        consumed = (
-            Decimal(previous_plan["selected_candidate_reference_risk_budget"])
-            if selected["action_kind"] == "REENTER"
-            and selected["feasibility"] == "ELIGIBLE"
-            else Decimal("0")
+        consumed = _selected_counted_instrument_churn_reference_risk(
+            previous_plan
         )
         failure_delta = (
             current["consecutive_failures"] - previous["consecutive_failures"]
@@ -489,17 +526,7 @@ def _verify_reentry_budget_continuity(
             )
         return
 
-    selected = next(
-        row
-        for row in previous_plan["candidates"]
-        if row["candidate_id"] == previous_plan["selected_candidate_id"]
-    )
-    consumed = (
-        Decimal(previous_plan["selected_candidate_reference_risk_budget"])
-        if selected["action_kind"] == "REENTER"
-        and selected["feasibility"] == "ELIGIBLE"
-        else Decimal("0")
-    )
+    consumed = _selected_counted_instrument_churn_reference_risk(previous_plan)
     failure_delta = (
         current["consecutive_failures"] - previous["consecutive_failures"]
     )

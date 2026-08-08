@@ -395,6 +395,7 @@ def _kwargs() -> dict[str, object]:
             "regime": "TREND_UP",
             "evidence_refs": ["source:state-long"],
             "counter_evidence_refs": ["contrary:state-long"],
+            "regime_feature_assessments": [],
             "expires_at": EXPIRES,
             "previous_regime": None,
             "transition_evidence_refs": [],
@@ -405,6 +406,61 @@ def _kwargs() -> dict[str, object]:
         "path_modifiers": _path_modifiers(),
         "dependency_clusters": _clusters(),
     }
+
+
+def _regime_feature_assessments(regime: str) -> list[dict[str, object]]:
+    if regime == "CHOPPY":
+        return [
+            {
+                "feature_type": "DIRECTIONAL_PERSISTENCE",
+                "feature_state": "LOW",
+                "evidence_refs": ["regime:price-persistence"],
+            },
+            {
+                "feature_type": "REVERSAL_FREQUENCY",
+                "feature_state": "HIGH",
+                "evidence_refs": ["regime:price-reversals"],
+            },
+            {
+                "feature_type": "EXECUTION_CHURN_PRESSURE",
+                "feature_state": "HIGH",
+                "evidence_refs": ["regime:trade-churn"],
+            },
+        ]
+    if regime == "VOLATILITY_WITHOUT_DIRECTION":
+        return [
+            {
+                "feature_type": "DIRECTIONAL_PERSISTENCE",
+                "feature_state": "LOW",
+                "evidence_refs": ["regime:price-persistence"],
+            },
+            {
+                "feature_type": "REALIZED_VOLATILITY",
+                "feature_state": "HIGH",
+                "evidence_refs": ["regime:price-volatility"],
+            },
+            {
+                "feature_type": "DIRECTIONAL_IMBALANCE",
+                "feature_state": "BALANCED",
+                "evidence_refs": ["regime:flow-balance"],
+            },
+        ]
+    return []
+
+
+def _set_regime_features(values: dict[str, object], regime: str) -> None:
+    assessments = _regime_feature_assessments(regime)
+    market_regime = values["market_regime_state"]
+    market_regime["regime"] = regime
+    market_regime["regime_feature_assessments"] = assessments
+    market_regime["evidence_refs"] = [
+        "source:state-long",
+        *[
+            evidence_ref
+            for assessment in assessments
+            for evidence_ref in assessment["evidence_refs"]
+        ],
+    ]
 
 
 def _row(
@@ -455,6 +511,55 @@ def _cycle_two_kwargs() -> tuple[dict[str, object], dict[str, object]]:
 
 
 class V32DynamicResearchTests(unittest.TestCase):
+    def test_choppy_and_directionless_volatility_require_typed_feature_combinations(
+        self,
+    ) -> None:
+        for regime in ("CHOPPY", "VOLATILITY_WITHOUT_DIRECTION"):
+            with self.subTest(regime=regime):
+                values = _kwargs()
+                _set_regime_features(values, regime)
+                document = build_v32_dynamic_research_state_v1(**values)
+                self.assertEqual(regime, document["market_regime_state"]["regime"])
+                self.assertEqual(
+                    3,
+                    len(
+                        document["market_regime_state"][
+                            "regime_feature_assessments"
+                        ]
+                    ),
+                )
+
+        missing = _kwargs()
+        _set_regime_features(missing, "CHOPPY")
+        missing["market_regime_state"]["regime_feature_assessments"].pop()
+        self.assert_build_error(
+            missing, "V32_MARKET_REGIME_FEATURE_COMBINATION_INVALID"
+        )
+
+        one_ref = _kwargs()
+        _set_regime_features(one_ref, "CHOPPY")
+        for assessment in one_ref["market_regime_state"][
+            "regime_feature_assessments"
+        ]:
+            assessment["evidence_refs"] = ["regime:single-unrelated"]
+        one_ref["market_regime_state"]["evidence_refs"] = [
+            "source:state-long",
+            "regime:single-unrelated",
+        ]
+        self.assert_build_error(
+            one_ref, "V32_MARKET_REGIME_FEATURE_EVIDENCE_INVALID"
+        )
+
+        _, transition = _cycle_two_kwargs()
+        _set_regime_features(transition, "CHOPPY")
+        transition["market_regime_state"]["transition_evidence_refs"] = [
+            "regime:price-persistence"
+        ]
+        self.assert_build_error(
+            transition,
+            "V32_MARKET_REGIME_FEATURE_TRANSITION_BINDING_INVALID",
+        )
+
     def test_total_durable_object_limits_fail_closed_without_truncation(self) -> None:
         values = _kwargs()
         values["unknowns"] = [deepcopy(values["unknowns"][0]) for _ in range(33)]

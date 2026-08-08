@@ -67,6 +67,29 @@ def raw_binding(*, suffix: str = "d") -> dict:
     }
 
 
+def failure_binding(kind: str) -> dict:
+    binding = raw_binding()
+    if kind == "PUBLIC_TRANSPORT_FAILURE_RECEIPT":
+        binding.update(
+            {
+                "evidence_kind": kind,
+                "schema_id": "theory_paper_v32_public_transport_failure_v1",
+                "digest_field": "public_transport_failure_digest",
+                "raw_payload_sha256": None,
+            }
+        )
+    elif kind == "PUBLIC_COVERAGE_FAILURE_RECEIPT":
+        binding.update(
+            {
+                "evidence_kind": kind,
+                "schema_id": "theory_paper_v32_public_coverage_failure_v1",
+                "digest_field": "public_coverage_failure_digest",
+                "raw_payload_sha256": None,
+            }
+        )
+    return binding
+
+
 def observed_tick(tick_attempt: dict, *, binding: dict | None = None) -> dict:
     return build_v32_outcome_observation_tick(
         attempt=tick_attempt,
@@ -84,18 +107,11 @@ def observed_tick(tick_attempt: dict, *, binding: dict | None = None) -> dict:
 
 
 def coverage_tick(tick_attempt: dict) -> dict:
-    binding = raw_binding()
-    binding.update(
-        {
-            "evidence_kind": "PUBLIC_TRANSPORT_FAILURE_RECEIPT",
-            "schema_id": "theory_paper_v32_public_transport_failure_v1",
-            "digest_field": "public_transport_failure_digest",
-            "raw_payload_sha256": None,
-        }
-    )
     return build_v32_outcome_observation_tick(
         attempt=tick_attempt,
-        raw_evidence_binding=binding,
+        raw_evidence_binding=failure_binding(
+            "PUBLIC_TRANSPORT_FAILURE_RECEIPT"
+        ),
         normalized_at="2026-08-07T01:00:03Z",
         status="UNKNOWN_COVERAGE_LOSS",
         value=None,
@@ -480,9 +496,8 @@ class V32OutcomeTickContractTests(unittest.TestCase):
             )
 
     def test_unknown_is_not_a_backdoor_for_structural_parse_failure(self) -> None:
-        binding = raw_binding()
-        with self.assertRaisesRegex(V32OutcomeTickError, "FAILURE_RECEIPT_REQUIRED"):
-            build_v32_outcome_observation_tick(
+        def build_unknown(*, binding: dict, conflict_state: str) -> dict:
+            return build_v32_outcome_observation_tick(
                 attempt=self.attempt,
                 raw_evidence_binding=binding,
                 normalized_at="2026-08-07T01:00:03Z",
@@ -492,20 +507,81 @@ class V32OutcomeTickContractTests(unittest.TestCase):
                 available_at="2026-08-07T01:00:02Z",
                 quality="UNKNOWN",
                 missingness="UNKNOWN",
-                conflict_state="PUBLIC_TIMEOUT",
+                conflict_state=conflict_state,
                 parser_receipt_digest="4" * 64,
             )
-        failure_binding = raw_binding()
-        failure_binding.update(
-            {
-                "evidence_kind": "PUBLIC_TRANSPORT_FAILURE_RECEIPT",
-                "schema_id": "theory_paper_v32_public_transport_failure_v1",
-                "digest_field": "public_transport_failure_digest",
-                "raw_payload_sha256": None,
-            }
+
+        transport_codes = (
+            "PUBLIC_CONNECTION_FAILURE",
+            "PUBLIC_DNS_UNAVAILABLE",
+            "PUBLIC_TIMEOUT",
+            "PUBLIC_TLS_FAILURE",
+            "PUBLIC_TRANSPORT_IO_FAILURE",
         )
+        response_codes = (
+            "PUBLIC_PROVIDER_UNAVAILABLE",
+            "PUBLIC_DATA_EMPTY",
+        )
+        transport = failure_binding("PUBLIC_TRANSPORT_FAILURE_RECEIPT")
+        coverage_receipt = failure_binding("PUBLIC_COVERAGE_FAILURE_RECEIPT")
+        for conflict_state in transport_codes:
+            with self.subTest(allowed_transport=conflict_state):
+                self.assertEqual(
+                    conflict_state,
+                    build_unknown(
+                        binding=transport,
+                        conflict_state=conflict_state,
+                    )["conflict_state"],
+                )
+            for invalid_binding in (raw_binding(), coverage_receipt):
+                with self.subTest(
+                    rejected_transport=conflict_state,
+                    evidence_kind=invalid_binding["evidence_kind"],
+                ):
+                    with self.assertRaisesRegex(
+                        V32OutcomeTickError, "FAILURE_RECEIPT_REQUIRED"
+                    ):
+                        build_unknown(
+                            binding=invalid_binding,
+                            conflict_state=conflict_state,
+                        )
+        for conflict_state in response_codes:
+            with self.subTest(allowed_response=conflict_state):
+                self.assertEqual(
+                    conflict_state,
+                    build_unknown(
+                        binding=raw_binding(),
+                        conflict_state=conflict_state,
+                    )["conflict_state"],
+                )
+            for invalid_binding in (transport, coverage_receipt):
+                with self.subTest(
+                    rejected_response=conflict_state,
+                    evidence_kind=invalid_binding["evidence_kind"],
+                ):
+                    with self.assertRaisesRegex(
+                        V32OutcomeTickError, "RESPONSE_RAW_REQUIRED"
+                    ):
+                        build_unknown(
+                            binding=invalid_binding,
+                            conflict_state=conflict_state,
+                        )
+        for structural_failure in (
+            "PUBLIC_EMPTY_BODY",
+            "PUBLIC_INVALID_JSON",
+            "PUBLIC_SCHEMA_INVALID",
+            "PUBLIC_INSTRUMENT_MISMATCH",
+        ):
+            with self.subTest(structural_failure=structural_failure):
+                with self.assertRaisesRegex(
+                    V32OutcomeTickError, "COVERAGE_FAILURE_CODE_INVALID"
+                ):
+                    build_unknown(
+                        binding=raw_binding(),
+                        conflict_state=structural_failure,
+                    )
         with self.assertRaisesRegex(V32OutcomeTickError, "OBSERVED_RAW_REQUIRED"):
-            observed_tick(self.attempt, binding=failure_binding)
+            observed_tick(self.attempt, binding=transport)
 
 
 if __name__ == "__main__":

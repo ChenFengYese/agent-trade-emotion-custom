@@ -15,8 +15,6 @@ import hashlib
 import os
 from pathlib import Path, PurePosixPath
 import re
-import shutil
-import tempfile
 import threading
 from typing import Any, Mapping
 
@@ -26,9 +24,9 @@ from ...application.v32_durable_source_replay import (
 from ...domain.contracts.canonical import (
     canonical_bytes,
     load_json_strict,
+    loads_json_strict,
     self_digest,
     verify_self_digest,
-    write_once_json,
 )
 from ...domain.governance.v32_authorization import (
     ACTUAL_CAPABILITY_RECEIPT_SPECS,
@@ -70,6 +68,14 @@ from ...domain.v32_tick_supervisor import PERMIT_DIGEST_FIELD
 from ..v32_current_root_agent_mailbox import (
     LocalV32CurrentRootAgentMailbox,
     STORE_ROOT as MAILBOX_STORE_ROOT,
+)
+from .v32_secure_write_once_store import (
+    V32SecureWriteOnceStoreError,
+    secure_ensure_directory,
+    secure_open_lock_file,
+    secure_publish_json_directory_bundle,
+    secure_read_bytes,
+    secure_write_once_json,
 )
 from ..v32_cycle_source_admission_store import (
     LocalV32CycleSourceAdmissionStore,
@@ -470,36 +476,29 @@ class LocalV32ActualCapabilityEvidenceStore:
         self.root_relative_ref = _relative(
             root_relative_ref, "V32_ACTUAL_STORE_ROOT_INVALID"
         )
-        self.root = self._safe_path(self.root_relative_ref, create_parent=True)
-        self.root.mkdir(parents=True, exist_ok=True)
+        secure_ensure_directory(self.project_root, self.root_relative_ref)
+        self.root = self._safe_path(self.root_relative_ref)
         if self.root.is_symlink():
             raise V32ActualCapabilityReplayError("V32_ACTUAL_STORE_ROOT_INVALID")
-        self._batch_lock_path = self._safe_path(
-            f"{self.root_relative_ref}/.receipt-batch.lock",
-            create_parent=True,
-        )
+        self._batch_lock_ref = f"{self.root_relative_ref}/.receipt-batch.lock"
 
     @contextmanager
     def _batch_lock(self):
         """Serialize the multi-document seal across threads and processes."""
 
-        key = str(self._batch_lock_path)
+        key = f"{self.project_root}:{self._batch_lock_ref}"
         with _BATCH_LOCKS_GUARD:
             local = _BATCH_LOCKS.setdefault(key, threading.RLock())
-        with local, self._batch_lock_path.open("a+b") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        with local:
+            descriptor = secure_open_lock_file(
+                self.project_root, self._batch_lock_ref
+            )
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
             try:
                 yield
             finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-
-    @staticmethod
-    def _fsync_directory(path: Path) -> None:
-        descriptor = os.open(path, os.O_RDONLY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+                os.close(descriptor)
 
     def _safe_path(self, relative_ref: str, *, create_parent: bool = False) -> Path:
         relative = _relative(relative_ref, "V32_ACTUAL_STORE_PATH_INVALID")
@@ -529,30 +528,27 @@ class LocalV32ActualCapabilityEvidenceStore:
         digest_field: str,
         require_new: bool = False,
     ) -> dict[str, str]:
-        path = self._safe_path(relative_ref, create_parent=True)
         if document.get("schema_id") != schema_id:
             raise V32ActualCapabilityReplayError("V32_ACTUAL_STORE_SCHEMA_INVALID")
         try:
             semantic = verify_self_digest(document, digest_field)
-            write_status = write_once_json(path, document)
+            binding = secure_write_once_json(
+                self.project_root,
+                relative_ref,
+                document,
+                digest_field=digest_field,
+                require_new=require_new,
+            )
         except (OSError, TypeError, ValueError) as exc:
             raise V32ActualCapabilityReplayError(
                 "V32_ACTUAL_STORE_WRITE_ONCE_CONFLICT"
             ) from exc
         payload = canonical_bytes(dict(document)) + b"\n"
-        if path.read_bytes() != payload:
+        if secure_read_bytes(self.project_root, relative_ref) != payload:
             raise V32ActualCapabilityReplayError("V32_ACTUAL_STORE_BYTES_INVALID")
-        if require_new and write_status != "CREATED":
-            raise V32ActualCapabilityReplayError(
-                "V32_ACTUAL_ATTEMPT_ALREADY_RESERVED"
-            )
-        return {
-            "path": relative_ref,
-            "schema_id": schema_id,
-            "digest_field": digest_field,
-            "semantic_digest": semantic,
-            "physical_sha256": hashlib.sha256(payload).hexdigest(),
-        }
+        if binding.get("semantic_digest") != semantic:
+            raise V32ActualCapabilityReplayError("V32_ACTUAL_STORE_BYTES_INVALID")
+        return dict(binding)
 
     def root_ref(self, capability: str) -> str:
         name = _capability(capability).lower().replace("_", "-")
@@ -617,11 +613,13 @@ class LocalV32ActualCapabilityEvidenceStore:
         """Load one prior reservation for crash recovery; never create it."""
 
         relative_ref = self.attempt_ref(capability)
-        path = self._safe_path(relative_ref)
-        if not path.exists():
+        raw = secure_read_bytes(
+            self.project_root, relative_ref, missing_ok=True
+        )
+        if raw is None:
             return None
         try:
-            document = load_json_strict(path)
+            document = loads_json_strict(raw)
             digest = verify_v32_actual_capability_attempt_reservation_v1(
                 document
             )
@@ -630,7 +628,7 @@ class LocalV32ActualCapabilityEvidenceStore:
                 "V32_ACTUAL_RESERVATION_RECOVERY_INVALID"
             ) from exc
         payload = canonical_bytes(document) + b"\n"
-        if path.read_bytes() != payload:
+        if raw != payload:
             raise V32ActualCapabilityReplayError(
                 "V32_ACTUAL_RESERVATION_RECOVERY_INVALID"
             )
@@ -663,11 +661,13 @@ class LocalV32ActualCapabilityEvidenceStore:
 
         name = _capability(capability)
         relative_ref = self.root_ref(name)
-        path = self._safe_path(relative_ref)
-        if not path.exists():
+        raw = secure_read_bytes(
+            self.project_root, relative_ref, missing_ok=True
+        )
+        if raw is None:
             return None
         try:
-            document = load_json_strict(path)
+            document = loads_json_strict(raw)
             digest = verify_v32_actual_capability_evidence_root_v1(document)
         except (OSError, TypeError, ValueError) as exc:
             raise V32ActualCapabilityReplayError(
@@ -677,7 +677,7 @@ class LocalV32ActualCapabilityEvidenceStore:
         payload = canonical_bytes(document) + b"\n"
         if (
             document.get("capability") != name
-            or path.read_bytes() != payload
+            or raw != payload
         ):
             raise V32ActualCapabilityReplayError(
                 "V32_ACTUAL_ROOT_RECOVERY_INVALID"
@@ -721,9 +721,15 @@ class LocalV32ActualCapabilityEvidenceStore:
         durable.
         """
 
-        path = self._safe_path(relative_ref)
+        relative_ref = _relative(
+            relative_ref, "V32_ACTUAL_STORE_BATCH_PREFLIGHT_INVALID"
+        )
         try:
-            path.relative_to(self.root)
+            root_prefix = f"{self.root_relative_ref}/"
+            if not relative_ref.startswith(root_prefix):
+                raise V32ActualCapabilityReplayError(
+                    "V32_ACTUAL_STORE_BATCH_PREFLIGHT_INVALID"
+                )
             if document.get("schema_id") != schema_id:
                 raise V32ActualCapabilityReplayError(
                     "V32_ACTUAL_STORE_SCHEMA_INVALID"
@@ -752,7 +758,7 @@ class LocalV32ActualCapabilityEvidenceStore:
         All schemas, digests, paths and existing targets are checked first.
         Bytes are written and verified under one private sibling staging
         directory.  The only visibility boundary is one same-filesystem
-        ``os.replace(staging_directory, final_bundle_directory)``.  Therefore a
+        descriptor-relative directory rename.  Therefore a
         crash or power interruption can expose either no final bundle or the
         complete four-file bundle, never a mixed set of final receipt paths.  A
         process lock prevents concurrent seal interleaving.
@@ -791,7 +797,7 @@ class LocalV32ActualCapabilityEvidenceStore:
                 )
             schema_id = str(item["schema_id"])
             digest_field = str(item["digest_field"])
-            binding = self.preview_typed_document_binding(
+            self.preview_typed_document_binding(
                 relative_ref=relative_ref,
                 document=document,
                 schema_id=schema_id,
@@ -800,10 +806,9 @@ class LocalV32ActualCapabilityEvidenceStore:
             prepared.append(
                 {
                     "relative_ref": relative_ref,
-                    "path": self._safe_path(relative_ref, create_parent=False),
                     "document": dict(document),
-                    "payload": canonical_bytes(dict(document)) + b"\n",
-                    "binding": binding,
+                    "schema_id": schema_id,
+                    "digest_field": digest_field,
                 }
             )
 
@@ -814,133 +819,41 @@ class LocalV32ActualCapabilityEvidenceStore:
             raise V32ActualCapabilityReplayError(
                 "V32_ACTUAL_STORE_BATCH_DOCUMENT_SET_INVALID"
             )
-        bundle_relative = PurePosixPath(self.seal_bundle_ref)
-        final_bundle = self._safe_path(self.seal_bundle_ref)
-
         with self._batch_lock():
-            stale_stages = list(self.root.glob(".seal-bundle-stage-*"))
-            if stale_stages:
-                # A surviving stage means a prior process died before the sole
-                # publish boundary.  Do not retry or silently repair it; let
-                # the controller append its terminal FAILED_CLOSED boundary.
-                raise V32ActualCapabilityReplayError(
-                    "V32_ACTUAL_STORE_BATCH_INCOMPLETE_PRIOR_ATTEMPT"
-                )
-            if final_bundle.exists():
-                if final_bundle.is_symlink() or not final_bundle.is_dir():
-                    raise V32ActualCapabilityReplayError(
-                        "V32_ACTUAL_STORE_BATCH_EXISTING_CONFLICT"
-                    )
-                descendants = list(final_bundle.rglob("*"))
-                if any(path.is_symlink() for path in descendants):
-                    raise V32ActualCapabilityReplayError(
-                        "V32_ACTUAL_STORE_BATCH_EXISTING_CONFLICT"
-                    )
-                actual_files = {
-                    path.relative_to(self.project_root).as_posix()
-                    for path in descendants
-                    if path.is_file()
-                }
-                actual_directories = {
-                    path.relative_to(final_bundle).as_posix()
-                    for path in descendants
-                    if path.is_dir()
-                }
-                if (
-                    actual_files != expected_refs
-                    or actual_directories != {"receipts"}
-                    or any(
-                        row["path"].read_bytes() != row["payload"]
-                        for row in prepared
-                    )
-                ):
-                    raise V32ActualCapabilityReplayError(
-                        "V32_ACTUAL_STORE_BATCH_EXISTING_CONFLICT"
-                    )
-                return {
-                    row["relative_ref"]: dict(row["binding"])
-                    for row in prepared
-                }
-
-            stage = Path(
-                tempfile.mkdtemp(prefix=".seal-bundle-stage-", dir=self.root)
-            )
             try:
-                for row in prepared:
-                    relative_inside_bundle = PurePosixPath(
-                        row["relative_ref"]
-                    ).relative_to(bundle_relative)
-                    staged = stage.joinpath(*relative_inside_bundle.parts)
-                    write_once_json(staged, row["document"])
-                    if staged.read_bytes() != row["payload"]:
-                        raise V32ActualCapabilityReplayError(
-                            "V32_ACTUAL_STORE_BATCH_STAGE_INVALID"
-                        )
-                staged_files = {
-                    path.relative_to(stage).as_posix()
-                    for path in stage.rglob("*")
-                    if path.is_file()
-                }
-                expected_inside = {
-                    PurePosixPath(ref).relative_to(bundle_relative).as_posix()
-                    for ref in expected_refs
-                }
-                if staged_files != expected_inside:
-                    raise V32ActualCapabilityReplayError(
-                        "V32_ACTUAL_STORE_BATCH_STAGE_INVALID"
-                    )
-                staged_directories = sorted(
-                    (path for path in stage.rglob("*") if path.is_dir()),
-                    key=lambda path: len(path.parts),
-                    reverse=True,
+                return secure_publish_json_directory_bundle(
+                    self.project_root,
+                    bundle_relative_ref=self.seal_bundle_ref,
+                    documents=prepared,
                 )
-                for directory in staged_directories:
-                    self._fsync_directory(directory)
-                self._fsync_directory(stage)
-                # One rename is the sole final visibility boundary.
-                os.replace(stage, final_bundle)
-                self._fsync_directory(self.root)
-            except Exception as exc:
-                shutil.rmtree(stage, ignore_errors=True)
-                # os.replace either published the whole directory or did not
-                # publish it.  If an injected/platform exception is reported
-                # after publication, accept only a byte-identical complete set.
-                if final_bundle.exists():
-                    descendants = list(final_bundle.rglob("*"))
-                    actual_files = {
-                        path.relative_to(self.project_root).as_posix()
-                        for path in descendants
-                        if path.is_file() and not path.is_symlink()
-                    }
-                    if (
-                        not any(path.is_symlink() for path in descendants)
-                        and actual_files == expected_refs
-                        and all(
-                            row["path"].read_bytes() == row["payload"]
-                            for row in prepared
-                        )
-                    ):
-                        return {
-                            row["relative_ref"]: dict(row["binding"])
-                            for row in prepared
-                        }
-                if isinstance(exc, V32ActualCapabilityReplayError):
-                    raise
+            except V32SecureWriteOnceStoreError as exc:
+                if "BUNDLE_CONFLICT" in str(exc):
+                    raise V32ActualCapabilityReplayError(
+                        "V32_ACTUAL_STORE_BATCH_EXISTING_CONFLICT"
+                    ) from exc
+                if "INCOMPLETE_PRIOR_ATTEMPT" in str(exc):
+                    raise V32ActualCapabilityReplayError(
+                        "V32_ACTUAL_STORE_BATCH_INCOMPLETE_PRIOR_ATTEMPT"
+                    ) from exc
                 raise V32ActualCapabilityReplayError(
                     "V32_ACTUAL_STORE_BATCH_WRITE_FAILED"
                 ) from exc
-            return {
-                row["relative_ref"]: dict(row["binding"])
-                for row in prepared
-            }
+            except (OSError, TypeError, ValueError) as exc:
+                raise V32ActualCapabilityReplayError(
+                    "V32_ACTUAL_STORE_BATCH_WRITE_FAILED"
+                ) from exc
 
     def load_binding(
         self, binding_value: Mapping[str, Any], *, verifier: Any
     ) -> dict[str, Any]:
         binding = _binding(binding_value, "V32_ACTUAL_STORE_BINDING_INVALID")
-        path = self._safe_path(binding["path"])
         try:
-            document = load_json_strict(path)
+            raw = secure_read_bytes(self.project_root, binding["path"])
+            if raw is None:
+                raise V32ActualCapabilityReplayError(
+                    "V32_ACTUAL_STORE_BINDING_INVALID"
+                )
+            document = loads_json_strict(raw)
             semantic = verifier(document)
         except (OSError, TypeError, ValueError) as exc:
             raise V32ActualCapabilityReplayError(
@@ -949,9 +862,8 @@ class LocalV32ActualCapabilityEvidenceStore:
         if (
             document.get("schema_id") != binding["schema_id"]
             or semantic != binding["semantic_digest"]
-            or hashlib.sha256(path.read_bytes()).hexdigest()
-            != binding["physical_sha256"]
-            or path.read_bytes() != canonical_bytes(document) + b"\n"
+            or hashlib.sha256(raw).hexdigest() != binding["physical_sha256"]
+            or raw != canonical_bytes(document) + b"\n"
         ):
             raise V32ActualCapabilityReplayError(
                 "V32_ACTUAL_STORE_BINDING_INVALID"

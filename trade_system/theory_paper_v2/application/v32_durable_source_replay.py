@@ -48,6 +48,9 @@ from .v32_public_evidence_port import (
     ANALYSIS_BUNDLE_DIGEST_FIELD,
     ANALYSIS_BUNDLE_SCHEMA_ID,
     INFORMATION_EVENT_DIGEST_FIELD,
+    OKX_PUBLIC_BASE_URL,
+    RAW_BUNDLE_SCHEMA_ID,
+    RAW_BUNDLE_SCHEMA_VERSION,
     SOURCE_ATTEMPT_DIGEST_FIELD as ATTEMPT_DIGEST_FIELD,
     SOURCE_ATTEMPT_SCHEMA_ID as ATTEMPT_SCHEMA_ID,
     V32PublicEvidenceVerificationError,
@@ -69,7 +72,7 @@ class V32DurableSourceReplayError(ValueError):
 
 RECEIPT_SCHEMA_ID = "theory_paper_v32_durable_source_replay_receipt_v1"
 RECEIPT_DIGEST_FIELD = "durable_source_replay_receipt_digest"
-SCHEMA_VERSION = "1.0.0"
+SCHEMA_VERSION = "1.2.0"
 
 _HEX_64 = re.compile(r"^[0-9a-f]{64}$")
 _COMPONENT_ORDER = (
@@ -86,6 +89,25 @@ _COMPONENT_ORDER = (
     "ORDER_BOOK",
     "RECENT_TRADES",
 )
+_COMPONENT_PATHS = {
+    "SERVER_TIME": "/api/v5/public/time",
+    "INSTRUMENT": "/api/v5/public/instruments",
+    "TICKER": "/api/v5/market/ticker",
+    "MARK_PRICE": "/api/v5/public/mark-price",
+    "CLOSED_CANDLES_15M": "/api/v5/market/history-candles",
+    "CLOSED_CANDLES_1H": "/api/v5/market/history-candles",
+    "CLOSED_CANDLES_4H": "/api/v5/market/history-candles",
+    "CLOSED_CANDLES_1D": "/api/v5/market/history-candles",
+    "OPEN_INTEREST": "/api/v5/public/open-interest",
+    "FUNDING_RATE": "/api/v5/public/funding-rate",
+    "ORDER_BOOK": "/api/v5/market/books",
+    "RECENT_TRADES": "/api/v5/market/trades",
+}
+_OPTIONAL_COMPONENTS = frozenset(
+    {"OPEN_INTEREST", "FUNDING_RATE", "ORDER_BOOK", "RECENT_TRADES"}
+)
+_TRANSIENT_HTTP_STATUS_CODES = frozenset({429, *range(500, 600)})
+_REASON_CODE = re.compile(r"^[A-Z][A-Z0-9_:\-.]{0,159}$")
 _TYPED_BINDING_FIELDS = frozenset(
     {
         "relative_ref",
@@ -102,7 +124,13 @@ _REQUEST_REPLAY_FIELDS = frozenset(
     {
         "component_id",
         "request_id",
+        "method",
+        "base_url",
+        "path",
+        "query",
         "status",
+        "http_status",
+        "error_code",
         "attempt_number",
         "retry_allowed",
         "request_started_at",
@@ -144,9 +172,10 @@ _RAW_BEFORE_DERIVED_FIELDS = frozenset(
         "method",
         "attempt_started_at",
         "sealed_raw_bindings",
+        "verified_no_response_failure_bindings",
         "derived_typed_bindings",
         "analysis_reconstructed_from_sealed_raw",
-        "all_observed_request_raws_read_before_receipt",
+        "all_response_raws_read_before_receipt",
         "derived_documents_exact_canonical_bytes",
     }
 )
@@ -269,6 +298,13 @@ def _expected_typed_binding(
 
 
 def _raw_binding(value: Any, code: str) -> dict[str, str]:
+    result = _evidence_binding(value, code)
+    if result["semantic_digest"] != result["physical_sha256"]:
+        raise V32DurableSourceReplayError(code)
+    return result
+
+
+def _evidence_binding(value: Any, code: str) -> dict[str, str]:
     if not isinstance(value, Mapping) or set(value) != _RAW_BINDING_FIELDS:
         raise V32DurableSourceReplayError(code)
     result = {
@@ -278,10 +314,28 @@ def _raw_binding(value: Any, code: str) -> dict[str, str]:
     }
     if (
         _HEX_64.fullmatch(result["semantic_digest"]) is None
-        or result["semantic_digest"] != result["physical_sha256"]
+        or _HEX_64.fullmatch(result["physical_sha256"]) is None
     ):
         raise V32DurableSourceReplayError(code)
     return result
+
+
+def _query(value: Any, code: str) -> dict[str, str]:
+    if not isinstance(value, Mapping):
+        raise V32DurableSourceReplayError(code)
+    query: dict[str, str] = {}
+    for key, item in value.items():
+        if (
+            not isinstance(key, str)
+            or not key
+            or not isinstance(item, str)
+            or not item
+        ):
+            raise V32DurableSourceReplayError(code)
+        query[key] = item
+    if list(query) != sorted(query):
+        raise V32DurableSourceReplayError(code)
+    return query
 
 
 def _qualification_base(qualification_id: str) -> str:
@@ -290,6 +344,24 @@ def _qualification_base(qualification_id: str) -> str:
 
 def _attempt_ref(qualification_id: str) -> str:
     return f"{_qualification_base(qualification_id)}/attempt-reservation.json"
+
+
+def _component_slug(component_id: str) -> str:
+    return component_id.lower().replace("_", "-")
+
+
+def _component_raw_ref(qualification_id: str, component_id: str) -> str:
+    return (
+        f"{_qualification_base(qualification_id)}/raw/requests/"
+        f"{_component_slug(component_id)}.body"
+    )
+
+
+def _component_failure_ref(qualification_id: str, component_id: str) -> str:
+    return (
+        f"{_qualification_base(qualification_id)}/component-failures/"
+        f"{_component_slug(component_id)}.json"
+    )
 
 
 def _typed_binding_from_store(
@@ -553,6 +625,31 @@ def _build_replay_receipt(
         raise V32DurableSourceReplayError(
             "V32_DURABLE_SOURCE_AGGREGATE_RAW_INVALID"
         )
+    aggregate_document = loads_json_strict(aggregate_raw)
+    if (
+        not isinstance(aggregate_document, Mapping)
+        or aggregate_document.get("schema_id") != RAW_BUNDLE_SCHEMA_ID
+    ):
+        raise V32DurableSourceReplayError(
+            "V32_DURABLE_SOURCE_RAW_SCHEMA_ID_INVALID"
+        )
+    if aggregate_document.get("schema_version") != RAW_BUNDLE_SCHEMA_VERSION:
+        raise V32DurableSourceReplayError(
+            "V32_DURABLE_SOURCE_RAW_SCHEMA_VERSION_UNSUPPORTED"
+        )
+    aggregate_components = aggregate_document.get("components")
+    if (
+        not isinstance(aggregate_components, list)
+        or any(not isinstance(row, Mapping) for row in aggregate_components)
+        or [row.get("component_id") for row in aggregate_components]
+        != list(_COMPONENT_ORDER)
+    ):
+        raise V32DurableSourceReplayError(
+            "V32_DURABLE_SOURCE_AGGREGATE_COMPONENT_SET_INVALID"
+        )
+    aggregate_by_component = {
+        row["component_id"]: row for row in aggregate_components
+    }
 
     analysis_binding = _replay_typed_source_artifact(
         store=source_store,
@@ -596,6 +693,8 @@ def _build_replay_receipt(
     }
     if (
         len(request_rows) != len(event_by_component)
+        or [row.get("component_id") for row in request_rows]
+        != list(_COMPONENT_ORDER)
         or len({row["request_id"] for row in request_rows}) != len(request_rows)
         or any(
             row.get("attempt_number") != 1
@@ -607,18 +706,53 @@ def _build_replay_receipt(
             "V32_DURABLE_SOURCE_REQUEST_SET_INVALID"
         )
     request_replays: list[dict[str, Any]] = []
-    observed_raw_refs: set[str] = set()
+    replayed_raw_refs: set[str] = set()
+    verified_no_response_failure_bindings: list[dict[str, str]] = []
+    replay_no_response_failure = (
+        public_evidence_verifier.replay_durable_component_no_response_failure
+    )
     for row in request_rows:
         component_id = str(row["component_id"])
         event = event_by_component.get(component_id)
-        if event is None:
+        aggregate_component = aggregate_by_component.get(component_id)
+        query = _query(
+            row.get("query"), "V32_DURABLE_SOURCE_REQUEST_QUERY_INVALID"
+        )
+        if (
+            event is None
+            or row.get("method") != "GET"
+            or row.get("base_url") != OKX_PUBLIC_BASE_URL
+            or row.get("path") != _COMPONENT_PATHS.get(component_id)
+            or row.get("status") not in {"OBSERVED", "UNKNOWN"}
+            or (
+                row.get("status") == "UNKNOWN"
+                and component_id not in _OPTIONAL_COMPONENTS
+            )
+            or (
+                row.get("status") == "OBSERVED"
+                and (
+                    row.get("raw_binding") is None
+                    or row.get("failure_evidence_binding") is not None
+                    or row.get("error_code") is not None
+                )
+            )
+            or (
+                row.get("status") == "UNKNOWN"
+                and (
+                    row.get("failure_evidence_binding") is None
+                    or not isinstance(row.get("error_code"), str)
+                    or _REASON_CODE.fullmatch(row["error_code"]) is None
+                )
+            )
+        ):
             raise V32DurableSourceReplayError(
                 "V32_DURABLE_SOURCE_EVENT_SET_INVALID"
             )
         verify_self_digest(event, INFORMATION_EVENT_DIGEST_FIELD)
         raw_binding: dict[str, str] | None = None
         failure_binding: dict[str, str] | None = None
-        if row["status"] == "OBSERVED":
+        failure_receipt: Mapping[str, Any] | None = None
+        if row["raw_binding"] is not None:
             raw_binding = _raw_binding(
                 row["raw_binding"],
                 "V32_DURABLE_SOURCE_REQUEST_RAW_INVALID",
@@ -630,27 +764,103 @@ def _build_replay_receipt(
             if (
                 hashlib.sha256(raw).hexdigest()
                 != raw_binding["semantic_digest"]
-                or raw_binding["relative_ref"] in observed_raw_refs
+                or raw_binding["relative_ref"] in replayed_raw_refs
+                or raw_binding["relative_ref"]
+                != _component_raw_ref(qualification_id, component_id)
             ):
                 raise V32DurableSourceReplayError(
                     "V32_DURABLE_SOURCE_REQUEST_RAW_INVALID"
                 )
-            observed_raw_refs.add(raw_binding["relative_ref"])
-        else:
+            replayed_raw_refs.add(raw_binding["relative_ref"])
+        if row["status"] == "OBSERVED":
+            if row["failure_evidence_binding"] is not None:
+                raise V32DurableSourceReplayError(
+                    "V32_DURABLE_SOURCE_REQUEST_FAILURE_BINDING_INVALID"
+                )
+        elif raw_binding is not None:
             failure_binding = _raw_binding(
                 row["failure_evidence_binding"],
                 "V32_DURABLE_SOURCE_REQUEST_FAILURE_BINDING_INVALID",
             )
-            if failure_binding != aggregate_raw_binding:
+            if failure_binding != raw_binding:
                 raise V32DurableSourceReplayError(
                     "V32_DURABLE_SOURCE_REQUEST_FAILURE_BINDING_INVALID"
                 )
+        else:
+            failure_binding = _evidence_binding(
+                row["failure_evidence_binding"],
+                "V32_DURABLE_SOURCE_REQUEST_FAILURE_BINDING_INVALID",
+            )
+            if failure_binding["relative_ref"] != _component_failure_ref(
+                qualification_id, component_id
+            ):
+                raise V32DurableSourceReplayError(
+                    "V32_DURABLE_SOURCE_REQUEST_FAILURE_BINDING_INVALID"
+                )
+            failure_receipt = (
+                replay_no_response_failure(
+                    store=source_store,
+                    qualification_id=qualification_id,
+                    component_id=component_id,
+                    binding=failure_binding,
+                )
+            )
+            verified_no_response_failure_bindings.append(failure_binding)
         if (
-            event.get("raw_binding") != row.get("raw_binding")
+            not isinstance(aggregate_component, Mapping)
+            or aggregate_component.get("method") != row.get("method")
+            or aggregate_component.get("path") != row.get("path")
+            or aggregate_component.get("query") != row.get("query")
+            or aggregate_component.get("status") != row.get("status")
+            or (
+                row.get("status") == "OBSERVED"
+                and aggregate_component.get("http_status") != 200
+            )
+            or (
+                row.get("status") == "UNKNOWN"
+                and (
+                    (
+                        raw_binding is not None
+                        and aggregate_component.get("http_status")
+                        not in _TRANSIENT_HTTP_STATUS_CODES
+                    )
+                    or (
+                        raw_binding is None
+                        and aggregate_component.get("http_status") is not None
+                    )
+                )
+            )
+            or aggregate_component.get("error_code") != row.get("error_code")
+            or aggregate_component.get("request_started_at")
+            != row.get("request_started_at")
+            or aggregate_component.get("response_received_at")
+            != row.get("response_received_at")
+            or aggregate_component.get("raw_binding") != row.get("raw_binding")
+            or aggregate_component.get("failure_evidence_binding")
+            != row.get("failure_evidence_binding")
+            or event.get("raw_binding") != row.get("raw_binding")
             or event.get("failure_evidence_binding")
             != row.get("failure_evidence_binding")
             or event.get("status") != row.get("status")
             or event.get("available_at") != row.get("response_received_at")
+            or event.get("request_path") != row.get("path")
+            or event.get("request_query") != row.get("query")
+            or event.get("reason_code") != row.get("error_code")
+            or (
+                failure_receipt is not None
+                and (
+                    failure_receipt.get("method") != row.get("method")
+                    or failure_receipt.get("base_url") != row.get("base_url")
+                    or failure_receipt.get("path") != row.get("path")
+                    or failure_receipt.get("query") != row.get("query")
+                    or failure_receipt.get("request_started_at")
+                    != row.get("request_started_at")
+                    or failure_receipt.get("failure_at")
+                    != row.get("response_received_at")
+                    or failure_receipt.get("failure_codes", [None])[-1]
+                    != row.get("error_code")
+                )
+            )
         ):
             raise V32DurableSourceReplayError(
                 "V32_DURABLE_SOURCE_EVENT_REQUEST_MISMATCH"
@@ -659,7 +869,13 @@ def _build_replay_receipt(
             {
                 "component_id": component_id,
                 "request_id": row["request_id"],
+                "method": row["method"],
+                "base_url": row["base_url"],
+                "path": row["path"],
+                "query": query,
                 "status": row["status"],
+                "http_status": aggregate_component["http_status"],
+                "error_code": row["error_code"],
                 "attempt_number": 1,
                 "retry_allowed": False,
                 "request_started_at": row["request_started_at"],
@@ -766,6 +982,9 @@ def _build_replay_receipt(
                 "method": "EXACT_RAW_RECONSTRUCTION_AND_DERIVED_BYTE_MATCH",
                 "attempt_started_at": attempt["started_at"],
                 "sealed_raw_bindings": sealed_raw_bindings,
+                "verified_no_response_failure_bindings": (
+                    verified_no_response_failure_bindings
+                ),
                 "derived_typed_bindings": [
                     analysis_binding,
                     capture_binding,
@@ -776,7 +995,7 @@ def _build_replay_receipt(
                     admission_binding,
                 ],
                 "analysis_reconstructed_from_sealed_raw": True,
-                "all_observed_request_raws_read_before_receipt": True,
+                "all_response_raws_read_before_receipt": True,
                 "derived_documents_exact_canonical_bytes": True,
             },
             "physical_replay_verified": True,
@@ -797,6 +1016,14 @@ def _build_replay_receipt(
 def verify_v32_durable_source_replay_receipt(
     document: Mapping[str, Any],
 ) -> str:
+    if (
+        isinstance(document, Mapping)
+        and document.get("schema_id") == RECEIPT_SCHEMA_ID
+        and document.get("schema_version") != SCHEMA_VERSION
+    ):
+        raise V32DurableSourceReplayError(
+            "V32_DURABLE_SOURCE_REPLAY_SCHEMA_VERSION_UNSUPPORTED"
+        )
     if not isinstance(document, Mapping) or set(document) != _RECEIPT_FIELDS:
         raise V32DurableSourceReplayError(
             "V32_DURABLE_SOURCE_REPLAY_RECEIPT_INVALID"
@@ -902,16 +1129,22 @@ def verify_v32_durable_source_replay_receipt(
             "V32_DURABLE_SOURCE_REPLAY_RECEIPT_INVALID"
         )
     request_ids: list[str] = []
-    observed_raw_bindings: list[dict[str, str]] = []
-    observed_raw_refs: set[str] = set()
+    replayed_raw_bindings: list[dict[str, str]] = []
+    replayed_raw_refs: set[str] = set()
+    no_response_failure_bindings: list[dict[str, str]] = []
+    no_response_failure_refs: set[str] = set()
     request_started_times: list[datetime] = []
     for index, row in enumerate(requests):
+        component_id = _COMPONENT_ORDER[index]
         if (
             not isinstance(row, Mapping)
             or set(row) != _REQUEST_REPLAY_FIELDS
-            or row.get("component_id") != _COMPONENT_ORDER[index]
+            or row.get("component_id") != component_id
             or not isinstance(row.get("request_id"), str)
             or not row["request_id"]
+            or row.get("method") != "GET"
+            or row.get("base_url") != OKX_PUBLIC_BASE_URL
+            or row.get("path") != _COMPONENT_PATHS[component_id]
             or row.get("attempt_number") != 1
             or row.get("retry_allowed") is not False
             or _HEX_64.fullmatch(str(row.get("event_semantic_digest")))
@@ -920,6 +1153,9 @@ def verify_v32_durable_source_replay_receipt(
             raise V32DurableSourceReplayError(
                 "V32_DURABLE_SOURCE_REPLAY_RECEIPT_INVALID"
             )
+        _query(
+            row["query"], "V32_DURABLE_SOURCE_REPLAY_RECEIPT_INVALID"
+        )
         request_started = _time(
             row["request_started_at"],
             "V32_DURABLE_SOURCE_REPLAY_RECEIPT_INVALID",
@@ -949,25 +1185,69 @@ def verify_v32_durable_source_replay_receipt(
             )
             if (
                 row["failure_evidence_binding"] is not None
-                or raw_binding["relative_ref"] in observed_raw_refs
+                or row.get("http_status") != 200
+                or row.get("error_code") is not None
+                or raw_binding["relative_ref"]
+                != _component_raw_ref(document["qualification_id"], component_id)
+                or raw_binding["relative_ref"] in replayed_raw_refs
             ):
                 raise V32DurableSourceReplayError(
                     "V32_DURABLE_SOURCE_REPLAY_RECEIPT_INVALID"
                 )
-            observed_raw_refs.add(raw_binding["relative_ref"])
-            observed_raw_bindings.append(raw_binding)
+            replayed_raw_refs.add(raw_binding["relative_ref"])
+            replayed_raw_bindings.append(raw_binding)
         elif row["status"] == "UNKNOWN":
-            failure_binding = _raw_binding(
-                row["failure_evidence_binding"],
-                "V32_DURABLE_SOURCE_REPLAY_RECEIPT_INVALID",
-            )
             if (
-                row["raw_binding"] is not None
-                or failure_binding != aggregate_binding
+                component_id not in _OPTIONAL_COMPONENTS
+                or not isinstance(row.get("error_code"), str)
+                or _REASON_CODE.fullmatch(row["error_code"]) is None
             ):
                 raise V32DurableSourceReplayError(
                     "V32_DURABLE_SOURCE_REPLAY_RECEIPT_INVALID"
                 )
+            if row["raw_binding"] is not None:
+                raw_binding = _raw_binding(
+                    row["raw_binding"],
+                    "V32_DURABLE_SOURCE_REPLAY_RECEIPT_INVALID",
+                )
+                failure_binding = _raw_binding(
+                    row["failure_evidence_binding"],
+                    "V32_DURABLE_SOURCE_REPLAY_RECEIPT_INVALID",
+                )
+                if (
+                    failure_binding != raw_binding
+                    or row.get("http_status")
+                    not in _TRANSIENT_HTTP_STATUS_CODES
+                    or raw_binding["relative_ref"]
+                    != _component_raw_ref(
+                        document["qualification_id"], component_id
+                    )
+                    or raw_binding["relative_ref"] in replayed_raw_refs
+                ):
+                    raise V32DurableSourceReplayError(
+                        "V32_DURABLE_SOURCE_REPLAY_RECEIPT_INVALID"
+                    )
+                replayed_raw_refs.add(raw_binding["relative_ref"])
+                replayed_raw_bindings.append(raw_binding)
+            else:
+                failure_binding = _evidence_binding(
+                    row["failure_evidence_binding"],
+                    "V32_DURABLE_SOURCE_REPLAY_RECEIPT_INVALID",
+                )
+                if (
+                    row.get("http_status") is not None
+                    or failure_binding["relative_ref"]
+                    != _component_failure_ref(
+                        document["qualification_id"], component_id
+                    )
+                    or failure_binding["relative_ref"]
+                    in no_response_failure_refs
+                ):
+                    raise V32DurableSourceReplayError(
+                        "V32_DURABLE_SOURCE_REPLAY_RECEIPT_INVALID"
+                    )
+                no_response_failure_refs.add(failure_binding["relative_ref"])
+                no_response_failure_bindings.append(failure_binding)
         else:
             raise V32DurableSourceReplayError(
                 "V32_DURABLE_SOURCE_REPLAY_RECEIPT_INVALID"
@@ -1091,10 +1371,12 @@ def verify_v32_durable_source_replay_receipt(
         or raw_proof.get("method")
         != "EXACT_RAW_RECONSTRUCTION_AND_DERIVED_BYTE_MATCH"
         or raw_proof.get("sealed_raw_bindings")
-        != [aggregate_binding, *observed_raw_bindings]
+        != [aggregate_binding, *replayed_raw_bindings]
+        or raw_proof.get("verified_no_response_failure_bindings")
+        != no_response_failure_bindings
         or raw_proof.get("derived_typed_bindings") != expected_derived
         or raw_proof.get("analysis_reconstructed_from_sealed_raw") is not True
-        or raw_proof.get("all_observed_request_raws_read_before_receipt")
+        or raw_proof.get("all_response_raws_read_before_receipt")
         is not True
         or raw_proof.get("derived_documents_exact_canonical_bytes") is not True
     ):

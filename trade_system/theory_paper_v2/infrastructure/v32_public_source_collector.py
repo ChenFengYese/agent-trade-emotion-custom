@@ -16,8 +16,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 import hashlib
+import http.client
 import re
 from typing import Any, Callable, Mapping, Protocol, Sequence
+import urllib.parse
 
 from ..domain.contracts.canonical import (
     canonical_bytes,
@@ -25,6 +27,11 @@ from ..domain.contracts.canonical import (
     loads_json_strict,
     self_digest,
     verify_self_digest,
+)
+from ..application.v32_public_evidence_port import (
+    OKX_PUBLIC_BASE_URL,
+    RAW_BUNDLE_SCHEMA_ID,
+    RAW_BUNDLE_SCHEMA_VERSION,
 )
 from ..domain.v31_sentiment_native_projection_v2 import (
     V31_NATIVE_SENTIMENT_AXES,
@@ -59,17 +66,85 @@ from .v32_cycle_source_admission_store import (
 class V32PublicSourceCollectorError(ValueError):
     """One public-source attempt failed closed and cannot be retried."""
 
+    def __init__(
+        self,
+        failure_code: str,
+        *,
+        failure_context: Mapping[str, Any] | None = None,
+        failure_evidence_binding: Mapping[str, str] | None = None,
+    ) -> None:
+        super().__init__(failure_code)
+        self.failure_code = failure_code
+        self.failure_context = (
+            None if failure_context is None else dict(failure_context)
+        )
+        self.failure_evidence_binding = (
+            None
+            if failure_evidence_binding is None
+            else dict(failure_evidence_binding)
+        )
+
+
+class V32PublicComponentRawSinkError(ValueError):
+    """A component body could not be sealed before interpretation."""
+
+    def __init__(self, failure_code: str) -> None:
+        super().__init__(failure_code)
+        self.failure_code = failure_code
+
+
+class V32PublicComponentRawSink(Protocol):
+    """Seal one bounded response and its capture metadata before parsing."""
+
+    def seal_component_capture(
+        self,
+        *,
+        component_id: str,
+        payload: bytes,
+        method: str,
+        path: str,
+        query: Mapping[str, str],
+        http_status: int,
+        final_url: str,
+        request_started_at: str,
+        response_received_at: str,
+        capture_completed_at: str,
+        route_policy_id: str,
+    ) -> Mapping[str, str]: ...
+
+    def seal_component_no_response_failure(
+        self,
+        *,
+        component_id: str,
+        method: str,
+        path: str,
+        query: Mapping[str, str],
+        request_started_at: str,
+        failure_at: str,
+        response_present: bool,
+        body_present: bool,
+        http_status: None,
+        response_final_url: None,
+        failure_codes: Sequence[str],
+        route_policy_id: str,
+        attempt_number: int,
+        retry_allowed: bool,
+    ) -> Mapping[str, str]: ...
+
 
 class V32PublicMarketBundleTransport(Protocol):
     """Injected public-only aggregate transport; it is called exactly once."""
 
-    def fetch_once(self, *, instrument_id: str) -> bytes: ...
+    def fetch_once(
+        self,
+        *,
+        instrument_id: str,
+        raw_body_sink: V32PublicComponentRawSink,
+    ) -> bytes: ...
 
 
 Clock = Callable[[], str]
 
-RAW_BUNDLE_SCHEMA_ID = "theory_paper_v32_okx_public_market_bundle_raw_v1"
-RAW_BUNDLE_SCHEMA_VERSION = "1.0.0"
 ATTEMPT_SCHEMA_ID = "theory_paper_v32_public_source_attempt_reservation_v1"
 ATTEMPT_DIGEST_FIELD = "source_attempt_reservation_digest"
 AXIS_EVIDENCE_SCHEMA_ID = "theory_paper_v32_axis_source_evidence_v1"
@@ -86,10 +161,24 @@ ANALYSIS_BUNDLE_SCHEMA_ID = (
 ANALYSIS_BUNDLE_DIGEST_FIELD = "public_market_analysis_bundle_digest"
 INFORMATION_EVENT_SCHEMA_ID = "theory_paper_v32_public_source_event_v1"
 INFORMATION_EVENT_DIGEST_FIELD = "public_source_event_digest"
+TRANSPORT_FAILURE_SCHEMA_ID = (
+    "theory_paper_v32_public_source_transport_failure_v1"
+)
+TRANSPORT_FAILURE_DIGEST_FIELD = "public_source_transport_failure_digest"
+COMPONENT_CAPTURE_SCHEMA_ID = (
+    "theory_paper_v32_public_component_capture_v1"
+)
+COMPONENT_CAPTURE_DIGEST_FIELD = "public_component_capture_digest"
+COMPONENT_NO_RESPONSE_FAILURE_SCHEMA_ID = (
+    "theory_paper_v32_public_component_no_response_failure_v1"
+)
+COMPONENT_NO_RESPONSE_FAILURE_DIGEST_FIELD = (
+    "public_component_no_response_failure_digest"
+)
 
-OKX_PUBLIC_BASE_URL = "https://www.okx.com"
 OKX_INSTRUMENT_ID = "BTC-USDT-SWAP"
 MAX_RAW_BUNDLE_BYTES = 10 * 1024 * 1024
+MAX_PUBLIC_COMPONENT_CAPTURE_BYTES = (2 * 1024 * 1024) + 1
 MAX_SOURCE_AGE_SECONDS = 900
 MAX_CLOSED_BAR_AGE_SECONDS = 1800
 _REASON_CODE = re.compile(r"^[A-Z][A-Z0-9_:\-.]{0,159}$")
@@ -125,6 +214,7 @@ _COMPONENT_PATHS = {
 _OPTIONAL_COMPONENTS = frozenset(
     {"OPEN_INTEREST", "FUNDING_RATE", "ORDER_BOOK", "RECENT_TRADES"}
 )
+_TRANSIENT_HTTP_STATUS_CODES = frozenset({429, *range(500, 600)})
 _TIMEFRAME_INTERVAL_MS = {
     "15M": 900_000,
     "1H": 3_600_000,
@@ -162,11 +252,14 @@ _COMPONENT_FIELDS = frozenset(
         "response_received_at",
         "attempt_number",
         "retry_allowed",
+        "raw_binding",
+        "failure_evidence_binding",
     }
 )
 _RAW_BINDING_FIELDS = frozenset(
     {"relative_ref", "semantic_digest", "physical_sha256"}
 )
+_EVIDENCE_BINDING_FIELDS = _RAW_BINDING_FIELDS
 _REQUEST_BINDING_FIELDS = frozenset(
     {
         "component_id",
@@ -319,6 +412,101 @@ _ANALYSIS_BUNDLE_FIELDS = frozenset(
         ANALYSIS_BUNDLE_DIGEST_FIELD,
     }
 )
+_TRANSPORT_FAILURE_FIELDS = frozenset(
+    {
+        "schema_id",
+        "schema_version",
+        "qualification_id",
+        "run_id",
+        "cycle_index",
+        "attempt_reservation_digest",
+        "component_id",
+        "method",
+        "base_url",
+        "path",
+        "query",
+        "request_started_at",
+        "failure_at",
+        "request_dispatched",
+        "response_present",
+        "body_present",
+        "http_status",
+        "response_final_url",
+        "failure_codes",
+        "route_policy_id",
+        "failure_raw_binding",
+        "attempt_number",
+        "retry_allowed",
+        "source_scope",
+        "external_execution_authority",
+        "executable",
+        "account_data_accessed",
+        "order_data_accessed",
+        "credential_data_accessed",
+        TRANSPORT_FAILURE_DIGEST_FIELD,
+    }
+)
+_COMPONENT_CAPTURE_FIELDS = frozenset(
+    {
+        "schema_id",
+        "schema_version",
+        "qualification_id",
+        "component_id",
+        "method",
+        "base_url",
+        "path",
+        "query",
+        "http_status",
+        "final_url",
+        "request_started_at",
+        "response_received_at",
+        "capture_completed_at",
+        "body_binding",
+        "body_length_bytes",
+        "attempt_number",
+        "retry_allowed",
+        "route_policy_id",
+        "source_scope",
+        "external_execution_authority",
+        "executable",
+        "account_data_accessed",
+        "order_data_accessed",
+        "credential_data_accessed",
+        COMPONENT_CAPTURE_DIGEST_FIELD,
+    }
+)
+_COMPONENT_NO_RESPONSE_FAILURE_FIELDS = frozenset(
+    {
+        "schema_id",
+        "schema_version",
+        "qualification_id",
+        "component_id",
+        "method",
+        "base_url",
+        "path",
+        "query",
+        "request_started_at",
+        "failure_at",
+        "request_dispatched",
+        "response_present",
+        "body_present",
+        "http_status",
+        "response_final_url",
+        "failure_codes",
+        "attempt_number",
+        "retry_allowed",
+        "route_policy_id",
+        "source_scope",
+        "transport_locality",
+        "public_data_only",
+        "external_execution_authority",
+        "executable",
+        "account_data_accessed",
+        "order_data_accessed",
+        "credential_data_accessed",
+        COMPONENT_NO_RESPONSE_FAILURE_DIGEST_FIELD,
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -391,6 +579,14 @@ def _raw_ref(qualification_id: str) -> str:
     return f"{_qualification_base(qualification_id)}/raw/public-market-bundle.body"
 
 
+def _transport_failure_ref(qualification_id: str) -> str:
+    return f"{_qualification_base(qualification_id)}/transport-failure.json"
+
+
+def _transport_failure_raw_ref(qualification_id: str) -> str:
+    return f"{_qualification_base(qualification_id)}/raw/transport-failure.body"
+
+
 def _capture_ref(qualification_id: str) -> str:
     return f"{_qualification_base(qualification_id)}/capture.json"
 
@@ -410,6 +606,203 @@ def _analysis_bundle_ref(qualification_id: str) -> str:
 def _component_raw_ref(qualification_id: str, component_id: str) -> str:
     slug = component_id.lower().replace("_", "-")
     return f"{_qualification_base(qualification_id)}/raw/requests/{slug}.body"
+
+
+def _component_capture_ref(qualification_id: str, component_id: str) -> str:
+    slug = component_id.lower().replace("_", "-")
+    return f"{_qualification_base(qualification_id)}/component-captures/{slug}.json"
+
+
+def _component_no_response_failure_ref(
+    qualification_id: str, component_id: str
+) -> str:
+    slug = component_id.lower().replace("_", "-")
+    return f"{_qualification_base(qualification_id)}/component-failures/{slug}.json"
+
+
+class _WriteOnceComponentRawSink:
+    """Collector-owned write-once body plus metadata capture capability."""
+
+    def __init__(
+        self,
+        *,
+        qualification_id: str,
+        store: LocalV32CycleSourceAdmissionStore,
+    ) -> None:
+        self._qualification_id = qualification_id
+        self._store = store
+        self._sealed: dict[str, dict[str, str]] = {}
+
+    def seal_component_capture(
+        self,
+        *,
+        component_id: str,
+        payload: bytes,
+        method: str,
+        path: str,
+        query: Mapping[str, str],
+        http_status: int,
+        final_url: str,
+        request_started_at: str,
+        response_received_at: str,
+        capture_completed_at: str,
+        route_policy_id: str,
+    ) -> Mapping[str, str]:
+        if component_id not in _COMPONENT_ORDER or not isinstance(payload, bytes):
+            raise V32PublicComponentRawSinkError(
+                "V32_PUBLIC_COMPONENT_RAW_SINK_INPUT_INVALID"
+            )
+        if len(payload) > MAX_PUBLIC_COMPONENT_CAPTURE_BYTES:
+            raise V32PublicComponentRawSinkError(
+                "V32_PUBLIC_COMPONENT_RAW_SINK_BODY_TOO_LARGE"
+            )
+        if component_id in self._sealed:
+            raise V32PublicComponentRawSinkError(
+                "V32_PUBLIC_COMPONENT_RAW_SINK_DUPLICATE"
+            )
+        relative_ref = _component_raw_ref(self._qualification_id, component_id)
+        try:
+            physical = self._store.write_raw(
+                relative_ref=relative_ref, payload=payload
+            )["physical_sha256"]
+            readback = self._store.read_raw(
+                relative_ref=relative_ref, expected_sha256=physical
+            )
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            raise V32PublicComponentRawSinkError(
+                "V32_PUBLIC_COMPONENT_RAW_SINK_WRITE_FAILED"
+            ) from None
+        if readback != payload:
+            raise V32PublicComponentRawSinkError(
+                "V32_PUBLIC_COMPONENT_RAW_SINK_READBACK_FAILED"
+            )
+        binding = {
+            "relative_ref": relative_ref,
+            "semantic_digest": physical,
+            "physical_sha256": physical,
+        }
+        try:
+            capture = build_v32_public_component_capture_v1(
+                qualification_id=self._qualification_id,
+                component_id=component_id,
+                method=method,
+                path=path,
+                query=query,
+                http_status=http_status,
+                final_url=final_url,
+                request_started_at=request_started_at,
+                response_received_at=response_received_at,
+                capture_completed_at=capture_completed_at,
+                route_policy_id=route_policy_id,
+                body_binding=binding,
+                body_length_bytes=len(payload),
+            )
+            capture_binding = self._store.write_document(
+                relative_ref=_component_capture_ref(
+                    self._qualification_id, component_id
+                ),
+                document=capture,
+                digest_field=COMPONENT_CAPTURE_DIGEST_FIELD,
+            )
+            readback_capture = self._store.read_document(
+                relative_ref=capture_binding["relative_ref"],
+                digest_field=COMPONENT_CAPTURE_DIGEST_FIELD,
+                expected_semantic_digest=capture_binding["semantic_digest"],
+                expected_physical_sha256=capture_binding["physical_sha256"],
+            )
+            verify_v32_public_component_capture_v1(readback_capture)
+            durable_body = self._store.read_raw(
+                relative_ref=relative_ref,
+                expected_sha256=physical,
+            )
+        except (KeyError, OSError, TypeError, ValueError):
+            raise V32PublicComponentRawSinkError(
+                "V32_PUBLIC_COMPONENT_CAPTURE_WRITE_FAILED"
+            ) from None
+        if readback_capture != capture or durable_body != payload:
+            raise V32PublicComponentRawSinkError(
+                "V32_PUBLIC_COMPONENT_CAPTURE_READBACK_FAILED"
+            )
+        self._sealed[component_id] = {
+            **binding,
+            "capture_semantic_digest": capture[
+                COMPONENT_CAPTURE_DIGEST_FIELD
+            ],
+        }
+        return dict(binding)
+
+    def seal_component_no_response_failure(
+        self,
+        *,
+        component_id: str,
+        method: str,
+        path: str,
+        query: Mapping[str, str],
+        request_started_at: str,
+        failure_at: str,
+        response_present: bool,
+        body_present: bool,
+        http_status: None,
+        response_final_url: None,
+        failure_codes: Sequence[str],
+        route_policy_id: str,
+        attempt_number: int,
+        retry_allowed: bool,
+    ) -> Mapping[str, str]:
+        if component_id in self._sealed:
+            raise V32PublicComponentRawSinkError(
+                "V32_PUBLIC_COMPONENT_FAILURE_SINK_DUPLICATE"
+            )
+        try:
+            receipt = build_v32_public_component_no_response_failure_v1(
+                qualification_id=self._qualification_id,
+                component_id=component_id,
+                method=method,
+                path=path,
+                query=query,
+                request_started_at=request_started_at,
+                failure_at=failure_at,
+                response_present=response_present,
+                body_present=body_present,
+                http_status=http_status,
+                response_final_url=response_final_url,
+                failure_codes=failure_codes,
+                route_policy_id=route_policy_id,
+                attempt_number=attempt_number,
+                retry_allowed=retry_allowed,
+            )
+            stored = self._store.write_document(
+                relative_ref=_component_no_response_failure_ref(
+                    self._qualification_id, component_id
+                ),
+                document=receipt,
+                digest_field=COMPONENT_NO_RESPONSE_FAILURE_DIGEST_FIELD,
+            )
+            readback = self._store.read_document(
+                relative_ref=stored["relative_ref"],
+                digest_field=COMPONENT_NO_RESPONSE_FAILURE_DIGEST_FIELD,
+                expected_semantic_digest=stored["semantic_digest"],
+                expected_physical_sha256=stored["physical_sha256"],
+            )
+            verify_v32_public_component_no_response_failure_v1(readback)
+        except (KeyError, OSError, TypeError, ValueError):
+            raise V32PublicComponentRawSinkError(
+                "V32_PUBLIC_COMPONENT_FAILURE_SINK_WRITE_FAILED"
+            ) from None
+        if readback != receipt:
+            raise V32PublicComponentRawSinkError(
+                "V32_PUBLIC_COMPONENT_FAILURE_SINK_READBACK_FAILED"
+            )
+        binding = {
+            "relative_ref": stored["relative_ref"],
+            "semantic_digest": stored["semantic_digest"],
+            "physical_sha256": stored["physical_sha256"],
+        }
+        self._sealed[component_id] = {
+            **binding,
+            "no_response_failure": "SEALED",
+        }
+        return dict(binding)
 
 
 def _time(value: Any, code: str) -> datetime:
@@ -490,6 +883,868 @@ def _query(value: Any, code: str) -> dict[str, str]:
     return {key: value[key] for key in sorted(value)}
 
 
+def _raw_body_binding(
+    value: Any,
+    code: str,
+    *,
+    expected_ref: str | None = None,
+) -> dict[str, str]:
+    if (
+        not isinstance(value, Mapping)
+        or set(value) != _RAW_BINDING_FIELDS
+        or not isinstance(value.get("relative_ref"), str)
+        or not value["relative_ref"]
+        or (
+            expected_ref is not None
+            and value.get("relative_ref") != expected_ref
+        )
+        or not isinstance(value.get("semantic_digest"), str)
+        or re.fullmatch(r"[0-9a-f]{64}", value["semantic_digest"])
+        is None
+        or value.get("semantic_digest") != value.get("physical_sha256")
+    ):
+        raise V32PublicSourceCollectorError(code)
+    return {
+        "relative_ref": str(value["relative_ref"]),
+        "semantic_digest": str(value["semantic_digest"]),
+        "physical_sha256": str(value["physical_sha256"]),
+    }
+
+
+def _evidence_binding(
+    value: Any,
+    code: str,
+    *,
+    expected_ref: str | None = None,
+) -> dict[str, str]:
+    if (
+        not isinstance(value, Mapping)
+        or set(value) != _EVIDENCE_BINDING_FIELDS
+        or not isinstance(value.get("relative_ref"), str)
+        or not value["relative_ref"]
+        or (
+            expected_ref is not None
+            and value.get("relative_ref") != expected_ref
+        )
+        or not isinstance(value.get("semantic_digest"), str)
+        or re.fullmatch(r"[0-9a-f]{64}", value["semantic_digest"])
+        is None
+        or not isinstance(value.get("physical_sha256"), str)
+        or re.fullmatch(r"[0-9a-f]{64}", value["physical_sha256"])
+        is None
+    ):
+        raise V32PublicSourceCollectorError(code)
+    return {
+        "relative_ref": str(value["relative_ref"]),
+        "semantic_digest": str(value["semantic_digest"]),
+        "physical_sha256": str(value["physical_sha256"]),
+    }
+
+
+def _canonical_component_url(path: str, query: Mapping[str, str]) -> str:
+    encoded = urllib.parse.urlencode(sorted(query.items()))
+    base = OKX_PUBLIC_BASE_URL + path
+    return base if not encoded else f"{base}?{encoded}"
+
+
+def build_v32_public_component_capture_v1(
+    *,
+    qualification_id: str,
+    component_id: str,
+    method: str,
+    path: str,
+    query: Mapping[str, str],
+    http_status: int,
+    final_url: str,
+    request_started_at: str,
+    response_received_at: str,
+    capture_completed_at: str,
+    route_policy_id: str,
+    body_binding: Mapping[str, str],
+    body_length_bytes: int,
+) -> dict[str, Any]:
+    """Build the immutable per-response body and metadata capture bundle."""
+
+    if (
+        not isinstance(qualification_id, str)
+        or not qualification_id
+        or not isinstance(component_id, str)
+        or component_id not in _COMPONENT_ORDER
+    ):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_COMPONENT_CAPTURE_INVALID"
+        )
+    canonical_query = _query(
+        query, "V32_PUBLIC_COMPONENT_CAPTURE_QUERY_INVALID"
+    )
+    binding = _raw_body_binding(
+        body_binding,
+        "V32_PUBLIC_COMPONENT_CAPTURE_BODY_BINDING_INVALID",
+        expected_ref=_component_raw_ref(qualification_id, component_id),
+    )
+    started = _time(
+        request_started_at, "V32_PUBLIC_COMPONENT_CAPTURE_TIME_INVALID"
+    )
+    received = _time(
+        response_received_at, "V32_PUBLIC_COMPONENT_CAPTURE_TIME_INVALID"
+    )
+    completed = _time(
+        capture_completed_at, "V32_PUBLIC_COMPONENT_CAPTURE_TIME_INVALID"
+    )
+    parsed_final = (
+        urllib.parse.urlsplit(final_url)
+        if isinstance(final_url, str)
+        else None
+    )
+    if (
+        method != "GET"
+        or path != _COMPONENT_PATHS.get(component_id)
+        or isinstance(http_status, bool)
+        or not isinstance(http_status, int)
+        or not 100 <= http_status <= 599
+        or not isinstance(final_url, str)
+        or not final_url
+        or len(final_url) > 4096
+        or parsed_final is None
+        or parsed_final.scheme != "https"
+        or not parsed_final.hostname
+        or parsed_final.username is not None
+        or parsed_final.password is not None
+        or parsed_final.fragment
+        or any(ord(character) < 32 for character in final_url)
+        or received < started
+        or completed < received
+        or not isinstance(route_policy_id, str)
+        or _REASON_CODE.fullmatch(route_policy_id) is None
+        or isinstance(body_length_bytes, bool)
+        or not isinstance(body_length_bytes, int)
+        or not 0 <= body_length_bytes <= MAX_PUBLIC_COMPONENT_CAPTURE_BYTES
+    ):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_COMPONENT_CAPTURE_INVALID"
+        )
+    return self_digest(
+        {
+            "schema_id": COMPONENT_CAPTURE_SCHEMA_ID,
+            "schema_version": "1.0.0",
+            "qualification_id": qualification_id,
+            "component_id": component_id,
+            "method": "GET",
+            "base_url": OKX_PUBLIC_BASE_URL,
+            "path": path,
+            "query": canonical_query,
+            "http_status": http_status,
+            "final_url": final_url,
+            "request_started_at": request_started_at,
+            "response_received_at": response_received_at,
+            "capture_completed_at": capture_completed_at,
+            "body_binding": binding,
+            "body_length_bytes": body_length_bytes,
+            "attempt_number": 1,
+            "retry_allowed": False,
+            "route_policy_id": route_policy_id,
+            "source_scope": SOURCE_SCOPE,
+            "external_execution_authority": "NONE_LOCAL_SIMULATION",
+            "executable": False,
+            "account_data_accessed": False,
+            "order_data_accessed": False,
+            "credential_data_accessed": False,
+        },
+        COMPONENT_CAPTURE_DIGEST_FIELD,
+    )
+
+
+def verify_v32_public_component_capture_v1(
+    document: Mapping[str, Any],
+) -> str:
+    if not isinstance(document, Mapping) or set(document) != _COMPONENT_CAPTURE_FIELDS:
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_COMPONENT_CAPTURE_INVALID"
+        )
+    try:
+        supplied = verify_self_digest(
+            document, COMPONENT_CAPTURE_DIGEST_FIELD
+        )
+        rebuilt = build_v32_public_component_capture_v1(
+            qualification_id=document["qualification_id"],
+            component_id=document["component_id"],
+            method=document["method"],
+            path=document["path"],
+            query=document["query"],
+            http_status=document["http_status"],
+            final_url=document["final_url"],
+            request_started_at=document["request_started_at"],
+            response_received_at=document["response_received_at"],
+            capture_completed_at=document["capture_completed_at"],
+            route_policy_id=document["route_policy_id"],
+            body_binding=document["body_binding"],
+            body_length_bytes=document["body_length_bytes"],
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        if isinstance(exc, V32PublicSourceCollectorError):
+            raise
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_COMPONENT_CAPTURE_INVALID"
+        ) from exc
+    if dict(document) != rebuilt or supplied != rebuilt[COMPONENT_CAPTURE_DIGEST_FIELD]:
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_COMPONENT_CAPTURE_INVALID"
+        )
+    return supplied
+
+
+def build_v32_public_component_no_response_failure_v1(
+    *,
+    qualification_id: str,
+    component_id: str,
+    method: str,
+    path: str,
+    query: Mapping[str, str],
+    request_started_at: str,
+    failure_at: str,
+    response_present: bool,
+    body_present: bool,
+    http_status: None,
+    response_final_url: None,
+    failure_codes: Sequence[str],
+    route_policy_id: str,
+    attempt_number: int,
+    retry_allowed: bool,
+) -> dict[str, Any]:
+    if (
+        not isinstance(qualification_id, str)
+        or not qualification_id
+        or component_id not in _OPTIONAL_COMPONENTS
+    ):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_COMPONENT_NO_RESPONSE_FAILURE_INVALID"
+        )
+    canonical_query = _query(
+        query, "V32_PUBLIC_COMPONENT_NO_RESPONSE_FAILURE_QUERY_INVALID"
+    )
+    started = _time(
+        request_started_at,
+        "V32_PUBLIC_COMPONENT_NO_RESPONSE_FAILURE_TIME_INVALID",
+    )
+    failed = _time(
+        failure_at,
+        "V32_PUBLIC_COMPONENT_NO_RESPONSE_FAILURE_TIME_INVALID",
+    )
+    codes = list(failure_codes)
+    if (
+        method != "GET"
+        or path != _COMPONENT_PATHS[component_id]
+        or failed < started
+        or response_present is not False
+        or body_present is not False
+        or http_status is not None
+        or response_final_url is not None
+        or len(codes) != 2
+        or codes[0] != f"V32_OKX_TRANSPORT_{component_id}_FAILED"
+        or codes[1]
+        not in {
+            "PUBLIC_CONNECTION_FAILURE",
+            "PUBLIC_DNS_UNAVAILABLE",
+            "PUBLIC_TIMEOUT",
+            "PUBLIC_TLS_FAILURE",
+            "PUBLIC_TRANSPORT_IO_FAILURE",
+        }
+        or any(
+            not isinstance(code, str) or _REASON_CODE.fullmatch(code) is None
+            for code in codes
+        )
+        or not isinstance(route_policy_id, str)
+        or _REASON_CODE.fullmatch(route_policy_id) is None
+        or attempt_number != 1
+        or isinstance(attempt_number, bool)
+        or retry_allowed is not False
+    ):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_COMPONENT_NO_RESPONSE_FAILURE_INVALID"
+        )
+    return self_digest(
+        {
+            "schema_id": COMPONENT_NO_RESPONSE_FAILURE_SCHEMA_ID,
+            "schema_version": "1.0.0",
+            "qualification_id": qualification_id,
+            "component_id": component_id,
+            "method": "GET",
+            "base_url": OKX_PUBLIC_BASE_URL,
+            "path": path,
+            "query": canonical_query,
+            "request_started_at": request_started_at,
+            "failure_at": failure_at,
+            "request_dispatched": True,
+            "response_present": False,
+            "body_present": False,
+            "http_status": None,
+            "response_final_url": None,
+            "failure_codes": codes,
+            "attempt_number": 1,
+            "retry_allowed": False,
+            "route_policy_id": route_policy_id,
+            "source_scope": SOURCE_SCOPE,
+            "transport_locality": "LOCAL_PUBLIC_HTTPS_TRANSPORT",
+            "public_data_only": True,
+            "external_execution_authority": "NONE_LOCAL_SIMULATION",
+            "executable": False,
+            "account_data_accessed": False,
+            "order_data_accessed": False,
+            "credential_data_accessed": False,
+        },
+        COMPONENT_NO_RESPONSE_FAILURE_DIGEST_FIELD,
+    )
+
+
+def verify_v32_public_component_no_response_failure_v1(
+    document: Mapping[str, Any],
+) -> str:
+    if (
+        not isinstance(document, Mapping)
+        or set(document) != _COMPONENT_NO_RESPONSE_FAILURE_FIELDS
+    ):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_COMPONENT_NO_RESPONSE_FAILURE_INVALID"
+        )
+    try:
+        supplied = verify_self_digest(
+            document, COMPONENT_NO_RESPONSE_FAILURE_DIGEST_FIELD
+        )
+        rebuilt = build_v32_public_component_no_response_failure_v1(
+            qualification_id=document["qualification_id"],
+            component_id=document["component_id"],
+            method=document["method"],
+            path=document["path"],
+            query=document["query"],
+            request_started_at=document["request_started_at"],
+            failure_at=document["failure_at"],
+            response_present=document["response_present"],
+            body_present=document["body_present"],
+            http_status=document["http_status"],
+            response_final_url=document["response_final_url"],
+            failure_codes=document["failure_codes"],
+            route_policy_id=document["route_policy_id"],
+            attempt_number=document["attempt_number"],
+            retry_allowed=document["retry_allowed"],
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        if isinstance(exc, V32PublicSourceCollectorError):
+            raise
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_COMPONENT_NO_RESPONSE_FAILURE_INVALID"
+        ) from exc
+    if (
+        dict(document) != rebuilt
+        or supplied
+        != rebuilt[COMPONENT_NO_RESPONSE_FAILURE_DIGEST_FIELD]
+    ):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_COMPONENT_NO_RESPONSE_FAILURE_INVALID"
+        )
+    return supplied
+
+
+def _read_durable_component_no_response_failure(
+    *,
+    store: LocalV32CycleSourceAdmissionStore,
+    qualification_id: str,
+    component_id: str,
+    binding: Mapping[str, str],
+) -> dict[str, Any]:
+    expected_ref = _component_no_response_failure_ref(
+        qualification_id, component_id
+    )
+    verified_binding = _evidence_binding(
+        binding,
+        "V32_PUBLIC_COMPONENT_NO_RESPONSE_FAILURE_BINDING_INVALID",
+        expected_ref=expected_ref,
+    )
+    try:
+        receipt = store.read_document(
+            relative_ref=expected_ref,
+            digest_field=COMPONENT_NO_RESPONSE_FAILURE_DIGEST_FIELD,
+            expected_semantic_digest=verified_binding["semantic_digest"],
+            expected_physical_sha256=verified_binding["physical_sha256"],
+        )
+        verify_v32_public_component_no_response_failure_v1(receipt)
+    except V32PublicSourceCollectorError:
+        raise
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_COMPONENT_NO_RESPONSE_FAILURE_REPLAY_FAILED"
+        ) from exc
+    if (
+        receipt.get("qualification_id") != qualification_id
+        or receipt.get("component_id") != component_id
+    ):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_COMPONENT_NO_RESPONSE_FAILURE_IDENTITY_MISMATCH"
+        )
+    return receipt
+
+
+def verify_durable_v32_public_component_no_response_failure_v1(
+    *,
+    store: LocalV32CycleSourceAdmissionStore,
+    qualification_id: str,
+    component_id: str,
+    binding: Mapping[str, str],
+) -> dict[str, Any]:
+    """Replay one fixed-path no-response receipt through its owning contract."""
+
+    return _read_durable_component_no_response_failure(
+        store=store,
+        qualification_id=qualification_id,
+        component_id=component_id,
+        binding=binding,
+    )
+
+
+def _read_durable_component_capture(
+    *,
+    store: LocalV32CycleSourceAdmissionStore,
+    qualification_id: str,
+    component_id: str,
+) -> tuple[dict[str, Any], dict[str, str], bytes]:
+    capture_ref = _component_capture_ref(qualification_id, component_id)
+    try:
+        capture = store.read_document(
+            relative_ref=capture_ref,
+            digest_field=COMPONENT_CAPTURE_DIGEST_FIELD,
+        )
+        verify_v32_public_component_capture_v1(capture)
+        if (
+            capture.get("qualification_id") != qualification_id
+            or capture.get("component_id") != component_id
+        ):
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_COMPONENT_CAPTURE_IDENTITY_MISMATCH"
+            )
+        body_binding = _raw_body_binding(
+            capture["body_binding"],
+            "V32_PUBLIC_COMPONENT_CAPTURE_BODY_BINDING_INVALID",
+            expected_ref=_component_raw_ref(qualification_id, component_id),
+        )
+        raw = store.read_raw(
+            relative_ref=body_binding["relative_ref"],
+            expected_sha256=body_binding["physical_sha256"],
+        )
+    except V32PublicSourceCollectorError:
+        raise
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_COMPONENT_CAPTURE_REPLAY_FAILED"
+        ) from exc
+    if (
+        hashlib.sha256(raw).hexdigest() != body_binding["semantic_digest"]
+        or len(raw) != capture["body_length_bytes"]
+    ):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_COMPONENT_CAPTURE_BODY_REPLAY_MISMATCH"
+        )
+    return capture, body_binding, raw
+
+
+def _verify_component_capture_against_aggregate_row(
+    *,
+    store: LocalV32CycleSourceAdmissionStore,
+    qualification_id: str,
+    component: Mapping[str, Any],
+    transaction_started_at: str,
+    transaction_received_at: str,
+) -> Mapping[str, str] | None:
+    component_id = str(component["component_id"])
+    capture_ref = _component_capture_ref(qualification_id, component_id)
+    has_capture = store.artifact_exists(relative_ref=capture_ref)
+    failure_ref = _component_no_response_failure_ref(
+        qualification_id, component_id
+    )
+    has_no_response_failure = store.artifact_exists(
+        relative_ref=failure_ref
+    )
+    aggregate_binding = component.get("raw_binding")
+    if aggregate_binding is None:
+        if has_capture:
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_COMPONENT_CAPTURE_UNEXPECTED"
+            )
+        if (
+            component.get("status") != "UNKNOWN"
+            or component.get("http_status") is not None
+            or not has_no_response_failure
+        ):
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_COMPONENT_NO_RESPONSE_FAILURE_MISSING"
+            )
+        receipt = _read_durable_component_no_response_failure(
+            store=store,
+            qualification_id=qualification_id,
+            component_id=component_id,
+            binding=component["failure_evidence_binding"],
+        )
+        if (
+            receipt["method"] != component["method"]
+            or receipt["path"] != component["path"]
+            or receipt["query"] != component["query"]
+            or receipt["request_started_at"]
+            != component["request_started_at"]
+            or receipt["failure_at"]
+            != component["response_received_at"]
+            or receipt["failure_codes"][-1] != component["error_code"]
+            or _time(
+                receipt["request_started_at"],
+                "V32_PUBLIC_COMPONENT_NO_RESPONSE_FAILURE_TIME_INVALID",
+            )
+            < _time(
+                transaction_started_at,
+                "V32_PUBLIC_COMPONENT_NO_RESPONSE_FAILURE_TIME_INVALID",
+            )
+            or _time(
+                receipt["failure_at"],
+                "V32_PUBLIC_COMPONENT_NO_RESPONSE_FAILURE_TIME_INVALID",
+            )
+            > _time(
+                transaction_received_at,
+                "V32_PUBLIC_COMPONENT_NO_RESPONSE_FAILURE_TIME_INVALID",
+            )
+        ):
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_COMPONENT_NO_RESPONSE_FAILURE_AGGREGATE_MISMATCH"
+            )
+        return None
+    if has_no_response_failure:
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_COMPONENT_NO_RESPONSE_FAILURE_UNEXPECTED"
+        )
+    if not has_capture:
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_COMPONENT_CAPTURE_MISSING"
+        )
+    capture, body_binding, raw = _read_durable_component_capture(
+        store=store,
+        qualification_id=qualification_id,
+        component_id=component_id,
+    )
+    supplied_binding = _raw_body_binding(
+        aggregate_binding,
+        "V32_PUBLIC_SOURCE_COMPONENT_RAW_BINDING_INVALID",
+        expected_ref=_component_raw_ref(qualification_id, component_id),
+    )
+    transaction_started = _time(
+        transaction_started_at,
+        "V32_PUBLIC_COMPONENT_CAPTURE_TRANSACTION_TIME_INVALID",
+    )
+    transaction_received = _time(
+        transaction_received_at,
+        "V32_PUBLIC_COMPONENT_CAPTURE_TRANSACTION_TIME_INVALID",
+    )
+    if (
+        body_binding != supplied_binding
+        or capture["method"] != component["method"]
+        or capture["path"] != component["path"]
+        or capture["query"] != component["query"]
+        or capture["http_status"] != component["http_status"]
+        or capture["final_url"]
+        != _canonical_component_url(
+            str(component["path"]), component["query"]
+        )
+        or capture["request_started_at"]
+        != component["request_started_at"]
+        or capture["response_received_at"]
+        != component["response_received_at"]
+        or _time(
+            capture["request_started_at"],
+            "V32_PUBLIC_COMPONENT_CAPTURE_TRANSACTION_TIME_INVALID",
+        )
+        < transaction_started
+        or _time(
+            capture["capture_completed_at"],
+            "V32_PUBLIC_COMPONENT_CAPTURE_TRANSACTION_TIME_INVALID",
+        )
+        > transaction_received
+        or (
+            component["status"] == "OBSERVED"
+            and raw != str(component["body_utf8"]).encode("utf-8")
+        )
+    ):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_COMPONENT_CAPTURE_AGGREGATE_MISMATCH"
+        )
+    return body_binding
+
+
+def build_v32_public_source_transport_failure_v1(
+    *,
+    qualification_id: str,
+    run_id: str,
+    cycle_index: int,
+    attempt_reservation_digest: str,
+    component_id: str,
+    method: str,
+    path: str,
+    query: Mapping[str, str],
+    request_started_at: str,
+    failure_at: str,
+    request_dispatched: bool,
+    response_present: bool,
+    body_present: bool,
+    http_status: int | None,
+    response_final_url: str | None,
+    failure_codes: Sequence[str],
+    route_policy_id: str,
+    failure_raw_binding: Mapping[str, str] | None,
+) -> dict[str, Any]:
+    """Build the sanitized, write-once receipt for one failed public attempt."""
+
+    started = _time(
+        request_started_at, "V32_PUBLIC_SOURCE_FAILURE_TIME_INVALID"
+    )
+    failed = _time(failure_at, "V32_PUBLIC_SOURCE_FAILURE_TIME_INVALID")
+    codes = list(failure_codes)
+    parsed_final = (
+        urllib.parse.urlsplit(response_final_url)
+        if isinstance(response_final_url, str)
+        else None
+    )
+    binding = None if failure_raw_binding is None else dict(failure_raw_binding)
+    if binding is not None:
+        expected_failure_raw_ref = (
+            _transport_failure_raw_ref(qualification_id)
+            if component_id == "AGGREGATE_PUBLIC_BUNDLE"
+            else _component_raw_ref(qualification_id, component_id)
+        )
+        binding = _raw_body_binding(
+            binding,
+            "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_INVALID",
+            expected_ref=expected_failure_raw_ref,
+        )
+    if (
+        not isinstance(qualification_id, str)
+        or not qualification_id
+        or not isinstance(run_id, str)
+        or not run_id
+        or isinstance(cycle_index, bool)
+        or not isinstance(cycle_index, int)
+        or not 1 <= cycle_index <= 16
+        or not isinstance(attempt_reservation_digest, str)
+        or re.fullmatch(r"[0-9a-f]{64}", attempt_reservation_digest) is None
+        or component_id not in {*_COMPONENT_ORDER, "AGGREGATE_PUBLIC_BUNDLE"}
+        or method != "GET"
+        or not isinstance(path, str)
+        or not path.startswith("/api/v5/")
+        or not isinstance(request_dispatched, bool)
+        or not isinstance(response_present, bool)
+        or not isinstance(body_present, bool)
+        or failed < started
+        or not isinstance(route_policy_id, str)
+        or _REASON_CODE.fullmatch(route_policy_id) is None
+        or not 2 <= len(codes) <= 8
+        or codes[0] != "V32_PUBLIC_SOURCE_TRANSPORT_FAILED"
+        or any(
+            not isinstance(code, str) or _REASON_CODE.fullmatch(code) is None
+            for code in codes
+        )
+        or len(set(codes)) != len(codes)
+        or (not request_dispatched and response_present)
+        or (body_present and not response_present)
+        or body_present != (binding is not None)
+        or (
+            response_present
+            and (
+                isinstance(http_status, bool)
+                or not isinstance(http_status, int)
+                or not 100 <= http_status <= 599
+            )
+        )
+        or (not response_present and http_status is not None)
+        or (
+            response_present
+            and (
+                not isinstance(response_final_url, str)
+                or not response_final_url
+                or len(response_final_url) > 4096
+                or parsed_final is None
+                or parsed_final.scheme != "https"
+                or not parsed_final.hostname
+                or parsed_final.username is not None
+                or parsed_final.password is not None
+                or parsed_final.fragment
+                or any(ord(character) < 32 for character in response_final_url)
+                or (
+                    "PUBLIC_REDIRECT_FORBIDDEN" not in codes
+                    and response_final_url
+                    != _canonical_component_url(path, query)
+                )
+                or (
+                    "PUBLIC_REDIRECT_FORBIDDEN" in codes
+                    and not (300 <= http_status < 400)
+                    and response_final_url
+                    == _canonical_component_url(path, query)
+                )
+            )
+        )
+        or (not response_present and response_final_url is not None)
+    ):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_INVALID"
+        )
+    return self_digest(
+        {
+            "schema_id": TRANSPORT_FAILURE_SCHEMA_ID,
+            "schema_version": "1.0.0",
+            "qualification_id": qualification_id,
+            "run_id": run_id,
+            "cycle_index": cycle_index,
+            "attempt_reservation_digest": attempt_reservation_digest,
+            "component_id": component_id,
+            "method": "GET",
+            "base_url": OKX_PUBLIC_BASE_URL,
+            "path": path,
+            "query": _query(query, "V32_PUBLIC_SOURCE_FAILURE_QUERY_INVALID"),
+            "request_started_at": request_started_at,
+            "failure_at": failure_at,
+            "request_dispatched": request_dispatched,
+            "response_present": response_present,
+            "body_present": body_present,
+            "http_status": http_status,
+            "response_final_url": response_final_url,
+            "failure_codes": codes,
+            "route_policy_id": route_policy_id,
+            "failure_raw_binding": binding,
+            "attempt_number": 1,
+            "retry_allowed": False,
+            "source_scope": SOURCE_SCOPE,
+            "external_execution_authority": "NONE_LOCAL_SIMULATION",
+            "executable": False,
+            "account_data_accessed": False,
+            "order_data_accessed": False,
+            "credential_data_accessed": False,
+        },
+        TRANSPORT_FAILURE_DIGEST_FIELD,
+    )
+
+
+def verify_v32_public_source_transport_failure_v1(
+    document: Mapping[str, Any],
+) -> str:
+    if not isinstance(document, Mapping) or set(document) != _TRANSPORT_FAILURE_FIELDS:
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_INVALID"
+        )
+    try:
+        supplied = verify_self_digest(document, TRANSPORT_FAILURE_DIGEST_FIELD)
+        rebuilt = build_v32_public_source_transport_failure_v1(
+            qualification_id=document["qualification_id"],
+            run_id=document["run_id"],
+            cycle_index=document["cycle_index"],
+            attempt_reservation_digest=document["attempt_reservation_digest"],
+            component_id=document["component_id"],
+            method=document["method"],
+            path=document["path"],
+            query=document["query"],
+            request_started_at=document["request_started_at"],
+            failure_at=document["failure_at"],
+            request_dispatched=document["request_dispatched"],
+            response_present=document["response_present"],
+            body_present=document["body_present"],
+            http_status=document["http_status"],
+            response_final_url=document["response_final_url"],
+            failure_codes=document["failure_codes"],
+            route_policy_id=document["route_policy_id"],
+            failure_raw_binding=document["failure_raw_binding"],
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        if isinstance(exc, V32PublicSourceCollectorError):
+            raise
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_INVALID"
+        ) from exc
+    if dict(document) != rebuilt or supplied != rebuilt[TRANSPORT_FAILURE_DIGEST_FIELD]:
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_INVALID"
+        )
+    return supplied
+
+
+def verify_durable_v32_public_source_transport_failure_v1(
+    document: Mapping[str, Any],
+    *,
+    store: LocalV32CycleSourceAdmissionStore,
+) -> str:
+    """Verify the receipt and replay its exact raw body binding, if present."""
+
+    supplied = verify_v32_public_source_transport_failure_v1(document)
+    binding = document["failure_raw_binding"]
+    if binding is None:
+        if document["component_id"] in _COMPONENT_ORDER and store.artifact_exists(
+            relative_ref=_component_capture_ref(
+                str(document["qualification_id"]),
+                str(document["component_id"]),
+            )
+        ):
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_CAPTURE_UNEXPECTED"
+            )
+        return supplied
+    expected_ref = (
+        _transport_failure_raw_ref(str(document["qualification_id"]))
+        if document["component_id"] == "AGGREGATE_PUBLIC_BUNDLE"
+        else _component_raw_ref(
+            str(document["qualification_id"]), str(document["component_id"])
+        )
+    )
+    verified = _raw_body_binding(
+        binding,
+        "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_RAW_BINDING_INVALID",
+        expected_ref=expected_ref,
+    )
+    try:
+        raw = store.read_raw(
+            relative_ref=verified["relative_ref"],
+            expected_sha256=verified["physical_sha256"],
+        )
+    except (OSError, TypeError, ValueError):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_RAW_REPLAY_FAILED"
+        ) from None
+    if hashlib.sha256(raw).hexdigest() != verified["semantic_digest"]:
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_RAW_REPLAY_FAILED"
+        )
+    if document["component_id"] in _COMPONENT_ORDER:
+        capture, capture_body_binding, capture_raw = (
+            _read_durable_component_capture(
+                store=store,
+                qualification_id=str(document["qualification_id"]),
+                component_id=str(document["component_id"]),
+            )
+        )
+        if (
+            capture_body_binding != verified
+            or capture_raw != raw
+            or capture["method"] != document["method"]
+            or capture["path"] != document["path"]
+            or capture["query"] != document["query"]
+            or capture["http_status"] != document["http_status"]
+            or capture["final_url"] != document["response_final_url"]
+            or capture["request_started_at"]
+            != document["request_started_at"]
+            or capture["route_policy_id"] != document["route_policy_id"]
+            or _time(
+                capture["capture_completed_at"],
+                "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_CAPTURE_TIME_INVALID",
+            )
+            > _time(
+                document["failure_at"],
+                "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_CAPTURE_TIME_INVALID",
+            )
+        ):
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_CAPTURE_MISMATCH"
+            )
+    return supplied
+
+
 def _component_rows(raw: bytes) -> tuple[dict[str, dict[str, Any]], str]:
     try:
         document = loads_json_strict(raw)
@@ -498,7 +1753,16 @@ def _component_rows(raw: bytes) -> tuple[dict[str, dict[str, Any]], str]:
             "V32_PUBLIC_SOURCE_RAW_BUNDLE_INVALID"
         ) from exc
     if (
-        set(document) != _RAW_FIELDS
+        isinstance(document, Mapping)
+        and document.get("schema_id") == RAW_BUNDLE_SCHEMA_ID
+        and document.get("schema_version") != RAW_BUNDLE_SCHEMA_VERSION
+    ):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_RAW_BUNDLE_SCHEMA_VERSION_UNSUPPORTED"
+        )
+    if (
+        not isinstance(document, Mapping)
+        or set(document) != _RAW_FIELDS
         or document.get("schema_id") != RAW_BUNDLE_SCHEMA_ID
         or document.get("schema_version") != RAW_BUNDLE_SCHEMA_VERSION
         or document.get("base_url") != OKX_PUBLIC_BASE_URL
@@ -529,6 +1793,25 @@ def _component_rows(raw: bytes) -> tuple[dict[str, dict[str, Any]], str]:
         status = candidate.get("status")
         observed = status == "OBSERVED"
         unknown_optional = component_id in _OPTIONAL_COMPONENTS and status == "UNKNOWN"
+        raw_binding_value = candidate.get("raw_binding")
+        raw_binding = (
+            None
+            if raw_binding_value is None
+            else _raw_body_binding(
+                raw_binding_value,
+                "V32_PUBLIC_SOURCE_COMPONENT_RAW_BINDING_INVALID",
+            )
+        )
+        failure_evidence_value = candidate.get("failure_evidence_binding")
+        failure_evidence_binding = (
+            None
+            if failure_evidence_value is None
+            else _evidence_binding(
+                failure_evidence_value,
+                "V32_PUBLIC_SOURCE_COMPONENT_FAILURE_EVIDENCE_INVALID",
+            )
+        )
+        http_status = candidate.get("http_status")
         request_started_at = candidate.get("request_started_at")
         response_received_at = candidate.get("response_received_at")
         request_started = _time(
@@ -547,19 +1830,33 @@ def _component_rows(raw: bytes) -> tuple[dict[str, dict[str, Any]], str]:
             or (
                 observed
                 and (
-                    candidate.get("http_status") != 200
+                    http_status != 200
                     or not isinstance(candidate.get("body_utf8"), str)
                     or not candidate["body_utf8"]
                     or candidate.get("error_code") is not None
+                    or raw_binding is None
+                    or failure_evidence_binding is not None
                 )
             )
             or (
                 unknown_optional
                 and (
-                    candidate.get("http_status") is not None
-                    or candidate.get("body_utf8") is not None
+                    candidate.get("body_utf8") is not None
                     or not isinstance(candidate.get("error_code"), str)
                     or _REASON_CODE.fullmatch(candidate["error_code"]) is None
+                    or failure_evidence_binding is None
+                    or (
+                        http_status is None
+                        and raw_binding is not None
+                    )
+                    or (
+                        http_status is not None
+                        and (
+                            http_status not in _TRANSIENT_HTTP_STATUS_CODES
+                            or raw_binding is None
+                            or failure_evidence_binding != raw_binding
+                        )
+                    )
                 )
             )
         ):
@@ -569,6 +1866,8 @@ def _component_rows(raw: bytes) -> tuple[dict[str, dict[str, Any]], str]:
         rows[str(component_id)] = {
             **dict(candidate),
             "query": query,
+            "raw_binding": raw_binding,
+            "failure_evidence_binding": failure_evidence_binding,
         }
     if supplied_order != list(_COMPONENT_ORDER):
         raise V32PublicSourceCollectorError(
@@ -1059,7 +2358,9 @@ def _event(
             "status": "OBSERVED" if observed else "UNKNOWN",
             "raw_binding": dict(raw_binding) if raw_binding is not None else None,
             "failure_evidence_binding": (
-                None if observed else dict(aggregate_raw_binding)
+                None
+                if observed
+                else dict(component["failure_evidence_binding"])
             ),
             "reason_code": None if observed else component["error_code"],
             "attempt_number": 1,
@@ -1779,7 +3080,7 @@ def build_v32_public_market_analysis_bundle(
                 "failure_evidence_binding": (
                     None
                     if component["status"] == "OBSERVED"
-                    else dict(aggregate_raw_binding)
+                    else dict(component["failure_evidence_binding"])
                 ),
                 "error_code": component["error_code"],
             }
@@ -1897,19 +3198,26 @@ def verify_v32_public_market_analysis_bundle(document: Mapping[str, Any]) -> str
         )
     request_by_component = {row["component_id"]: row for row in requests}
 
-    def valid_binding(value: Any) -> bool:
+    def valid_evidence_binding(value: Any) -> bool:
         return (
             isinstance(value, Mapping)
-            and set(value) == _RAW_BINDING_FIELDS
+            and set(value) == _EVIDENCE_BINDING_FIELDS
             and isinstance(value.get("relative_ref"), str)
             and bool(value["relative_ref"])
             and isinstance(value.get("semantic_digest"), str)
             and re.fullmatch(r"[0-9a-f]{64}", value["semantic_digest"])
             is not None
-            and value.get("semantic_digest") == value.get("physical_sha256")
+            and isinstance(value.get("physical_sha256"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", value["physical_sha256"])
+            is not None
         )
 
-    if not valid_binding(document.get("aggregate_raw_binding")):
+    def valid_raw_binding(value: Any) -> bool:
+        return valid_evidence_binding(value) and value.get(
+            "semantic_digest"
+        ) == value.get("physical_sha256")
+
+    if not valid_raw_binding(document.get("aggregate_raw_binding")):
         raise V32PublicSourceCollectorError(
             "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_INVALID"
         )
@@ -1935,7 +3243,7 @@ def verify_v32_public_market_analysis_bundle(document: Mapping[str, Any]) -> str
             or (
                 status == "OBSERVED"
                 and (
-                    not valid_binding(row.get("raw_binding"))
+                    not valid_raw_binding(row.get("raw_binding"))
                     or row.get("failure_evidence_binding") is not None
                     or row.get("error_code") is not None
                 )
@@ -1944,9 +3252,27 @@ def verify_v32_public_market_analysis_bundle(document: Mapping[str, Any]) -> str
                 status == "UNKNOWN"
                 and (
                     component_id not in _OPTIONAL_COMPONENTS
-                    or row.get("raw_binding") is not None
-                    or row.get("failure_evidence_binding")
-                    != document["aggregate_raw_binding"]
+                    or (
+                        row.get("raw_binding") is not None
+                        and not valid_raw_binding(row.get("raw_binding"))
+                    )
+                    or not valid_evidence_binding(
+                        row.get("failure_evidence_binding")
+                    )
+                    or (
+                        row.get("raw_binding") is not None
+                        and row.get("failure_evidence_binding")
+                        != row.get("raw_binding")
+                    )
+                    or (
+                        row.get("raw_binding") is None
+                        and row.get("failure_evidence_binding", {}).get(
+                            "relative_ref"
+                        )
+                        != _component_no_response_failure_ref(
+                            str(document["qualification_id"]), component_id
+                        )
+                    )
                     or not isinstance(row.get("error_code"), str)
                 )
             )
@@ -2172,6 +3498,129 @@ def verify_v32_public_market_analysis_bundle(document: Mapping[str, Any]) -> str
     return supplied
 
 
+def _transport_failure_details(
+    exc: BaseException, *, request_started_at: str, failure_at: str
+) -> tuple[dict[str, Any], bytes | None, Mapping[str, str] | None]:
+    context = getattr(exc, "failure_context", None)
+    context = context if isinstance(context, Mapping) else {}
+    component_id = context.get("component_id")
+    if component_id not in {*_COMPONENT_ORDER, "AGGREGATE_PUBLIC_BUNDLE"}:
+        component_id = "AGGREGATE_PUBLIC_BUNDLE"
+    path = context.get("path")
+    if not isinstance(path, str) or not path.startswith("/api/v5/"):
+        path = "/api/v5/public/time"
+    query = context.get("query")
+    try:
+        query = _query(query if isinstance(query, Mapping) else {}, "INVALID")
+    except V32PublicSourceCollectorError:
+        query = {}
+    component_started = context.get("request_started_at")
+    try:
+        if (
+            _time(component_started, "INVALID")
+            < _time(request_started_at, "INVALID")
+        ):
+            component_started = request_started_at
+    except V32PublicSourceCollectorError:
+        component_started = request_started_at
+    effective_failure_at = failure_at
+    context_failure_at = context.get("failure_at")
+    if context_failure_at is not None:
+        try:
+            context_failed = _time(
+                context_failure_at, "V32_PUBLIC_SOURCE_FAILURE_TIME_INVALID"
+            )
+            if not (
+                _time(
+                    component_started,
+                    "V32_PUBLIC_SOURCE_FAILURE_TIME_INVALID",
+                )
+                <= context_failed
+                <= _time(
+                    failure_at, "V32_PUBLIC_SOURCE_FAILURE_TIME_INVALID"
+                )
+            ):
+                raise V32PublicSourceCollectorError(
+                    "V32_PUBLIC_SOURCE_FAILURE_TIME_INVALID"
+                )
+            effective_failure_at = str(context_failure_at)
+        except V32PublicSourceCollectorError:
+            raise
+    supplied_raw_binding = getattr(exc, "failure_raw_binding", None)
+    if supplied_raw_binding is not None and not isinstance(
+        supplied_raw_binding, Mapping
+    ):
+        supplied_raw_binding = None
+    response_body = getattr(exc, "failure_response_body", None)
+    if not isinstance(response_body, bytes):
+        response_body = None
+    response_present = context.get("response_present") is True or response_body is not None
+    request_dispatched = context.get("request_dispatched") is not False
+    if not request_dispatched:
+        response_present = False
+        response_body = None
+    http_status = context.get("http_status")
+    if (
+        not response_present
+        or isinstance(http_status, bool)
+        or not isinstance(http_status, int)
+        or not 100 <= http_status <= 599
+    ):
+        http_status = None
+    route_policy_id = context.get("route_policy_id")
+    if (
+        not isinstance(route_policy_id, str)
+        or _REASON_CODE.fullmatch(route_policy_id) is None
+    ):
+        route_policy_id = "INJECTED_PUBLIC_TRANSPORT_NO_ROUTE_CLAIM"
+    response_final_url = (
+        context.get("final_url") if response_present else None
+    )
+    supplied_codes = context.get("failure_codes")
+    codes: list[str] = ["V32_PUBLIC_SOURCE_TRANSPORT_FAILED"]
+    if isinstance(supplied_codes, Sequence) and not isinstance(
+        supplied_codes, (str, bytes)
+    ):
+        for code in supplied_codes:
+            if (
+                isinstance(code, str)
+                and _REASON_CODE.fullmatch(code) is not None
+                and code not in codes
+            ):
+                codes.append(code)
+    if len(codes) == 1:
+        if isinstance(exc, (TimeoutError,)):
+            leaf = "PUBLIC_TIMEOUT"
+        elif isinstance(exc, ConnectionError):
+            leaf = "PUBLIC_CONNECTION_FAILURE"
+        elif isinstance(exc, OSError):
+            leaf = "PUBLIC_TRANSPORT_IO_FAILURE"
+        else:
+            leaf = "UNCLASSIFIED_STRUCTURAL_FAILURE"
+        codes.append(leaf)
+    return (
+        {
+            "component_id": component_id,
+            "method": "GET",
+            "path": path,
+            "query": query,
+            "request_started_at": component_started,
+            "failure_at": effective_failure_at,
+            "request_dispatched": request_dispatched,
+            "response_present": response_present,
+            "body_present": (
+                response_body is not None or supplied_raw_binding is not None
+            ),
+            "http_status": http_status,
+            "response_final_url": response_final_url,
+            "failure_codes": codes[:8],
+            "route_policy_id": route_policy_id,
+        },
+        response_body,
+        supplied_raw_binding,
+    )
+
+
 class V32RawFirstOkxPublicBundleCollector:
     """Perform one durable public bundle attempt with no retry path."""
 
@@ -2271,17 +3720,117 @@ class V32RawFirstOkxPublicBundleCollector:
                     "V32_PUBLIC_SOURCE_CHRONOLOGY_INVALID"
                 )
             try:
-                raw = self._transport.fetch_once(
-                    instrument_id=OKX_INSTRUMENT_ID
+                raw_body_sink = _WriteOnceComponentRawSink(
+                    qualification_id=qualification_id,
+                    store=self._store,
                 )
-            except (TimeoutError, ConnectionError, OSError) as exc:
+                raw = self._transport.fetch_once(
+                    instrument_id=OKX_INSTRUMENT_ID,
+                    raw_body_sink=raw_body_sink,
+                )
+            except (
+                TimeoutError,
+                ConnectionError,
+                http.client.HTTPException,
+                OSError,
+            ) as exc:
                 # Only physical I/O failures are transport failures.  Adapter
                 # contract bugs and programming errors remain structural and
                 # must not be laundered into ordinary coverage loss.
+                failure_at = self._clock_time()
+                details, failure_body, supplied_failure_binding = (
+                    _transport_failure_details(
+                    exc,
+                    request_started_at=request_started_at,
+                    failure_at=failure_at,
+                    )
+                )
+                failure_raw_binding = (
+                    None
+                    if supplied_failure_binding is None
+                    else _raw_body_binding(
+                        supplied_failure_binding,
+                        "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_RAW_BINDING_INVALID",
+                        expected_ref=(
+                            _transport_failure_raw_ref(qualification_id)
+                            if details["component_id"] == "AGGREGATE_PUBLIC_BUNDLE"
+                            else _component_raw_ref(
+                                qualification_id, details["component_id"]
+                            )
+                        ),
+                    )
+                )
+                try:
+                    if failure_raw_binding is not None:
+                        durable_failure_body = self._store.read_raw(
+                            relative_ref=failure_raw_binding["relative_ref"],
+                            expected_sha256=failure_raw_binding["physical_sha256"],
+                        )
+                        if (
+                            failure_body is not None
+                            and durable_failure_body != failure_body
+                        ):
+                            raise V32PublicSourceCollectorError(
+                                "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_RAW_READBACK_FAILED"
+                            )
+                    elif failure_body is not None:
+                        failure_raw_ref = (
+                            _transport_failure_raw_ref(qualification_id)
+                            if details["component_id"]
+                            == "AGGREGATE_PUBLIC_BUNDLE"
+                            else _component_raw_ref(
+                                qualification_id, details["component_id"]
+                            )
+                        )
+                        failure_sha = self._store.write_raw(
+                            relative_ref=failure_raw_ref,
+                            payload=failure_body,
+                        )["physical_sha256"]
+                        if (
+                            self._store.read_raw(
+                                relative_ref=failure_raw_ref,
+                                expected_sha256=failure_sha,
+                            )
+                            != failure_body
+                        ):
+                            raise V32PublicSourceCollectorError(
+                                "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_RAW_READBACK_FAILED"
+                            )
+                        failure_raw_binding = {
+                            "relative_ref": failure_raw_ref,
+                            "semantic_digest": failure_sha,
+                            "physical_sha256": failure_sha,
+                        }
+                    failure = build_v32_public_source_transport_failure_v1(
+                        qualification_id=qualification_id,
+                        run_id=run_id,
+                        cycle_index=cycle_index,
+                        attempt_reservation_digest=attempt[
+                            ATTEMPT_DIGEST_FIELD
+                        ],
+                        failure_raw_binding=failure_raw_binding,
+                        **details,
+                    )
+                    verify_v32_public_source_transport_failure_v1(failure)
+                    failure_receipt_binding = self._store.write_document(
+                        relative_ref=_transport_failure_ref(qualification_id),
+                        document=failure,
+                        digest_field=TRANSPORT_FAILURE_DIGEST_FIELD,
+                    )
+                    verify_durable_v32_public_source_transport_failure_v1(
+                        failure, store=self._store
+                    )
+                except (OSError, TypeError, ValueError):
+                    raise V32PublicSourceCollectorError(
+                        "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_WRITE_FAILED"
+                    ) from None
                 raise V32PublicSourceCollectorError(
-                    "V32_PUBLIC_SOURCE_TRANSPORT_FAILED"
-                ) from exc
-            response_received_at = self._clock_time()
+                    "V32_PUBLIC_SOURCE_TRANSPORT_FAILED",
+                    failure_context={
+                        "failure_codes": details["failure_codes"]
+                    },
+                    failure_evidence_binding=failure_receipt_binding,
+                ) from None
             if not isinstance(raw, bytes) or not raw:
                 raise V32PublicSourceCollectorError(
                     "V32_PUBLIC_SOURCE_TRANSPORT_BYTES_INVALID"
@@ -2302,6 +3851,7 @@ class V32RawFirstOkxPublicBundleCollector:
                 "semantic_digest": raw_physical,
                 "physical_sha256": raw_physical,
             }
+            response_received_at = self._clock_time()
             if len(raw) > MAX_RAW_BUNDLE_BYTES:
                 raise V32PublicSourceCollectorError(
                     "V32_PUBLIC_SOURCE_RAW_BUNDLE_TOO_LARGE"
@@ -2334,31 +3884,15 @@ class V32RawFirstOkxPublicBundleCollector:
             ] = {}
             for component_id in _COMPONENT_ORDER:
                 component = components[component_id]
-                if component["status"] == "UNKNOWN":
-                    component_raw_bindings[component_id] = None
-                    continue
-                component_raw = str(component["body_utf8"]).encode("utf-8")
-                component_ref = _component_raw_ref(
-                    qualification_id, component_id
+                component_raw_bindings[component_id] = (
+                    _verify_component_capture_against_aggregate_row(
+                        store=self._store,
+                        qualification_id=qualification_id,
+                        component=component,
+                        transaction_started_at=request_started_at,
+                        transaction_received_at=response_received_at,
+                    )
                 )
-                component_sha = self._store.write_raw(
-                    relative_ref=component_ref, payload=component_raw
-                )["physical_sha256"]
-                if (
-                    self._store.read_raw(
-                        relative_ref=component_ref,
-                        expected_sha256=component_sha,
-                    )
-                    != component_raw
-                ):
-                    raise V32PublicSourceCollectorError(
-                        "V32_PUBLIC_SOURCE_COMPONENT_RAW_READBACK_FAILED"
-                    )
-                component_raw_bindings[component_id] = {
-                    "relative_ref": component_ref,
-                    "semantic_digest": component_sha,
-                    "physical_sha256": component_sha,
-                }
             capture = build_v32_public_source_capture(
                 qualification_id=qualification_id,
                 run_id=run_id,
@@ -2603,24 +4137,17 @@ def verify_durable_v32_public_source_qualification(
         ] = {}
         for component_id in _COMPONENT_ORDER:
             component = components[component_id]
-            if component["status"] == "UNKNOWN":
-                component_raw_bindings[component_id] = None
-                continue
-            component_ref = _component_raw_ref(
-                qualification_id, component_id
-            )
-            component_raw = store.read_raw(relative_ref=component_ref)
-            expected_raw = str(component["body_utf8"]).encode("utf-8")
-            if component_raw != expected_raw:
-                raise V32PublicSourceCollectorError(
-                    "V32_PUBLIC_SOURCE_COMPONENT_RAW_REPLAY_MISMATCH"
+            component_raw_bindings[component_id] = (
+                _verify_component_capture_against_aggregate_row(
+                    store=store,
+                    qualification_id=qualification_id,
+                    component=component,
+                    transaction_started_at=capture["request_started_at"],
+                    transaction_received_at=capture[
+                        "response_received_at"
+                    ],
                 )
-            component_sha = hashlib.sha256(component_raw).hexdigest()
-            component_raw_bindings[component_id] = {
-                "relative_ref": component_ref,
-                "semantic_digest": component_sha,
-                "physical_sha256": component_sha,
-            }
+            )
         analysis_bundle = store.read_document(
             relative_ref=_analysis_bundle_ref(qualification_id),
             digest_field=ANALYSIS_BUNDLE_DIGEST_FIELD,
@@ -2733,14 +4260,31 @@ __all__ = [
     "ANALYSIS_BUNDLE_SCHEMA_ID",
     "AXIS_EVIDENCE_DIGEST_FIELD",
     "ATTEMPT_DIGEST_FIELD",
+    "COMPONENT_CAPTURE_DIGEST_FIELD",
+    "COMPONENT_CAPTURE_SCHEMA_ID",
+    "COMPONENT_NO_RESPONSE_FAILURE_DIGEST_FIELD",
+    "COMPONENT_NO_RESPONSE_FAILURE_SCHEMA_ID",
+    "MAX_PUBLIC_COMPONENT_CAPTURE_BYTES",
     "OKX_INSTRUMENT_ID",
     "PIT_DATUM_DIGEST_FIELD",
     "RAW_BUNDLE_SCHEMA_ID",
+    "TRANSPORT_FAILURE_DIGEST_FIELD",
+    "TRANSPORT_FAILURE_SCHEMA_ID",
+    "V32PublicComponentRawSink",
+    "V32PublicComponentRawSinkError",
     "V32PublicMarketBundleTransport",
     "V32PublicSourceCollectorError",
     "V32PublicSourceQualification",
     "V32RawFirstOkxPublicBundleCollector",
     "build_v32_public_market_analysis_bundle",
+    "build_v32_public_component_capture_v1",
+    "build_v32_public_component_no_response_failure_v1",
+    "build_v32_public_source_transport_failure_v1",
+    "verify_durable_v32_public_source_transport_failure_v1",
+    "verify_durable_v32_public_component_no_response_failure_v1",
     "verify_durable_v32_public_source_qualification",
     "verify_v32_public_market_analysis_bundle",
+    "verify_v32_public_component_capture_v1",
+    "verify_v32_public_component_no_response_failure_v1",
+    "verify_v32_public_source_transport_failure_v1",
 ]

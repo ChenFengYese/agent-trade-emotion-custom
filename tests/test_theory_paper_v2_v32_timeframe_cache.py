@@ -5,12 +5,21 @@ from copy import deepcopy
 import re
 import unittest
 
-from trade_system.theory_paper_v2.domain.contracts.canonical import self_digest
+from trade_system.theory_paper_v2.domain.contracts.canonical import (
+    canonical_digest,
+    self_digest,
+)
 from trade_system.theory_paper_v2.domain.v32_timeframe_cache import (
     DIGEST_FIELD,
+    FRAME_ROLES,
     V32TimeframeCacheError,
     build_v32_context_frame_v1,
     build_v32_timeframe_context_state_v1,
+    project_v32_refreshed_frame_policy_v1,
+    project_v32_timeframe_payloads_v1,
+    verify_v32_timeframe_invalidation_bindings_v1,
+    verify_v32_timeframe_payload_bindings_v1,
+    verify_v32_timeframe_production_policy_v1,
     verify_v32_timeframe_context_state_v1,
     verify_v32_timeframe_context_transition_v1,
 )
@@ -312,6 +321,320 @@ def _case_frame_and_state_tampering_are_detected() -> None:
         verify_v32_timeframe_context_state_v1(tampered)
 
 
+def _production_bundle_and_state() -> tuple[dict, dict]:
+    bundle = {
+        "run_id": RUN_ID,
+        "cycle_index": 1,
+        "public_market_analysis_bundle_digest": "9" * 64,
+        "closed_bar_series": {
+            "15M": [{"close": "1", "volume": "2"}],
+            "1H": [{"close": "3", "volume": "4"}],
+            "4H": [{"close": "5", "volume": "6"}],
+        },
+        "axis_source_evidence": [
+            {
+                "axis_id": "AXIS_01",
+                "status": "ADMITTED",
+                "observed_at": "2026-08-07T00:00:00Z",
+                "available_at": "2026-08-07T00:01:00Z",
+                "raw_bundle_sha256": "8" * 64,
+                "axis_source_evidence_digest": "7" * 64,
+            }
+        ],
+        "request_raw_bindings": [
+            {
+                "component_id": "SERVER_TIME",
+                "status": "OBSERVED",
+                "error_code": None,
+                "raw_binding": {"relative_ref": "raw/server-time.body"},
+            }
+        ],
+        "axis_source_registry_digest": "6" * 64,
+        "datums": [{"datum_id": "ticker-last", "value": "1"}],
+        "as_of": "2026-08-07T00:00:00Z",
+        "available_at": "2026-08-07T00:01:00Z",
+        "aggregate_raw_binding": {"relative_ref": "raw/aggregate.body"},
+    }
+    payloads = project_v32_timeframe_payloads_v1(bundle)
+    decision = "2026-08-07T00:15:00Z"
+    frames = []
+    for role in FRAME_ROLES:
+        policy = project_v32_refreshed_frame_policy_v1(
+            role=role,
+            run_id=RUN_ID,
+            decision_time=decision,
+            public_market_analysis_bundle=bundle,
+        )
+        frames.append(
+            build_v32_context_frame_v1(
+                frame_id=policy["frame_id"],
+                role=role,
+                update_mode="REFRESHED",
+                created_at=policy["created_at"],
+                as_of=policy["as_of"],
+                available_at=policy["available_at"],
+                expires_at=policy["expires_at"],
+                payload_digest=canonical_digest(payloads[role]),
+                source_refs=policy["source_refs"],
+                dependency_groups=policy["dependency_groups"],
+                invalidation_event_types=policy["invalidation_event_types"],
+                previous_frame=None,
+                decision_time=decision,
+            )
+        )
+    state = build_v32_timeframe_context_state_v1(
+        run_id=RUN_ID,
+        cycle_index=1,
+        decision_time=decision,
+        state_mode="FULL_CONTEXT",
+        previous_state=None,
+        frames=frames,
+        observed_invalidation_events=[],
+    )
+    return bundle, state
+
+
+def _case_all_frame_payloads_bind_to_current_bundle() -> None:
+    bundle, state = _production_bundle_and_state()
+    expected = verify_v32_timeframe_payload_bindings_v1(
+        timeframe_context_state=state,
+        public_market_analysis_bundle=bundle,
+    )
+    assert set(expected) == set(FRAME_ROLES)
+    for role in FRAME_ROLES:
+        forged = deepcopy(state)
+        row = next(frame for frame in forged["frames"] if frame["role"] == role)
+        row["payload_digest"] = "f" * 64
+        row_without_digest = {key: value for key, value in row.items() if key != "frame_digest"}
+        row["frame_digest"] = canonical_digest(row_without_digest)
+        forged = self_digest(forged, DIGEST_FIELD)
+        with _raises(V32TimeframeCacheError, "FRAME_PAYLOAD_BINDING_MISMATCH"):
+            verify_v32_timeframe_payload_bindings_v1(
+                timeframe_context_state=forged,
+                public_market_analysis_bundle=bundle,
+            )
+
+
+def _resign_frame_mutation(
+    state: dict, *, role: str, changes: dict[str, object]
+) -> dict:
+    original = next(row for row in state["frames"] if row["role"] == role)
+    values = {
+        key: deepcopy(original[key])
+        for key in (
+            "frame_id",
+            "role",
+            "update_mode",
+            "created_at",
+            "as_of",
+            "available_at",
+            "expires_at",
+            "payload_digest",
+            "source_refs",
+            "dependency_groups",
+            "invalidation_event_types",
+        )
+    }
+    values.update(changes)
+    rebuilt = build_v32_context_frame_v1(
+        **values,
+        previous_frame=None,
+        decision_time=state["decision_time"],
+    )
+    frames = [
+        rebuilt if row["role"] == role else deepcopy(row)
+        for row in state["frames"]
+    ]
+    return build_v32_timeframe_context_state_v1(
+        run_id=state["run_id"],
+        cycle_index=state["cycle_index"],
+        decision_time=state["decision_time"],
+        state_mode=state["state_mode"],
+        previous_state=None,
+        frames=frames,
+        observed_invalidation_events=state["observed_invalidation_events"],
+    )
+
+
+def _case_production_policy_rejects_resigned_drift_for_every_role() -> None:
+    bundle, state = _production_bundle_and_state()
+    assert (
+        verify_v32_timeframe_production_policy_v1(
+            timeframe_context_state=state,
+            public_market_analysis_bundle=bundle,
+        )
+        == state[DIGEST_FIELD]
+    )
+    mutations = {
+        "long_ttl": {"expires_at": "2026-09-07T00:15:00Z"},
+        "source_refs": {"source_refs": ["raw/forged.body"]},
+        "dependencies_and_invalidators": {
+            "dependency_groups": ["FORGED_DEPENDENCY"],
+            "invalidation_event_types": ["REGULATORY_CHANGE"],
+        },
+        "frame_id": {"frame_id": "v32:forged:frame"},
+        "time": {"created_at": "2026-08-07T00:14:59Z"},
+    }
+    for role in FRAME_ROLES:
+        for mutation_name, changes in mutations.items():
+            forged = _resign_frame_mutation(
+                state, role=role, changes=deepcopy(changes)
+            )
+            # The attacker has recalculated both the frame and state digests;
+            # structural verification alone therefore still succeeds.
+            verify_v32_timeframe_context_state_v1(forged)
+            with _raises(
+                V32TimeframeCacheError,
+                f"PRODUCTION_FRAME_POLICY_MISMATCH:{role}",
+            ):
+                verify_v32_timeframe_production_policy_v1(
+                    timeframe_context_state=forged,
+                    public_market_analysis_bundle=bundle,
+                )
+
+
+def _case_production_policy_accepts_normal_strategic_carry() -> None:
+    bundle, previous = _production_bundle_and_state()
+    current_bundle = deepcopy(bundle)
+    current_bundle["cycle_index"] = 2
+    current_bundle["public_market_analysis_bundle_digest"] = "a" * 64
+    decision = "2026-08-07T00:30:00Z"
+    previous_frames = {row["role"]: row for row in previous["frames"]}
+    current_payloads = project_v32_timeframe_payloads_v1(current_bundle)
+    strategic_previous = previous_frames["STRATEGIC_CONTEXT"]
+    frames = [
+        build_v32_context_frame_v1(
+            frame_id=strategic_previous["frame_id"],
+            role="STRATEGIC_CONTEXT",
+            update_mode="CARRIED_FORWARD",
+            created_at=strategic_previous["created_at"],
+            as_of=strategic_previous["as_of"],
+            available_at=strategic_previous["available_at"],
+            expires_at=strategic_previous["expires_at"],
+            payload_digest=strategic_previous["payload_digest"],
+            source_refs=strategic_previous["source_refs"],
+            dependency_groups=strategic_previous["dependency_groups"],
+            invalidation_event_types=strategic_previous[
+                "invalidation_event_types"
+            ],
+            previous_frame=strategic_previous,
+            decision_time=decision,
+        )
+    ]
+    for role in ("TACTICAL_DELTA", "TRIGGER"):
+        policy = project_v32_refreshed_frame_policy_v1(
+            role=role,
+            run_id=RUN_ID,
+            decision_time=decision,
+            public_market_analysis_bundle=current_bundle,
+        )
+        frames.append(
+            build_v32_context_frame_v1(
+                frame_id=policy["frame_id"],
+                role=role,
+                update_mode="REFRESHED",
+                created_at=policy["created_at"],
+                as_of=policy["as_of"],
+                available_at=policy["available_at"],
+                expires_at=policy["expires_at"],
+                payload_digest=canonical_digest(current_payloads[role]),
+                source_refs=policy["source_refs"],
+                dependency_groups=policy["dependency_groups"],
+                invalidation_event_types=policy["invalidation_event_types"],
+                previous_frame=previous_frames[role],
+                decision_time=decision,
+            )
+        )
+    current = build_v32_timeframe_context_state_v1(
+        run_id=RUN_ID,
+        cycle_index=2,
+        decision_time=decision,
+        state_mode="DELTA_UPDATE",
+        previous_state=previous,
+        frames=frames,
+        observed_invalidation_events=[],
+    )
+    verify_v32_timeframe_context_transition_v1(
+        previous_state=previous, current_state=current
+    )
+    assert (
+        verify_v32_timeframe_production_policy_v1(
+            timeframe_context_state=current,
+            public_market_analysis_bundle=current_bundle,
+        )
+        == current[DIGEST_FIELD]
+    )
+    verify_v32_timeframe_payload_bindings_v1(
+        timeframe_context_state=current,
+        public_market_analysis_bundle=current_bundle,
+    )
+
+
+def _case_unqualified_external_invalidation_is_rejected_formally() -> None:
+    genesis = _genesis()
+    refreshed = _delta(
+        genesis,
+        strategic_refresh=True,
+        events=[_macro_event()],
+    )
+    with _raises(V32TimeframeCacheError, "EXTERNAL_INVALIDATION_SOURCE_UNQUALIFIED"):
+        verify_v32_timeframe_invalidation_bindings_v1(
+            timeframe_context_state=refreshed,
+            public_market_analysis_bundle={"pit_member_digests": ["1" * 64]},
+            previous_state=genesis,
+        )
+
+
+def _case_strategic_projection_ignores_physical_noise_not_semantic_change() -> None:
+    bundle = {
+        "public_market_analysis_bundle_digest": "9" * 64,
+        "closed_bar_series": {"4H": [{"close": "5"}]},
+        "axis_source_evidence": [
+            {
+                "axis_id": "AXIS_01",
+                "status": "ADMITTED",
+                "observed_at": "2026-08-07T00:00:00Z",
+                "available_at": "2026-08-07T00:01:00Z",
+                "raw_bundle_sha256": "8" * 64,
+                "axis_source_evidence_digest": "7" * 64,
+            }
+        ],
+        "request_raw_bindings": [
+            {
+                "component_id": "OPEN_INTEREST",
+                "status": "OBSERVED",
+                "error_code": None,
+            }
+        ],
+        "axis_source_registry_digest": "6" * 64,
+        "datums": [],
+        "as_of": "2026-08-07T00:00:00Z",
+    }
+    baseline = canonical_digest(
+        project_v32_timeframe_payloads_v1(bundle)["STRATEGIC_CONTEXT"]
+    )
+    noise = deepcopy(bundle)
+    noise["axis_source_evidence"][0]["observed_at"] = "2026-08-07T00:02:00Z"
+    noise["axis_source_evidence"][0]["raw_bundle_sha256"] = "5" * 64
+    assert canonical_digest(
+        project_v32_timeframe_payloads_v1(noise)["STRATEGIC_CONTEXT"]
+    ) == baseline
+
+    axis_change = deepcopy(bundle)
+    axis_change["axis_source_evidence"][0]["status"] = "UNKNOWN"
+    assert canonical_digest(
+        project_v32_timeframe_payloads_v1(axis_change)["STRATEGIC_CONTEXT"]
+    ) != baseline
+
+    coverage_change = deepcopy(bundle)
+    coverage_change["request_raw_bindings"][0].update(
+        {"status": "UNKNOWN", "error_code": "PUBLIC_SOURCE_UNAVAILABLE"}
+    )
+    assert canonical_digest(
+        project_v32_timeframe_payloads_v1(coverage_change)["STRATEGIC_CONTEXT"]
+    ) != baseline
+
+
 class V32TimeframeCacheTests(unittest.TestCase):
     def test_full_then_delta_carries_only_strategic_frame(self) -> None:
         _case_full_then_delta_carries_only_strategic_frame()
@@ -333,6 +656,21 @@ class V32TimeframeCacheTests(unittest.TestCase):
 
     def test_frame_and_state_tampering_are_detected(self) -> None:
         _case_frame_and_state_tampering_are_detected()
+
+    def test_all_frame_payloads_bind_to_current_bundle(self) -> None:
+        _case_all_frame_payloads_bind_to_current_bundle()
+
+    def test_production_policy_rejects_resigned_drift_for_every_role(self) -> None:
+        _case_production_policy_rejects_resigned_drift_for_every_role()
+
+    def test_production_policy_accepts_normal_strategic_carry(self) -> None:
+        _case_production_policy_accepts_normal_strategic_carry()
+
+    def test_unqualified_external_invalidation_is_rejected_formally(self) -> None:
+        _case_unqualified_external_invalidation_is_rejected_formally()
+
+    def test_strategic_projection_ignores_physical_noise_not_semantic_change(self) -> None:
+        _case_strategic_projection_ignores_physical_noise_not_semantic_change()
 
 
 if __name__ == "__main__":

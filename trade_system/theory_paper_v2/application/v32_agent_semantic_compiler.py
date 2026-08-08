@@ -32,6 +32,7 @@ from typing import Any, Mapping, Sequence
 from ..domain.contracts.canonical import (
     CanonicalContractError,
     canonical_bytes,
+    canonical_decimal,
     canonical_digest,
     loads_json_strict,
     self_digest,
@@ -61,6 +62,7 @@ from ..domain.v32_dynamic_action_plan import (
 )
 from ..domain.v32_dynamic_research import (
     DIGEST_FIELD as DYNAMIC_STATE_DIGEST_FIELD,
+    SUBJECTIVE_TIER_RISK_CAP_UNITS,
     V32DynamicResearchError,
     verify_v32_dynamic_research_state_v1,
 )
@@ -223,6 +225,17 @@ _VARIANT_ALLOWED_DIFFERENCES = frozenset(
     }
 )
 
+_OBJECTIVE_REFERENCE_TRANCHE_FIELDS = (
+    "multiplier_reference",
+    "fee_stress_reference",
+    "slippage_stress_reference",
+    "funding_bound_reference",
+    "tail_gap_reference",
+    "reference_scale_quantum",
+)
+_PIT_DATUM_SCHEMA_ID = "theory_paper_v32_minimal_pit_datum_v1"
+_PIT_DATUM_DIGEST_FIELD = "pit_datum_digest"
+
 
 def _text(value: Any, code: str) -> str:
     if not isinstance(value, str) or not value or value != value.strip():
@@ -355,6 +368,299 @@ def _validate_contract_hypothesis_ttl(
                 raise V32AgentSemanticCompilerError(code)
 
 
+def _derive_objective_reference_risk_inputs(
+    *, proposal_packet: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """Derive non-Agent risk inputs from qualified contract datums/policy."""
+
+    try:
+        experiment = proposal_packet["support_documents"]["experiment_contract"]
+        market_view = proposal_packet["support_documents"][
+            "agent_market_graph_view"
+        ]
+        policy = experiment["risk_policy"][
+            "objective_reference_risk_input_policy"
+        ]
+        datums = market_view["current_non_bar_datums"]
+        decision_at = _moment(
+            proposal_packet["decision_time"],
+            "V32_AGENT_OBJECTIVE_REFERENCE_INPUT_TIME_INVALID",
+        )
+        instrument_id = experiment["instrument"]["instrument_id"]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if (
+        isinstance(datums, (str, bytes))
+        or not isinstance(datums, Sequence)
+        or market_view.get("instrument", {}).get("instrument_id")
+        != instrument_id
+    ):
+        return None
+    rows_by_id: dict[str, Mapping[str, Any]] = {}
+    for row in datums:
+        if not isinstance(row, Mapping):
+            return None
+        datum_id = row.get("datum_id")
+        if not isinstance(datum_id, str) or datum_id in rows_by_id:
+            return None
+        rows_by_id[datum_id] = row
+
+    specifications = (
+        (
+            "contract_value",
+            policy.get("contract_value_datum_id"),
+            policy.get("contract_value_metric_kind"),
+            policy.get("contract_value_unit"),
+        ),
+        (
+            "contract_multiplier",
+            policy.get("contract_multiplier_datum_id"),
+            policy.get("contract_multiplier_metric_kind"),
+            policy.get("contract_multiplier_unit"),
+        ),
+        (
+            "price_tick",
+            policy.get("price_tick_datum_id"),
+            policy.get("price_tick_metric_kind"),
+            policy.get("price_tick_unit"),
+        ),
+        (
+            "quantity_step",
+            policy.get("quantity_step_datum_id"),
+            policy.get("quantity_step_metric_kind"),
+            policy.get("quantity_step_unit"),
+        ),
+        (
+            "minimum_quantity",
+            policy.get("minimum_quantity_datum_id"),
+            policy.get("minimum_quantity_metric_kind"),
+            policy.get("minimum_quantity_unit"),
+        ),
+    )
+    values: dict[str, Decimal] = {}
+    for name, datum_id, metric_kind, unit in specifications:
+        row = rows_by_id.get(datum_id)
+        if row is None:
+            return None
+        try:
+            verify_self_digest(row, _PIT_DATUM_DIGEST_FIELD)
+            observed_at = _moment(
+                row.get("observed_at"),
+                "V32_AGENT_OBJECTIVE_REFERENCE_INPUT_TIME_INVALID",
+            )
+            available_at = _moment(
+                row.get("available_at"),
+                "V32_AGENT_OBJECTIVE_REFERENCE_INPUT_TIME_INVALID",
+            )
+            value_text = row.get("value")
+            value = Decimal(value_text)
+        except (InvalidOperation, TypeError, ValueError):
+            return None
+        if (
+            row.get("schema_id") != _PIT_DATUM_SCHEMA_ID
+            or row.get("schema_version") != SCHEMA_VERSION
+            or row.get("instrument_id") != instrument_id
+            or row.get("metric_kind") != metric_kind
+            or row.get("status") != "OBSERVED"
+            or row.get("unit") != unit
+            or not isinstance(row.get("raw_binding"), Mapping)
+            or row.get("source_component_id") != "INSTRUMENT"
+            or row.get("reason_code") is not None
+            or row.get("derivation") != "DIRECT_PUBLIC_FIELD"
+            or row.get("point_in_time") is not True
+            or row.get("missing_is_zero") is not False
+            or not isinstance(value_text, str)
+            or not value.is_finite()
+            or value <= 0
+            or canonical_decimal(value) != value_text
+            or observed_at > available_at
+            or available_at > decision_at
+        ):
+            return None
+        values[name] = value
+
+    if (
+        experiment.get("risk_policy", {}).get("mode")
+        != "FIXED_ONE_USDT_STRESS_REFERENCE_NO_ACCOUNT_OR_EXECUTION_CLAIM"
+        or experiment.get("risk_policy", {}).get("reference_risk_unit")
+        != "NON_ACCOUNT_RESEARCH_STRESS_USDT"
+        or policy.get("datum_container")
+        != "support_documents.agent_market_graph_view.current_non_bar_datums"
+        or policy.get("multiplier_reference_derivation")
+        != "CONTRACT_VALUE_TIMES_CONTRACT_MULTIPLIER"
+        or policy.get("multiplier_reference_unit") != "BTC_PER_CONTRACT"
+        or policy.get("reference_scale_quantum_derivation") != "QUANTITY_STEP"
+        or policy.get("derived_reference_scale_minimum_policy")
+        != "GREATER_THAN_OR_EQUAL_TO_OBSERVED_MINIMUM_QUANTITY"
+        or policy.get("derived_reference_scale_unit") != "CONTRACTS"
+        or policy.get("price_tick_alignment_fields")
+        != [
+            "conditional_entry_reference",
+            "protective_stop_reference",
+            "previous_stop_reference_WHEN_PRESENT",
+            "parent_entry_reference_WHEN_PRESENT",
+            "minimum_noise_execution_buffer",
+            "take_profit_targets[*].reference_price",
+        ]
+        or policy.get(
+            "positive_risk_requires_observed_qualified_contract_specs"
+        )
+        is not True
+        or policy.get("agent_override_forbidden") is not True
+        or policy.get("dimensional_scale_policy")
+        != (
+            "NON_ACCOUNT_RESEARCH_STRESS_USDT_DIVIDED_BY_"
+            "USDT_PER_CONTRACT_EQUALS_CONTRACTS"
+        )
+    ):
+        return None
+    stress_policy = policy.get("frozen_non_account_research_stress_policy")
+    if (
+        not isinstance(stress_policy, Mapping)
+        or stress_policy.get("policy_label")
+        != (
+            "FROZEN_NON_ACCOUNT_RESEARCH_STRESS_NOT_ACTUAL_FEE_"
+            "OR_FILL_OR_MAX_LOSS"
+        )
+        or stress_policy.get("stress_reference_unit") != "USDT_PER_CONTRACT"
+        or stress_policy.get("conditional_entry_reference_unit")
+        != "USDT_PER_BTC"
+        or stress_policy.get("notional_per_contract_derivation")
+        != "CONTRACT_EXPOSURE_TIMES_CONDITIONAL_ENTRY_REFERENCE"
+        or stress_policy.get("stress_reference_derivation")
+        != (
+            "CONTRACT_EXPOSURE_TIMES_CONDITIONAL_ENTRY_REFERENCE_"
+            "TIMES_FROZEN_RATE"
+        )
+        or stress_policy.get("rate_source_basis")
+        != (
+            "PREREGISTERED_CONSERVATIVE_NON_ACCOUNT_RESEARCH_"
+            "COMPARATOR_ASSUMPTIONS_NOT_ACCOUNT_OR_FILL_CALIBRATION"
+        )
+        or stress_policy.get("unknown_retention")
+        != {
+            "actual_account_fee_tier": "UNKNOWN_NOT_ACCESSED",
+            "actual_slippage": "UNKNOWN_NOT_OBSERVED",
+            "actual_tail_max_loss": "UNKNOWN_NOT_DEFINED",
+        }
+        or stress_policy.get("future_account_or_execution_adapter_policy")
+        != "SEPARATE_AUTHORIZATION_AND_QUALIFICATION_REQUIRED"
+    ):
+        return None
+    rates = stress_policy.get("rates")
+    if not isinstance(rates, Mapping) or set(rates) != {
+        "fee_stress_reference",
+        "slippage_stress_reference",
+        "funding_bound_reference",
+        "tail_gap_reference",
+    }:
+        return None
+    normalized_rates: dict[str, Decimal] = {}
+    for field, value_text in rates.items():
+        try:
+            value = Decimal(value_text)
+        except (InvalidOperation, TypeError, ValueError):
+            return None
+        if (
+            not isinstance(value_text, str)
+            or not value.is_finite()
+            or value <= 0
+            or value >= 1
+            or canonical_decimal(value) != value_text
+        ):
+            return None
+        normalized_rates[field] = value
+    multiplier = values["contract_value"] * values["contract_multiplier"]
+    return {
+        "multiplier_reference": canonical_decimal(multiplier),
+        "multiplier": multiplier,
+        "stress_rates": normalized_rates,
+        "price_tick": values["price_tick"],
+        "reference_scale_quantum": canonical_decimal(values["quantity_step"]),
+        "minimum_quantity": values["minimum_quantity"],
+    }
+
+
+def _validate_objective_reference_risk_input_binding(
+    *,
+    proposal_packet: Mapping[str, Any],
+    variants: Sequence[Mapping[str, Any]],
+) -> None:
+    positive_tranches: list[Mapping[str, Any]] = []
+    try:
+        for variant in variants:
+            for tranche in variant["dynamic_action_plan"]["risk_tranches"]:
+                if Decimal(tranche["reference_risk_budget"]) > 0:
+                    positive_tranches.append(tranche)
+    except (InvalidOperation, KeyError, TypeError, ValueError) as exc:
+        raise V32AgentSemanticCompilerError(
+            "V32_AGENT_OBJECTIVE_REFERENCE_INPUT_BINDING_INVALID"
+        ) from exc
+    if not positive_tranches:
+        return
+    expected = _derive_objective_reference_risk_inputs(
+        proposal_packet=proposal_packet
+    )
+    if expected is None:
+        raise V32AgentSemanticCompilerError(
+            "V32_AGENT_OBJECTIVE_REFERENCE_INPUTS_UNAVAILABLE"
+        )
+    for tranche in positive_tranches:
+        try:
+            entry = Decimal(tranche["conditional_entry_reference"])
+            derived_scale = Decimal(tranche["derived_reference_scale"])
+            price_values = [
+                Decimal(tranche["conditional_entry_reference"]),
+                Decimal(tranche["protective_stop_reference"]),
+                Decimal(tranche["minimum_noise_execution_buffer"]),
+            ]
+            for nullable_field in (
+                "previous_stop_reference",
+                "parent_entry_reference",
+            ):
+                if tranche.get(nullable_field) is not None:
+                    price_values.append(Decimal(tranche[nullable_field]))
+            targets = tranche["take_profit_targets"]
+            if isinstance(targets, (str, bytes)) or not isinstance(
+                targets, Sequence
+            ):
+                raise TypeError("take-profit targets must be a sequence")
+            price_values.extend(Decimal(row["reference_price"]) for row in targets)
+        except (InvalidOperation, KeyError, TypeError, ValueError) as exc:
+            raise V32AgentSemanticCompilerError(
+                "V32_AGENT_OBJECTIVE_REFERENCE_INPUT_BINDING_INVALID"
+            ) from exc
+        expected_fields = {
+            "multiplier_reference": expected["multiplier_reference"],
+            "reference_scale_quantum": expected["reference_scale_quantum"],
+            **{
+                field: canonical_decimal(
+                    expected["multiplier"] * entry * rate
+                )
+                for field, rate in expected["stress_rates"].items()
+            },
+        }
+        if (
+            any(
+                tranche.get(field) != expected_fields[field]
+                for field in _OBJECTIVE_REFERENCE_TRANCHE_FIELDS
+            )
+            or not entry.is_finite()
+            or entry <= 0
+            or not derived_scale.is_finite()
+            or derived_scale < expected["minimum_quantity"]
+            or any(
+                not value.is_finite()
+                or value <= 0
+                or value % expected["price_tick"] != 0
+                for value in price_values
+            )
+        ):
+            raise V32AgentSemanticCompilerError(
+                "V32_AGENT_OBJECTIVE_REFERENCE_INPUT_BINDING_INVALID"
+            )
+
+
 def _verify_stage_chain(
     *,
     expected_stage: str,
@@ -433,14 +739,18 @@ def _validate_evaluation_plan_binding(
             50: "LOW",
             100: "HIGH",
         }
-        quality_by_cap = {0: "BLOCKED", 50: "DEGRADED", 100: "QUALIFIED"}
         if (
             Decimal(str(risk["reference_risk_upper_bound"]))
             != Decimal(str(plan["reference_risk_unit_budget"]))
             or risk["subjective_plausibility_tier"]
             != subjective_tier_by_cap[plan["subjective_tier_cap_units"]]
-            or risk["residual_uncertainty_quality"]
-            != quality_by_cap[plan["residual_uncertainty_cap_units"]]
+            or risk["residual_uncertainty_tier"]
+            != plan["residual_uncertainty_tier"]
+            or plan["residual_uncertainty_cap_units"]
+            != 100
+            - SUBJECTIVE_TIER_RISK_CAP_UNITS[
+                risk["residual_uncertainty_tier"]
+            ]
             or Decimal(str(plan["pre_modifier_reference_risk_budget"]))
             > Decimal(str(risk["agent_reference_risk_ceiling"]))
         ):
@@ -702,6 +1012,10 @@ def build_v32_proposal_semantic_output_v1(
         variants=sealed_plan_variants,
         dynamic_state=current_dynamic_research_state,
         evaluation=evaluation,
+    )
+    _validate_objective_reference_risk_input_binding(
+        proposal_packet=packet,
+        variants=variants,
     )
     eligible_ids = sorted(
         row["candidate_id"]

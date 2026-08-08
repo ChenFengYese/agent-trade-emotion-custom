@@ -100,6 +100,43 @@ NON_DIRECTIONAL_MARKET_REGIMES = frozenset(
         "UNKNOWN",
     }
 )
+REGIME_FEATURE_STATES = {
+    "DIRECTIONAL_PERSISTENCE": frozenset({"LOW", "HIGH", "UNKNOWN"}),
+    "REVERSAL_FREQUENCY": frozenset({"LOW", "HIGH", "UNKNOWN"}),
+    "EXECUTION_CHURN_PRESSURE": frozenset({"LOW", "HIGH", "UNKNOWN"}),
+    "REALIZED_VOLATILITY": frozenset({"LOW", "HIGH", "UNKNOWN"}),
+    "DIRECTIONAL_IMBALANCE": frozenset(
+        {"LONG_DOMINANT", "SHORT_DOMINANT", "BALANCED", "UNKNOWN"}
+    ),
+}
+REGIME_FEATURE_REQUIRED_COMBINATIONS = {
+    "CHOPPY": {
+        "DIRECTIONAL_PERSISTENCE": "LOW",
+        "REVERSAL_FREQUENCY": "HIGH",
+        "EXECUTION_CHURN_PRESSURE": "HIGH",
+    },
+    "VOLATILITY_WITHOUT_DIRECTION": {
+        "DIRECTIONAL_PERSISTENCE": "LOW",
+        "REALIZED_VOLATILITY": "HIGH",
+        "DIRECTIONAL_IMBALANCE": "BALANCED",
+    },
+}
+REGIME_FEATURE_REQUIRED_OBSERVABLE_FAMILIES = {
+    "DIRECTIONAL_PERSISTENCE": frozenset({"PRICE_ACTION"}),
+    "REVERSAL_FREQUENCY": frozenset({"PRICE_ACTION"}),
+    "EXECUTION_CHURN_PRESSURE": frozenset(
+        {"ORDERBOOK_LIQUIDITY", "TRADE_FLOW"}
+    ),
+    "REALIZED_VOLATILITY": frozenset({"PRICE_ACTION"}),
+    "DIRECTIONAL_IMBALANCE": frozenset(
+        {
+            "POSITIONING",
+            "FUNDING_CROWDING",
+            "ORDERBOOK_LIQUIDITY",
+            "TRADE_FLOW",
+        }
+    ),
+}
 HYPOTHESIS_STATUSES = (
     "ACTIVE",
     "WEAKENED",
@@ -295,10 +332,14 @@ _MARKET_REGIME_FIELDS = frozenset(
         "regime",
         "evidence_refs",
         "counter_evidence_refs",
+        "regime_feature_assessments",
         "expires_at",
         "previous_regime",
         "transition_evidence_refs",
     }
+)
+_REGIME_FEATURE_ASSESSMENT_FIELDS = frozenset(
+    {"feature_type", "feature_state", "evidence_refs"}
 )
 _STATE_FIELDS = frozenset(
     {
@@ -822,6 +863,65 @@ def _market_regime_state(
         raise V32DynamicResearchError(code)
     evidence_refs = _strings(row["evidence_refs"], code)
     counter_evidence_refs = _strings(row["counter_evidence_refs"], code)
+    feature_rows = row["regime_feature_assessments"]
+    if isinstance(feature_rows, (str, bytes)) or not isinstance(
+        feature_rows, Sequence
+    ):
+        raise V32DynamicResearchError(code)
+    feature_assessments: list[dict[str, Any]] = []
+    for feature_row in feature_rows:
+        feature_code = "V32_MARKET_REGIME_FEATURE_ASSESSMENT_INVALID"
+        if (
+            not isinstance(feature_row, Mapping)
+            or set(feature_row) != _REGIME_FEATURE_ASSESSMENT_FIELDS
+        ):
+            raise V32DynamicResearchError(feature_code)
+        feature_type = _text(feature_row["feature_type"], feature_code)
+        feature_state = _text(feature_row["feature_state"], feature_code)
+        if (
+            feature_type not in REGIME_FEATURE_STATES
+            or feature_state not in REGIME_FEATURE_STATES[feature_type]
+        ):
+            raise V32DynamicResearchError(feature_code)
+        feature_assessments.append(
+            {
+                "feature_type": feature_type,
+                "feature_state": feature_state,
+                "evidence_refs": _strings(
+                    feature_row["evidence_refs"], feature_code
+                ),
+            }
+        )
+    feature_types = [row["feature_type"] for row in feature_assessments]
+    if len(feature_types) != len(set(feature_types)):
+        raise V32DynamicResearchError(
+            "V32_MARKET_REGIME_FEATURE_ASSESSMENT_DUPLICATE"
+        )
+    feature_assessments.sort(key=lambda item: item["feature_type"])
+    feature_by_type = {
+        item["feature_type"]: item for item in feature_assessments
+    }
+    required_combination = REGIME_FEATURE_REQUIRED_COMBINATIONS.get(regime, {})
+    if any(
+        feature_type not in feature_by_type
+        or feature_by_type[feature_type]["feature_state"] != required_state
+        for feature_type, required_state in required_combination.items()
+    ):
+        raise V32DynamicResearchError(
+            "V32_MARKET_REGIME_FEATURE_COMBINATION_INVALID"
+        )
+    feature_evidence_refs = {
+        evidence_ref
+        for assessment in feature_assessments
+        for evidence_ref in assessment["evidence_refs"]
+    }
+    if (
+        not feature_evidence_refs.issubset(evidence_refs)
+        or (required_combination and len(feature_evidence_refs) < 2)
+    ):
+        raise V32DynamicResearchError(
+            "V32_MARKET_REGIME_FEATURE_EVIDENCE_INVALID"
+        )
     transition_refs = _strings(
         row["transition_evidence_refs"], code, allow_empty=True
     )
@@ -840,10 +940,17 @@ def _market_regime_state(
             raise V32DynamicResearchError("V32_MARKET_REGIME_FALSE_TRANSITION")
     elif not transition_refs:
         raise V32DynamicResearchError("V32_MARKET_REGIME_TRANSITION_EVIDENCE_REQUIRED")
+    elif required_combination and not feature_evidence_refs.issubset(
+        transition_refs
+    ):
+        raise V32DynamicResearchError(
+            "V32_MARKET_REGIME_FEATURE_TRANSITION_BINDING_INVALID"
+        )
     return {
         "regime": regime,
         "evidence_refs": evidence_refs,
         "counter_evidence_refs": counter_evidence_refs,
+        "regime_feature_assessments": feature_assessments,
         "expires_at": expires_at,
         "previous_regime": previous_regime,
         "transition_evidence_refs": transition_refs,
@@ -1369,6 +1476,9 @@ __all__ = [
     "HYPOTHESIS_TYPES",
     "MARKET_REGIME_STATES",
     "NON_DIRECTIONAL_MARKET_REGIMES",
+    "REGIME_FEATURE_REQUIRED_COMBINATIONS",
+    "REGIME_FEATURE_REQUIRED_OBSERVABLE_FAMILIES",
+    "REGIME_FEATURE_STATES",
     "PATH_MODIFIER_EFFECTS",
     "PATH_MODIFIER_STATUSES",
     "PATH_MODIFIER_TYPES",

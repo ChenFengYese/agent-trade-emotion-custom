@@ -2,13 +2,13 @@
 
 版本：`3.2.1-candidate`
 
-状态：`3.2.1_PREQUALIFICATION_SOURCE_FREEZE / LOCAL_IMPLEMENTATION_VERIFIED_PRECOMMIT / AUTHORITY_NOT_FROZEN`
+状态：`3.2.1_SUCCESSOR_NETWORK_REVISION_PRECOMMIT / FIRST_QUALIFICATION_FAILED_CLOSED / NO_TARGET_AUTHORITY / NO_EXPERIMENT`
 
 日期：2026-08-07（2026-08-08 两次授权修订）
 
 继承：`CORE_TRADING_THEORY_v2_1.md`、`CURRENT_RESEARCH_THEORY_v3_1_DRAFT_FOR_REVIEW.md` 与 V3.1.1 的 raw-first、Supervisor、十二轴、关联预注册和资格修复。
 
-候选 V3.2 计划权限边界：`PUBLIC_NON_ACCOUNT_ONLY / LOCAL / NONE_LOCAL_SIMULATION / executable=false`。V3.2 authority 与实验尚未创建。2026-08-08 第二次修订进一步取消 0–100 主观分值的风险映射，增加显式混沌状态、耐久重入预算、增量依赖投影和未来执行逃生舱边界；这些条款已进入本地实验合同、28 组件正式接纳、runtime closure 和 full loader，并通过提交前 V3.2 `502/502` 与全 Theory Paper V2 `1187/1187` 回归。最终字节检查、exact commit 与 post-commit replay 前仍不得生成 qualification authority；本地 PASS 不等于实际 Codex、公开来源或 monitor 已资格化。
+候选 V3.2 计划权限边界：`PUBLIC_NON_ACCOUNT_ONLY / LOCAL / NONE_LOCAL_SIMULATION / executable=false`。2026-08-08 第二次修订取消 0–100 主观分值的风险映射，增加显式混沌状态、耐久重入预算、增量依赖投影和未来执行逃生舱边界；这些条款已进入本地实验合同、28 组件正式接纳、runtime closure 和 full loader。第一版已提交为 `d5478d9463961a65d7167642c0c67e6c275f6ebf`，其 post-commit V3.2 `502/502` 与全 Theory Paper V2 `1187/1187` 通过；但随后唯一资格 `v32-qualification-btcusdt-20260808t150343z` 在 `PUBLIC_SOURCE` 的首次且唯一物理请求中永久 `FAILED_CLOSED`。该失败资格、attempt 与 revision 2 checkpoint 永不重试、删除或改写；target authority、target genesis、正式 cycle 和 outcome 均未创建。当前只允许把公开 HTTPS 路由、本地失败凭据和 successor runtime 隔离作为新版本提交，再以全新资格 ID 验证；本地 PASS 不等于实际 Codex、公开来源或 monitor 已资格化。
 
 明确不授权：paper/live、真实账户、订单发送、凭据、资金、真实组合写回。本文的仓位、限价、止损和执行讨论在当前阶段均为条件行为规划；只有未来独立权限和执行合同才能转为订单。
 
@@ -121,7 +121,7 @@ Agent 可以分析“护盘、出货、轧空、获利了结、恐慌踩踏”�
 
 ## 6. 数据层与动态关系图
 
-数据层继续遵守点时性：`event_time <= available_at <= decision_time`，保存 revision、来源、raw digest、quality、missingness 和 dependency group。
+数据层继续遵守点时性：`event_time <= available_at <= decision_time`，保存 revision、来源、raw digest、missingness 和 dependency group。只有来源或测量合同能确定性验证客观质量时才保存 `quality`；否则使用 `status/admission/reason/claim ceiling`，不得合成质量分数。
 
 V3.2 图结构固定为：
 
@@ -167,7 +167,7 @@ created_at, available_at, expires_at
 touch_ledger, reaction_ledger
 volume_at_price, dwell_time, round_number_relation
 orderbook_and_flow_evidence, leverage_evidence, options_evidence
-dependency_groups, quality, alternative_zones
+dependency_groups, diagnostic_quality, alternative_zones
 rejection_path, absorption_break_path, false_break_path, other_path
 ```
 
@@ -255,6 +255,8 @@ VOLATILITY_WITHOUT_DIRECTION / TRANSITION / OTHER / UNKNOWN
 
 `CHOPPY` 表示频繁反转、方向延续性差且成本磨损占优；`VOLATILITY_WITHOUT_DIRECTION` 表示预期波动扩张但方向证据不足；`TRANSITION` 表示新方向尚未通过转换证据门。`NEUTRAL/CHOPPY/VOLATILITY_WITHOUT_DIRECTION/TRANSITION/OTHER/UNKNOWN` 都不是“多空各给一点”的折中，也不要求伪造非零 LONG/SHORT 档位；这些状态令当前方向新增风险为零，突破路径只能保留为尚未触发的条件计划。`RANGE` 明确排除在该强制零集合之外：只有边界、成本、失效条件和均值回归路径完整时，才可保留条件性区间计划。当前不可执行实验只记录条件，不生成上下双向真实挂单。卖出波动率、期权组合或同时触发的双边订单不在当前权限和产品范围内。
 
+非方向标签不能只靠一句 Agent 判断生成。`CHOPPY` 必须同时具备“方向延续性低、反转频率高、执行换手/成本压力高”的 typed feature assessment；`VOLATILITY_WITHOUT_DIRECTION` 必须同时具备“方向延续性低、实现波动高、方向失衡为平衡”的 assessment。每项都要引用当前 PIT 证据并落入冻结的可观测族；目标状态至少使用两个物理引用和两个可观测族。单一 K 线、无关新闻或一个重复引用不能制造混沌标签。状态改变时，这些 feature 引用还必须进入本次 fresh transition evidence；从非方向状态恢复方向状态仍须既有的双机制差异门，而不是反向使用一个价格点强行恢复开仓资格。
+
 ### 8.2 期限、过期和续期
 
 每个假说实例必须有 absolute expiry。到期未被证实也未被证伪时，其状态变为 `EXPIRED`，立即失去支持新风险和维持未触发条件计划的资格；`STALE` 只作为复核原因，不是可继续行动的状态；不得只把 `expires_at` 向后移动。
@@ -273,7 +275,7 @@ LOW                  当前方向风险上限单位 50
 HIGH                 当前方向风险上限单位 100
 ```
 
-这些单位只是冻结的离散风险上限，不是概率、收益预测或仓位百分比。实际风险只由主观支持上限与 residual 不确定性缩放基本包络，再受 regime、流动性、成本和几何的 typed 硬门以及 path modifier 的非膨胀 cap 约束；coverage 只保留诊断，不再形成风险标量。`HIGH` 绝不能越过基本风险包络。档位必须由证据密度、机制一致性、反证、新鲜度和可否证性共同说明：
+这些单位只是冻结的离散风险上限，不是概率、收益预测或仓位百分比。Agent 对方向假说只提交上述支持档位，对 `OTHER/UNKNOWN` 只提交同一套 `residual_uncertainty_tier`；sealed plan 才能确定性地使用其补集形成 residual cap。Agent-authored risk/action submission 不再出现 `residual_uncertainty_quality`、`DEGRADED=50` 或其他会缩放风险的 quality 别名；zone/source/outcome 中由 owning verifier 形成的客观或诊断性 `quality` 可以保留，但绝不进入主观风险算术。实际风险只由方向支持上限与 residual cap 约束基本包络，再受 regime、流动性、成本和几何的 typed 硬门以及 path modifier 的非膨胀 cap 约束；coverage 只保留诊断，不再形成风险标量。`HIGH` 绝不能越过基本风险包络。档位必须由证据密度、机制一致性、反证、新鲜度和可否证性共同说明：
 
 - 首轮必须绑定当前 PIT 证据、反向假说和 falsifier；无可解析依据只能是 `EXTREME_UNCERTAINTY`；
 - 跨轮变档必须绑定新增、失效或冲突证据；档位未变时不得伪造 update refs；
@@ -393,7 +395,9 @@ q_j=\operatorname{floorToLot}\left(\frac{R_j}{UnitLoss_j}\right).
 B_t=\min(B_{episode},B_{symbol},B_{portfolio},B_{daily},B_{liquidity}).
 \]
 
-当前无账户实验把 raw dimensionless reference risk envelope 固定为精确 `1`；Agent 无权改成 `0.4`、`90` 或任何其他值。系统只验证离散治理上限、相对分配和几何，不声称可交易数量。未来真实 portfolio 的账户风险映射必须由另行授权的客观账户风险 adapter 提供。
+当前无账户实验不再使用量纲不明的 `1`。raw envelope 被定义为精确 `1 USDT` 的**非账户研究压力比较单位**；它只用于比较不同条件计划在同一冻结压力政策下的相对损失，不是账户风险、可用余额、下单名义或最大损失。Agent 无权把它改成 `0.4`、`90` 或任何其他值。
+
+正 reference risk 还必须绑定当前 PIT 中已观测且通过 owning verifier 的 OKX 合约规格：`Multiplier=ctVal×ctMult`，价格按 `tickSz` 对齐，研究数量按 `lotSz` 向下取整且不得低于 `minSz`。手续费、滑点、funding 与 tail-gap 项按 `ctVal×ctMult×conditional_entry_reference×frozen stress rate` 逐 tranche 推导，Agent 不能提交替代值。当前冻结 rate 只是事前研究压力假设；真实账户费率、真实滑点和尾部最大损失分别保持 `UNKNOWN_NOT_ACCESSED / UNKNOWN_NOT_OBSERVED / UNKNOWN_NOT_DEFINED`。任一合约规格缺失或无效时，正风险候选失败关闭，只允许零风险 WAIT。由此得到的 `q_j` 仍只是 research-comparison contracts，不是可执行订单数量；未来真实 portfolio 映射必须由另行授权、绑定账户与执行真值的 adapter 提供。
 
 ### 12.2 离散支持只设上限，不制造风险
 
@@ -407,7 +411,7 @@ B^{eff}_t=B_t\cdot
 其中 `S_abs` 只取通过全部硬门的方向 cluster 中最高主观支持档位对应的上限：`EXTREME_UNCERTAINTY=0 / LOW=0.5 / HIGH=1.0`；`S_residual` 由 OTHER/UNKNOWN 的最高档位反向派生。二者由 sealed plan 重算，不是 Agent 可填写的数字，更不是市场概率。多个 cluster 不相加；实质机制不同的 cluster 数量也只影响计划覆盖和 tranche 内的离散优先级，不能扩大总风险包络，更不表示统计独立。
 
 - 同一 dependency cluster 内只保留最高有效档位，成员故事不叠加；
-- LONG 与 SHORT 是互斥条件分支，绝不相加制造虚假确信；总风险包络取较强方向，具体 cluster 再在包络内分配；
+- LONG 与 SHORT 是互斥条件分支，绝不相加制造虚假确信；总风险包络取较强方向，但每个方向的 cluster 合计还必须受本方向档位与 residual cap 的较小者约束。另一方向的 `HIGH` 不能把本方向 `LOW` 抬升到半档以上；增加同侧 cluster 数量也不能提高该方向上限；
 - `S_residual` 随 OTHER/UNKNOWN/混沌上升而下降；
 - hypothesis evidence-chain coverage 只保留为可重放的 `COMPLETE/INCOMPLETE` 诊断，不参与风险乘法；dynamic state 若没有 source-admission coverage，必须明确记为 `UNKNOWN_NOT_IN_DYNAMIC_STATE`，不得用 hypothesis 引用数伪造；
 - regime、流动性、成本和 geometry 只作为 typed 硬可行性门：不合法即零风险，合法即不额外缩放，禁止 `DEGRADED=0.5` 一类吸引力魔法档；
@@ -419,7 +423,7 @@ B^{eff}_t=B_t\cdot
 
 ### 12.3 离散 cluster 风险分配
 
-对通过硬门且实质机制不同的 cluster，不再按主观数字比例切分。确定性分配器先按 `HIGH`、`LOW` 排序，再用冻结的离散 tranche 单位分配：HIGH 得两个单位，LOW 得一个单位，`EXTREME_UNCERTAINTY` 得零；同档按预先封存的机会几何、成本和稳定 ID 排序。所有单位之和只能切分 `B^{eff}_t`，不会重新放大它。这里仍不声称统计独立。若方向触发互斥，分配只作为 conditional reservation；若可能同时触发，压力测试必须按同时发生计算。
+对通过硬门且实质机制不同的 cluster，不再按主观数字比例切分。确定性分配器先在全局 `B^{eff}_t` 内按 LONG/SHORT 自身离散档位设方向容量，再在每个方向内部用冻结 tranche 单位切分：HIGH 得两个单位，LOW 得一个单位，`EXTREME_UNCERTAINTY` 得零；同档按稳定 ID 作确定性余数量子分配。必须同时满足“全局合计不超过 `B^{eff}_t`”与“任一方向合计不超过 raw envelope × min(本方向档位上限, residual cap)”；任何方向都不能借另一方向的更高档位或增加 LOW cluster 数量越过自身上限。这里仍不声称统计独立。若方向触发互斥，分配只作为 conditional reservation；若可能同时触发，压力测试必须按同时发生计算。
 
 ### 12.4 `HypothesisRiskAttributionMatrix`
 
@@ -498,7 +502,7 @@ last_exit_binding, independent_reentry_evidence_refs
 regime_at_exit, reset_reason, predecessor_digest
 ```
 
-当前 pilot 对单一 instrument 使用一个全局 churn breaker：精确 `24h` 滚动窗口、精确 `1` 的累计 reference-risk envelope 和最多两次同方向新增风险研究尝试；这些值不接受 Agent 覆盖。`REENTER` 以及伪装为同方向 `OPEN_PROBE/REVERSE` 的风险恢复都计入同一 ledger，不能借 cluster、regime、hypothesis ID 或 action label 变化绕过。达到次数或累计上限后进入耐久 `EXHAUSTED`，cooldown 必须精确等于原 24h 窗口终点且到期不自动恢复 AVAILABLE。原绝对窗口到期前禁止 RESET，即使出现新 cluster、regime 转换和新 tranche 也不得清零；到期后仍须这三门和新 revision 才能重置。该计数只防不可执行研究计划反复，不代表真实成交、止损或账户磨损；未来 executor 须另以 fill/position truth 计数。固定止盈后完全停止观察属于流程缺口，反复接飞刀同样属于流程失败。
+当前 pilot 对单一 instrument 使用一个全局 churn breaker：精确 `24h` 滚动窗口、精确 `1` 的累计 reference-risk envelope 和最多两次 ledger 激活后的 instrument-level 风险再参与研究尝试；这些值不接受 Agent 覆盖。ledger 尚为 `INACTIVE` 时的首次 `OPEN_PROBE` 不计作重入。ledger 一旦激活，任何方向上最终 `selected + ELIGIBLE + positive reference risk` 的 `OPEN_PROBE/REVERSE/REENTER` 都消耗同一个 attempts/cumulative 预算；同方向恢复仍应规范化为 `REENTER`，但真正反向的 `REVERSE/OPEN_PROBE` 可以保留动作语义，不能因此获得免费次数。同轮接纳前必须满足 `attempts_used < max_attempts`，且本轮 selected reference risk 不超过 `max_cumulative_reference_risk - cumulative_reference_risk`，零或负余额不能被归一化成新风险。这样既允许真实换向，也不能靠方向、cluster、regime、ID 或动作改名绕过，并且不会把未选择、零风险或已阻断候选误计为磨损。达到次数或累计上限后进入耐久 `EXHAUSTED`，cooldown 必须精确等于原 24h 窗口终点且到期不自动恢复 AVAILABLE。原绝对窗口到期前禁止 RESET，即使出现新 cluster、regime 转换和新 tranche 也不得清零；到期后仍须这三门和新 revision 才能重置。该计数只防不可执行研究计划反复，不代表真实成交、止损或账户磨损；未来 executor 须另以 fill/position truth 计数。固定止盈后完全停止观察属于流程缺口，反复接飞刀同样属于流程失败。
 
 ---
 
@@ -564,7 +568,7 @@ TriggerFrame
   最新闭合 15m、事件到达、快速流动性/价格异常
 ```
 
-每个 frame 有 `as_of/available_at/expires_at/invalidation_events/digest`。当天首轮或重大事件后重建 StrategicContext；后续 15 分钟轮只重放 delta 和依赖它的图、假说、路径与动作。
+每个 frame 有 `as_of/available_at/expires_at/invalidation_events/digest`。StrategicContext 只在前序帧已验证、绝对 TTL 未到且当前已验 bundle 的稳定战略投影（慢周期序列、source coverage、axis admission）逐字相同时 carry；carry 不续期、不换 source refs，并绑定前序 frame digest。三类 frame 的 payload digest 都必须在正式 acceptance 中由当前 bundle 独立重算；每个 REFRESHED frame 还必须精确绑定固定 frame ID、`created_at=decision_time`、当前 bundle 的 `as_of/available_at`、角色 TTL `86400/3600/900` 秒、当前公开 source refs 及冻结 dependency/invalidator sets，不能用一个自洽摘要把超长 TTL 或伪来源带入 acceptance。TACTICAL/TRIGGER 每轮刷新；CARRIED_FORWARD strategic 则只接受前序不可变字段，不换成当前来源。当前公开来源没有能证明“宏观/监管/跨资产事件类型”的 owning event schema，因此 non-TTL invalidation 保持 `UNKNOWN_NOT_AVAILABLE`、进入 DataGap/manual plan，并在 formal acceptance 拒绝自由文本或任意 PIT digest 注入；当前只接纳可重放的 TTL 与稳定投影变化，不能宣称八类 invalidator 已完整接线。
 
 ### 16.2 高低周期关系
 
@@ -723,7 +727,11 @@ qualification 前冻结 `EnvironmentCapabilityProfile`：操作系统/架构、P
 - 缺少 REQUIRED 能力则资格失败，不能通过缩短 horizon、删候选、降低样本、放宽 freshness、改变 outcome、换非官方来源或扩权来适配；
 - adapter 或 profile 变化必须形成新 runtime revision 并重新 qualification，不能在已封存 run 中热修；
 - 时间语义始终使用 canonical UTC，时区只允许影响展示；
-- 瞬时网络失败属于 coverage/failure evidence，不应被环境说明洗成成功。
+- V3.2 bundle、qualification probe 与 outcome 只能复用同一无凭据公开 HTTPS 路由政策：精确允许 `https://www.okx.com` 的冻结公开 GET 路径，禁止认证/账户/订单头，禁止重定向、fallback 和 retry；若本地环境要求系统 HTTPS proxy，只读取无 userinfo 的系统声明并在首次请求前冻结为单一路由，不保存代理地址，也不因运行时 `no_proxy` 漂移改走直连；
+- 明文或百分号编码 userinfo、代理绕过、非法 host/path/header、路由配置异常都在网络前结构性失败关闭，不能降级为普通 coverage UNKNOWN；timeout/DNS/TLS/connection/provider 等真实物理失败则封存稳定枚举码，无自由异常文本、环境值或秘密；
+- qualification 的每次物理失败先保存已有 response body（若有），再保存绑定 attempt/component/path/query/time、response/body presence、route policy、attempt=`1`、retry=`false` 的 write-once failure receipt，最后才推进 terminal checkpoint；outcome/probe 同样保留精确物理叶节点；
+- 每个 qualification 使用 `.runtime/v32/qualifications/<qualification_run_id>` 独立命名空间。旧 `.runtime/v32/qualification` 失败根保持原字节，不能通过清理、迁移或复用来制造 successor；
+- 瞬时网络失败属于 coverage/failure evidence，不应被环境说明洗成成功；一次系统公开 HTTPS 可达也不证明来源资格、持续网络可靠性、Codex/automation 可靠性或交易能力。
 
 ### 18.8 逐边界中文审计是 sealed-boundary 派生物
 
@@ -758,7 +766,7 @@ authority 只能在明确提交边界后生成。资格工作树必须绑定 bra
 2. proposal/selection compaction manifest、shard set、required-root plan、replay receipt，ObjectiveUnknown/SubjectiveAssessment/DataGap/ManualAdmission registries，EnvironmentConformanceReceipt 与 RecoveryTraceRegistry 必须进入正式 cycle acceptance closure，零项也显式登记；
 3. `CycleAuditNarrative`、人工操作说明渲染、环境说明报告和 `SupervisorAlert` 只能是派生非授权视图。
 
-截至当前工作树，这些对象已经进入本地 production composition、28 组件 acceptance、实验合同、authority builder/runtime closure 与 full loader；actual-capability 路径也已按 Domain 纯合同、Application Protocol、Infrastructure 固定实现完成分层，并在 `COMPLETE` 前物理重开证据 binding。它们仍须通过最终全量回归、旧 74 路径重放、显式提交与 exact-commit post-commit replay，才构成 prequalification 完成证据；当前没有 authority、qualification 或 target run，不能仅凭局部接线启动实验。
+截至当前工作树，这些对象已经进入本地 production composition、28 组件 acceptance、实验合同、authority builder/runtime closure 与 full loader；actual-capability 路径也已按 Domain 纯合同、Application Protocol、Infrastructure 固定实现完成分层，并在 `COMPLETE` 前物理重开证据 binding。第一版提交及 post-commit replay 已完成，但实际资格暴露的网络本地化、失败证据和 successor 命名空间修订尚须完成第二次全量回归、旧 74 路径重放、显式提交与 exact-commit post-commit replay。当前只有一份永久失败的 qualification authority，没有 target authority、target run 或 outcome；不能仅凭局部修复启动实验。
 
 ---
 
@@ -802,7 +810,7 @@ Supervisor 只允许使用 `available_at <= current decision_time` 的已成熟 
 
 失败分类：
 
-- 数据源无响应且已有 raw transport failure：该 outcome=`UNKNOWN_COVERAGE_LOSS`，不自动杀死整条研究；
+- optional 数据源发生冻结白名单内的 timeout/connect、HTTP `429` 或 `5xx` 且已有 raw/transport-failure receipt：该 datum/outcome=`UNKNOWN_COVERAGE_LOSS`，不自动杀死整条研究；required component 仍失败关闭。凡 HTTP response 已存在，每个组件的 `0..MAX` 字节 body、status、final URL、request/received/captured 三时刻、attempt=1/no-retry 与请求身份必须先组成固定可推导的 write-once capture bundle，完整回读后才解析或发下一请求；若 timeout/connect 发生在任何 response 前，optional component 也必须先封存并回读固定路径的逐组件无响应 receipt，明确 `response/body/status/final_url` 均不存在，再允许继续。aggregate UNKNOWN 必须绑定该 receipt，durable replay 必须从 owning store 精确重放；缺失、篡改、交换或 sink failure 均停止。HTTP `400/401/403/404`、redirect、HTTP 200 但 provider `code != 0`、零字节/无效 JSON/envelope 或必需字段缺失一律在封存后判为结构失败，不能伪装成“无响应”或 coverage UNKNOWN；
 - schema、时钟、摘要、并发或状态完整性失败：对应 lane=`FAILED_CLOSED`，不得继续写同一 lane；
 - 一个 horizon 失败不允许用另一个 horizon 或二次请求补造。
 
@@ -939,6 +947,7 @@ V3.2 只有在以下全部完成后才能成为新实验 authority 的理论输�
 - ObjectiveUnknown 与 UnknownSubjectiveAssessment 双轨、引用解析、PIT chronology、相反假说、expiry 和零客观贡献通过对抗验证；
 - DataGapEscalation 与 MANUAL_PUBLIC_EVIDENCE 只进入未来周期，旧 accepted/outcome/failure 不可回填；
 - EnvironmentCapabilityProfile、EnvironmentConformanceReceipt、只读 Supervisor projection、独立 alert store 和精确 recovery whitelist 已进入合同与 full loader；
+- bundle/probe/outcome 复用冻结的无凭据、无重定向、无 fallback/retry 公开 HTTPS 路由；物理失败 raw-first 封存稳定原因，旧失败资格保持不可变且 successor 使用独立 runtime root；
 - CycleAuditNarrative 在各自对应 typed boundary 封存后确定性生成；acceptance narrative 与 AuditCompletionReceipt 均不形成 acceptance 自引用；
 - exact commit/tree、clean qualification worktree、runtime closure、敏感信息检查与 post-commit test receipts 由 WorkspaceFreezeReceipt 绑定；
 - 所有 V3.1.1 已知 P0 修复、全链回归和非破坏性清理完成；

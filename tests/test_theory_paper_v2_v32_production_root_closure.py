@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 import unittest
 
@@ -38,10 +39,14 @@ REQUIRED_REACHABLE_V32_PATHS = frozenset(
         "trade_system/theory_paper_v2/infrastructure/authority/v32_actual_capability_replay.py",
         "trade_system/theory_paper_v2/infrastructure/authority/v32_qualification_materializer.py",
         "trade_system/theory_paper_v2/infrastructure/authority/v32_qualification_monitor_probe_store.py",
+        "trade_system/theory_paper_v2/infrastructure/authority/v32_qualification_runtime_namespace.py",
+        "trade_system/theory_paper_v2/infrastructure/authority/v32_secure_write_once_store.py",
+        "trade_system/theory_paper_v2/domain/governance/v32_qualification_identity.py",
         "trade_system/theory_paper_v2/infrastructure/v32_analysis_material_adapter.py",
         "trade_system/theory_paper_v2/infrastructure/v32_authorized_revision_store.py",
         "trade_system/theory_paper_v2/infrastructure/v32_local_audit_lane.py",
         "trade_system/theory_paper_v2/infrastructure/v32_public_market_graph_projection.py",
+        "trade_system/theory_paper_v2/infrastructure/v32_public_https_route.py",
         "trade_system/theory_paper_v2/infrastructure/v32_recovery_supervision_store.py",
         "trade_system/theory_paper_v2/infrastructure/v32_terminal_seal_store.py",
     }
@@ -49,6 +54,152 @@ REQUIRED_REACHABLE_V32_PATHS = frozenset(
 
 
 class V32ProductionRootClosureTests(unittest.TestCase):
+    def test_raw_dynamic_artifact_mutator_requires_one_lane_capability(self):
+        """The Store does not expose an ordinary document write entry point."""
+
+        claim = "_claim_local_analysis_lane_artifact_writer"
+        persist = "persist_verified_artifact"
+        gated_store_method = "_persist_artifact_with_lane_capability"
+        locked_store_method = "_persist_artifact_locked"
+        construction_marker = "_formally_constructing_local_v32_analysis_lane"
+        construction_verifier = (
+            "_is_formally_constructing_local_v32_analysis_lane"
+        )
+        writer_type = "_LocalV32AnalysisLaneArtifactWriter"
+        registry_names = {
+            "_FORMAL_LANE_CONSTRUCTION_GUARD",
+            "_FORMAL_LANE_CONSTRUCTION_REGISTRY",
+        }
+        production_root = PROJECT_ROOT / "trade_system" / "theory_paper_v2"
+        references = {
+            claim: [],
+            persist: [],
+            gated_store_method: [],
+            locked_store_method: [],
+        }
+        sensitive_names = {
+            claim,
+            persist,
+            gated_store_method,
+            locked_store_method,
+            construction_marker,
+            construction_verifier,
+            writer_type,
+            *registry_names,
+        }
+        name_reference_modules = {name: set() for name in sensitive_names}
+        reflective_names: list[tuple[str, str]] = []
+        forged_lane_allocations: list[str] = []
+        for path in production_root.rglob("*.py"):
+            relative = path.relative_to(PROJECT_ROOT).as_posix()
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=relative)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute) and node.attr in references:
+                    references[node.attr].append(relative)
+                if isinstance(node, ast.Name) and node.id in sensitive_names:
+                    name_reference_modules[node.id].add(relative)
+                if isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        if alias.name in sensitive_names:
+                            name_reference_modules[alias.name].add(relative)
+                if (
+                    isinstance(node, ast.Constant)
+                    and isinstance(node.value, str)
+                    and node.value in sensitive_names
+                ):
+                    reflective_names.append((relative, node.value))
+                if (
+                    isinstance(node, ast.Call)
+                    and (
+                        (
+                            isinstance(node.func, ast.Name)
+                            and node.func.id in {"getattr", "vars"}
+                        )
+                        or (
+                            isinstance(node.func, ast.Attribute)
+                            and node.func.attr
+                            in {"getattr", "__getattribute__", "attrgetter"}
+                        )
+                    )
+                    and len(node.args) >= 2
+                    and isinstance(node.args[1], ast.Constant)
+                    and node.args[1].value in references
+                ):
+                    reflective_names.append((relative, node.args[1].value))
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "__new__"
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "object"
+                    and node.args
+                    and isinstance(node.args[0], ast.Name)
+                    and node.args[0].id == "LocalV32AnalysisLane"
+                ):
+                    forged_lane_allocations.append(relative)
+        self.assertEqual(
+            references[claim],
+            [
+                "trade_system/theory_paper_v2/infrastructure/"
+                "v32_local_analysis_lane.py"
+            ],
+        )
+        self.assertEqual(
+            references[persist],
+            [
+                "trade_system/theory_paper_v2/infrastructure/"
+                "v32_local_analysis_lane.py"
+            ],
+        )
+        self.assertEqual(
+            references[gated_store_method],
+            [
+                "trade_system/theory_paper_v2/infrastructure/"
+                "v32_dynamic_store.py"
+            ],
+        )
+        self.assertEqual(
+            set(references[locked_store_method]),
+            {
+                "trade_system/theory_paper_v2/infrastructure/"
+                "v32_dynamic_store.py"
+            },
+        )
+        self.assertEqual([], reflective_names)
+        self.assertEqual([], forged_lane_allocations)
+        lane_module = (
+            "trade_system/theory_paper_v2/infrastructure/"
+            "v32_local_analysis_lane.py"
+        )
+        store_module = (
+            "trade_system/theory_paper_v2/infrastructure/v32_dynamic_store.py"
+        )
+        self.assertEqual(
+            {lane_module}, name_reference_modules[construction_marker]
+        )
+        self.assertEqual(
+            {store_module},
+            name_reference_modules[construction_verifier],
+        )
+        self.assertEqual({store_module}, name_reference_modules[writer_type])
+        for registry_name in registry_names:
+            self.assertEqual(
+                {lane_module}, name_reference_modules[registry_name]
+            )
+
+        dynamic_store = (
+            PROJECT_ROOT
+            / "trade_system/theory_paper_v2/infrastructure/v32_dynamic_store.py"
+        )
+        tree = ast.parse(dynamic_store.read_text(encoding="utf-8"))
+        public_methods = {
+            node.name
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and not node.name.startswith("_")
+        }
+        self.assertNotIn("persist_artifact", public_methods)
+
     def test_every_local_path_reachable_from_real_entrypoints_is_frozen(self):
         self.assertTrue(
             REQUIRED_V32_PRODUCTION_ENTRYPOINTS.issubset(PRODUCTION_ROOT_PATHS)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from copy import deepcopy
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -14,6 +15,7 @@ from trade_system.theory_paper_v2.application.v32_outcome_tick_composition impor
 )
 from trade_system.theory_paper_v2.domain.v32_outcome_tick import (
     V32PublicTransportUnavailableError,
+    build_v32_outcome_observation_tick,
     build_v32_outcome_schedule_set,
     build_v32_outcome_tick_attempt,
 )
@@ -36,6 +38,10 @@ from trade_system.theory_paper_v2.infrastructure.v32_outcome_tick_store import (
     LocalV32OutcomeTickStore,
     V32OutcomeTickStoreError,
     build_v32_outcome_tick_checkpoint,
+    build_v32_public_transport_failure,
+)
+from trade_system.theory_paper_v2.infrastructure.v32_okx_public_outcome_adapter import (
+    OKX_V32_MARK_PRICE_URL,
 )
 
 
@@ -86,10 +92,16 @@ class CapturePort:
         raw: bytes | None = None,
         failure: str | None = None,
         response_at: str = "2026-08-07T01:00:02Z",
+        captured_at: str | None = None,
+        http_status: int = 200,
+        final_url: str = OKX_V32_MARK_PRICE_URL,
     ):
         self.raw = raw if raw is not None else raw_mark()
         self.failure = failure
         self.response_at = response_at
+        self.captured_at = captured_at or response_at
+        self.http_status = http_status
+        self.final_url = final_url
         self.calls = 0
 
     def capture_public_mark(self, *, attempt, requested_at):
@@ -105,6 +117,9 @@ class CapturePort:
             "transport_status": "RESPONSE_CAPTURED",
             "source_request_id": attempt["source_request_id"],
             "received_at": self.response_at,
+            "captured_at": self.captured_at,
+            "final_url": self.final_url,
+            "http_status": self.http_status,
             "raw_payload": self.raw,
         }
 
@@ -256,6 +271,20 @@ class V32OutcomeTickRuntimeTests(unittest.TestCase):
             supervisor_open_checkpoint=opened,
             supervisor_permit=permit,
         )
+
+    def reserve_direct_attempt(self) -> dict:
+        checkpoint = self.store.load_checkpoint(run_id=RUN_ID)
+        attempt = build_v32_outcome_tick_attempt(
+            run_id=RUN_ID,
+            tick_index=1,
+            planned_tick_at="2026-08-07T01:00:00Z",
+            reserved_at="2026-08-07T01:00:01Z",
+        )
+        self.store.reserve_attempt(
+            attempt=attempt,
+            expected_checkpoint_digest=checkpoint["checkpoint_digest"],
+        )
+        return attempt
 
     def test_happy_shared_tick_resolves_all_due_with_one_call(self) -> None:
         self.register_shared_due_sets()
@@ -508,6 +537,429 @@ class V32OutcomeTickRuntimeTests(unittest.TestCase):
             (self.root / "outcome-v32/ticks/0001/raw/raw.bin").read_bytes(),
         )
 
+    def test_store_recomputes_coverage_from_durable_raw_before_commit(self) -> None:
+        attempt = self.reserve_direct_attempt()
+        self.store.commit_raw_capture(
+            run_id=RUN_ID,
+            tick_index=1,
+            raw_payload=b"{not-json",
+            recorded_at="2026-08-07T01:00:02Z",
+        )
+        capture, _, _ = self.store.load_evidence(run_id=RUN_ID, tick_index=1)
+        forged = self.store.build_public_coverage_failure(
+            attempt=attempt,
+            raw_capture=capture,
+            failure_code="PUBLIC_DATA_EMPTY",
+            recorded_at="2026-08-07T01:00:02Z",
+        )
+        with self.assertRaisesRegex(
+            V32OutcomeTickStoreError,
+            "DURABLE_RAW_NORMALIZATION_INVALID.*RAW_JSON_INVALID",
+        ):
+            self.store.commit_normalization(
+                run_id=RUN_ID,
+                tick_index=1,
+                document=forged,
+                normalization_kind="COVERAGE_FAILURE",
+                committed_at="2026-08-07T01:00:02Z",
+            )
+        checkpoint = self.store.load_checkpoint(run_id=RUN_ID)
+        self.assertEqual(0, len(checkpoint["normalization_bindings"]))
+        self.assertFalse(
+            (self.root / "outcome-v32/ticks/0001/coverage-failure.json").exists()
+        )
+
+    def test_store_recomputes_observed_value_from_durable_raw(self) -> None:
+        attempt = self.reserve_direct_attempt()
+        self.store.commit_raw_capture(
+            run_id=RUN_ID,
+            tick_index=1,
+            raw_payload=raw_mark(),
+            recorded_at="2026-08-07T01:00:02Z",
+        )
+        capture, _, _ = self.store.load_evidence(run_id=RUN_ID, tick_index=1)
+        forged = self.store.build_public_mark_parse_receipt(
+            attempt=attempt,
+            raw_capture=capture,
+            value="1",
+            provider_as_of="2026-08-07T01:00:01Z",
+            available_at="2026-08-07T01:00:02Z",
+            recorded_at="2026-08-07T01:00:02Z",
+        )
+        with self.assertRaisesRegex(
+            V32OutcomeTickStoreError, "NORMALIZATION_SEMANTIC_MISMATCH"
+        ):
+            self.store.commit_normalization(
+                run_id=RUN_ID,
+                tick_index=1,
+                document=forged,
+                normalization_kind="OBSERVED_PARSE",
+                committed_at="2026-08-07T01:00:02Z",
+            )
+        self.assertEqual(
+            0,
+            len(
+                self.store.load_checkpoint(run_id=RUN_ID)[
+                    "normalization_bindings"
+                ]
+            ),
+        )
+
+    def test_store_rejects_cross_code_observations_for_exact_prefix(self) -> None:
+        cases = (
+            (
+                "response",
+                b'{"code":"0","msg":"","data":[]}',
+                None,
+                "PUBLIC_DATA_EMPTY",
+                "PUBLIC_PROVIDER_UNAVAILABLE",
+            ),
+            (
+                "transport",
+                None,
+                "PUBLIC_DNS_UNAVAILABLE",
+                "PUBLIC_DNS_UNAVAILABLE",
+                "PUBLIC_TIMEOUT",
+            ),
+        )
+        for index, (label, raw, transport_code, exact_code, forged_code) in enumerate(
+            cases
+        ):
+            with self.subTest(label=label):
+                if index:
+                    self.tearDown()
+                    self.setUp()
+                attempt = self.reserve_direct_attempt()
+                if raw is not None:
+                    self.store.commit_raw_capture(
+                        run_id=RUN_ID,
+                        tick_index=1,
+                        raw_payload=raw,
+                        recorded_at="2026-08-07T01:00:02Z",
+                    )
+                    evidence, _, evidence_binding = self.store.load_evidence(
+                        run_id=RUN_ID, tick_index=1
+                    )
+                    normalization = self.store.build_public_coverage_failure(
+                        attempt=attempt,
+                        raw_capture=evidence,
+                        failure_code=exact_code,
+                        recorded_at="2026-08-07T01:00:02Z",
+                    )
+                    normalization_kind = "COVERAGE_FAILURE"
+                else:
+                    self.store.commit_transport_failure(
+                        run_id=RUN_ID,
+                        tick_index=1,
+                        failure_code=transport_code,
+                        failure_at="2026-08-07T01:00:02Z",
+                    )
+                    evidence, _, evidence_binding = self.store.load_evidence(
+                        run_id=RUN_ID, tick_index=1
+                    )
+                    normalization = evidence
+                    normalization_kind = "TRANSPORT_FAILURE"
+                self.store.commit_normalization(
+                    run_id=RUN_ID,
+                    tick_index=1,
+                    document=normalization,
+                    normalization_kind=normalization_kind,
+                    committed_at="2026-08-07T01:00:02Z",
+                )
+                _, normalization_binding = self.store.load_normalization(
+                    run_id=RUN_ID, tick_index=1
+                )
+                raw_binding = {
+                    "evidence_kind": evidence_binding["evidence_kind"],
+                    "schema_id": evidence["schema_id"],
+                    "digest_field": evidence_binding["digest_field"],
+                    "semantic_digest": evidence_binding["semantic_digest"],
+                    "physical_sha256": evidence_binding["physical_sha256"],
+                    "recorded_at": evidence["recorded_at"],
+                    "raw_payload_sha256": evidence_binding[
+                        "raw_payload_sha256"
+                    ],
+                }
+                forged = build_v32_outcome_observation_tick(
+                    attempt=attempt,
+                    raw_evidence_binding=raw_binding,
+                    normalized_at="2026-08-07T01:00:02Z",
+                    status="UNKNOWN_COVERAGE_LOSS",
+                    value=None,
+                    provider_as_of=None,
+                    available_at="2026-08-07T01:00:02Z",
+                    quality="UNKNOWN",
+                    missingness="UNKNOWN",
+                    conflict_state=forged_code,
+                    parser_receipt_digest=normalization_binding[
+                        "semantic_digest"
+                    ],
+                )
+                with self.assertRaisesRegex(
+                    V32OutcomeTickStoreError, "OBSERVATION_PREFIX_MISMATCH"
+                ):
+                    self.store.commit_observation_tick(
+                        run_id=RUN_ID,
+                        tick_index=1,
+                        observation_tick=forged,
+                    )
+
+    def test_store_rejects_observation_with_swapped_raw_binding(self) -> None:
+        attempt = self.reserve_direct_attempt()
+        self.store.commit_raw_capture(
+            run_id=RUN_ID,
+            tick_index=1,
+            raw_payload=raw_mark(),
+            recorded_at="2026-08-07T01:00:02Z",
+        )
+        evidence, _, evidence_binding = self.store.load_evidence(
+            run_id=RUN_ID, tick_index=1
+        )
+        normalization = self.store.build_public_mark_parse_receipt(
+            attempt=attempt,
+            raw_capture=evidence,
+            value="65000.1",
+            provider_as_of="2026-08-07T01:00:01Z",
+            available_at="2026-08-07T01:00:02Z",
+            recorded_at="2026-08-07T01:00:02Z",
+        )
+        self.store.commit_normalization(
+            run_id=RUN_ID,
+            tick_index=1,
+            document=normalization,
+            normalization_kind="OBSERVED_PARSE",
+            committed_at="2026-08-07T01:00:02Z",
+        )
+        _, normalization_binding = self.store.load_normalization(
+            run_id=RUN_ID, tick_index=1
+        )
+        raw_binding = {
+            "evidence_kind": "PUBLIC_RAW_CAPTURE",
+            "schema_id": evidence["schema_id"],
+            "digest_field": evidence_binding["digest_field"],
+            "semantic_digest": (
+                "0" * 64
+                if evidence_binding["semantic_digest"] != "0" * 64
+                else "1" * 64
+            ),
+            "physical_sha256": evidence_binding["physical_sha256"],
+            "recorded_at": evidence["recorded_at"],
+            "raw_payload_sha256": evidence["raw_payload_sha256"],
+        }
+        forged = build_v32_outcome_observation_tick(
+            attempt=attempt,
+            raw_evidence_binding=raw_binding,
+            normalized_at="2026-08-07T01:00:02Z",
+            status="OBSERVED_PUBLIC_MARK",
+            value="65000.1",
+            provider_as_of="2026-08-07T01:00:01Z",
+            available_at="2026-08-07T01:00:02Z",
+            quality="HIGH",
+            missingness="OBSERVED",
+            conflict_state="NONE",
+            parser_receipt_digest=normalization_binding["semantic_digest"],
+        )
+        with self.assertRaisesRegex(
+            V32OutcomeTickStoreError, "OBSERVATION_PREFIX_MISMATCH"
+        ):
+            self.store.commit_observation_tick(
+                run_id=RUN_ID,
+                tick_index=1,
+                observation_tick=forged,
+            )
+
+    def test_durable_replay_rejects_self_resigned_observation_digest_swap(self) -> None:
+        self.register_shared_due_sets()
+        self.run_tick(CapturePort())
+        checkpoint = deepcopy(self.store.load_checkpoint(run_id=RUN_ID))
+        observation_path = self.root / "outcome-v32/ticks/0001/observation-tick.json"
+        observation = json.loads(observation_path.read_text(encoding="utf-8"))
+        observation["parser_receipt_digest"] = (
+            "0" * 64
+            if observation["parser_receipt_digest"] != "0" * 64
+            else "1" * 64
+        )
+        observation = self_digest(observation, "outcome_observation_tick_digest")
+        physical = canonical_bytes(observation) + b"\n"
+        observation_path.write_bytes(physical)
+        binding = checkpoint["observation_tick_bindings"][0]
+        binding["semantic_digest"] = observation[
+            "outcome_observation_tick_digest"
+        ]
+        binding["physical_sha256"] = hashlib.sha256(physical).hexdigest()
+        checkpoint = self_digest(checkpoint, "checkpoint_digest")
+        (self.root / "outcome-v32/checkpoint.json").write_bytes(
+            canonical_bytes(checkpoint) + b"\n"
+        )
+        with self.assertRaisesRegex(
+            V32OutcomeTickStoreError, "OBSERVATION_PREFIX_MISMATCH"
+        ):
+            self.store.load_checkpoint(run_id=RUN_ID)
+
+    def test_durable_replay_recomputes_self_resigned_normalization(self) -> None:
+        self.register_shared_due_sets()
+        self.run_tick(CapturePort())
+        prefix = self.store.tick_prefix(run_id=RUN_ID, tick_index=1)
+        checkpoint = deepcopy(self.store.load_checkpoint(run_id=RUN_ID))
+        forged = self.store.build_public_mark_parse_receipt(
+            attempt=prefix["attempt"],
+            raw_capture=prefix["evidence"][0],
+            value="1",
+            provider_as_of="2026-08-07T01:00:01Z",
+            available_at="2026-08-07T01:00:02Z",
+            recorded_at="2026-08-07T01:00:02Z",
+        )
+        normalization_path = (
+            self.root / "outcome-v32/ticks/0001/parse-receipt.json"
+        )
+        physical = canonical_bytes(forged) + b"\n"
+        normalization_path.write_bytes(physical)
+        binding = checkpoint["normalization_bindings"][0]
+        binding["semantic_digest"] = forged["public_mark_parse_receipt_digest"]
+        binding["physical_sha256"] = hashlib.sha256(physical).hexdigest()
+        checkpoint = self_digest(checkpoint, "checkpoint_digest")
+        (self.root / "outcome-v32/checkpoint.json").write_bytes(
+            canonical_bytes(checkpoint) + b"\n"
+        )
+        with self.assertRaisesRegex(
+            V32OutcomeTickStoreError, "NORMALIZATION_SEMANTIC_MISMATCH"
+        ):
+            self.store.load_checkpoint(run_id=RUN_ID)
+
+    def test_transport_entry_and_builder_admit_only_five_physical_codes(self) -> None:
+        physical_codes = (
+            "PUBLIC_CONNECTION_FAILURE",
+            "PUBLIC_DNS_UNAVAILABLE",
+            "PUBLIC_TIMEOUT",
+            "PUBLIC_TLS_FAILURE",
+            "PUBLIC_TRANSPORT_IO_FAILURE",
+        )
+        for index, failure_code in enumerate(physical_codes):
+            with self.subTest(accepted=failure_code):
+                if index:
+                    self.tearDown()
+                    self.setUp()
+                self.register_shared_due_sets()
+                result = self.run_tick(CapturePort(failure=failure_code))
+                self.assertEqual("RESOLVED", result["runtime_status"])
+                self.assertEqual(
+                    failure_code,
+                    self.store.tick_prefix(run_id=RUN_ID, tick_index=1)[
+                        "evidence"
+                    ][0]["failure_code"],
+                )
+        attempt = build_v32_outcome_tick_attempt(
+            run_id=RUN_ID,
+            tick_index=1,
+            planned_tick_at="2026-08-07T01:00:00Z",
+            reserved_at="2026-08-07T01:00:01Z",
+        )
+        for failure_code in (
+            "PUBLIC_PROVIDER_UNAVAILABLE",
+            "PUBLIC_DATA_EMPTY",
+        ):
+            with self.subTest(rejected_by_builder=failure_code):
+                with self.assertRaisesRegex(
+                    V32OutcomeTickStoreError, "TRANSPORT_FAILURE_CODE_INVALID"
+                ):
+                    build_v32_public_transport_failure(
+                        attempt=attempt,
+                        failure_code=failure_code,
+                        failure_at="2026-08-07T01:00:02Z",
+                    )
+
+    def test_response_backed_codes_are_rejected_as_no_response_envelopes(self) -> None:
+        for index, failure_code in enumerate(
+            ("PUBLIC_PROVIDER_UNAVAILABLE", "PUBLIC_DATA_EMPTY")
+        ):
+            with self.subTest(failure_code=failure_code):
+                if index:
+                    self.tearDown()
+                    self.setUp()
+                self.register_shared_due_sets()
+                with self.assertRaisesRegex(
+                    V32OutcomeTickCompositionError,
+                    "TRANSPORT_FAILURE_CODE_INVALID",
+                ):
+                    self.run_tick(CapturePort(failure=failure_code))
+                checkpoint = self.store.load_checkpoint(run_id=RUN_ID)
+                self.assertEqual("FAILED_CLOSED", checkpoint["status"])
+                self.assertEqual(0, len(checkpoint["evidence_bindings"]))
+
+    def test_503_is_raw_bound_coverage_but_400_is_structural(self) -> None:
+        with self.subTest(status=503):
+            self.register_shared_due_sets()
+            raw = b'{"code":"500","msg":"unavailable","data":[]}'
+            result = self.run_tick(
+                CapturePort(raw=raw, http_status=503)
+            )
+            self.assertEqual(
+                ["UNKNOWN_COVERAGE_LOSS"], result["resolution_statuses"]
+            )
+            prefix = self.store.tick_prefix(run_id=RUN_ID, tick_index=1)
+            capture = prefix["evidence"][0]
+            self.assertEqual(503, capture["http_status"])
+            self.assertEqual(raw, prefix["evidence"][1])
+            self.assertEqual(
+                "PUBLIC_RAW_CAPTURE",
+                prefix["observation_tick"]["raw_evidence_binding"][
+                    "evidence_kind"
+                ],
+            )
+
+        with self.subTest(status=400):
+            self.tearDown()
+            self.setUp()
+            self.register_shared_due_sets()
+            raw = b'{"code":"400","msg":"bad request","data":[]}'
+            with self.assertRaisesRegex(
+                V32OutcomeTickCompositionError,
+                "HTTP_STATUS_STRUCTURAL_FAILURE",
+            ):
+                self.run_tick(CapturePort(raw=raw, http_status=400))
+            prefix = self.store.tick_prefix(run_id=RUN_ID, tick_index=1)
+            self.assertEqual(400, prefix["evidence"][0]["http_status"])
+            self.assertEqual(raw, prefix["evidence"][1])
+            self.assertEqual(
+                "FAILED_CLOSED",
+                self.store.load_checkpoint(run_id=RUN_ID)["status"],
+            )
+
+    def test_redirect_and_response_clock_failure_keep_raw_before_fail_closed(self) -> None:
+        cases = (
+            (
+                "redirect",
+                CapturePort(
+                    final_url="https://www.okx.com/api/v5/public/time"
+                ),
+                "RESPONSE_IDENTITY_STRUCTURAL_FAILURE",
+            ),
+            (
+                "clock",
+                CapturePort(
+                    response_at="2026-08-07T01:00:00Z",
+                    captured_at="2026-08-07T01:00:02Z",
+                ),
+                "RESPONSE_CLOCK_STRUCTURAL_FAILURE",
+            ),
+        )
+        for index, (label, capture, code) in enumerate(cases):
+            with self.subTest(label=label):
+                if index:
+                    self.tearDown()
+                    self.setUp()
+                self.register_shared_due_sets()
+                with self.assertRaisesRegex(
+                    V32OutcomeTickCompositionError, code
+                ):
+                    self.run_tick(capture)
+                prefix = self.store.tick_prefix(run_id=RUN_ID, tick_index=1)
+                self.assertEqual(capture.raw, prefix["evidence"][1])
+                self.assertEqual(
+                    "FAILED_CLOSED",
+                    self.store.load_checkpoint(run_id=RUN_ID)["status"],
+                )
+
     def test_bounded_provider_clock_ahead_is_preserved_as_medium_quality(self) -> None:
         self.register_shared_due_sets()
         capture = CapturePort(raw=raw_mark(ts="1786064405000"))
@@ -540,7 +992,11 @@ class V32OutcomeTickRuntimeTests(unittest.TestCase):
     def test_typed_transport_exception_becomes_terminal_coverage_loss(self) -> None:
         self.register_shared_due_sets()
         capture = RaisingCapturePort(
-            V32PublicTransportUnavailableError("connection unavailable")
+            V32PublicTransportUnavailableError(
+                "V32_OKX_PUBLIC_TRANSPORT_UNAVAILABLE:PUBLIC_TIMEOUT",
+                coverage_failure_code="PUBLIC_TIMEOUT",
+                failure_at="2026-08-07T01:00:02Z",
+            )
         )
         result = self.run_tick(capture)
         self.assertEqual("RESOLVED", result["runtime_status"])
@@ -551,6 +1007,12 @@ class V32OutcomeTickRuntimeTests(unittest.TestCase):
         self.assertEqual(
             "PUBLIC_TRANSPORT_FAILURE_RECEIPT",
             checkpoint["evidence_bindings"][0]["evidence_kind"],
+        )
+        prefix = self.store.tick_prefix(run_id=RUN_ID, tick_index=1)
+        self.assertEqual("PUBLIC_TIMEOUT", prefix["evidence"][0]["failure_code"])
+        self.assertEqual(
+            "2026-08-07T01:00:02Z",
+            prefix["evidence"][0]["failure_at"],
         )
 
     def test_untyped_capture_defect_is_structural_and_not_coverage(self) -> None:
@@ -645,6 +1107,61 @@ class V32OutcomeTickRuntimeTests(unittest.TestCase):
         self.assertEqual(0, len(checkpoint["normalization_bindings"]))
         raw_path = self.root / "outcome-v32/ticks/0001/raw/raw.bin"
         self.assertEqual(b'{"code":"0","data":[', raw_path.read_bytes())
+
+    def test_zero_byte_body_is_preserved_before_structural_failure(self) -> None:
+        self.register_shared_due_sets()
+        capture = CapturePort(raw=b"")
+        with self.assertRaisesRegex(
+            V32OutcomeTickCompositionError, "RAW_JSON_INVALID"
+        ):
+            self.run_tick(capture)
+        checkpoint = self.store.load_checkpoint(run_id=RUN_ID)
+        self.assertEqual("FAILED_CLOSED", checkpoint["status"])
+        self.assertEqual(1, len(checkpoint["evidence_bindings"]))
+        self.assertEqual(0, len(checkpoint["normalization_bindings"]))
+        raw_path = self.root / "outcome-v32/ticks/0001/raw/raw.bin"
+        self.assertTrue(raw_path.is_file())
+        self.assertEqual(b"", raw_path.read_bytes())
+        self.assertEqual(1, capture.calls)
+
+    def test_required_datum_field_missing_is_structural_after_raw_capture(self) -> None:
+        self.register_shared_due_sets()
+        raw = (
+            b'{"code":"0","msg":"","data":['
+            b'{"instType":"SWAP","instId":"BTC-USDT-SWAP","ts":"1786064401000"}]}'
+        )
+        capture = CapturePort(raw=raw)
+        with self.assertRaisesRegex(
+            V32OutcomeTickCompositionError, "RAW_DATUM_SCHEMA_INVALID"
+        ):
+            self.run_tick(capture)
+        checkpoint = self.store.load_checkpoint(run_id=RUN_ID)
+        self.assertEqual("FAILED_CLOSED", checkpoint["status"])
+        self.assertEqual(1, len(checkpoint["evidence_bindings"]))
+        self.assertEqual(
+            raw,
+            (self.root / "outcome-v32/ticks/0001/raw/raw.bin").read_bytes(),
+        )
+        self.assertEqual(1, capture.calls)
+
+    def test_http_200_provider_error_code_is_structural_after_raw_capture(self) -> None:
+        self.register_shared_due_sets()
+        raw = b'{"code":"50011","msg":"provider error","data":[]}'
+        capture = CapturePort(raw=raw)
+        with self.assertRaisesRegex(
+            V32OutcomeTickCompositionError,
+            "RAW_PROVIDER_CODE_STRUCTURAL_FAILURE",
+        ):
+            self.run_tick(capture)
+        checkpoint = self.store.load_checkpoint(run_id=RUN_ID)
+        self.assertEqual("FAILED_CLOSED", checkpoint["status"])
+        self.assertEqual(1, len(checkpoint["evidence_bindings"]))
+        self.assertEqual(0, len(checkpoint["normalization_bindings"]))
+        self.assertEqual(
+            raw,
+            (self.root / "outcome-v32/ticks/0001/raw/raw.bin").read_bytes(),
+        )
+        self.assertEqual(1, capture.calls)
 
     def test_future_schedule_is_not_captured(self) -> None:
         future = schedule_set(cycle=1, decision_time="2026-08-07T02:00:00Z")

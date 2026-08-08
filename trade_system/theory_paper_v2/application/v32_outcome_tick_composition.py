@@ -20,8 +20,9 @@ from ..domain.v32_runtime_support_contracts import (
     MAX_PROVIDER_CLOCK_AHEAD_MILLISECONDS,
 )
 from ..domain.v32_outcome_tick import (
-    COVERAGE_FAILURE_CODES,
     INSTRUMENT_ID,
+    RESPONSE_BACKED_COVERAGE_FAILURE_CODES,
+    TRANSPORT_COVERAGE_FAILURE_CODES,
     build_v32_outcome_observation_tick,
     build_v32_outcome_resolution_batch,
     build_v32_outcome_resolution_batch_intent,
@@ -49,6 +50,16 @@ from .v32_outcome_tick_port import (
 
 class V32OutcomeTickCompositionError(ValueError):
     """The V3.2 outcome application boundary failed closed."""
+
+    def __init__(self, failure_code: str) -> None:
+        super().__init__(failure_code)
+        self.failure_code = failure_code
+
+
+_OKX_PUBLIC_MARK_PRICE_URL = (
+    "https://www.okx.com/api/v5/public/mark-price"
+    "?instType=SWAP&instId=BTC-USDT-SWAP"
+)
 
 
 def _time(value: Any, code: str) -> str:
@@ -112,7 +123,9 @@ def parse_v32_public_mark_raw_v1(
     ):
         raise V32OutcomeTickCompositionError("V32_OUTCOME_RAW_SCHEMA_INVALID")
     if code != "0":
-        return "COVERAGE", {"failure_code": "PUBLIC_PROVIDER_UNAVAILABLE"}
+        raise V32OutcomeTickCompositionError(
+            "V32_OUTCOME_RAW_PROVIDER_CODE_STRUCTURAL_FAILURE"
+        )
     if not data:
         return "COVERAGE", {"failure_code": "PUBLIC_DATA_EMPTY"}
     if len(data) != 1 or not isinstance(data[0], Mapping):
@@ -123,8 +136,6 @@ def parse_v32_public_mark_raw_v1(
         {"instType", "instId", "markPx", "ts"},
     )
     if set(row) not in admitted_row_shapes:
-        if isinstance(row, Mapping) and row.get("instId") == INSTRUMENT_ID:
-            return "COVERAGE", {"failure_code": "PUBLIC_DATUM_MISSING"}
         raise V32OutcomeTickCompositionError("V32_OUTCOME_RAW_DATUM_SCHEMA_INVALID")
     if "instType" in row and row.get("instType") != "SWAP":
         raise V32OutcomeTickCompositionError("V32_OUTCOME_INSTRUMENT_TYPE_MISMATCH")
@@ -327,6 +338,20 @@ def _domain_raw_binding(
             "raw_payload_sha256": evidence_document["raw_payload_sha256"],
         }
     if kind == "COVERAGE_FAILURE":
+        if evidence_document.get("schema_id", "").endswith(
+            "public_raw_capture_v1"
+        ):
+            return {
+                "evidence_kind": "PUBLIC_RAW_CAPTURE",
+                "schema_id": evidence_document["schema_id"],
+                "digest_field": RAW_CAPTURE_DIGEST_FIELD,
+                "semantic_digest": evidence_document[RAW_CAPTURE_DIGEST_FIELD],
+                "physical_sha256": evidence_binding["physical_sha256"],
+                "recorded_at": evidence_document["recorded_at"],
+                "raw_payload_sha256": evidence_document[
+                    "raw_payload_sha256"
+                ],
+            }
         return {
             "evidence_kind": "PUBLIC_COVERAGE_FAILURE_RECEIPT",
             "schema_id": normalization_document["schema_id"],
@@ -351,6 +376,83 @@ def _domain_raw_binding(
     raise V32OutcomeTickCompositionError("V32_OUTCOME_NORMALIZATION_KIND_INVALID")
 
 
+def classify_v32_durable_public_mark_raw_v1(
+    *,
+    attempt: Mapping[str, Any],
+    raw_capture: Mapping[str, Any],
+    raw_payload: bytes,
+) -> tuple[str, Mapping[str, Any]]:
+    """Derive the sole admitted normalization from durable response bytes."""
+
+    if not isinstance(raw_payload, bytes):
+        raise V32OutcomeTickCompositionError("V32_OUTCOME_DURABLE_RAW_MISSING")
+    response_received_at = _moment(
+        raw_capture.get("response_received_at"),
+        "V32_OUTCOME_CAPTURE_TIME_INVALID",
+    )
+    capture_completed_at = _moment(
+        raw_capture.get("capture_completed_at"),
+        "V32_OUTCOME_CAPTURE_TIME_INVALID",
+    )
+    recorded_at = _time(
+        raw_capture.get("recorded_at"),
+        "V32_OUTCOME_CAPTURE_TIME_INVALID",
+    )
+    recorded_moment = _moment(
+        recorded_at,
+        "V32_OUTCOME_CAPTURE_TIME_INVALID",
+    )
+    reserved_moment = _moment(
+        attempt.get("reserved_at"), "V32_OUTCOME_CAPTURE_TIME_INVALID"
+    )
+    if raw_capture.get("final_url") != _OKX_PUBLIC_MARK_PRICE_URL:
+        raise V32OutcomeTickCompositionError(
+            "V32_OUTCOME_RESPONSE_IDENTITY_STRUCTURAL_FAILURE"
+        )
+    if not (
+        reserved_moment
+        <= response_received_at
+        <= capture_completed_at
+        <= recorded_moment
+    ):
+        raise V32OutcomeTickCompositionError(
+            "V32_OUTCOME_RESPONSE_CLOCK_STRUCTURAL_FAILURE"
+        )
+    http_status = raw_capture.get("http_status")
+    if http_status != 200:
+        if http_status == 429 or (
+            isinstance(http_status, int)
+            and not isinstance(http_status, bool)
+            and 500 <= http_status <= 599
+        ):
+            return "COVERAGE_FAILURE", {
+                "failure_code": "PUBLIC_PROVIDER_UNAVAILABLE",
+                "recorded_at": recorded_at,
+            }
+        raise V32OutcomeTickCompositionError(
+            "V32_OUTCOME_HTTP_STATUS_STRUCTURAL_FAILURE"
+        )
+    disposition, parsed = parse_v32_public_mark_raw_v1(
+        raw_payload=raw_payload,
+        available_at=recorded_at,
+    )
+    if disposition == "OBSERVED":
+        return "OBSERVED_PARSE", {
+            **parsed,
+            "available_at": recorded_at,
+            "recorded_at": recorded_at,
+        }
+    failure_code = parsed.get("failure_code")
+    if failure_code not in RESPONSE_BACKED_COVERAGE_FAILURE_CODES:
+        raise V32OutcomeTickCompositionError(
+            "V32_OUTCOME_COVERAGE_FAILURE_CODE_INVALID"
+        )
+    return "COVERAGE_FAILURE", {
+        "failure_code": failure_code,
+        "recorded_at": recorded_at,
+    }
+
+
 def _normalize_durable_evidence(
     *,
     store: V32OutcomeTickStorePort,
@@ -372,33 +474,27 @@ def _normalize_durable_evidence(
         return
     if not isinstance(raw_payload, bytes):
         raise V32OutcomeTickCompositionError("V32_OUTCOME_DURABLE_RAW_MISSING")
-    disposition, parsed = parse_v32_public_mark_raw_v1(
+    kind, normalized = classify_v32_durable_public_mark_raw_v1(
+        attempt=attempt,
+        raw_capture=evidence_document,
         raw_payload=raw_payload,
-        available_at=recorded_at,
     )
-    if disposition == "OBSERVED":
+    if kind == "OBSERVED_PARSE":
         receipt = store.build_public_mark_parse_receipt(
             attempt=attempt,
             raw_capture=evidence_document,
-            value=parsed["value"],
-            provider_as_of=parsed["provider_as_of"],
-            available_at=recorded_at,
-            recorded_at=recorded_at,
+            value=normalized["value"],
+            provider_as_of=normalized["provider_as_of"],
+            available_at=normalized["available_at"],
+            recorded_at=normalized["recorded_at"],
         )
-        kind = "OBSERVED_PARSE"
     else:
-        failure_code = parsed["failure_code"]
-        if failure_code not in COVERAGE_FAILURE_CODES:
-            raise V32OutcomeTickCompositionError(
-                "V32_OUTCOME_COVERAGE_FAILURE_CODE_INVALID"
-            )
         receipt = store.build_public_coverage_failure(
             attempt=attempt,
             raw_capture=evidence_document,
-            failure_code=failure_code,
-            recorded_at=recorded_at,
+            failure_code=normalized["failure_code"],
+            recorded_at=normalized["recorded_at"],
         )
-        kind = "COVERAGE_FAILURE"
     store.commit_normalization(
         run_id=run_id,
         tick_index=tick_index,
@@ -408,16 +504,16 @@ def _normalize_durable_evidence(
     )
 
 
-def _build_observation_from_prefix(
+def build_v32_outcome_observation_from_durable_prefix_v1(
     *,
-    store: V32OutcomeTickStorePort,
-    run_id: str,
-    tick_index: int,
-    prefix: Mapping[str, Any],
-) -> None:
-    attempt = prefix["attempt"]
-    evidence_document, _, evidence_binding = prefix["evidence"]
-    normalization_document, normalization_binding = prefix["normalization"]
+    attempt: Mapping[str, Any],
+    evidence_document: Mapping[str, Any],
+    evidence_binding: Mapping[str, Any],
+    normalization_document: Mapping[str, Any],
+    normalization_binding: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Reconstruct the exact observation admitted by one durable prefix."""
+
     kind = normalization_binding["normalization_kind"]
     raw_binding = _domain_raw_binding(
         evidence_document=evidence_document,
@@ -442,7 +538,7 @@ def _build_observation_from_prefix(
         missingness = "UNKNOWN"
         conflict_state = normalization_document["failure_code"]
         parser_digest = normalization_binding["semantic_digest"]
-    observation = build_v32_outcome_observation_tick(
+    return build_v32_outcome_observation_tick(
         attempt=attempt,
         raw_evidence_binding=raw_binding,
         normalized_at=recorded_at,
@@ -454,6 +550,25 @@ def _build_observation_from_prefix(
         missingness=missingness,
         conflict_state=conflict_state,
         parser_receipt_digest=parser_digest,
+    )
+
+
+def _build_observation_from_prefix(
+    *,
+    store: V32OutcomeTickStorePort,
+    run_id: str,
+    tick_index: int,
+    prefix: Mapping[str, Any],
+) -> None:
+    attempt = prefix["attempt"]
+    evidence_document, _, evidence_binding = prefix["evidence"]
+    normalization_document, normalization_binding = prefix["normalization"]
+    observation = build_v32_outcome_observation_from_durable_prefix_v1(
+        attempt=attempt,
+        evidence_document=evidence_document,
+        evidence_binding=evidence_binding,
+        normalization_document=normalization_document,
+        normalization_binding=normalization_binding,
     )
     store.commit_observation_tick(
         run_id=run_id,
@@ -571,12 +686,31 @@ def _capture_once(
         envelope = capture_port.capture_public_mark(
             attempt=attempt, requested_at=requested_at
         )
-    except V32PublicTransportUnavailableError:
+    except V32PublicTransportUnavailableError as exc:
+        failure_code = getattr(
+            exc, "coverage_failure_code", "PUBLIC_TRANSPORT_IO_FAILURE"
+        )
+        if failure_code not in TRANSPORT_COVERAGE_FAILURE_CODES:
+            raise V32OutcomeTickCompositionError(
+                "V32_OUTCOME_TRANSPORT_FAILURE_CODE_INVALID"
+            ) from exc
+        failure_at = _time(
+            getattr(exc, "failure_at", None),
+            "V32_OUTCOME_TRANSPORT_FAILURE_TIME_INVALID",
+        )
+        if _moment(
+            failure_at, "V32_OUTCOME_TRANSPORT_FAILURE_TIME_INVALID"
+        ) < _moment(
+            requested_at, "V32_OUTCOME_TRANSPORT_FAILURE_TIME_INVALID"
+        ):
+            raise V32OutcomeTickCompositionError(
+                "V32_OUTCOME_TRANSPORT_FAILURE_TIME_INVALID"
+            ) from None
         store.commit_transport_failure(
             run_id=run_id,
             tick_index=tick_index,
-            failure_code="PUBLIC_TRANSPORT_IO_FAILURE",
-            failure_at=requested_at,
+            failure_code=failure_code,
+            failure_at=failure_at,
         )
         return
     if not isinstance(envelope, Mapping):
@@ -587,7 +721,10 @@ def _capture_once(
             "transport_status",
             "source_request_id",
             "received_at",
+            "captured_at",
+            "final_url",
             "raw_payload",
+            "http_status",
         }:
             raise V32OutcomeTickCompositionError(
                 "V32_OUTCOME_CAPTURE_ENVELOPE_INVALID"
@@ -599,22 +736,36 @@ def _capture_once(
         received_at = _time(
             envelope.get("received_at"), "V32_OUTCOME_CAPTURE_TIME_INVALID"
         )
-        if _moment(received_at, "V32_OUTCOME_CAPTURE_TIME_INVALID") < _moment(
-            attempt["reserved_at"], "V32_OUTCOME_CAPTURE_TIME_INVALID"
-        ):
-            raise V32OutcomeTickCompositionError(
-                "V32_OUTCOME_CAPTURE_TIME_INVALID"
-            )
+        captured_at = _time(
+            envelope.get("captured_at"), "V32_OUTCOME_CAPTURE_TIME_INVALID"
+        )
         raw_payload = envelope.get("raw_payload")
         if not isinstance(raw_payload, bytes):
             raise V32OutcomeTickCompositionError(
                 "V32_OUTCOME_CAPTURE_PAYLOAD_INVALID"
             )
+        http_status = envelope.get("http_status")
+        if (
+            isinstance(http_status, bool)
+            or not isinstance(http_status, int)
+            or not 100 <= http_status <= 599
+        ):
+            raise V32OutcomeTickCompositionError(
+                "V32_OUTCOME_CAPTURE_HTTP_STATUS_INVALID"
+            )
+        recorded_at = max(
+            _moment(requested_at, "V32_OUTCOME_CAPTURE_TIME_INVALID"),
+            _moment(captured_at, "V32_OUTCOME_CAPTURE_TIME_INVALID"),
+        ).isoformat().replace("+00:00", "Z")
         store.commit_raw_capture(
             run_id=run_id,
             tick_index=tick_index,
             raw_payload=raw_payload,
-            recorded_at=received_at,
+            recorded_at=recorded_at,
+            http_status=http_status,
+            response_received_at=received_at,
+            capture_completed_at=captured_at,
+            final_url=envelope.get("final_url"),
         )
         return
     if status == "NO_RESPONSE":
@@ -632,7 +783,7 @@ def _capture_once(
                 "V32_OUTCOME_CAPTURE_REQUEST_ID_MISMATCH"
             )
         failure_code = envelope.get("failure_code")
-        if failure_code not in COVERAGE_FAILURE_CODES:
+        if failure_code not in TRANSPORT_COVERAGE_FAILURE_CODES:
             raise V32OutcomeTickCompositionError(
                 "V32_OUTCOME_TRANSPORT_FAILURE_CODE_INVALID"
             )
@@ -796,7 +947,7 @@ def run_v32_outcome_tick(
                 planned_tick_at=planned_tick_at,
                 requested_at=requested_at,
             )
-        except V32OutcomeTickCompositionError:
+        except V32OutcomeTickCompositionError as exc:
             checkpoint: Mapping[str, Any] | None = None
             try:
                 checkpoint = store.load_checkpoint(run_id=run_id)
@@ -814,7 +965,10 @@ def run_v32_outcome_tick(
                     )
                     store.fail_closed(
                         run_id=run_id,
-                        failure_code="V32_OUTCOME_COMPOSITION_STRUCTURAL_FAILURE",
+                        failure_code=(
+                            "V32_OUTCOME_COMPOSITION_STRUCTURAL_FAILURE:"
+                            f"{exc.failure_code}"
+                        ),
                         failed_at=failed_at,
                         tick_index=(
                             tick_index
@@ -891,6 +1045,8 @@ _parse_public_mark_raw = parse_v32_public_mark_raw_v1
 
 
 __all__ = [
+    "build_v32_outcome_observation_from_durable_prefix_v1",
+    "classify_v32_durable_public_mark_raw_v1",
     "parse_v32_public_mark_raw_v1",
     "V32OutcomeTickCompositionError",
     "V32OutcomeTickStorePort",

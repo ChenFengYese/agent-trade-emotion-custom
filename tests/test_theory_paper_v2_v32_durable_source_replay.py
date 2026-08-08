@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 from copy import deepcopy
 from datetime import timedelta
 from pathlib import Path
@@ -13,6 +14,7 @@ from tests.test_theory_paper_v2_v32_public_source_collector import (
     RecordingStore,
     SequenceClock,
     authority,
+    component_final_url,
     raw_bundle,
     ts,
 )
@@ -44,6 +46,61 @@ from trade_system.theory_paper_v2.infrastructure.v32_public_evidence_verifier im
 )
 
 
+class ResponseFailureBundleTransport:
+    """Fixture transport retaining one optional 503 response before UNKNOWN."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def fetch_once(self, *, instrument_id: str, raw_body_sink) -> bytes:
+        self.calls += 1
+        if instrument_id != "BTC-USDT-SWAP":
+            raise AssertionError("instrument drift")
+        bundle = deepcopy(raw_bundle())
+        for component in bundle["components"]:
+            payload = str(component["body_utf8"]).encode("utf-8")
+            http_status = 200
+            if component["component_id"] == "OPEN_INTEREST":
+                payload = b'{"code":"500","msg":"provider unavailable"}'
+                http_status = 503
+                component["status"] = "UNKNOWN"
+                component["http_status"] = 503
+                component["body_utf8"] = None
+                component["error_code"] = "PUBLIC_PROVIDER_UNAVAILABLE"
+            binding = dict(
+                raw_body_sink.seal_component_capture(
+                    component_id=component["component_id"],
+                    payload=payload,
+                    method=component["method"],
+                    path=component["path"],
+                    query=component["query"],
+                    http_status=http_status,
+                    final_url=component_final_url(component),
+                    request_started_at=component["request_started_at"],
+                    response_received_at=component["response_received_at"],
+                    capture_completed_at=component["response_received_at"],
+                    route_policy_id=(
+                        "V32_SYSTEM_PUBLIC_HTTPS_NON_CREDENTIAL_NO_REDIRECT_V1"
+                    ),
+                )
+            )
+            component["raw_binding"] = binding
+            component["failure_evidence_binding"] = (
+                binding
+                if component["component_id"] == "OPEN_INTEREST"
+                else None
+            )
+        return canonical_bytes(bundle)
+
+
+def timeout_bundle() -> dict:
+    bundle = raw_bundle(unknown_optional=True)
+    for component in bundle["components"]:
+        if component["status"] == "UNKNOWN":
+            component["error_code"] = "PUBLIC_TIMEOUT"
+    return bundle
+
+
 class V32DurableSourceReplayTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -51,9 +108,15 @@ class V32DurableSourceReplayTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.public_evidence_verifier = V32InfrastructurePublicEvidenceVerifier()
 
-    def collect(self, *, store: RecordingStore, qualification_id: str):
+    def collect(
+        self,
+        *,
+        store: RecordingStore,
+        qualification_id: str,
+        transport=None,
+    ):
         return V32RawFirstOkxPublicBundleCollector(
-            transport=BundleTransport(raw_bundle()),
+            transport=transport or BundleTransport(raw_bundle()),
             clock=SequenceClock(),
             store=store,
         ).collect_and_qualify(
@@ -84,11 +147,20 @@ class V32DurableSourceReplayTests(unittest.TestCase):
             ),
         )
 
-    def prepare(self, *, qualification_id: str = "q-v32-replay"):
-        source_store = RecordingStore(self.root / "source")
-        run_store = LocalV32CycleSourceAdmissionStore(self.root / "run")
+    def prepare(
+        self,
+        *,
+        qualification_id: str = "q-v32-replay",
+        transport=None,
+    ):
+        source_store = RecordingStore(self.root / f"source-{qualification_id}")
+        run_store = LocalV32CycleSourceAdmissionStore(
+            self.root / f"run-{qualification_id}"
+        )
         collected = self.collect(
-            store=source_store, qualification_id=qualification_id
+            store=source_store,
+            qualification_id=qualification_id,
+            transport=transport,
         )
         admission = self.admit(
             source_store=source_store,
@@ -114,6 +186,26 @@ class V32DurableSourceReplayTests(unittest.TestCase):
             run_id=RUN_ID,
             cycle_index=1,
             replayed_at=ts(BASE + timedelta(seconds=7)),
+        )
+
+    def test_application_replay_has_no_infrastructure_reverse_dependency(self) -> None:
+        module_path = (
+            Path(__file__).parents[1]
+            / "trade_system/theory_paper_v2/application/"
+            "v32_durable_source_replay.py"
+        )
+        tree = ast.parse(module_path.read_text(encoding="utf-8"))
+        imported_modules = {
+            node.module or ""
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom)
+        }
+        self.assertFalse(
+            any(
+                module == "infrastructure"
+                or module.startswith("infrastructure.")
+                for module in imported_modules
+            )
         )
 
     def test_composes_full_physical_and_semantic_replay_for_acceptance(self) -> None:
@@ -209,12 +301,13 @@ class V32DurableSourceReplayTests(unittest.TestCase):
                 qualification_id="q-v32-tamper",
             )
 
-    def test_unknown_optional_requests_bind_aggregate_failure_evidence(self) -> None:
+    def test_timeout_unknown_requests_bind_typed_failure_receipts(self) -> None:
         qualification_id = "q-v32-replay-unknown"
         source_store = RecordingStore(self.root / "source-unknown")
         run_store = LocalV32CycleSourceAdmissionStore(self.root / "run-unknown")
+        transport = BundleTransport(timeout_bundle())
         collected = V32RawFirstOkxPublicBundleCollector(
-            transport=BundleTransport(raw_bundle(unknown_optional=True)),
+            transport=transport,
             clock=SequenceClock(),
             store=source_store,
         ).collect_and_qualify(
@@ -235,6 +328,7 @@ class V32DurableSourceReplayTests(unittest.TestCase):
             qualification_id=qualification_id,
         )
         receipt = result["durable_source_replay_receipt"]
+        self.assertEqual(1, transport.calls)
         unknown = [
             row for row in receipt["request_replays"]
             if row["status"] == "UNKNOWN"
@@ -243,8 +337,10 @@ class V32DurableSourceReplayTests(unittest.TestCase):
         self.assertTrue(
             all(
                 row["raw_binding"] is None
-                and row["failure_evidence_binding"]
-                == receipt["aggregate_raw_binding"]
+                and row["http_status"] is None
+                and row["error_code"] == "PUBLIC_TIMEOUT"
+                and "/component-failures/"
+                in row["failure_evidence_binding"]["relative_ref"]
                 for row in unknown
             )
         )
@@ -252,6 +348,122 @@ class V32DurableSourceReplayTests(unittest.TestCase):
             9,
             len(receipt["raw_before_derived_proof"]["sealed_raw_bindings"]),
         )
+        self.assertEqual(
+            [row["failure_evidence_binding"] for row in unknown],
+            receipt["raw_before_derived_proof"][
+                "verified_no_response_failure_bindings"
+            ],
+        )
+        verify_durable_v32_source_replay_receipt(
+            public_evidence_verifier=self.public_evidence_verifier,
+            source_store=source_store,
+            run_store=run_store,
+            active_authority=authority(),
+            qualification_id=qualification_id,
+            run_id=RUN_ID,
+            cycle_index=1,
+        )
+        self.assertEqual(1, transport.calls)
+
+    def test_503_unknown_replays_its_sealed_raw_and_capture(self) -> None:
+        qualification_id = "q-v32-replay-503"
+        transport = ResponseFailureBundleTransport()
+        source_store, run_store, _, _ = self.prepare(
+            qualification_id=qualification_id,
+            transport=transport,
+        )
+
+        result = self.compose(
+            source_store=source_store,
+            run_store=run_store,
+            qualification_id=qualification_id,
+        )
+        receipt = result["durable_source_replay_receipt"]
+        row = receipt["request_replays"][8]
+
+        self.assertEqual("OPEN_INTEREST", row["component_id"])
+        self.assertEqual("UNKNOWN", row["status"])
+        self.assertEqual(503, row["http_status"])
+        self.assertEqual(row["raw_binding"], row["failure_evidence_binding"])
+        self.assertIn(
+            row["raw_binding"],
+            receipt["raw_before_derived_proof"]["sealed_raw_bindings"],
+        )
+        self.assertEqual(
+            [],
+            receipt["raw_before_derived_proof"][
+                "verified_no_response_failure_bindings"
+            ],
+        )
+        verify_durable_v32_source_replay_receipt(
+            public_evidence_verifier=self.public_evidence_verifier,
+            source_store=source_store,
+            run_store=run_store,
+            active_authority=authority(),
+            qualification_id=qualification_id,
+            run_id=RUN_ID,
+            cycle_index=1,
+        )
+        self.assertEqual(1, transport.calls)
+
+    def test_503_raw_or_capture_missing_tampered_or_swapped_fails_offline(self) -> None:
+        for mutation in ("missing", "tampered", "swapped"):
+            with self.subTest(mutation=mutation):
+                qualification_id = f"q-v32-replay-503-{mutation}"
+                transport = ResponseFailureBundleTransport()
+                source_store, run_store, _, _ = self.prepare(
+                    qualification_id=qualification_id,
+                    transport=transport,
+                )
+                base = source_store.root / f"qualifications/{qualification_id}"
+                raw = base / "raw/requests/open-interest.body"
+                capture = base / "component-captures/open-interest.json"
+                other_capture = base / "component-captures/funding-rate.json"
+                if mutation == "missing":
+                    capture.unlink()
+                elif mutation == "tampered":
+                    raw.write_bytes(raw.read_bytes() + b" ")
+                else:
+                    capture_bytes = capture.read_bytes()
+                    other_bytes = other_capture.read_bytes()
+                    capture.write_bytes(other_bytes)
+                    other_capture.write_bytes(capture_bytes)
+                with self.assertRaises(V32DurableSourceReplayError):
+                    self.compose(
+                        source_store=source_store,
+                        run_store=run_store,
+                        qualification_id=qualification_id,
+                    )
+                self.assertEqual(1, transport.calls)
+
+    def test_timeout_receipt_missing_tampered_or_swapped_fails_offline(self) -> None:
+        for mutation in ("missing", "tampered", "swapped"):
+            with self.subTest(mutation=mutation):
+                qualification_id = f"q-v32-replay-timeout-{mutation}"
+                transport = BundleTransport(timeout_bundle())
+                source_store, run_store, _, _ = self.prepare(
+                    qualification_id=qualification_id,
+                    transport=transport,
+                )
+                base = source_store.root / f"qualifications/{qualification_id}"
+                receipt = base / "component-failures/open-interest.json"
+                other_receipt = base / "component-failures/funding-rate.json"
+                if mutation == "missing":
+                    receipt.unlink()
+                elif mutation == "tampered":
+                    receipt.write_bytes(receipt.read_bytes() + b"\n")
+                else:
+                    receipt_bytes = receipt.read_bytes()
+                    other_bytes = other_receipt.read_bytes()
+                    receipt.write_bytes(other_bytes)
+                    other_receipt.write_bytes(receipt_bytes)
+                with self.assertRaises(V32DurableSourceReplayError):
+                    self.compose(
+                        source_store=source_store,
+                        run_store=run_store,
+                        qualification_id=qualification_id,
+                    )
+                self.assertEqual(1, transport.calls)
 
     def test_missing_per_request_raw_fails_closed(self) -> None:
         source_store, run_store, _, _ = self.prepare(
@@ -304,6 +516,26 @@ class V32DurableSourceReplayTests(unittest.TestCase):
         forged = self_digest(forged, RECEIPT_DIGEST_FIELD)
         with self.assertRaises(V32DurableSourceReplayError):
             verify_v32_durable_source_replay_receipt(forged)
+
+    def test_legacy_replay_schema_is_rejected_at_explicit_boundary(self) -> None:
+        source_store, run_store, _, _ = self.prepare(
+            qualification_id="q-v32-legacy-replay-schema"
+        )
+        receipt = deepcopy(
+            self.compose(
+                source_store=source_store,
+                run_store=run_store,
+                qualification_id="q-v32-legacy-replay-schema",
+            )["durable_source_replay_receipt"]
+        )
+        receipt["schema_version"] = "1.0.0"
+        receipt = self_digest(receipt, RECEIPT_DIGEST_FIELD)
+
+        with self.assertRaisesRegex(
+            V32DurableSourceReplayError,
+            "V32_DURABLE_SOURCE_REPLAY_SCHEMA_VERSION_UNSUPPORTED",
+        ):
+            verify_v32_durable_source_replay_receipt(receipt)
 
     def test_wrong_source_transaction_cannot_replay_admitted_transaction(self) -> None:
         source_store = RecordingStore(self.root / "source-wrong-transaction")

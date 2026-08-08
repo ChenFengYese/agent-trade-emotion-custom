@@ -59,6 +59,10 @@ from ...domain.governance.v32_experiment_contract import (
     build_v32_experiment_contract_v1,
     verify_v32_experiment_contract_v1,
 )
+from ...domain.governance.v32_qualification_identity import (
+    V32QualificationIdentityError,
+    validate_v32_active_qualification_identity_v1,
+)
 from ...domain.governance.v32_preflight_gate_subject import (
     DIGEST_FIELD as PREFLIGHT_SUBJECT_DIGEST_FIELD,
     GATE_ANCHOR_ROLES,
@@ -119,12 +123,18 @@ from ...domain.v32_unknown_assessment import (
 from ..v32_environment_capability_adapter import (
     build_local_v32_environment_capability_profile_v1,
 )
-from ..v31_authority_freeze_store import (
-    binding_for_existing_document,
-    preflight_write_once_json,
-    write_once_json,
-)
 from .v31_runtime_closure_v2 import build_v31_runtime_closure_bindings_v2
+from .v32_qualification_runtime_namespace import (
+    V32QualificationRuntimeNamespaceError,
+    assert_v32_qualification_runtime_namespace_v1,
+    build_v32_qualification_runtime_paths_v1,
+    create_v32_qualification_runtime_namespace_v1,
+)
+from .v32_secure_write_once_store import (
+    secure_binding_for_existing_document,
+    secure_preflight_write_once_json,
+    secure_write_once_json,
+)
 from .v32_current_research import (
     V32ActualCapabilityFullReplayVerifier,
     V32_CURRENT_RESEARCH_AUTHORITY_PATH,
@@ -207,6 +217,48 @@ def _relative(value: Any, code: str) -> str:
 
 def _join(root_ref: str, suffix: str) -> str:
     return PurePosixPath(_relative(root_ref, "V32_LIFECYCLE_RUNTIME_ROOT_INVALID"), suffix).as_posix()
+
+
+def _active_runtime_namespace(
+    root: Path,
+    *,
+    target_run_id: Any,
+    qualification_run_id: Any,
+    supplied_runtime_root: Any,
+    require_root: bool,
+) -> tuple[str, str, str]:
+    """Validate identity and prove the sole legal physical namespace."""
+
+    try:
+        target, qualification = validate_v32_active_qualification_identity_v1(
+            target_run_id=target_run_id,
+            qualification_run_id=qualification_run_id,
+        )
+        expected = build_v32_qualification_runtime_paths_v1(qualification)
+        supplied = _relative(
+            supplied_runtime_root, "V32_LIFECYCLE_RUNTIME_ROOT_INVALID"
+        )
+        if supplied != expected["root"]:
+            raise V32AuthorityLifecycleComposerError(
+                "V32_LIFECYCLE_RUNTIME_ROOT_INVALID"
+            )
+        assert_v32_qualification_runtime_namespace_v1(
+            project_root=root,
+            qualification_run_id=qualification,
+            require_root=require_root,
+        )
+    except V32AuthorityLifecycleComposerError:
+        raise
+    except (V32QualificationIdentityError, V32QualificationRuntimeNamespaceError) as exc:
+        raise V32AuthorityLifecycleComposerError(str(exc)) from exc
+    return target, qualification, expected["root"]
+
+
+def _require_exact_binding_path(
+    binding: Mapping[str, Any], *, expected_path: str, code: str
+) -> None:
+    if not isinstance(binding, Mapping) or binding.get("path") != expected_path:
+        raise V32AuthorityLifecycleComposerError(code)
 
 
 def _moment(value: Any, code: str) -> datetime:
@@ -372,9 +424,9 @@ def _persist_batch(
         raise V32AuthorityLifecycleComposerError("V32_LIFECYCLE_PATH_DUPLICATE")
     try:
         for path, document, _ in artifacts:
-            preflight_write_once_json(root, path, document)
+            secure_preflight_write_once_json(root, path, document)
         bindings = {
-            path: write_once_json(
+            path: secure_write_once_json(
                 root, path, document, digest_field=digest_field
             )
             for path, document, digest_field in artifacts
@@ -385,7 +437,7 @@ def _persist_batch(
         ) from exc
     for path, document, digest_field in artifacts:
         try:
-            recovered = binding_for_existing_document(
+            recovered = secure_binding_for_existing_document(
                 root, path, digest_field=digest_field
             )
         except (OSError, TypeError, ValueError) as exc:
@@ -544,13 +596,13 @@ def prepare_v32_qualification_authority(
     """Create Phase A artifacts; never exercise or claim an actual capability."""
 
     root = _root(project_root)
-    runtime_root = _relative(
-        runtime_root_relative_ref, "V32_LIFECYCLE_RUNTIME_ROOT_INVALID"
+    target, qualification, runtime_root = _active_runtime_namespace(
+        root,
+        target_run_id=target_run_id,
+        qualification_run_id=qualification_run_id,
+        supplied_runtime_root=runtime_root_relative_ref,
+        require_root=False,
     )
-    target = str(target_run_id)
-    qualification = str(qualification_run_id)
-    if not target or not qualification or target == qualification:
-        raise V32AuthorityLifecycleComposerError("V32_LIFECYCLE_RUN_INVALID")
     times = _times(phase_times, _PHASE_A_TIME_KEYS)
     chronology = [
         _moment(times[key], "V32_LIFECYCLE_CHRONOLOGY_INVALID")
@@ -941,7 +993,22 @@ def prepare_v32_qualification_authority(
             (authority_path, authority, AUTHORITY_DIGEST_FIELD),
         ]
     )
+    try:
+        create_v32_qualification_runtime_namespace_v1(
+            project_root=root,
+            qualification_run_id=qualification,
+        )
+    except V32QualificationRuntimeNamespaceError as exc:
+        raise V32AuthorityLifecycleComposerError(str(exc)) from exc
     persisted = _persist_batch(root, artifacts)
+    try:
+        assert_v32_qualification_runtime_namespace_v1(
+            project_root=root,
+            qualification_run_id=qualification,
+            require_root=True,
+        )
+    except V32QualificationRuntimeNamespaceError as exc:
+        raise V32AuthorityLifecycleComposerError(str(exc)) from exc
     if persisted[authority_path] != authority_binding:
         raise V32AuthorityLifecycleComposerError(
             "V32_LIFECYCLE_QUALIFICATION_AUTHORITY_DRIFT"
@@ -995,7 +1062,7 @@ def _load_bound(
     try:
         document = load_json_strict(target)
         semantic = verifier(document)
-        recovered = binding_for_existing_document(
+        recovered = secure_binding_for_existing_document(
             root, path, digest_field=digest_field
         )
     except (OSError, TypeError, ValueError) as exc:
@@ -1027,8 +1094,25 @@ def finalize_v32_target_authority(
     """Replay actual qualification, retire it, then publish the target pointer."""
 
     root = _root(project_root)
-    runtime_root = _relative(
-        runtime_root_relative_ref, "V32_LIFECYCLE_RUNTIME_ROOT_INVALID"
+    target, qualification, runtime_root = _active_runtime_namespace(
+        root,
+        target_run_id=expected_target_run_id,
+        qualification_run_id=expected_qualification_run_id,
+        supplied_runtime_root=runtime_root_relative_ref,
+        require_root=True,
+    )
+    _require_exact_binding_path(
+        qualification_authority_binding,
+        expected_path=_join(runtime_root, "qualification/authority.json"),
+        code="V32_LIFECYCLE_QUALIFICATION_AUTHORITY_BINDING_INVALID",
+    )
+    _require_exact_binding_path(
+        qualification_receipt_binding,
+        expected_path=_join(
+            runtime_root,
+            "evidence/seal-bundle/qualification-receipt.json",
+        ),
+        code="V32_LIFECYCLE_QUALIFICATION_RECEIPT_BINDING_INVALID",
     )
     times = _times(phase_times, _PHASE_B_TIME_KEYS)
     if capability_verifiers is None:
@@ -1049,8 +1133,6 @@ def finalize_v32_target_authority(
         "qualification_authority_binding"
     ]
     qualification_receipt_binding = replay["qualification_receipt_binding"]
-    target = str(expected_target_run_id)
-    qualification = str(expected_qualification_run_id)
     if (
         qualification_authority.get("run_id") != qualification
         or qualification_authority.get("target_run_id") != target
@@ -1236,6 +1318,14 @@ def finalize_v32_target_authority(
         (pointer_path, authority, AUTHORITY_DIGEST_FIELD),
     ]
     persisted = _persist_batch(root, artifacts)
+    try:
+        assert_v32_qualification_runtime_namespace_v1(
+            project_root=root,
+            qualification_run_id=qualification,
+            require_root=True,
+        )
+    except V32QualificationRuntimeNamespaceError as exc:
+        raise V32AuthorityLifecycleComposerError(str(exc)) from exc
     if persisted[pointer_path] != pointer_binding:
         raise V32AuthorityLifecycleComposerError(
             "V32_LIFECYCLE_CURRENT_POINTER_DRIFT"

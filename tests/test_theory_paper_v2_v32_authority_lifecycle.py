@@ -41,14 +41,17 @@ from trade_system.theory_paper_v2.infrastructure.authority.v32_authority_lifecyc
 from trade_system.theory_paper_v2.infrastructure.authority.v32_current_research import (
     V32_CURRENT_RESEARCH_AUTHORITY_PATH,
 )
-from trade_system.theory_paper_v2.infrastructure.v31_authority_freeze_store import (
-    write_once_json,
+from trade_system.theory_paper_v2.infrastructure.authority import (
+    v32_secure_write_once_store as secure_store,
+)
+from trade_system.theory_paper_v2.infrastructure.authority.v32_secure_write_once_store import (
+    secure_write_once_json,
 )
 
 
 TARGET_RUN = "v32-target-btcusdt-20260807t001200z"
 QUALIFICATION_RUN = "v32-qualification-btcusdt-20260807t000600z"
-RUNTIME_ROOT = ".v32-runtime/authority"
+RUNTIME_ROOT = f".runtime/v32/qualifications/{QUALIFICATION_RUN}"
 THEORY_PATH = "CURRENT_RESEARCH_THEORY_v3_2_DYNAMIC_AGGRESSIVE.md"
 LOADER_MODULE = (
     "trade_system.theory_paper_v2.infrastructure.authority.v32_current_research"
@@ -113,7 +116,7 @@ class V32AuthorityLifecycleTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         (self.root / ".gitignore").write_text(
-            ".v32-runtime/\n"
+            ".runtime/\n"
             "config/theory_paper_v32.current_research_authority.v1.json\n",
             encoding="utf-8",
         )
@@ -184,8 +187,9 @@ class V32AuthorityLifecycleTests(unittest.TestCase):
                 },
                 "owning_root_digest",
             )
-            root_ref = f"{RUNTIME_ROOT}/actual/{capability.lower()}-root.json"
-            root_binding = write_once_json(
+            slug = capability.lower().replace("_", "-")
+            root_ref = f"{RUNTIME_ROOT}/evidence/roots/{slug}.json"
+            root_binding = secure_write_once_json(
                 self.root,
                 root_ref,
                 evidence,
@@ -203,9 +207,9 @@ class V32AuthorityLifecycleTests(unittest.TestCase):
                 evidence_root_binding=root_binding,
             )
             receipt_ref = (
-                f"{RUNTIME_ROOT}/actual/{capability.lower()}-receipt.json"
+                f"{RUNTIME_ROOT}/evidence/seal-bundle/receipts/{slug}.json"
             )
-            receipt_bindings[capability] = write_once_json(
+            receipt_bindings[capability] = secure_write_once_json(
                 self.root,
                 receipt_ref,
                 receipt,
@@ -222,9 +226,9 @@ class V32AuthorityLifecycleTests(unittest.TestCase):
             qualification_authority_binding=authority_binding,
             capability_evidence_bindings=receipt_bindings,
         )
-        qualification_binding = write_once_json(
+        qualification_binding = secure_write_once_json(
             self.root,
-            f"{RUNTIME_ROOT}/actual/qualification-receipt.json",
+            f"{RUNTIME_ROOT}/evidence/seal-bundle/qualification-receipt.json",
             qualification,
             digest_field=QUALIFICATION_RECEIPT_DIGEST_FIELD,
         )
@@ -289,11 +293,11 @@ class V32AuthorityLifecycleTests(unittest.TestCase):
             return_value=self.legacy_failure,
         ):
             first = self.phase_a()
-            repeated = self.phase_a()
-            self.assertEqual(
-                first["qualification_authority_binding"],
-                repeated["qualification_authority_binding"],
-            )
+            with self.assertRaisesRegex(
+                V32AuthorityLifecycleComposerError,
+                "NAMESPACE_ALREADY_EXISTS",
+            ):
+                self.phase_a()
             _, qualification_binding = self.actual_qualification(first)
             target = self.phase_b(first, qualification_binding)
         self.assertTrue(target["full_loader_verified"])
@@ -346,6 +350,82 @@ class V32AuthorityLifecycleTests(unittest.TestCase):
         ):
             self.phase_a()
         self.assertFalse((self.root / RUNTIME_ROOT).exists())
+
+    def test_phase_a_rejects_symlinked_per_id_root_without_old_tree_write(self):
+        old_root = self.root / ".runtime/v32/qualification"
+        marker = old_root / "controller/permanent-failure.json"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_bytes(b'{"status":"FAILED_CLOSED"}\n')
+        before = {
+            path.relative_to(old_root).as_posix(): path.read_bytes()
+            for path in old_root.rglob("*")
+            if path.is_file()
+        }
+        injected = self.root / RUNTIME_ROOT
+        injected.parent.mkdir(parents=True, exist_ok=True)
+        injected.symlink_to(old_root, target_is_directory=True)
+        with patch(
+            f"{LOADER_MODULE}.load_v31_active_authorization_chain",
+            return_value=self.legacy_chain,
+        ), patch(
+            f"{LOADER_MODULE}.load_v311_legacy_failure_evidence_v2",
+            return_value=self.legacy_failure,
+        ), self.assertRaisesRegex(
+            V32AuthorityLifecycleComposerError, "SYMLINK_FORBIDDEN"
+        ):
+            self.phase_a()
+        after = {
+            path.relative_to(old_root).as_posix(): path.read_bytes()
+            for path in old_root.rglob("*")
+            if path.is_file()
+        }
+        self.assertEqual(before, after)
+
+    def test_dirfd_publication_cannot_be_redirected_by_parent_swap(self):
+        old_root = self.root / ".runtime/v32/qualification"
+        old_file = old_root / "permanent/state.bin"
+        old_file.parent.mkdir(parents=True, exist_ok=True)
+        old_file.write_bytes(b"immutable-old-tree")
+        old_before = {
+            path.relative_to(old_root).as_posix(): path.read_bytes()
+            for path in old_root.rglob("*")
+            if path.is_file()
+        }
+        parent = self.root / "race/new-parent"
+        parent.mkdir(parents=True)
+        parked = self.root / "race/anchored-parent"
+        document = self_digest(
+            {"schema_id": "v32_dirfd_race_fixture_v1", "value": "new"},
+            "fixture_digest",
+        )
+        real_link = secure_store.os.link
+        swapped = False
+
+        def swap_then_link(*args, **kwargs):
+            nonlocal swapped
+            if not swapped:
+                swapped = True
+                parent.rename(parked)
+                parent.symlink_to(old_root, target_is_directory=True)
+            return real_link(*args, **kwargs)
+
+        with patch.object(
+            secure_store.os, "link", side_effect=swap_then_link
+        ), self.assertRaisesRegex(ValueError, "PARENT_INVALID"):
+            secure_write_once_json(
+                self.root,
+                "race/new-parent/document.json",
+                document,
+                digest_field="fixture_digest",
+            )
+        self.assertTrue((parked / "document.json").is_file())
+        self.assertFalse((old_root / "document.json").exists())
+        old_after = {
+            path.relative_to(old_root).as_posix(): path.read_bytes()
+            for path in old_root.rglob("*")
+            if path.is_file()
+        }
+        self.assertEqual(old_before, old_after)
 
     def test_phase_a_binds_the_one_preserved_untracked_user_artifact(self):
         relative_ref = "THEORY_AND_EXPERIMENT_EVOLUTION_AUDIT_2026-08-05_副本.md"

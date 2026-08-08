@@ -11,8 +11,12 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import canonical_di
 from trade_system.theory_paper_v2.domain.v32_agent_lifecycle import (
     V32_QUALIFICATION_CONTEXT_PROFILE,
 )
+from trade_system.theory_paper_v2.domain.v32_outcome_tick import (
+    V32PublicTransportUnavailableError,
+)
 from trade_system.theory_paper_v2.domain.v32_qualification_monitor_probe import (
     build_v32_qualification_monitor_probe_attempt_v1,
+    build_v32_qualification_monitor_probe_capture_v1,
     build_v32_qualification_monitor_probe_v1,
 )
 from trade_system.theory_paper_v2.infrastructure.fresh_market.binance_usdm import (
@@ -41,9 +45,24 @@ class MutableClock:
 
 
 class RecordingCapture:
-    def __init__(self, *, received_at: str, no_response: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        received_at: str,
+        no_response: bool = False,
+        captured_at: str | None = None,
+        http_status: int = 200,
+        final_url: str = OKX_V32_MARK_PRICE_URL,
+        raw_payload: bytes | None = None,
+        failure_code: str = "PUBLIC_TIMEOUT",
+    ) -> None:
         self.received_at = received_at
         self.no_response = no_response
+        self.captured_at = captured_at
+        self.http_status = http_status
+        self.final_url = final_url
+        self.raw_payload = raw_payload
+        self.failure_code = failure_code
         self.calls = 0
 
     def capture_public_mark(self, *, attempt, requested_at):
@@ -53,30 +72,35 @@ class RecordingCapture:
                 "transport_status": "NO_RESPONSE",
                 "source_request_id": attempt["source_request_id"],
                 "failure_at": self.received_at,
-                "failure_code": "PUBLIC_PROVIDER_UNAVAILABLE",
+                "failure_code": self.failure_code,
             }
         provider = datetime.fromisoformat(
             self.received_at.replace("Z", "+00:00")
         ) - timedelta(seconds=1)
-        raw = json.dumps(
-            {
-                "code": "0",
-                "msg": "",
-                "data": [
-                    {
-                        "instType": "SWAP",
-                        "instId": "BTC-USDT-SWAP",
-                        "markPx": "65000.1",
-                        "ts": str(int(provider.timestamp() * 1000)),
-                    }
-                ],
-            },
-            separators=(",", ":"),
-        ).encode()
+        raw = self.raw_payload
+        if raw is None:
+            raw = json.dumps(
+                {
+                    "code": "0",
+                    "msg": "",
+                    "data": [
+                        {
+                            "instType": "SWAP",
+                            "instId": "BTC-USDT-SWAP",
+                            "markPx": "65000.1",
+                            "ts": str(int(provider.timestamp() * 1000)),
+                        }
+                    ],
+                },
+                separators=(",", ":"),
+            ).encode()
         return {
             "transport_status": "RESPONSE_CAPTURED",
             "source_request_id": attempt["source_request_id"],
             "received_at": self.received_at,
+            "captured_at": self.captured_at or self.received_at,
+            "final_url": self.final_url,
+            "http_status": self.http_status,
             "raw_payload": raw,
         }
 
@@ -91,6 +115,16 @@ class RecordingTransport:
         if url != OKX_V32_MARK_PRICE_URL or timeout != 15.0:
             raise AssertionError("unexpected qualification probe request")
         return self.response
+
+
+class RaisingCapture:
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+        self.calls = 0
+
+    def capture_public_mark(self, *, attempt, requested_at):
+        self.calls += 1
+        raise self.error
 
 
 class V32QualificationMonitorProbeTests(unittest.TestCase):
@@ -186,17 +220,203 @@ class V32QualificationMonitorProbeTests(unittest.TestCase):
         self.assertEqual(replay["replay_network_calls"], 0)
         self.assertEqual(capture.calls, 1)
 
+    def test_zero_byte_body_is_durable_before_normalization_failure(self):
+        due = self.base + timedelta(minutes=15)
+        clock = MutableClock(iso(due))
+        capture = RecordingCapture(
+            received_at=iso(due + timedelta(seconds=1)),
+            raw_payload=b"",
+        )
+        root = Path(self.temp.name)
+        store = LocalV32QualificationMonitorProbeStore(
+            root, capture_port=capture, clock=clock
+        )
+        store.initialize(self.schedule)
+        self.assertEqual(
+            "QUALIFICATION_MONITOR_PROBE_ATTEMPT_RESERVED",
+            store.advance_once()["boundary_kind"],
+        )
+        captured = store.advance_once()
+        self.assertEqual(
+            "QUALIFICATION_MONITOR_PROBE_RAW_CAPTURED",
+            captured["boundary_kind"],
+        )
+        durable = store.load_prefix()["capture"]
+        self.assertEqual("", durable["raw_payload_base64"])
+        self.assertEqual(
+            "e3b0c44298fc1c149afbf4c8996fb924"
+            "27ae41e4649b934ca495991b7852b855",
+            durable["raw_payload_sha256"],
+        )
+        clock.value = iso(due + timedelta(seconds=2))
+        failed = store.advance_once()
+        self.assertEqual("FAILED_CLOSED", failed["status"])
+        self.assertIn("NORMALIZATION_FAILED", failed["boundary_kind"])
+        self.assertEqual(1, capture.calls)
+
+        never_call = RaisingCapture(AssertionError("network must not reopen"))
+        replay_store = LocalV32QualificationMonitorProbeStore(
+            root, capture_port=never_call, clock=clock
+        )
+        replayed = replay_store.advance_once()
+        self.assertEqual("FAILED_CLOSED", replayed["status"])
+        self.assertEqual(0, never_call.calls)
+
     def test_no_response_never_becomes_success_root(self):
         due = self.base + timedelta(minutes=15)
         store, _, capture = self.store(due, no_response=True)
         store.advance_once()
+        captured = store.advance_once()
+        self.assertEqual(
+            "QUALIFICATION_MONITOR_PROBE_NO_RESPONSE_CAPTURED",
+            captured["boundary_kind"],
+        )
+        self.assertEqual(
+            "PUBLIC_TIMEOUT",
+            store.load_prefix()["capture"]["failure_code"],
+        )
         result = store.advance_once()
         self.assertEqual(result["status"], "FAILED_CLOSED")
         prefix = store.load_prefix()
         self.assertIsNotNone(prefix["failure"])
-        self.assertIsNone(prefix["capture"])
+        self.assertIsNotNone(prefix["capture"])
         self.assertIsNone(prefix["completion"])
+        self.assertEqual(
+            "QUALIFICATION_MONITOR_PROBE_PUBLIC_SOURCE_UNAVAILABLE:"
+            "PUBLIC_TIMEOUT",
+            prefix["failure"]["failure_code"],
+        )
         self.assertEqual(capture.calls, 1)
+
+    def test_no_response_rejects_response_backed_failure_code_before_capture(self):
+        due = self.base + timedelta(minutes=15)
+        clock = MutableClock(iso(due))
+        capture = RecordingCapture(
+            received_at=iso(due),
+            no_response=True,
+            failure_code="PUBLIC_PROVIDER_UNAVAILABLE",
+        )
+        store = LocalV32QualificationMonitorProbeStore(
+            Path(self.temp.name), capture_port=capture, clock=clock
+        )
+        store.initialize(self.schedule)
+        store.advance_once()
+        with self.assertRaisesRegex(
+            ValueError, "V32_PROBE_CAPTURE_RESULT_INVALID"
+        ):
+            store.advance_once()
+        self.assertEqual(1, capture.calls)
+        self.assertIsNone(store.load_prefix()["capture"])
+
+        attempt = build_v32_qualification_monitor_probe_attempt_v1(
+            schedule=self.schedule, reserved_at=iso(due)
+        )
+        with self.assertRaisesRegex(ValueError, "V32_PROBE_CAPTURE_INVALID"):
+            build_v32_qualification_monitor_probe_capture_v1(
+                attempt=attempt,
+                schedule=self.schedule,
+                requested_at=iso(due),
+                captured_at=iso(due),
+                transport_status="NO_RESPONSE",
+                response_received_at=None,
+                http_status=None,
+                final_url=None,
+                raw_payload=None,
+                failure_code="PUBLIC_PROVIDER_UNAVAILABLE",
+            )
+
+    def test_response_failures_are_raw_captured_before_classification(self):
+        due = self.base + timedelta(minutes=15)
+        cases = (
+            (
+                "provider-503",
+                {"http_status": 503},
+                "QUALIFICATION_MONITOR_PROBE_PUBLIC_SOURCE_UNAVAILABLE",
+            ),
+            (
+                "http-400",
+                {"http_status": 400},
+                "QUALIFICATION_MONITOR_PROBE_HTTP_STATUS_STRUCTURAL",
+            ),
+            (
+                "redirect",
+                {"final_url": "https://www.okx.com/api/v5/public/time"},
+                "QUALIFICATION_MONITOR_PROBE_RESPONSE_IDENTITY_INVALID",
+            ),
+            (
+                "clock",
+                {"received_at": iso(due + timedelta(seconds=1))},
+                "QUALIFICATION_MONITOR_PROBE_RESPONSE_CLOCK_INVALID",
+            ),
+        )
+        for label, overrides, expected_boundary in cases:
+            with self.subTest(label=label), TemporaryDirectory() as root:
+                capture_options = dict(overrides)
+                received_at = capture_options.pop(
+                    "received_at", iso(due + timedelta(seconds=3))
+                )
+                clock = MutableClock(iso(due + timedelta(seconds=2)))
+                capture_port = RecordingCapture(
+                    received_at=received_at,
+                    captured_at=iso(due + timedelta(seconds=4)),
+                    **capture_options,
+                )
+                store = LocalV32QualificationMonitorProbeStore(
+                    Path(root), capture_port=capture_port, clock=clock
+                )
+                store.initialize(self.schedule)
+                self.assertEqual(
+                    "QUALIFICATION_MONITOR_PROBE_ATTEMPT_RESERVED",
+                    store.advance_once()["boundary_kind"],
+                )
+                captured = store.advance_once()
+                self.assertEqual(
+                    "QUALIFICATION_MONITOR_PROBE_RAW_CAPTURED",
+                    captured["boundary_kind"],
+                )
+                durable_capture = store.load_prefix()["capture"]
+                self.assertIsNotNone(durable_capture["raw_payload_sha256"])
+                self.assertEqual(
+                    capture_options.get("http_status", 200),
+                    durable_capture["http_status"],
+                )
+                failed = store.advance_once()
+                self.assertEqual("FAILED_CLOSED", failed["status"])
+                self.assertEqual(expected_boundary, failed["boundary_kind"])
+                self.assertEqual(
+                    durable_capture["qualification_monitor_probe_capture_digest"],
+                    failed["failure"]["capture_digest"],
+                )
+
+    def test_typed_transport_failure_preserves_physical_leaf_in_durable_capture(self):
+        due = self.base + timedelta(minutes=15)
+        clock = MutableClock(iso(due))
+        capture = RaisingCapture(
+            V32PublicTransportUnavailableError(
+                "V32_OKX_PUBLIC_TRANSPORT_UNAVAILABLE:PUBLIC_TIMEOUT",
+                coverage_failure_code="PUBLIC_TIMEOUT",
+                failure_at=iso(due + timedelta(seconds=3)),
+            )
+        )
+        store = LocalV32QualificationMonitorProbeStore(
+            Path(self.temp.name), capture_port=capture, clock=clock
+        )
+        store.initialize(self.schedule)
+        store.advance_once()
+        result = store.advance_once()
+        self.assertEqual(
+            "QUALIFICATION_MONITOR_PROBE_NO_RESPONSE_CAPTURED",
+            result["boundary_kind"],
+        )
+        self.assertEqual(
+            "PUBLIC_TIMEOUT", store.load_prefix()["capture"]["failure_code"]
+        )
+        result = store.advance_once()
+        self.assertEqual("FAILED_CLOSED", result["status"])
+        self.assertTrue(
+            result["failure"]["failure_code"].endswith(":PUBLIC_TIMEOUT")
+        )
+        self.assertEqual(1, capture.calls)
 
     def test_late_response_normalization_and_completion_each_fail_closed(self):
         due = self.base + timedelta(minutes=15)
@@ -212,9 +432,15 @@ class V32QualificationMonitorProbeTests(unittest.TestCase):
             store.advance_once()
             clock.value = iso(due + timedelta(seconds=1))
             result = store.advance_once()
+            self.assertEqual(result["status"], "PENDING")
+            self.assertEqual(
+                "QUALIFICATION_MONITOR_PROBE_RAW_CAPTURED",
+                result["boundary_kind"],
+            )
+            self.assertIsNotNone(store.load_prefix()["capture"])
+            result = store.advance_once()
             self.assertEqual(result["status"], "FAILED_CLOSED")
             self.assertIn("RESPONSE_AFTER_WINDOW", result["boundary_kind"])
-            self.assertIsNone(store.load_prefix()["capture"])
 
         with self.subTest(stage="normalization"), TemporaryDirectory() as root:
             clock = MutableClock(iso(due))

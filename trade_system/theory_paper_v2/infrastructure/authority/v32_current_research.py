@@ -68,6 +68,12 @@ from ...domain.governance.v32_preflight_gate_subject import (
     SCHEMA_ID as PREFLIGHT_SUBJECT_SCHEMA_ID,
     verify_v32_typed_preflight_gate_subject_v1,
 )
+from ...domain.governance.v32_qualification_identity import (
+    TOMBSTONED_V32_RUN_IDS,
+    V32QualificationIdentityError,
+    validate_v32_active_qualification_identity_v1,
+    validate_v32_run_id_syntax_v1,
+)
 from ...domain.v32_agent_lifecycle import (
     build_v32_theory_semantic_document_v1,
     verify_v32_theory_semantic_document_v1,
@@ -126,6 +132,12 @@ from .v311_successor_current_research_v2 import (
     load_v311_legacy_failure_evidence_v2,
 )
 from .v32_workspace_freeze import verify_live_v32_workspace_freeze_v1
+from .v32_qualification_runtime_namespace import (
+    RUNTIME_BASE,
+    V32QualificationRuntimeNamespaceError,
+    assert_v32_qualification_runtime_namespace_v1,
+    build_v32_qualification_runtime_paths_v1,
+)
 from ...domain.governance.v311_successor_authority_envelope_v2 import (
     V311_LEGACY_RUN_ID,
     V311SuccessorAuthorityEnvelopeV2Error,
@@ -207,6 +219,83 @@ _CAPABILITY_REPLAY_RESULT_FIELDS = frozenset(
         "replay_network_calls",
     }
 )
+_SUPPORT_PATH_SUFFIXES = {
+    "association_preregistration_digest": "support/association.json",
+    "authorized_revision_support_bundle_digest": "support/revision-bundle.json",
+    "clock_policy_digest": "support/clock.json",
+    "evaluation_contract_digest": "support/evaluation.json",
+    "outcome_adapter_contract_digest": "support/outcome-adapter.json",
+    "recovery_supervision_policy_digest": "support/recovery.json",
+    "twelve_axis_source_registry_digest": "support/twelve-axis.json",
+    "workspace_freeze_receipt_digest": "support/workspace-freeze.json",
+}
+_REVISION_PATH_SUFFIXES = {
+    "context_compaction_policy": "support/revision/context.json",
+    "unknown_subjective_policy": "support/revision/unknown.json",
+    "data_gap_manual_policy": "support/revision/data-gap.json",
+    "cycle_audit_policy": "support/revision/audit.json",
+    "environment_capability_profile": "support/revision/environment.json",
+}
+
+
+def _runtime_ref(runtime_root: str, suffix: str) -> str:
+    return PurePosixPath(runtime_root, suffix).as_posix()
+
+
+def _qualification_from_exact_binding_path(
+    binding_value: Any,
+    *,
+    suffix: str,
+    code: str,
+) -> str:
+    if not isinstance(binding_value, Mapping):
+        raise V32CurrentResearchAuthorityError(code)
+    path = binding_value.get("path")
+    prefix = f"{RUNTIME_BASE}/"
+    tail = f"/{suffix}"
+    if (
+        not isinstance(path, str)
+        or not path.startswith(prefix)
+        or not path.endswith(tail)
+    ):
+        raise V32CurrentResearchAuthorityError(code)
+    qualification = path[len(prefix) : -len(tail)]
+    try:
+        qualification = validate_v32_run_id_syntax_v1(qualification)
+    except V32QualificationIdentityError as exc:
+        raise V32CurrentResearchAuthorityError(code) from exc
+    if qualification in TOMBSTONED_V32_RUN_IDS or "/" in qualification:
+        raise V32CurrentResearchAuthorityError(code)
+    expected = build_v32_qualification_runtime_paths_v1(qualification)
+    if path != _runtime_ref(expected["root"], suffix):
+        raise V32CurrentResearchAuthorityError(code)
+    return qualification
+
+
+def _assert_exact_runtime_namespace(
+    project: Path, *, target_run_id: Any, qualification_run_id: Any
+) -> dict[str, str]:
+    try:
+        target, qualification = validate_v32_active_qualification_identity_v1(
+            target_run_id=target_run_id,
+            qualification_run_id=qualification_run_id,
+        )
+        paths = dict(
+            assert_v32_qualification_runtime_namespace_v1(
+                project_root=project,
+                qualification_run_id=qualification,
+                require_root=True,
+            )
+        )
+    except (V32QualificationIdentityError, V32QualificationRuntimeNamespaceError) as exc:
+        raise V32CurrentResearchAuthorityError(
+            "V32_QUALIFICATION_RUNTIME_NAMESPACE_INVALID"
+        ) from exc
+    if target != target_run_id:
+        raise V32CurrentResearchAuthorityError(
+            "V32_QUALIFICATION_RUNTIME_NAMESPACE_INVALID"
+        )
+    return paths
 
 
 def _project_root(value: Path) -> Path:
@@ -330,6 +419,7 @@ def _load_bound_document(
     digest_field: str,
     verifier: Any,
     code: str,
+    expected_path: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     binding = _binding_shape(
         binding_value,
@@ -337,6 +427,8 @@ def _load_bound_document(
         digest_field=digest_field,
         code=code,
     )
+    if expected_path is not None and binding["path"] != expected_path:
+        raise V32CurrentResearchAuthorityError(code)
     path = _contained_file(project, binding["path"], code)
     document = _strict_document(path, code)
     if document.get("schema_id") != schema_id:
@@ -417,6 +509,7 @@ def _load_actual_capability_receipts(
     qualification_receipt: Mapping[str, Any],
     qualification_authority: Mapping[str, Any],
     qualification_authority_binding: Mapping[str, Any],
+    runtime_root: str,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, str]]]:
     """Load the three typed receipts without treating them as replay proof."""
 
@@ -436,6 +529,11 @@ def _load_actual_capability_receipts(
             digest_field=digest_field,
             verifier=verify_v32_actual_capability_receipt_v1,
             code=f"V32_ACTUAL_CAPABILITY_RECEIPT_INVALID:{capability}",
+            expected_path=_runtime_ref(
+                runtime_root,
+                "evidence/seal-bundle/receipts/"
+                f"{capability.lower().replace('_', '-')}.json",
+            ),
         )
         if (
             document.get("capability") != capability
@@ -460,6 +558,7 @@ def _replay_actual_capability_evidence(
     capability_receipts: Mapping[str, Mapping[str, Any]],
     qualification_authority: Mapping[str, Any],
     verifier_registry: Mapping[str, V32ActualCapabilityFullReplayVerifier],
+    runtime_root: str,
 ) -> None:
     """Invoke each owning verifier; self-digest-only evidence is insufficient."""
 
@@ -472,6 +571,13 @@ def _replay_actual_capability_evidence(
             digest_field=None,
             code=f"V32_CAPABILITY_EVIDENCE_ROOT_INVALID:{capability}",
         )
+        if binding["path"] != _runtime_ref(
+            runtime_root,
+            f"evidence/roots/{capability.lower().replace('_', '-')}.json",
+        ):
+            raise V32CurrentResearchAuthorityError(
+                f"V32_CAPABILITY_EVIDENCE_ROOT_INVALID:{capability}"
+            )
         path = _contained_file(
             project,
             binding["path"],
@@ -520,6 +626,24 @@ def replay_v32_actual_capability_qualification_receipt(
     """Fully replay one post-authority qualification before retirement."""
 
     project = _project_root(project_root)
+    qualification = _qualification_from_exact_binding_path(
+        qualification_authority_binding,
+        suffix="qualification/authority.json",
+        code="V32_QUALIFICATION_AUTHORITY_BINDING_INVALID",
+    )
+    runtime_root = build_v32_qualification_runtime_paths_v1(qualification)[
+        "root"
+    ]
+    try:
+        assert_v32_qualification_runtime_namespace_v1(
+            project_root=project,
+            qualification_run_id=qualification,
+            require_root=True,
+        )
+    except V32QualificationRuntimeNamespaceError as exc:
+        raise V32CurrentResearchAuthorityError(
+            "V32_QUALIFICATION_RUNTIME_NAMESPACE_INVALID"
+        ) from exc
     authority, authority_binding = _load_bound_document(
         project,
         qualification_authority_binding,
@@ -527,6 +651,14 @@ def replay_v32_actual_capability_qualification_receipt(
         digest_field=AUTHORITY_DIGEST_FIELD,
         verifier=verify_v32_authority_v1,
         code="V32_QUALIFICATION_AUTHORITY_BINDING_INVALID",
+        expected_path=_runtime_ref(
+            runtime_root, "qualification/authority.json"
+        ),
+    )
+    _assert_exact_runtime_namespace(
+        project,
+        target_run_id=authority.get("target_run_id"),
+        qualification_run_id=qualification,
     )
     receipt, receipt_binding = _load_bound_document(
         project,
@@ -535,6 +667,10 @@ def replay_v32_actual_capability_qualification_receipt(
         digest_field=QUALIFICATION_RECEIPT_DIGEST_FIELD,
         verifier=verify_v32_fresh_capability_qualification_receipt_v1,
         code="V32_QUALIFICATION_RECEIPT_BINDING_INVALID",
+        expected_path=_runtime_ref(
+            runtime_root,
+            "evidence/seal-bundle/qualification-receipt.json",
+        ),
     )
     if (
         authority.get("profile") != QUALIFICATION_PROFILE
@@ -551,6 +687,7 @@ def replay_v32_actual_capability_qualification_receipt(
         qualification_receipt=receipt,
         qualification_authority=authority,
         qualification_authority_binding=authority_binding,
+        runtime_root=runtime_root,
     )
     started = _moment(receipt.get("started_at"), "V32_CHRONOLOGY_INVALID")
     completed = _moment(receipt.get("completed_at"), "V32_CHRONOLOGY_INVALID")
@@ -570,6 +707,7 @@ def replay_v32_actual_capability_qualification_receipt(
         capability_receipts=documents,
         qualification_authority=authority,
         verifier_registry=capability_verifiers,
+        runtime_root=runtime_root,
     )
     return {
         "qualification_authority": authority,
@@ -588,6 +726,7 @@ def _load_revision_component(
     binding_value: Any,
     *,
     role: str,
+    runtime_root: str,
 ) -> dict[str, Any]:
     """Replay one relative-ref component through its owning Domain verifier."""
 
@@ -598,6 +737,10 @@ def _load_revision_component(
         raise V32CurrentResearchAuthorityError(code)
     schema_id, digest_field, verifier = _REVISION_COMPONENT_SPECS[role]
     relative_ref = _relative(binding_value.get("relative_ref"), code)
+    if relative_ref != _runtime_ref(
+        runtime_root, _REVISION_PATH_SUFFIXES[role]
+    ):
+        raise V32CurrentResearchAuthorityError(code)
     binding = {
         "relative_ref": relative_ref,
         "schema_id": binding_value.get("schema_id"),
@@ -632,7 +775,7 @@ def _load_revision_component(
 
 
 def _verify_revision_support_bundle(
-    project: Path, document: Mapping[str, Any]
+    project: Path, document: Mapping[str, Any], *, runtime_root: str
 ) -> str:
     code = "V32_AUTHORIZED_REVISION_SUPPORT_BUNDLE_INVALID"
     rows = document.get("components")
@@ -650,7 +793,9 @@ def _verify_revision_support_bundle(
     if set(by_role) != set(_REVISION_COMPONENT_SPECS):
         raise V32CurrentResearchAuthorityError(code)
     components = {
-        role: _load_revision_component(project, by_role[role], role=role)
+        role: _load_revision_component(
+            project, by_role[role], role=role, runtime_root=runtime_root
+        )
         for role in _REVISION_COMPONENT_SPECS
     }
     try:
@@ -675,6 +820,7 @@ def _load_support_documents(
     *,
     manifest: Mapping[str, Any],
     contract: Mapping[str, Any],
+    runtime_root: str,
 ) -> dict[str, dict[str, Any]]:
     """Load all eight physical supports and compare owning digests to contract."""
 
@@ -701,6 +847,9 @@ def _load_support_documents(
             digest_field=digest_field,
             verifier=verifier,
             code=f"V32_SUPPORT_DOCUMENT_INVALID:{key}",
+            expected_path=_runtime_ref(
+                runtime_root, _SUPPORT_PATH_SUFFIXES[key]
+            ),
         )
         if binding["semantic_digest"] != contract_digests[key]:
             raise V32CurrentResearchAuthorityError(
@@ -715,7 +864,9 @@ def _load_support_documents(
     )
     load(
         "authorized_revision_support_bundle_digest",
-        lambda document: _verify_revision_support_bundle(project, document),
+        lambda document: _verify_revision_support_bundle(
+            project, document, runtime_root=runtime_root
+        ),
     )
     load("clock_policy_digest", verify_v32_clock_and_tick_policy_v1)
     load(
@@ -780,6 +931,8 @@ def _load_phase_gate_evidence(
     manifest: Mapping[str, Any],
     expected_preflight_anchors: Mapping[str, Mapping[str, Any]],
     actual_capability_bindings: Mapping[str, Mapping[str, Any]] | None = None,
+    runtime_root: str,
+    directory: str,
 ) -> dict[str, dict[str, Any]]:
     """Replay all nine gate envelopes and every subject they physically bind."""
 
@@ -796,6 +949,9 @@ def _load_phase_gate_evidence(
             digest_field=GATE_EVIDENCE_DIGEST_FIELD,
             verifier=verify_v32_qualification_gate_evidence_v1,
             code=code,
+            expected_path=_runtime_ref(
+                runtime_root, f"{directory}/gates/{gate_id.lower()}.json"
+            ),
         )
         gate_time = _moment(gate.get("evaluated_at"), code)
         if (
@@ -838,6 +994,10 @@ def _load_phase_gate_evidence(
                 digest_field=PREFLIGHT_SUBJECT_DIGEST_FIELD,
                 verifier=verify_v32_typed_preflight_gate_subject_v1,
                 code=code,
+                expected_path=_runtime_ref(
+                    runtime_root,
+                    f"{directory}/subjects/{gate_id.lower()}.json",
+                ),
             )
             required_roles = PREFLIGHT_GATE_ANCHOR_ROLES[gate_id]
             expected_anchors = {
@@ -1026,7 +1186,13 @@ def load_v32_current_research_authority(
     """Verify the full old+V3.2 chain and return the exact five-doc projection."""
 
     project = _project_root(project_root)
-    if not isinstance(expected_run_id, str) or not expected_run_id.strip():
+    try:
+        expected_run_id = validate_v32_run_id_syntax_v1(expected_run_id)
+    except V32QualificationIdentityError as exc:
+        raise V32CurrentResearchAuthorityError(
+            "V32_EXPECTED_RUN_ID_INVALID"
+        ) from exc
+    if expected_run_id in TOMBSTONED_V32_RUN_IDS:
         raise V32CurrentResearchAuthorityError("V32_EXPECTED_RUN_ID_INVALID")
 
     # P0 ordering: complete historical semantic/physical/failure proof first.
@@ -1060,6 +1226,18 @@ def load_v32_current_research_authority(
             "V32_TARGET_AUTHORITY_PROFILE_OR_RUN_INVALID"
         )
 
+    qualification_run_id = _qualification_from_exact_binding_path(
+        target_authority.get("runtime_manifest_binding"),
+        suffix="runtime-manifest.json",
+        code="V32_RUNTIME_MANIFEST_BINDING_INVALID",
+    )
+    runtime_paths = _assert_exact_runtime_namespace(
+        project,
+        target_run_id=expected_run_id,
+        qualification_run_id=qualification_run_id,
+    )
+    runtime_root = runtime_paths["root"]
+
     approval, approval_binding = _load_bound_document(
         project,
         target_authority["theory_approval_binding"],
@@ -1067,6 +1245,7 @@ def load_v32_current_research_authority(
         digest_field=THEORY_APPROVAL_DIGEST_FIELD,
         verifier=verify_v32_theory_approval_receipt_v1,
         code="V32_THEORY_APPROVAL_BINDING_INVALID",
+        expected_path=_runtime_ref(runtime_root, "theory-approval.json"),
     )
     contract, contract_binding = _load_bound_document(
         project,
@@ -1075,6 +1254,7 @@ def load_v32_current_research_authority(
         digest_field=EXPERIMENT_CONTRACT_DIGEST_FIELD,
         verifier=verify_v32_experiment_contract_v1,
         code="V32_EXPERIMENT_CONTRACT_BINDING_INVALID",
+        expected_path=_runtime_ref(runtime_root, "experiment-contract.json"),
     )
     manifest, manifest_binding = _load_bound_document(
         project,
@@ -1083,6 +1263,7 @@ def load_v32_current_research_authority(
         digest_field=RUNTIME_MANIFEST_DIGEST_FIELD,
         verifier=verify_v32_runtime_manifest_v1,
         code="V32_RUNTIME_MANIFEST_BINDING_INVALID",
+        expected_path=_runtime_ref(runtime_root, "runtime-manifest.json"),
     )
     theory_semantic_document, theory_semantic_binding = _load_bound_document(
         project,
@@ -1091,6 +1272,9 @@ def load_v32_current_research_authority(
         digest_field=THEORY_SEMANTIC_DOCUMENT_DIGEST_FIELD,
         verifier=verify_v32_theory_semantic_document_v1,
         code="V32_THEORY_SEMANTIC_DOCUMENT_BINDING_INVALID",
+        expected_path=_runtime_ref(
+            runtime_root, "theory-semantic-document.json"
+        ),
     )
     target_phase, target_phase_binding = _load_bound_document(
         project,
@@ -1099,6 +1283,7 @@ def load_v32_current_research_authority(
         digest_field=PHASE_A_DIGEST_FIELD,
         verifier=verify_v32_phase_a_qualification_receipt_v1,
         code="V32_TARGET_PHASE_BINDING_INVALID",
+        expected_path=_runtime_ref(runtime_root, "target/phase-a.json"),
     )
     target_authorization, target_authorization_binding = _load_bound_document(
         project,
@@ -1107,6 +1292,9 @@ def load_v32_current_research_authority(
         digest_field=AUTHORIZATION_RECEIPT_DIGEST_FIELD,
         verifier=verify_v32_authorization_receipt_v1,
         code="V32_TARGET_AUTHORIZATION_BINDING_INVALID",
+        expected_path=_runtime_ref(
+            runtime_root, "target/authorization.json"
+        ),
     )
     retirement, retirement_binding = _load_bound_document(
         project,
@@ -1115,6 +1303,9 @@ def load_v32_current_research_authority(
         digest_field=QUALIFICATION_RETIREMENT_DIGEST_FIELD,
         verifier=verify_v32_qualification_retirement_receipt_v1,
         code="V32_RETIREMENT_BINDING_INVALID",
+        expected_path=_runtime_ref(
+            runtime_root, "qualification/retirement.json"
+        ),
     )
     qualification_authority, qualification_authority_binding = _load_bound_document(
         project,
@@ -1123,6 +1314,9 @@ def load_v32_current_research_authority(
         digest_field=AUTHORITY_DIGEST_FIELD,
         verifier=verify_v32_authority_v1,
         code="V32_QUALIFICATION_AUTHORITY_BINDING_INVALID",
+        expected_path=_runtime_ref(
+            runtime_root, "qualification/authority.json"
+        ),
     )
     qualification_receipt, qualification_receipt_binding = _load_bound_document(
         project,
@@ -1131,6 +1325,10 @@ def load_v32_current_research_authority(
         digest_field=QUALIFICATION_RECEIPT_DIGEST_FIELD,
         verifier=verify_v32_fresh_capability_qualification_receipt_v1,
         code="V32_QUALIFICATION_RECEIPT_BINDING_INVALID",
+        expected_path=_runtime_ref(
+            runtime_root,
+            "evidence/seal-bundle/qualification-receipt.json",
+        ),
     )
     qualification_phase, qualification_phase_binding = _load_bound_document(
         project,
@@ -1139,6 +1337,9 @@ def load_v32_current_research_authority(
         digest_field=PHASE_A_DIGEST_FIELD,
         verifier=verify_v32_phase_a_qualification_receipt_v1,
         code="V32_QUALIFICATION_PHASE_BINDING_INVALID",
+        expected_path=_runtime_ref(
+            runtime_root, "qualification/phase-a.json"
+        ),
     )
     qualification_authorization, qualification_authorization_binding = (
         _load_bound_document(
@@ -1148,6 +1349,9 @@ def load_v32_current_research_authority(
             digest_field=AUTHORIZATION_RECEIPT_DIGEST_FIELD,
             verifier=verify_v32_authorization_receipt_v1,
             code="V32_QUALIFICATION_AUTHORIZATION_BINDING_INVALID",
+            expected_path=_runtime_ref(
+                runtime_root, "qualification/authorization.json"
+            ),
         )
     )
     capability_receipts, capability_receipt_bindings = (
@@ -1156,6 +1360,7 @@ def load_v32_current_research_authority(
             qualification_receipt=qualification_receipt,
             qualification_authority=qualification_authority,
             qualification_authority_binding=qualification_authority_binding,
+            runtime_root=runtime_root,
         )
     )
 
@@ -1178,10 +1383,12 @@ def load_v32_current_research_authority(
         theory_semantic_binding,
     )
     support_documents = _load_support_documents(
-        project, manifest=manifest, contract=contract
+        project,
+        manifest=manifest,
+        contract=contract,
+        runtime_root=runtime_root,
     )
 
-    qualification_run_id = manifest["qualification_run_id"]
     approval_digest = approval[THEORY_APPROVAL_DIGEST_FIELD]
     contract_digest = contract[EXPERIMENT_CONTRACT_DIGEST_FIELD]
     manifest_digest = manifest[RUNTIME_MANIFEST_DIGEST_FIELD]
@@ -1270,6 +1477,8 @@ def load_v32_current_research_authority(
             **common_preflight_anchors,
             "predecessor_authority": legacy_authority_binding,
         },
+        runtime_root=runtime_root,
+        directory="qualification",
     )
     _load_phase_gate_evidence(
         project,
@@ -1282,6 +1491,8 @@ def load_v32_current_research_authority(
             "predecessor_authority": qualification_authority_binding,
         },
         actual_capability_bindings=capability_receipt_bindings,
+        runtime_root=runtime_root,
+        directory="target",
     )
 
     for authorization, profile, phase_binding in (
@@ -1410,6 +1621,15 @@ def load_v32_current_research_authority(
         capability_receipts=capability_receipts,
         qualification_authority=qualification_authority,
         verifier_registry=verifier_registry,
+        runtime_root=runtime_root,
+    )
+
+    # A final physical namespace pass makes post-load symlink insertion or
+    # component replacement fail closed before Application sees any document.
+    _assert_exact_runtime_namespace(
+        project,
+        target_run_id=expected_run_id,
+        qualification_run_id=qualification_run_id,
     )
 
     projection = {

@@ -7,6 +7,7 @@ import unittest
 from trade_system.theory_paper_v2.domain.contracts.canonical import self_digest
 from trade_system.theory_paper_v2.domain.v32_dynamic_action_plan import (
     V32DynamicActionPlanError,
+    _allocate_cluster_risk,
     build_v32_dynamic_action_plan_v1,
     compute_v32_effective_reference_risk_v1,
     legal_v32_dynamic_action_keys_v1,
@@ -259,6 +260,7 @@ def _dynamic_state(
             "regime": "TREND_UP",
             "evidence_refs": ["source:h-long"],
             "counter_evidence_refs": ["opposing:h-long"],
+            "regime_feature_assessments": [],
             "expires_at": EXPIRES,
             "previous_regime": None,
             "transition_evidence_refs": [],
@@ -364,6 +366,49 @@ def _dynamic_state_with_modifier(
 
 def _dynamic_state_with_regime(regime: str) -> dict:
     state = _dynamic_state()
+    feature_assessments: list[dict[str, object]] = []
+    regime_evidence_refs = ["source:h-long"]
+    if regime == "CHOPPY":
+        feature_assessments = [
+            {
+                "feature_type": "DIRECTIONAL_PERSISTENCE",
+                "feature_state": "LOW",
+                "evidence_refs": ["regime:price-persistence"],
+            },
+            {
+                "feature_type": "REVERSAL_FREQUENCY",
+                "feature_state": "HIGH",
+                "evidence_refs": ["regime:price-reversals"],
+            },
+            {
+                "feature_type": "EXECUTION_CHURN_PRESSURE",
+                "feature_state": "HIGH",
+                "evidence_refs": ["regime:trade-churn"],
+            },
+        ]
+    elif regime == "VOLATILITY_WITHOUT_DIRECTION":
+        feature_assessments = [
+            {
+                "feature_type": "DIRECTIONAL_PERSISTENCE",
+                "feature_state": "LOW",
+                "evidence_refs": ["regime:price-persistence"],
+            },
+            {
+                "feature_type": "REALIZED_VOLATILITY",
+                "feature_state": "HIGH",
+                "evidence_refs": ["regime:price-volatility"],
+            },
+            {
+                "feature_type": "DIRECTIONAL_IMBALANCE",
+                "feature_state": "BALANCED",
+                "evidence_refs": ["regime:flow-balance"],
+            },
+        ]
+    regime_evidence_refs.extend(
+        evidence_ref
+        for assessment in feature_assessments
+        for evidence_ref in assessment["evidence_refs"]
+    )
     return build_v32_dynamic_research_state_v1(
         run_id=state["run_id"],
         cycle_index=state["cycle_index"],
@@ -372,8 +417,9 @@ def _dynamic_state_with_regime(regime: str) -> dict:
         previous_state_digest=state["previous_state_digest"],
         market_regime_state={
             "regime": regime,
-            "evidence_refs": ["source:h-long"],
+            "evidence_refs": regime_evidence_refs,
             "counter_evidence_refs": ["opposing:h-long"],
+            "regime_feature_assessments": feature_assessments,
             "expires_at": EXPIRES,
             "previous_regime": None,
             "transition_evidence_refs": [],
@@ -407,6 +453,7 @@ def _cycle_two_transition_state() -> dict:
             "regime": "RANGE",
             "evidence_refs": ["source:h-long"],
             "counter_evidence_refs": ["opposing:h-long"],
+            "regime_feature_assessments": [],
             "expires_at": EXPIRES,
             "previous_regime": "TREND_UP",
             "transition_evidence_refs": ["source:h-short"],
@@ -1013,6 +1060,10 @@ class V32DynamicActionPlanTests(unittest.TestCase):
             document["directional_subjective_tier_cap_units"],
             {"LONG": 100, "SHORT": 50},
         )
+        self.assertEqual(
+            document["residual_uncertainty_tier"], "EXTREME_UNCERTAINTY"
+        )
+        self.assertEqual(document["residual_uncertainty_cap_units"], 100)
         self.assertEqual(document["risk_bottleneck_cap_units"], 100)
         self.assertEqual(document["distributable_reference_risk_budget"], "1")
         self.assertEqual(
@@ -1456,6 +1507,7 @@ class V32DynamicActionPlanTests(unittest.TestCase):
             ],
         )
         self.assertEqual(document["subjective_tier_cap_units"], 100)
+        self.assertEqual(document["residual_uncertainty_tier"], "LOW")
         self.assertEqual(document["residual_uncertainty_cap_units"], 50)
         self.assertEqual(document["risk_bottleneck_cap_units"], 50)
         self.assertEqual(document["distributable_reference_risk_budget"], "0.5")
@@ -1500,6 +1552,64 @@ class V32DynamicActionPlanTests(unittest.TestCase):
         )
         self.assertEqual(result["subjective_tier_cap_units"], 100)
         self.assertEqual(result["effective_reference_risk_budget"], "1")
+
+    def test_opposite_high_cannot_lift_low_direction_above_its_cap(self) -> None:
+        clusters = {
+            "long-high": {"aggregate_tier": "HIGH", "direction": "LONG"},
+            **{
+                f"short-low-{index}": {
+                    "aggregate_tier": "LOW",
+                    "direction": "SHORT",
+                }
+                for index in range(5)
+            },
+        }
+        effective = compute_v32_effective_reference_risk_v1(
+            raw_reference_risk_budget="1",
+            eligible_cluster_tiers=["HIGH", *(["LOW"] * 5)],
+            eligible_cluster_directions=["LONG", *(["SHORT"] * 5)],
+            residual_uncertainty_cap_units=100,
+        )
+
+        allocations = _allocate_cluster_risk(
+            reference_risk_budget=Decimal(
+                effective["effective_reference_risk_budget"]
+            ),
+            raw_reference_risk_budget=Decimal("1"),
+            directional_subjective_tier_cap_units=effective[
+                "directional_subjective_tier_cap_units"
+            ],
+            cluster_ids=list(clusters),
+            clusters=clusters,
+        )
+        direction_totals = {
+            direction: sum(
+                (
+                    Decimal(row["reference_risk"])
+                    for row in allocations
+                    if clusters[row["cluster_id"]]["direction"] == direction
+                ),
+                Decimal("0"),
+            )
+            for direction in ("LONG", "SHORT")
+        }
+
+        self.assertEqual(
+            len(allocations), len({row["cluster_id"] for row in allocations})
+        )
+        self.assertTrue(
+            all(
+                Decimal(row["reference_risk"]) % Decimal("0.000001") == 0
+                for row in allocations
+            )
+        )
+        self.assertEqual(sum(direction_totals.values()), Decimal("1"))
+        self.assertLessEqual(direction_totals["LONG"], Decimal("1"))
+        self.assertLessEqual(direction_totals["SHORT"], Decimal("0.5"))
+        self.assertEqual(
+            direction_totals,
+            {"LONG": Decimal("0.5"), "SHORT": Decimal("0.5")},
+        )
 
     def test_support_and_residual_use_min_bottleneck(self) -> None:
         result = compute_v32_effective_reference_risk_v1(
@@ -1632,6 +1742,16 @@ class V32DynamicActionPlanTests(unittest.TestCase):
             "REENTER",
         )
 
+        same_cycle_overrun = deepcopy(args)
+        same_cycle_overrun["reentry_budget_state"][
+            "cumulative_reference_risk"
+        ] = "0.75"
+        with self.assertRaisesRegex(
+            V32DynamicActionPlanError,
+            "V32_ACTION_REENTRY_SELECTED_BUDGET_EXCEEDED",
+        ):
+            build_v32_dynamic_action_plan_v1(**same_cycle_overrun)
+
         invalid = deepcopy(args)
         next(
             row for row in invalid["reentry_obligations"] if row["obligation_id"] == "o-prior"
@@ -1674,8 +1794,21 @@ class V32DynamicActionPlanTests(unittest.TestCase):
             for row in exhausted["reentry_obligations"]
             if row["obligation_id"] != "o-long"
         ]
-        exhausted["selected_candidate_id"] = "open-short"
-        exhausted["alternative_candidate_rank"] = ["reenter-long", "wait"]
+        exhausted["selected_candidate_id"] = "wait"
+        exhausted["alternative_candidate_rank"] = [
+            "reenter-long",
+            "open-short",
+        ]
+        exhausted["wait_assessment"] = _wait(
+            [
+                {
+                    "candidate_id": "open-short",
+                    "dominance_reason": "INFORMATION_VALUE_DOMINATES_UNTIL_DEADLINE",
+                    "evidence_refs": ["distinguishing-observation:open-short"],
+                    "rationale": "one bounded observation dominates immediate reference risk",
+                }
+            ]
+        )
         blocked_document = build_v32_dynamic_action_plan_v1(**exhausted)
         self.assertEqual(
             "REENTRY_COOLDOWN_OR_BUDGET",
@@ -1704,57 +1837,83 @@ class V32DynamicActionPlanTests(unittest.TestCase):
         ):
             build_v32_dynamic_action_plan_v1(**too_long)
 
-    def test_active_instrument_ledger_blocks_open_probe_and_reverse_relabels(self) -> None:
+    def test_active_long_ledger_counts_opposite_open_probe_and_reverse_against_caps(
+        self,
+    ) -> None:
         open_probe = _flat_args()
         open_probe["reentry_budget_state"] = _available_reentry_budget()
-        with self.assertRaisesRegex(
-            V32DynamicActionPlanError,
-            "V32_ACTION_REENTRY_CHURN_BREAKER_MUST_BLOCK_DISGUISED_RISK",
-        ):
-            build_v32_dynamic_action_plan_v1(**open_probe)
-
-        # A new cluster, a changed directional regime, and a renamed candidate
-        # do not create a second churn allowance for the same instrument.
-        rotated = _flat_args(
-            dynamic_state=_dynamic_state_with_regime("TREND_DOWN")
-        )
-        rotated_budget = _available_reentry_budget()
-        rotated_budget.update(
-            {
-                "failure_cluster_id": "c-zone-long",
-                "failure_evidence_refs": ["source:h-zone-long"],
-            }
-        )
-        rotated["reentry_budget_state"] = rotated_budget
-        next(
-            row for row in rotated["candidates"] if row["candidate_id"] == "open-long"
-        )["candidate_id"] = "renamed-open-long"
-        with self.assertRaisesRegex(
-            V32DynamicActionPlanError,
-            "V32_ACTION_REENTRY_CHURN_BREAKER_MUST_BLOCK_DISGUISED_RISK",
-        ):
-            build_v32_dynamic_action_plan_v1(**rotated)
+        open_probe["selected_candidate_id"] = "open-short"
+        open_probe["alternative_candidate_rank"] = ["open-long", "wait"]
 
         reverse = _long_intent_args()
-        short_breaker = _available_reentry_budget()
-        short_breaker.update(
-            {
-                "failure_cluster_id": "c-zone-short",
-                "direction": "SHORT",
-                "attempts_used": 2,
-                "cumulative_reference_risk": "1",
-                "consecutive_failures": 2,
-                "cooldown_until": REENTRY_WINDOW_EXPIRES,
-                "failure_evidence_refs": ["source:h-zone-short"],
-                "status": "EXHAUSTED",
-            }
-        )
-        reverse["reentry_budget_state"] = short_breaker
-        with self.assertRaisesRegex(
-            V32DynamicActionPlanError,
-            "V32_ACTION_REENTRY_CHURN_BREAKER_MUST_BLOCK_DISGUISED_RISK",
+        reverse["reentry_budget_state"] = _available_reentry_budget()
+        reverse["selected_candidate_id"] = "reverse-short"
+        reverse["alternative_candidate_rank"] = [
+            "add-long",
+            "hold-long",
+            "reduce-long",
+            "close-long",
+        ]
+
+        for action_kind, args in (
+            ("OPEN_PROBE", open_probe),
+            ("REVERSE", reverse),
         ):
-            build_v32_dynamic_action_plan_v1(**reverse)
+            with self.subTest(action_kind=action_kind, gate="AVAILABLE"):
+                document = build_v32_dynamic_action_plan_v1(**args)
+                selected = next(
+                    row
+                    for row in document["candidates"]
+                    if row["candidate_id"] == document["selected_candidate_id"]
+                )
+                self.assertEqual(action_kind, selected["action_kind"])
+                self.assertEqual("SHORT", selected["direction"])
+                self.assertEqual(
+                    REENTRY_BUDGET_ID,
+                    document["reentry_budget_state"]["budget_id"],
+                )
+
+            remaining_cap = deepcopy(args)
+            remaining_cap["reentry_budget_state"][
+                "cumulative_reference_risk"
+            ] = "0.999999"
+            with self.subTest(
+                action_kind=action_kind, gate="REMAINING_CAP"
+            ), self.assertRaisesRegex(
+                V32DynamicActionPlanError,
+                "V32_ACTION_INSTRUMENT_CHURN_SELECTED_BUDGET_EXCEEDED",
+            ):
+                build_v32_dynamic_action_plan_v1(**remaining_cap)
+
+            cooldown = deepcopy(args)
+            cooldown["reentry_budget_state"].update(
+                {"cooldown_until": HORIZON, "status": "COOLDOWN"}
+            )
+            with self.subTest(
+                action_kind=action_kind, gate="COOLDOWN"
+            ), self.assertRaisesRegex(
+                V32DynamicActionPlanError,
+                "V32_ACTION_INSTRUMENT_CHURN_SELECTED_BUDGET_EXCEEDED",
+            ):
+                build_v32_dynamic_action_plan_v1(**cooldown)
+
+            exhausted = deepcopy(args)
+            exhausted["reentry_budget_state"].update(
+                {
+                    "attempts_used": 2,
+                    "cumulative_reference_risk": "1",
+                    "consecutive_failures": 2,
+                    "cooldown_until": REENTRY_WINDOW_EXPIRES,
+                    "status": "EXHAUSTED",
+                }
+            )
+            with self.subTest(
+                action_kind=action_kind, gate="EXHAUSTED"
+            ), self.assertRaisesRegex(
+                V32DynamicActionPlanError,
+                "V32_ACTION_INSTRUMENT_CHURN_SELECTED_BUDGET_EXCEEDED",
+            ):
+                build_v32_dynamic_action_plan_v1(**exhausted)
 
     def test_reentry_budget_envelope_window_and_exhausted_lock_are_frozen(self) -> None:
         for arbitrary_maximum in ("0.4", "10"):
@@ -1815,8 +1974,21 @@ class V32DynamicActionPlanTests(unittest.TestCase):
             for row in expired_cooldown["reentry_obligations"]
             if row["source_tranche_id"] != "t-long"
         ]
-        expired_cooldown["selected_candidate_id"] = "open-short"
-        expired_cooldown["alternative_candidate_rank"] = ["open-long", "wait"]
+        expired_cooldown["selected_candidate_id"] = "wait"
+        expired_cooldown["alternative_candidate_rank"] = [
+            "open-long",
+            "open-short",
+        ]
+        expired_cooldown["wait_assessment"] = _wait(
+            [
+                {
+                    "candidate_id": "open-short",
+                    "dominance_reason": "INFORMATION_VALUE_DOMINATES_UNTIL_DEADLINE",
+                    "evidence_refs": ["distinguishing-observation:open-short"],
+                    "rationale": "one bounded observation dominates immediate reference risk",
+                }
+            ]
+        )
         document = build_v32_dynamic_action_plan_v1(**expired_cooldown)
         self.assertEqual(
             "EXHAUSTED", document["reentry_budget_state"]["status"]

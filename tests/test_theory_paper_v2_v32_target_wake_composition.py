@@ -43,7 +43,16 @@ TIMEFRAME_DIGEST = "c" * 64
 
 
 class _UnusedMaterial:
-    pass
+    @staticmethod
+    def _unexpected(*args, **kwargs):
+        del args, kwargs
+        raise AssertionError("material port must remain unused before audit gate")
+
+    build_timeframe_context = _unexpected
+    build_proposal_packet = _unexpected
+    lossless_context_package = _unexpected
+    build_authorized_revision_cycle_registry = _unexpected
+    build_outcome_schedule_set = _unexpected
 
 
 class _Clock:

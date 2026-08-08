@@ -133,6 +133,7 @@ from trade_system.theory_paper_v2.domain.v32_agent_lifecycle import (
     THEORY_DOCUMENT_SCHEMA_ID,
     V32_QUALIFICATION_CONTEXT_PROFILE,
     V32_TARGET_CONTEXT_PROFILE,
+    V32AgentLifecycleError,
     agent_commit_envelope_ref_v1,
     agent_consumption_ref_v1,
     agent_delivery_ref_v1,
@@ -163,7 +164,10 @@ from trade_system.theory_paper_v2.domain.v32_outcome_tick import (
     build_v32_outcome_schedule_set,
 )
 from trade_system.theory_paper_v2.domain.v32_timeframe_cache import (
+    build_v32_context_frame_v1,
     build_v32_timeframe_context_state_v1,
+    project_v32_refreshed_frame_policy_v1,
+    project_v32_timeframe_payloads_v1,
 )
 from trade_system.theory_paper_v2.infrastructure.v32_cycle_source_admission_store import (
     LocalV32CycleSourceAdmissionStore,
@@ -697,31 +701,144 @@ def _formal_market_chain(
     }
     _FORMAL_MARKET_CHAIN_CACHE[cache_key] = deepcopy(result)
     return result
-def _timeframe_genesis(*, run_id: str = RUN_ID) -> dict:
+def _timeframe_genesis(
+    *, run_id: str = RUN_ID, public_market_analysis_bundle: dict | None = None
+) -> dict:
     original = cache_fixture._genesis()
+    frames = original["frames"]
+    if public_market_analysis_bundle is not None:
+        payloads = project_v32_timeframe_payloads_v1(
+            public_market_analysis_bundle
+        )
+        rebuilt = []
+        for row in frames:
+            role = row["role"]
+            policy = project_v32_refreshed_frame_policy_v1(
+                role=role,
+                run_id=run_id,
+                decision_time=original["decision_time"],
+                public_market_analysis_bundle=public_market_analysis_bundle,
+            )
+            rebuilt.append(
+                build_v32_context_frame_v1(
+                    frame_id=policy["frame_id"],
+                    role=role,
+                    update_mode="REFRESHED",
+                    created_at=policy["created_at"],
+                    as_of=policy["as_of"],
+                    available_at=policy["available_at"],
+                    expires_at=policy["expires_at"],
+                    payload_digest=canonical_digest(payloads[role]),
+                    source_refs=policy["source_refs"],
+                    dependency_groups=policy["dependency_groups"],
+                    invalidation_event_types=policy[
+                        "invalidation_event_types"
+                    ],
+                    previous_frame=None,
+                    decision_time=original["decision_time"],
+                )
+            )
+        frames = rebuilt
     return build_v32_timeframe_context_state_v1(
         run_id=run_id,
         cycle_index=1,
         decision_time=original["decision_time"],
         state_mode="FULL_CONTEXT",
         previous_state=None,
-        frames=original["frames"],
+        frames=frames,
         observed_invalidation_events=[],
     )
 
 
-def _timeframe_delta(previous: dict, *, run_id: str = RUN_ID) -> dict:
+def _timeframe_delta(
+    previous: dict,
+    *,
+    run_id: str = RUN_ID,
+    public_market_analysis_bundle: dict | None = None,
+) -> dict:
     # The reused fixture has its own outer run id.  Frame digests are run-id
     # independent, so build its exact transition first and then rebuild the
     # outer state against this test's exact predecessor.
     original = cache_fixture._delta(cache_fixture._genesis())
+    frames = original["frames"]
+    if public_market_analysis_bundle is not None:
+        payloads = project_v32_timeframe_payloads_v1(
+            public_market_analysis_bundle
+        )
+        prior = {row["role"]: row for row in previous["frames"]}
+        rebuilt = []
+        for row in frames:
+            role = row["role"]
+            expected = canonical_digest(payloads[role])
+            previous_frame = prior[role]
+            carry = role == "STRATEGIC_CONTEXT" and previous_frame[
+                "payload_digest"
+            ] == expected
+            policy = project_v32_refreshed_frame_policy_v1(
+                role=role,
+                run_id=run_id,
+                decision_time=original["decision_time"],
+                public_market_analysis_bundle=public_market_analysis_bundle,
+            )
+            rebuilt.append(
+                build_v32_context_frame_v1(
+                    frame_id=(
+                        previous_frame["frame_id"]
+                        if carry
+                        else policy["frame_id"]
+                    ),
+                    role=role,
+                    update_mode="CARRIED_FORWARD" if carry else "REFRESHED",
+                    created_at=(
+                        previous_frame["created_at"]
+                        if carry
+                        else policy["created_at"]
+                    ),
+                    as_of=(
+                        previous_frame["as_of"]
+                        if carry
+                        else policy["as_of"]
+                    ),
+                    available_at=(
+                        previous_frame["available_at"]
+                        if carry
+                        else policy["available_at"]
+                    ),
+                    expires_at=(
+                        previous_frame["expires_at"]
+                        if carry
+                        else policy["expires_at"]
+                    ),
+                    payload_digest=(
+                        previous_frame["payload_digest"] if carry else expected
+                    ),
+                    source_refs=(
+                        previous_frame["source_refs"]
+                        if carry
+                        else policy["source_refs"]
+                    ),
+                    dependency_groups=(
+                        previous_frame["dependency_groups"]
+                        if carry
+                        else policy["dependency_groups"]
+                    ),
+                    invalidation_event_types=(
+                        previous_frame["invalidation_event_types"]
+                        if carry
+                        else policy["invalidation_event_types"]
+                    ),
+                    previous_frame=previous_frame,
+                    decision_time=original["decision_time"],
+                )
+            )
+        frames = rebuilt
     return build_v32_timeframe_context_state_v1(
         run_id=run_id,
         cycle_index=2,
         decision_time=original["decision_time"],
         state_mode="DELTA_UPDATE",
         previous_state=previous,
-        frames=original["frames"],
+        frames=frames,
         observed_invalidation_events=[],
     )
 
@@ -900,25 +1017,46 @@ def _proposal_packet(
     previous_dynamic = None
     previous_action = None
     previous_timeframe = None
-    if cycle == 1:
-        timeframe = _timeframe_genesis(run_id=packet_run_id)
-        decision = timeframe["decision_time"]
-        mode = "FULL_CONTEXT"
-    else:
+    decision = (
+        "2026-08-07T00:15:00Z"
+        if cycle == 1
+        else "2026-08-07T00:30:00Z"
+    )
+    mode = "FULL_CONTEXT" if cycle == 1 else "DELTA_CONTEXT"
+    if cycle > 1:
         previous_dynamic = action_fixture._dynamic_state()
         previous_action = build_v32_dynamic_action_plan_v1(
             **action_fixture._flat_args(dynamic_state=previous_dynamic)
         )
-        previous_timeframe = _timeframe_genesis(run_id=packet_run_id)
-        timeframe = _timeframe_delta(previous_timeframe, run_id=packet_run_id)
-        decision = timeframe["decision_time"]
-        mode = "DELTA_CONTEXT"
     market_chain = _formal_market_chain(
         run_id=packet_run_id,
         cycle=cycle,
         decision_time=decision,
         authority_projection=authority_projection,
     )
+    if cycle == 1:
+        timeframe = _timeframe_genesis(
+            run_id=packet_run_id,
+            public_market_analysis_bundle=market_chain["analysis_bundle"],
+        )
+    else:
+        previous_market_chain = _formal_market_chain(
+            run_id=packet_run_id,
+            cycle=cycle - 1,
+            decision_time="2026-08-07T00:15:00Z",
+            authority_projection=authority_projection,
+        )
+        previous_timeframe = _timeframe_genesis(
+            run_id=packet_run_id,
+            public_market_analysis_bundle=previous_market_chain[
+                "analysis_bundle"
+            ],
+        )
+        timeframe = _timeframe_delta(
+            previous_timeframe,
+            run_id=packet_run_id,
+            public_market_analysis_bundle=market_chain["analysis_bundle"],
+        )
     source = market_chain["source_admission"]
     market_view = market_chain["market_view"]
     documents = {
@@ -1105,11 +1243,12 @@ def _risk_arithmetic() -> dict[str, str]:
     return {
         "reference_risk_upper_bound": "1",
         "subjective_plausibility_tier": "HIGH",
-        "residual_uncertainty_quality": "DEGRADED",
+        "residual_uncertainty_tier": "LOW",
         "agent_reference_risk_ceiling": "0.5",
         "calculation_policy": (
-            "AGENT_CEILING_ONLY_UPPER_BOUND_TIMES_MIN_SUBJECTIVE_TIER_AND_"
-            "RESIDUAL_OBJECTIVE_QUALITY_DERIVED_BY_SEALED_PLAN"
+            "AGENT_CEILING_ONLY_UPPER_BOUND_TIMES_MIN_SUBJECTIVE_TIER_CAP_"
+            "AND_COMPLEMENT_OF_RESIDUAL_UNCERTAINTY_TIER_DERIVED_BY_"
+            "SEALED_PLAN"
         ),
     }
 
@@ -1212,6 +1351,47 @@ def _full_lifecycle():
 
 
 class V32AgentLifecycleTests(unittest.TestCase):
+    def test_action_risk_uses_residual_tier_complement_and_rejects_legacy_quality(
+        self,
+    ) -> None:
+        risk = _risk_arithmetic()
+        evaluation = build_v32_action_evaluation_v1(
+            run_id=RUN_ID,
+            cycle_index=1,
+            evaluated_at="2026-08-07T00:16:40Z",
+            proposal_consumption_digest="a" * 64,
+            compiled_dynamic_state_digest="b" * 64,
+            reference_context="FLAT_RESEARCH_INTENT",
+            risk_arithmetic=risk,
+            candidate_rows=_candidate_rows("FLAT_RESEARCH_INTENT"),
+        )
+        self.assertEqual(
+            "LOW", evaluation["risk_arithmetic"]["residual_uncertainty_tier"]
+        )
+        self.assertEqual(
+            "0.5",
+            evaluation["risk_arithmetic"]["agent_reference_risk_ceiling"],
+        )
+
+        legacy = deepcopy(risk)
+        legacy["residual_uncertainty_quality"] = legacy.pop(
+            "residual_uncertainty_tier"
+        )
+        with self.assertRaisesRegex(
+            V32AgentLifecycleError,
+            "V32_AGENT_ACTION_EVALUATION_RISK_INVALID",
+        ):
+            build_v32_action_evaluation_v1(
+                run_id=RUN_ID,
+                cycle_index=1,
+                evaluated_at="2026-08-07T00:16:40Z",
+                proposal_consumption_digest="a" * 64,
+                compiled_dynamic_state_digest="b" * 64,
+                reference_context="FLAT_RESEARCH_INTENT",
+                risk_arithmetic=legacy,
+                candidate_rows=_candidate_rows("FLAT_RESEARCH_INTENT"),
+            )
+
     def test_complete_theory_uses_exact_utf8_bytes(self) -> None:
         theory, _ = _theory()
         self.assertEqual(

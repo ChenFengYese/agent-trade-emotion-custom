@@ -294,10 +294,14 @@ def build_v32_experiment_contract_v1(
             "post_outcome_zone_movement_forbidden": True,
         },
         "risk_policy": {
-            "mode": "DIMENSIONLESS_REFERENCE_RISK_ONLY",
+            "mode": (
+                "FIXED_ONE_USDT_STRESS_REFERENCE_NO_ACCOUNT_OR_EXECUTION_CLAIM"
+            ),
+            "reference_risk_unit": "NON_ACCOUNT_RESEARCH_STRESS_USDT",
             "reference_risk_upper_bound": "1",
             "raw_reference_envelope_policy": (
-                "FIXED_ONE_FOR_CURRENT_NON_EXECUTABLE_PILOT_NO_AGENT_OVERRIDE"
+                "FIXED_ONE_USDT_STRESS_REFERENCE_NO_ACCOUNT_OR_EXECUTION_"
+                "CLAIM_NO_AGENT_OVERRIDE"
             ),
             "future_portfolio_adapter_policy": (
                 "SEPARATELY_AUTHORIZED_OBJECTIVE_ACCOUNT_RISK_ADAPTER_ONLY"
@@ -328,6 +332,83 @@ def build_v32_experiment_contract_v1(
                 "REPLAYABLE_DIAGNOSTICS_AND_TYPED_HARD_FEASIBILITY_GATES_"
                 "NO_COVERAGE_REGIME_LIQUIDITY_GEOMETRY_OR_COST_SCALAR"
             ),
+            "objective_reference_risk_input_policy": {
+                "datum_container": (
+                    "support_documents.agent_market_graph_view."
+                    "current_non_bar_datums"
+                ),
+                "contract_value_datum_id": "contract-value",
+                "contract_value_metric_kind": "INSTRUMENT_CTVAL",
+                "contract_value_unit": "BTC_PER_CONTRACT",
+                "contract_multiplier_datum_id": "contract-multiplier",
+                "contract_multiplier_metric_kind": "INSTRUMENT_CTMULT",
+                "contract_multiplier_unit": "OKX_CT_MULT",
+                "multiplier_reference_derivation": (
+                    "CONTRACT_VALUE_TIMES_CONTRACT_MULTIPLIER"
+                ),
+                "multiplier_reference_unit": "BTC_PER_CONTRACT",
+                "price_tick_datum_id": "price-tick",
+                "price_tick_metric_kind": "INSTRUMENT_TICKSZ",
+                "price_tick_unit": "USDT_PER_BTC",
+                "quantity_step_datum_id": "quantity-step",
+                "quantity_step_metric_kind": "INSTRUMENT_LOTSZ",
+                "quantity_step_unit": "CONTRACTS",
+                "reference_scale_quantum_derivation": "QUANTITY_STEP",
+                "minimum_quantity_datum_id": "minimum-quantity",
+                "minimum_quantity_metric_kind": "INSTRUMENT_MINSZ",
+                "minimum_quantity_unit": "CONTRACTS",
+                "derived_reference_scale_unit": "CONTRACTS",
+                "derived_reference_scale_minimum_policy": (
+                    "GREATER_THAN_OR_EQUAL_TO_OBSERVED_MINIMUM_QUANTITY"
+                ),
+                "price_tick_alignment_fields": [
+                    "conditional_entry_reference",
+                    "protective_stop_reference",
+                    "previous_stop_reference_WHEN_PRESENT",
+                    "parent_entry_reference_WHEN_PRESENT",
+                    "minimum_noise_execution_buffer",
+                    "take_profit_targets[*].reference_price",
+                ],
+                "positive_risk_requires_observed_qualified_contract_specs": True,
+                "agent_override_forbidden": True,
+                "frozen_non_account_research_stress_policy": {
+                    "policy_label": (
+                        "FROZEN_NON_ACCOUNT_RESEARCH_STRESS_NOT_ACTUAL_FEE_"
+                        "OR_FILL_OR_MAX_LOSS"
+                    ),
+                    "stress_reference_unit": "USDT_PER_CONTRACT",
+                    "conditional_entry_reference_unit": "USDT_PER_BTC",
+                    "notional_per_contract_derivation": (
+                        "CONTRACT_EXPOSURE_TIMES_CONDITIONAL_ENTRY_REFERENCE"
+                    ),
+                    "stress_reference_derivation": (
+                        "CONTRACT_EXPOSURE_TIMES_CONDITIONAL_ENTRY_REFERENCE_"
+                        "TIMES_FROZEN_RATE"
+                    ),
+                    "rate_source_basis": (
+                        "PREREGISTERED_CONSERVATIVE_NON_ACCOUNT_RESEARCH_"
+                        "COMPARATOR_ASSUMPTIONS_NOT_ACCOUNT_OR_FILL_CALIBRATION"
+                    ),
+                    "rates": {
+                        "fee_stress_reference": "0.002",
+                        "slippage_stress_reference": "0.001",
+                        "funding_bound_reference": "0.001",
+                        "tail_gap_reference": "0.005",
+                    },
+                    "unknown_retention": {
+                        "actual_account_fee_tier": "UNKNOWN_NOT_ACCESSED",
+                        "actual_slippage": "UNKNOWN_NOT_OBSERVED",
+                        "actual_tail_max_loss": "UNKNOWN_NOT_DEFINED",
+                    },
+                    "future_account_or_execution_adapter_policy": (
+                        "SEPARATE_AUTHORIZATION_AND_QUALIFICATION_REQUIRED"
+                    ),
+                },
+                "dimensional_scale_policy": (
+                    "NON_ACCOUNT_RESEARCH_STRESS_USDT_DIVIDED_BY_"
+                    "USDT_PER_CONTRACT_EQUALS_CONTRACTS"
+                ),
+            },
             "high_tier_evidence_policy": (
                 "INITIAL_HIGH_OR_LOW_TO_HIGH_REQUIRES_TWO_FRESH_MECHANISM_"
                 "DISTINCT_REFS_AND_DIRECTIONAL_COUNTER_EVIDENCE"
@@ -460,22 +541,37 @@ def build_v32_experiment_contract_v1(
                 "rolling_window_seconds": REENTRY_ROLLING_WINDOW_SECONDS,
                 "max_attempts": 2,
                 "max_cumulative_reference_risk": "1",
-                "current_pilot_budget_policy": (
-                    "FIXED_ONE_REFERENCE_ENVELOPE_NO_AGENT_OVERRIDE"
+                "max_cumulative_reference_risk_unit": (
+                    "NON_ACCOUNT_RESEARCH_STRESS_USDT"
                 ),
-                "attempt_counts_only_new_reentry_tranche": True,
+                "current_pilot_budget_policy": (
+                    "FIXED_ONE_NON_ACCOUNT_RESEARCH_STRESS_USDT_ENVELOPE_"
+                    "NO_AGENT_OVERRIDE"
+                ),
+                "initial_inactive_open_probe_counts": False,
+                "active_ledger_counted_action_kinds": [
+                    "OPEN_PROBE",
+                    "REENTER",
+                    "REVERSE",
+                ],
+                "active_ledger_direction_scope": (
+                    "ANY_DIRECTION_SAME_INSTRUMENT"
+                ),
                 "current_pilot_attempt_basis": (
                     "PREVIOUS_ACCEPTED_SELECTED_ELIGIBLE_POSITIVE_RISK_"
-                    "REENTER_RESEARCH_TRANCHE_NOT_FILL_OR_POSITION"
+                    "ACTIVE_LEDGER_OPEN_PROBE_REENTER_OR_REVERSE_RESEARCH_"
+                    "TRANCHE_NOT_FILL_OR_POSITION"
                 ),
+                "canonical_same_direction_action_kind": "REENTER",
                 "attempt_and_cumulative_transition": (
                     "NEXT_ATTEMPTS_EQUALS_PREVIOUS_PLUS_ONE_AND_NEXT_"
                     "CUMULATIVE_EQUALS_PREVIOUS_PLUS_PREVIOUS_SELECTED_"
                     "REFERENCE_RISK_ELSE_BOTH_UNCHANGED"
                 ),
                 "consecutive_failure_transition": (
-                    "PLUS_ONE_MAX_ONLY_AFTER_COUNTED_REENTER_AND_FRESH_"
-                    "CURRENT_PIT_FAILURE_REF_ELSE_UNCHANGED"
+                    "PLUS_ONE_MAX_ONLY_AFTER_COUNTED_ACTIVE_LEDGER_"
+                    "INSTRUMENT_CHURN_ACTION_OPEN_PROBE_REENTER_OR_REVERSE_"
+                    "AND_FRESH_CURRENT_PIT_FAILURE_REF_ELSE_UNCHANGED"
                 ),
                 "initial_exit_available_counters": {
                     "attempts_used": 0,
@@ -489,11 +585,11 @@ def build_v32_experiment_contract_v1(
                 "cooldown_may_not_be_shortened": True,
                 "reset_before_original_window_expiry_forbidden": True,
                 "cross_cluster_regime_or_id_change_does_not_clear_window": True,
-                "same_direction_risk_aliases_cannot_bypass": [
+                "same_direction_risk_aliases_require_normalization": [
                     "OPEN_PROBE",
-                    "REENTER",
                     "REVERSE",
                 ],
+                "opposite_direction_aliases_are_not_free": True,
                 "reset_requires": [
                     "NEW_INDEPENDENT_CLUSTER",
                     "MARKET_REGIME_TRANSITION",

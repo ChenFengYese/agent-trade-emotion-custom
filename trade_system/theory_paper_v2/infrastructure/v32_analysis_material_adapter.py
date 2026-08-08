@@ -14,7 +14,7 @@ reader.  The default reader returns explicit empty registries.
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 import hashlib
 from pathlib import PurePosixPath
 import re
@@ -120,8 +120,13 @@ from ..domain.v32_timeframe_cache import (
     FRAME_ROLES,
     build_v32_context_frame_v1,
     build_v32_timeframe_context_state_v1,
+    project_v32_refreshed_frame_policy_v1,
+    project_v32_timeframe_payloads_v1,
+    verify_v32_timeframe_invalidation_bindings_v1,
+    verify_v32_timeframe_context_state_intrinsic_v1,
     verify_v32_timeframe_context_state_v1,
     verify_v32_timeframe_context_transition_v1,
+    verify_v32_timeframe_production_policy_v1,
 )
 from ..domain.v32_unknown_assessment import (
     verify_v32_unknown_subjective_policy_v1,
@@ -687,22 +692,6 @@ def _verify_static_supports(
     return theory, theory_binding, documents, bindings
 
 
-def _series_subset(
-    series: Mapping[str, Any], *tokens: str
-) -> dict[str, Any]:
-    return {
-        str(key): deepcopy(value)
-        for key, value in sorted(series.items())
-        if any(token in str(key).upper() for token in tokens)
-    }
-
-
-def _plus_seconds(value: str, seconds: int) -> str:
-    return (_moment(value, "V32_ANALYSIS_MATERIAL_TIME_INVALID") + timedelta(seconds=seconds)).isoformat().replace(
-        "+00:00", "Z"
-    )
-
-
 class LocalV32AnalysisMaterialAdapter:
     """No-I/O production implementation of ``V32AnalysisMaterialPort``."""
 
@@ -761,9 +750,7 @@ class LocalV32AnalysisMaterialAdapter:
     ) -> Mapping[str, Any]:
         run_id, cycle, decision_time = _permit_identity(permit)
         try:
-            bundle_digest = verify_v32_public_market_analysis_bundle(
-                public_market_analysis_bundle
-            )
+            verify_v32_public_market_analysis_bundle(public_market_analysis_bundle)
         except (TypeError, ValueError) as exc:
             raise V32AnalysisMaterialAdapterError(
                 "V32_ANALYSIS_MATERIAL_PUBLIC_BUNDLE_INVALID"
@@ -792,7 +779,7 @@ class LocalV32AnalysisMaterialAdapter:
             )
         if previous is not None:
             try:
-                verify_v32_timeframe_context_state_v1(previous)
+                verify_v32_timeframe_context_state_intrinsic_v1(previous)
             except (TypeError, ValueError) as exc:
                 raise V32AnalysisMaterialAdapterError(
                     "V32_ANALYSIS_MATERIAL_TIMEFRAME_PREVIOUS_INVALID"
@@ -805,99 +792,105 @@ class LocalV32AnalysisMaterialAdapter:
                     "V32_ANALYSIS_MATERIAL_TIMEFRAME_PREVIOUS_INVALID"
                 )
 
-        series = public_market_analysis_bundle["closed_bar_series"]
-        if not isinstance(series, Mapping):
+        try:
+            payloads = project_v32_timeframe_payloads_v1(
+                public_market_analysis_bundle
+            )
+        except (TypeError, ValueError) as exc:
             raise V32AnalysisMaterialAdapterError(
                 "V32_ANALYSIS_MATERIAL_PUBLIC_BUNDLE_INVALID"
-            )
-        payloads = {
-            "STRATEGIC_CONTEXT": {
-                "bundle_digest": bundle_digest,
-                "information_events": public_market_analysis_bundle[
-                    "information_events"
-                ],
-                "axis_source_evidence": public_market_analysis_bundle[
-                    "axis_source_evidence"
-                ],
-                "slow_series": _series_subset(series, "4H", "1D", "24H"),
-            },
-            "TACTICAL_DELTA": {
-                "bundle_digest": bundle_digest,
-                "datums": public_market_analysis_bundle["datums"],
-                "tactical_series": _series_subset(series, "15M", "1H", "60M"),
-            },
-            "TRIGGER": {
-                "bundle_digest": bundle_digest,
-                "request_raw_bindings": public_market_analysis_bundle[
-                    "request_raw_bindings"
-                ],
-                "fast_series": _series_subset(series, "1M", "5M", "15M"),
-                "as_of": public_market_analysis_bundle["as_of"],
-            },
-        }
+            ) from exc
         previous_frames = (
             {}
             if previous is None
             else {row["role"]: row for row in previous["frames"]}
         )
-        aggregate_ref = public_market_analysis_bundle["aggregate_raw_binding"][
-            "relative_ref"
-        ]
-        source_refs = sorted(
-            {
-                aggregate_ref,
-                *(
-                    row["raw_binding"]["relative_ref"]
-                    for row in public_market_analysis_bundle[
-                        "request_raw_bindings"
-                    ]
-                    if row.get("raw_binding") is not None
-                ),
-            }
+        # No non-TTL event enters production until an owning public event
+        # schema can prove both the source bytes and the event classification.
+        # Treating an arbitrary PIT digest as a macro/regulatory signal would
+        # turn a typed invalidation into an Agent-controlled cache bypass.
+        invalidation_events: list[dict[str, Any]] = []
+        strategic_payload_digest = canonical_digest(payloads["STRATEGIC_CONTEXT"])
+        prior_strategic = previous_frames.get("STRATEGIC_CONTEXT")
+        strategic_expired = bool(
+            prior_strategic is not None
+            and _moment(
+                prior_strategic["expires_at"],
+                "V32_ANALYSIS_MATERIAL_TIMEFRAME_PREVIOUS_INVALID",
+            )
+            <= _moment(
+                decision_time,
+                "V32_ANALYSIS_MATERIAL_TIMEFRAME_PREVIOUS_INVALID",
+            )
         )
-        frame_specs = {
-            "STRATEGIC_CONTEXT": (
-                86_400,
-                ["PUBLIC_EVENT_AND_REGIME", "MULTI_TIMEFRAME_PRICE"],
-                [
-                    "MACRO_POLICY_RELEASE",
-                    "REGULATORY_CHANGE",
-                    "SOURCE_SCHEMA_DRIFT",
-                    "SOURCE_REVISION",
-                    "EXTREME_VOLATILITY",
-                    "CROSS_ASSET_REGIME_BREAK",
-                    "STRATEGIC_TTL_EXPIRED",
-                    "AUTHORIZED_FORCED_REBUILD",
-                ],
-            ),
-            "TACTICAL_DELTA": (
-                3_600,
-                ["DERIVATIVES_AND_LIQUIDITY", "TACTICAL_PRICE"],
-                ["SOURCE_REVISION", "EXTREME_VOLATILITY"],
-            ),
-            "TRIGGER": (
-                900,
-                ["PUBLIC_TRIGGER_AND_MARKET_MICROSTRUCTURE"],
-                ["SOURCE_SCHEMA_DRIFT", "EXTREME_VOLATILITY"],
-            ),
-        }
+        carry_strategic = bool(
+            prior_strategic is not None
+            and not strategic_expired
+            and prior_strategic["payload_digest"] == strategic_payload_digest
+            and not invalidation_events
+        )
+        if strategic_expired and prior_strategic is not None:
+            invalidation_events.append(
+                {
+                    "event_id": f"v32:{run_id}:strategic-ttl-expired:{cycle:04d}",
+                    "event_type": "STRATEGIC_TTL_EXPIRED",
+                    "occurred_at": prior_strategic["expires_at"],
+                    "available_at": prior_strategic["expires_at"],
+                    "evidence_refs": [prior_strategic["frame_digest"]],
+                }
+            )
+
         frames = []
         for role in FRAME_ROLES:
-            ttl, dependency_groups, invalidators = frame_specs[role]
+            prior_frame = previous_frames.get(role)
+            if role == "STRATEGIC_CONTEXT" and carry_strategic:
+                assert prior_frame is not None
+                frames.append(
+                    build_v32_context_frame_v1(
+                        frame_id=prior_frame["frame_id"],
+                        role=role,
+                        update_mode="CARRIED_FORWARD",
+                        created_at=prior_frame["created_at"],
+                        as_of=prior_frame["as_of"],
+                        available_at=prior_frame["available_at"],
+                        expires_at=prior_frame["expires_at"],
+                        payload_digest=prior_frame["payload_digest"],
+                        source_refs=prior_frame["source_refs"],
+                        dependency_groups=prior_frame["dependency_groups"],
+                        invalidation_event_types=prior_frame[
+                            "invalidation_event_types"
+                        ],
+                        previous_frame=prior_frame,
+                        decision_time=decision_time,
+                    )
+                )
+                continue
+            policy = project_v32_refreshed_frame_policy_v1(
+                role=role,
+                run_id=run_id,
+                decision_time=decision_time,
+                public_market_analysis_bundle=public_market_analysis_bundle,
+            )
             frames.append(
                 build_v32_context_frame_v1(
-                    frame_id=f"v32:{run_id}:{role.lower()}",
+                    frame_id=policy["frame_id"],
                     role=role,
                     update_mode="REFRESHED",
-                    created_at=decision_time,
-                    as_of=public_market_analysis_bundle["as_of"],
-                    available_at=public_market_analysis_bundle["available_at"],
-                    expires_at=_plus_seconds(decision_time, ttl),
-                    payload_digest=canonical_digest(payloads[role]),
-                    source_refs=source_refs,
-                    dependency_groups=dependency_groups,
-                    invalidation_event_types=invalidators,
-                    previous_frame=previous_frames.get(role),
+                    created_at=policy["created_at"],
+                    as_of=policy["as_of"],
+                    available_at=policy["available_at"],
+                    expires_at=policy["expires_at"],
+                    payload_digest=(
+                        strategic_payload_digest
+                        if role == "STRATEGIC_CONTEXT"
+                        else canonical_digest(payloads[role])
+                    ),
+                    source_refs=policy["source_refs"],
+                    dependency_groups=policy["dependency_groups"],
+                    invalidation_event_types=policy[
+                        "invalidation_event_types"
+                    ],
+                    previous_frame=prior_frame,
                     decision_time=decision_time,
                 )
             )
@@ -908,13 +901,25 @@ class LocalV32AnalysisMaterialAdapter:
             state_mode="FULL_CONTEXT" if cycle == 1 else "DELTA_UPDATE",
             previous_state=previous,
             frames=frames,
-            observed_invalidation_events=[],
+            observed_invalidation_events=invalidation_events,
             analysis_clock_interval_seconds=900,
             target_delta_processing_seconds=120,
         )
-        verify_v32_timeframe_context_state_v1(state)
-        if previous is not None:
-            verify_v32_timeframe_context_transition_v1(previous, state)
+        if previous is None:
+            verify_v32_timeframe_context_state_v1(state)
+        else:
+            verify_v32_timeframe_context_transition_v1(
+                previous_state=previous, current_state=state
+            )
+        verify_v32_timeframe_production_policy_v1(
+            timeframe_context_state=state,
+            public_market_analysis_bundle=public_market_analysis_bundle,
+        )
+        verify_v32_timeframe_invalidation_bindings_v1(
+            timeframe_context_state=state,
+            public_market_analysis_bundle=public_market_analysis_bundle,
+            previous_state=previous,
+        )
         return state
 
     def build_proposal_packet(

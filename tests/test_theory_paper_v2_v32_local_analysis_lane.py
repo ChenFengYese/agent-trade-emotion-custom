@@ -51,6 +51,7 @@ from trade_system.theory_paper_v2.infrastructure.v32_dynamic_store import (
 )
 from trade_system.theory_paper_v2.infrastructure.v32_local_analysis_lane import (
     LocalV32AnalysisLane,
+    V32LocalAnalysisLaneError,
     build_v32_required_data_gap_escalations_v1,
 )
 from trade_system.theory_paper_v2.infrastructure.v32_outcome_tick_store import (
@@ -223,8 +224,16 @@ class _FixtureMaterial:
 
 
 class _UnusedMaterial:
-    def __getattr__(self, name):
-        raise AssertionError(f"material port unexpectedly used: {name}")
+    @staticmethod
+    def _unexpected(*args, **kwargs):
+        del args, kwargs
+        raise AssertionError("material port unexpectedly used")
+
+    build_timeframe_context = _unexpected
+    build_proposal_packet = _unexpected
+    lossless_context_package = _unexpected
+    build_authorized_revision_cycle_registry = _unexpected
+    build_outcome_schedule_set = _unexpected
 
 
 class _NeverCollector:
@@ -292,7 +301,7 @@ class V32LocalAnalysisLaneTests(unittest.TestCase):
         )
         return before, permit, opened
 
-    def _full_lane(self, *, material=None):
+    def _full_lane(self, *, material=None, probe_invalid_constructor=False):
         fx = self.fx
         run_id = fx["run_id"]
         source = fx["source"]
@@ -329,20 +338,28 @@ class V32LocalAnalysisLaneTests(unittest.TestCase):
             active_authority=fx["authority_projection"],
         )
         material = _FixtureMaterial(fx) if material is None else material
-        lane = LocalV32AnalysisLane(
-            dynamic_store=dynamic,
-            outcome_store=outcome,
-            source_store=source_store,
-            admitted_source_store=admitted_store,
-            source_collector=collector,
-            mailbox=mailbox,
-            active_authority_projection=fx["authority_projection"],
-            qualification_id_factory=lambda run_id, cycle_index: (
+        lane_arguments = {
+            "dynamic_store": dynamic,
+            "outcome_store": outcome,
+            "source_store": source_store,
+            "admitted_source_store": admitted_store,
+            "source_collector": collector,
+            "mailbox": mailbox,
+            "active_authority_projection": fx["authority_projection"],
+            "qualification_id_factory": lambda run_id, cycle_index: (
                 f"q-{run_id.replace(':', '-')}-{cycle_index:04d}"
             ),
-            clock=_KeyedClock(),
-            material_port=material,
-        )
+            "clock": _KeyedClock(),
+            "material_port": material,
+        }
+        if probe_invalid_constructor:
+            invalid_arguments = dict(lane_arguments)
+            invalid_arguments["clock"] = object()
+            with self.assertRaisesRegex(
+                V32LocalAnalysisLaneError, "CLOCK_INVALID"
+            ):
+                LocalV32AnalysisLane(**invalid_arguments)
+        lane = LocalV32AnalysisLane(**lane_arguments)
         cached_source_replay = {
             "qualification": qualified,
             "admission": fx["market"]["admission_result"],
@@ -364,6 +381,29 @@ class V32LocalAnalysisLaneTests(unittest.TestCase):
             opened,
             cached_source_replay,
         )
+
+    def test_constructor_attestation_rejects_bypass_and_is_not_consumed_by_invalid_input(
+        self,
+    ):
+        lane, dynamic, *_ = self._full_lane(probe_invalid_constructor=True)
+        self.assertIs(lane._dynamic, dynamic)
+        with self.assertRaisesRegex(
+            V32LocalAnalysisLaneError,
+            "ARTIFACT_WRITER_UNAVAILABLE",
+        ):
+            LocalV32AnalysisLane(
+                dynamic_store=dynamic,
+                outcome_store=lane._outcome,
+                source_store=lane._source,
+                admitted_source_store=lane._admitted_source,
+                source_collector=lane._collector,
+                mailbox=lane._mailbox,
+                active_authority_projection=lane._authority,
+                qualification_id_factory=lane._qualification_id_factory,
+                clock=lane._clock,
+                material_port=lane._material,
+                public_evidence_verifier=lane._public,
+            )
 
     @staticmethod
     def _cached_source_patches(cached):

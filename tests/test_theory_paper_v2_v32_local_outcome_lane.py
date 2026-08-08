@@ -30,6 +30,9 @@ from trade_system.theory_paper_v2.infrastructure.v32_outcome_tick_store import (
     LocalV32OutcomeTickStore,
     build_v32_outcome_tick_checkpoint,
 )
+from trade_system.theory_paper_v2.infrastructure.v32_okx_public_outcome_adapter import (
+    OKX_V32_MARK_PRICE_URL,
+)
 from trade_system.theory_paper_v2.infrastructure.v32_tick_supervisor_store import (
     LocalV32TickSupervisorStore,
 )
@@ -90,6 +93,9 @@ class CapturePort:
             "transport_status": "RESPONSE_CAPTURED",
             "source_request_id": attempt["source_request_id"],
             "received_at": self.received_at,
+            "captured_at": self.received_at,
+            "final_url": OKX_V32_MARK_PRICE_URL,
+            "http_status": 200,
             "raw_payload": self.raw,
         }
 

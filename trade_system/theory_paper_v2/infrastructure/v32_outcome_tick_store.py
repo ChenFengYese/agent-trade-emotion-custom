@@ -39,6 +39,11 @@ from ..application.v32_outcome_tick_port import (
     TRANSPORT_FAILURE_SCHEMA_ID,
     V32OutcomeTickPersistenceError,
 )
+from ..application.v32_outcome_tick_composition import (
+    V32OutcomeTickCompositionError,
+    build_v32_outcome_observation_from_durable_prefix_v1,
+    classify_v32_durable_public_mark_raw_v1,
+)
 from ..domain.contracts.canonical import (
     canonical_bytes,
     canonical_digest,
@@ -50,11 +55,12 @@ from ..domain.contracts.canonical import (
 from ..domain.v32_outcome_tick import (
     BATCH_COMPLETION_DIGEST_FIELD,
     BATCH_INTENT_DIGEST_FIELD,
-    COVERAGE_FAILURE_CODES,
     OBSERVATION_TICK_DIGEST_FIELD,
     OUTCOME_RECEIPT_DIGEST_FIELD,
     SCHEDULE_SET_DIGEST_FIELD,
     TICK_ATTEMPT_DIGEST_FIELD,
+    RESPONSE_BACKED_COVERAGE_FAILURE_CODES,
+    TRANSPORT_COVERAGE_FAILURE_CODES,
     verify_v32_outcome_observation_tick,
     verify_v32_outcome_resolution_batch,
     verify_v32_outcome_resolution_batch_intent,
@@ -78,6 +84,10 @@ TOTAL_SCHEDULES = 48
 MAX_TICKS = 48
 MAX_RAW_CAPTURE_BYTES = 1_048_576
 SOURCE_SCOPE = "PUBLIC_NON_ACCOUNT_ONLY"
+OKX_PUBLIC_MARK_PRICE_URL = (
+    "https://www.okx.com/api/v5/public/mark-price"
+    "?instType=SWAP&instId=BTC-USDT-SWAP"
+)
 EXTERNAL_EXECUTION_AUTHORITY = "NONE_LOCAL_SIMULATION"
 
 _HEX_64 = re.compile(r"^[0-9a-f]{64}$")
@@ -283,8 +293,18 @@ def build_v32_public_raw_capture(
     recorded_at: str,
     raw_payload_ref: str,
     raw_payload_sha256: str,
+    http_status: int = 200,
+    response_received_at: str | None = None,
+    capture_completed_at: str | None = None,
+    final_url: str = OKX_PUBLIC_MARK_PRICE_URL,
 ) -> dict[str, Any]:
     attempt_digest = verify_v32_outcome_tick_attempt(attempt)
+    if (
+        isinstance(http_status, bool)
+        or not isinstance(http_status, int)
+        or not 100 <= http_status <= 599
+    ):
+        raise V32OutcomeTickStoreError("V32_RAW_CAPTURE_HTTP_STATUS_INVALID")
     return self_digest(
         {
             "schema_id": RAW_CAPTURE_SCHEMA_ID,
@@ -301,6 +321,16 @@ def build_v32_public_raw_capture(
             "raw_payload_sha256": _digest(
                 raw_payload_sha256, "V32_RAW_CAPTURE_SHA_INVALID"
             ),
+            "http_status": http_status,
+            "response_received_at": _time(
+                response_received_at or recorded_at,
+                "V32_RAW_CAPTURE_RESPONSE_TIME_INVALID",
+            ),
+            "capture_completed_at": _time(
+                capture_completed_at or recorded_at,
+                "V32_RAW_CAPTURE_COMPLETION_TIME_INVALID",
+            ),
+            "final_url": _text(final_url, "V32_RAW_CAPTURE_FINAL_URL_INVALID"),
             "source_scope": SOURCE_SCOPE,
             "external_execution_authority": EXTERNAL_EXECUTION_AUTHORITY,
             "executable": False,
@@ -323,6 +353,10 @@ def verify_v32_public_raw_capture(
         "recorded_at",
         "raw_payload_ref",
         "raw_payload_sha256",
+        "http_status",
+        "response_received_at",
+        "capture_completed_at",
+        "final_url",
         "source_scope",
         "external_execution_authority",
         "executable",
@@ -339,6 +373,10 @@ def verify_v32_public_raw_capture(
             recorded_at=document["recorded_at"],
             raw_payload_ref=document["raw_payload_ref"],
             raw_payload_sha256=_sha256(raw_payload),
+            http_status=document["http_status"],
+            response_received_at=document["response_received_at"],
+            capture_completed_at=document["capture_completed_at"],
+            final_url=document["final_url"],
         )
     except (KeyError, TypeError, ValueError) as exc:
         if isinstance(exc, V32OutcomeTickStoreError):
@@ -353,7 +391,7 @@ def build_v32_public_transport_failure(
     *, attempt: Mapping[str, Any], failure_code: str, failure_at: str
 ) -> dict[str, Any]:
     attempt_digest = verify_v32_outcome_tick_attempt(attempt)
-    if failure_code not in COVERAGE_FAILURE_CODES:
+    if failure_code not in TRANSPORT_COVERAGE_FAILURE_CODES:
         raise V32OutcomeTickStoreError("V32_TRANSPORT_FAILURE_CODE_INVALID")
     return self_digest(
         {
@@ -424,9 +462,23 @@ def build_v32_public_coverage_failure(
     recorded_at: str,
 ) -> dict[str, Any]:
     attempt_digest = verify_v32_outcome_tick_attempt(attempt)
-    if failure_code not in COVERAGE_FAILURE_CODES:
+    if failure_code not in RESPONSE_BACKED_COVERAGE_FAILURE_CODES:
         raise V32OutcomeTickStoreError("V32_COVERAGE_FAILURE_CODE_INVALID")
     raw_digest = verify_self_digest(raw_capture, RAW_CAPTURE_DIGEST_FIELD)
+    http_status = raw_capture.get("http_status")
+    if failure_code == "PUBLIC_PROVIDER_UNAVAILABLE":
+        if http_status != 429 and not (
+            isinstance(http_status, int)
+            and not isinstance(http_status, bool)
+            and 500 <= http_status <= 599
+        ):
+            raise V32OutcomeTickStoreError(
+                "V32_COVERAGE_FAILURE_HTTP_STATUS_MISMATCH"
+            )
+    elif http_status != 200:
+        raise V32OutcomeTickStoreError(
+            "V32_COVERAGE_FAILURE_HTTP_STATUS_MISMATCH"
+        )
     return self_digest(
         {
             "schema_id": COVERAGE_FAILURE_SCHEMA_ID,
@@ -613,6 +665,116 @@ def verify_v32_public_mark_parse_receipt(
     ):
         raise V32OutcomeTickStoreError("V32_PARSE_RECEIPT_TIME_ORDER_INVALID")
     return supplied
+
+
+def _verify_v32_normalization_semantics(
+    document: Mapping[str, Any],
+    *,
+    normalization_kind: str,
+    attempt: Mapping[str, Any],
+    evidence: Mapping[str, Any],
+    raw_payload: bytes | None,
+) -> None:
+    """Recompute normalization from durable evidence and require exact equality."""
+
+    evidence_schema = evidence.get("schema_id")
+    if normalization_kind == "TRANSPORT_FAILURE":
+        if evidence_schema != TRANSPORT_FAILURE_SCHEMA_ID or raw_payload is not None:
+            raise V32OutcomeTickStoreError(
+                "V32_TICK_STORE_TRANSPORT_NORMALIZATION_EVIDENCE_INVALID"
+            )
+        verify_v32_public_transport_failure(document, attempt=attempt)
+        if dict(document) != dict(evidence):
+            raise V32OutcomeTickStoreError(
+                "V32_TICK_STORE_TRANSPORT_NORMALIZATION_MISMATCH"
+            )
+        return
+    if evidence_schema != RAW_CAPTURE_SCHEMA_ID or not isinstance(
+        raw_payload, bytes
+    ):
+        raise V32OutcomeTickStoreError(
+            "V32_TICK_STORE_RESPONSE_NORMALIZATION_EVIDENCE_INVALID"
+        )
+    if normalization_kind == "OBSERVED_PARSE":
+        verify_v32_public_mark_parse_receipt(
+            document, attempt=attempt, raw_capture=evidence
+        )
+    elif normalization_kind == "COVERAGE_FAILURE":
+        verify_v32_public_coverage_failure(
+            document, attempt=attempt, raw_capture=evidence
+        )
+    else:
+        raise V32OutcomeTickStoreError(
+            "V32_TICK_STORE_NORMALIZATION_KIND_INVALID"
+        )
+    try:
+        expected_kind, normalized = classify_v32_durable_public_mark_raw_v1(
+            attempt=attempt,
+            raw_capture=evidence,
+            raw_payload=raw_payload,
+        )
+    except V32OutcomeTickCompositionError as exc:
+        raise V32OutcomeTickStoreError(
+            "V32_TICK_STORE_DURABLE_RAW_NORMALIZATION_INVALID:"
+            f"{exc.failure_code}"
+        ) from exc
+    if expected_kind != normalization_kind:
+        raise V32OutcomeTickStoreError(
+            "V32_TICK_STORE_NORMALIZATION_KIND_MISMATCH"
+        )
+    if expected_kind == "OBSERVED_PARSE":
+        expected = build_v32_public_mark_parse_receipt(
+            attempt=attempt,
+            raw_capture=evidence,
+            value=normalized["value"],
+            provider_as_of=normalized["provider_as_of"],
+            available_at=normalized["available_at"],
+            recorded_at=normalized["recorded_at"],
+        )
+    else:
+        expected = build_v32_public_coverage_failure(
+            attempt=attempt,
+            raw_capture=evidence,
+            failure_code=normalized["failure_code"],
+            recorded_at=normalized["recorded_at"],
+        )
+    if dict(document) != expected:
+        raise V32OutcomeTickStoreError(
+            "V32_TICK_STORE_NORMALIZATION_SEMANTIC_MISMATCH"
+        )
+
+
+def _verify_v32_observation_prefix_semantics(
+    observation_tick: Mapping[str, Any],
+    *,
+    attempt: Mapping[str, Any],
+    evidence: Mapping[str, Any],
+    evidence_binding: Mapping[str, Any],
+    normalization: Mapping[str, Any],
+    normalization_binding: Mapping[str, Any],
+) -> str:
+    """Require the observation to be the exact projection of its prefix."""
+
+    digest = verify_v32_outcome_observation_tick(
+        observation_tick, attempt=attempt
+    )
+    try:
+        expected = build_v32_outcome_observation_from_durable_prefix_v1(
+            attempt=attempt,
+            evidence_document=evidence,
+            evidence_binding=evidence_binding,
+            normalization_document=normalization,
+            normalization_binding=normalization_binding,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise V32OutcomeTickStoreError(
+            "V32_TICK_STORE_OBSERVATION_PREFIX_INVALID"
+        ) from exc
+    if dict(observation_tick) != expected:
+        raise V32OutcomeTickStoreError(
+            "V32_TICK_STORE_OBSERVATION_PREFIX_MISMATCH"
+        )
+    return digest
 
 
 class LocalV32OutcomeTickStore:
@@ -835,6 +997,7 @@ class LocalV32OutcomeTickStore:
                     binding,
                     attempt=attempt_documents[index - 1],
                     evidence=evidence_documents[index - 1][0],
+                    raw_payload=evidence_documents[index - 1][1],
                     expected_tick=index,
                 )
             )
@@ -844,6 +1007,10 @@ class LocalV32OutcomeTickStore:
                 self._verify_observation_binding(
                     binding,
                     attempt=attempt_documents[index - 1],
+                    evidence=evidence_documents[index - 1][0],
+                    evidence_binding=evidence[index - 1],
+                    normalization=normalization_documents[index - 1],
+                    normalization_binding=normalization[index - 1],
                     expected_tick=index,
                 )
             )
@@ -1234,11 +1401,18 @@ class LocalV32OutcomeTickStore:
         return root, f"{root}/raw.bin", f"{root}/capture.json"
 
     def _publish_raw_bundle(
-        self, *, attempt: Mapping[str, Any], raw_payload: bytes, recorded_at: str
+        self,
+        *,
+        attempt: Mapping[str, Any],
+        raw_payload: bytes,
+        recorded_at: str,
+        http_status: int = 200,
+        response_received_at: str | None = None,
+        capture_completed_at: str | None = None,
+        final_url: str = OKX_PUBLIC_MARK_PRICE_URL,
     ) -> tuple[Mapping[str, Any], dict[str, Any]]:
         if (
             not isinstance(raw_payload, bytes)
-            or not raw_payload
             or len(raw_payload) > MAX_RAW_CAPTURE_BYTES
         ):
             raise V32OutcomeTickStoreError("V32_TICK_STORE_RAW_PAYLOAD_INVALID")
@@ -1252,6 +1426,10 @@ class LocalV32OutcomeTickStore:
             recorded_at=recorded_at,
             raw_payload_ref=raw_ref,
             raw_payload_sha256=_sha256(raw_payload),
+            http_status=http_status,
+            response_received_at=response_received_at,
+            capture_completed_at=capture_completed_at,
+            final_url=final_url,
         )
         if bundle_path.exists():
             durable, durable_raw = self._load_raw_bundle(
@@ -1341,6 +1519,10 @@ class LocalV32OutcomeTickStore:
         tick_index: int,
         raw_payload: bytes,
         recorded_at: str,
+        http_status: int = 200,
+        response_received_at: str | None = None,
+        capture_completed_at: str | None = None,
+        final_url: str = OKX_PUBLIC_MARK_PRICE_URL,
     ) -> Mapping[str, Any]:
         tick = _positive_int(
             tick_index, "V32_TICK_STORE_TICK_INVALID", maximum=MAX_TICKS
@@ -1366,7 +1548,13 @@ class LocalV32OutcomeTickStore:
                     "V32_TICK_STORE_EVIDENCE_WRITE_ONCE_CONFLICT"
                 )
             capture, binding = self._publish_raw_bundle(
-                attempt=attempt, raw_payload=raw_payload, recorded_at=recorded_at
+                attempt=attempt,
+                raw_payload=raw_payload,
+                recorded_at=recorded_at,
+                http_status=http_status,
+                response_received_at=response_received_at,
+                capture_completed_at=capture_completed_at,
+                final_url=final_url,
             )
             if len(current["evidence_bindings"]) == tick:
                 if current["evidence_bindings"][tick - 1] != binding:
@@ -1636,7 +1824,7 @@ class LocalV32OutcomeTickStore:
             attempt = self._verify_attempt_binding(
                 current["attempt_bindings"][tick - 1], expected_tick=tick
             )
-            evidence, _ = self._verify_evidence_binding(
+            evidence, raw_payload = self._verify_evidence_binding(
                 current["evidence_bindings"][tick - 1],
                 attempt=attempt,
                 expected_tick=tick,
@@ -1644,27 +1832,23 @@ class LocalV32OutcomeTickStore:
             if normalization_kind == "OBSERVED_PARSE":
                 digest_field = PARSE_RECEIPT_DIGEST_FIELD
                 relative_ref = f"{self._tick_root(tick)}/parse-receipt.json"
-                verify_v32_public_mark_parse_receipt(
-                    document, attempt=attempt, raw_capture=evidence
-                )
             elif normalization_kind == "COVERAGE_FAILURE":
                 digest_field = COVERAGE_FAILURE_DIGEST_FIELD
                 relative_ref = f"{self._tick_root(tick)}/coverage-failure.json"
-                verify_v32_public_coverage_failure(
-                    document, attempt=attempt, raw_capture=evidence
-                )
             elif normalization_kind == "TRANSPORT_FAILURE":
                 digest_field = TRANSPORT_FAILURE_DIGEST_FIELD
                 relative_ref = f"{self._tick_root(tick)}/transport-failure.json"
-                verify_v32_public_transport_failure(document, attempt=attempt)
-                if evidence != dict(document):
-                    raise V32OutcomeTickStoreError(
-                        "V32_TICK_STORE_TRANSPORT_NORMALIZATION_MISMATCH"
-                    )
             else:
                 raise V32OutcomeTickStoreError(
                     "V32_TICK_STORE_NORMALIZATION_KIND_INVALID"
                 )
+            _verify_v32_normalization_semantics(
+                document,
+                normalization_kind=normalization_kind,
+                attempt=attempt,
+                evidence=evidence,
+                raw_payload=raw_payload,
+            )
             base = self._write_document(
                 relative_ref=relative_ref,
                 document=document,
@@ -1701,6 +1885,7 @@ class LocalV32OutcomeTickStore:
         *,
         attempt: Mapping[str, Any],
         evidence: Mapping[str, Any],
+        raw_payload: bytes | None,
         expected_tick: int,
     ) -> Mapping[str, Any]:
         expected_fields = {
@@ -1722,24 +1907,13 @@ class LocalV32OutcomeTickStore:
             )
         document = self._read_generic_binding(binding)
         kind = binding.get("normalization_kind")
-        if kind == "OBSERVED_PARSE":
-            verify_v32_public_mark_parse_receipt(
-                document, attempt=attempt, raw_capture=evidence
-            )
-        elif kind == "COVERAGE_FAILURE":
-            verify_v32_public_coverage_failure(
-                document, attempt=attempt, raw_capture=evidence
-            )
-        elif kind == "TRANSPORT_FAILURE":
-            verify_v32_public_transport_failure(document, attempt=attempt)
-            if document != dict(evidence):
-                raise V32OutcomeTickStoreError(
-                    "V32_TICK_STORE_TRANSPORT_NORMALIZATION_MISMATCH"
-                )
-        else:
-            raise V32OutcomeTickStoreError(
-                "V32_TICK_STORE_NORMALIZATION_KIND_INVALID"
-            )
+        _verify_v32_normalization_semantics(
+            document,
+            normalization_kind=kind,
+            attempt=attempt,
+            evidence=evidence,
+            raw_payload=raw_payload,
+        )
         return document
 
     def load_normalization(
@@ -1755,7 +1929,7 @@ class LocalV32OutcomeTickStore:
             attempt = self._verify_attempt_binding(
                 checkpoint["attempt_bindings"][tick - 1], expected_tick=tick
             )
-            evidence, _ = self._verify_evidence_binding(
+            evidence, raw_payload = self._verify_evidence_binding(
                 checkpoint["evidence_bindings"][tick - 1],
                 attempt=attempt,
                 expected_tick=tick,
@@ -1765,6 +1939,7 @@ class LocalV32OutcomeTickStore:
                 binding,
                 attempt=attempt,
                 evidence=evidence,
+                raw_payload=raw_payload,
                 expected_tick=tick,
             )
             return document, dict(binding)
@@ -1792,8 +1967,27 @@ class LocalV32OutcomeTickStore:
             attempt = self._verify_attempt_binding(
                 current["attempt_bindings"][tick - 1], expected_tick=tick
             )
-            digest = verify_v32_outcome_observation_tick(
-                observation_tick, attempt=attempt
+            evidence_binding = current["evidence_bindings"][tick - 1]
+            evidence, raw_payload = self._verify_evidence_binding(
+                evidence_binding,
+                attempt=attempt,
+                expected_tick=tick,
+            )
+            normalization_binding = current["normalization_bindings"][tick - 1]
+            normalization = self._verify_normalization_binding(
+                normalization_binding,
+                attempt=attempt,
+                evidence=evidence,
+                raw_payload=raw_payload,
+                expected_tick=tick,
+            )
+            digest = _verify_v32_observation_prefix_semantics(
+                observation_tick,
+                attempt=attempt,
+                evidence=evidence,
+                evidence_binding=evidence_binding,
+                normalization=normalization,
+                normalization_binding=normalization_binding,
             )
             relative_ref = f"{self._tick_root(tick)}/observation-tick.json"
             base = self._write_document(
@@ -1831,6 +2025,10 @@ class LocalV32OutcomeTickStore:
         binding: Mapping[str, Any],
         *,
         attempt: Mapping[str, Any],
+        evidence: Mapping[str, Any],
+        evidence_binding: Mapping[str, Any],
+        normalization: Mapping[str, Any],
+        normalization_binding: Mapping[str, Any],
         expected_tick: int,
     ) -> Mapping[str, Any]:
         expected_ref = f"{self._tick_root(expected_tick)}/observation-tick.json"
@@ -1852,7 +2050,14 @@ class LocalV32OutcomeTickStore:
                 "V32_TICK_STORE_OBSERVATION_BINDING_INVALID"
             )
         document = self._read_generic_binding(binding)
-        digest = verify_v32_outcome_observation_tick(document, attempt=attempt)
+        digest = _verify_v32_observation_prefix_semantics(
+            document,
+            attempt=attempt,
+            evidence=evidence,
+            evidence_binding=evidence_binding,
+            normalization=normalization,
+            normalization_binding=normalization_binding,
+        )
         if digest != binding["semantic_digest"]:
             raise V32OutcomeTickStoreError(
                 "V32_TICK_STORE_OBSERVATION_BINDING_INVALID"
@@ -1872,9 +2077,27 @@ class LocalV32OutcomeTickStore:
             attempt = self._verify_attempt_binding(
                 checkpoint["attempt_bindings"][tick - 1], expected_tick=tick
             )
+            evidence_binding = checkpoint["evidence_bindings"][tick - 1]
+            evidence, raw_payload = self._verify_evidence_binding(
+                evidence_binding,
+                attempt=attempt,
+                expected_tick=tick,
+            )
+            normalization_binding = checkpoint["normalization_bindings"][tick - 1]
+            normalization = self._verify_normalization_binding(
+                normalization_binding,
+                attempt=attempt,
+                evidence=evidence,
+                raw_payload=raw_payload,
+                expected_tick=tick,
+            )
             return self._verify_observation_binding(
                 checkpoint["observation_tick_bindings"][tick - 1],
                 attempt=attempt,
+                evidence=evidence,
+                evidence_binding=evidence_binding,
+                normalization=normalization,
+                normalization_binding=normalization_binding,
                 expected_tick=tick,
             )
 
@@ -1899,9 +2122,27 @@ class LocalV32OutcomeTickStore:
             attempt = self._verify_attempt_binding(
                 current["attempt_bindings"][tick - 1], expected_tick=tick
             )
+            evidence_binding = current["evidence_bindings"][tick - 1]
+            evidence, raw_payload = self._verify_evidence_binding(
+                evidence_binding,
+                attempt=attempt,
+                expected_tick=tick,
+            )
+            normalization_binding = current["normalization_bindings"][tick - 1]
+            normalization = self._verify_normalization_binding(
+                normalization_binding,
+                attempt=attempt,
+                evidence=evidence,
+                raw_payload=raw_payload,
+                expected_tick=tick,
+            )
             observation = self._verify_observation_binding(
                 current["observation_tick_bindings"][tick - 1],
                 attempt=attempt,
+                evidence=evidence,
+                evidence_binding=evidence_binding,
+                normalization=normalization,
+                normalization_binding=normalization_binding,
                 expected_tick=tick,
             )
             schedule_sets = [
@@ -2097,9 +2338,27 @@ class LocalV32OutcomeTickStore:
             attempt = self._verify_attempt_binding(
                 current["attempt_bindings"][tick - 1], expected_tick=tick
             )
+            evidence_binding = current["evidence_bindings"][tick - 1]
+            evidence, raw_payload = self._verify_evidence_binding(
+                evidence_binding,
+                attempt=attempt,
+                expected_tick=tick,
+            )
+            normalization_binding = current["normalization_bindings"][tick - 1]
+            normalization = self._verify_normalization_binding(
+                normalization_binding,
+                attempt=attempt,
+                evidence=evidence,
+                raw_payload=raw_payload,
+                expected_tick=tick,
+            )
             observation = self._verify_observation_binding(
                 current["observation_tick_bindings"][tick - 1],
                 attempt=attempt,
+                evidence=evidence,
+                evidence_binding=evidence_binding,
+                normalization=normalization,
+                normalization_binding=normalization_binding,
                 expected_tick=tick,
             )
             durable_schedule_sets = [

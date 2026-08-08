@@ -61,6 +61,9 @@ from trade_system.theory_paper_v2.infrastructure.v32_outcome_tick_store import (
     LocalV32OutcomeTickStore,
     build_v32_outcome_tick_checkpoint,
 )
+from trade_system.theory_paper_v2.infrastructure.v32_okx_public_outcome_adapter import (
+    OKX_V32_MARK_PRICE_URL,
+)
 from trade_system.theory_paper_v2.infrastructure.v32_tick_supervisor_store import (
     LocalV32TickSupervisorStore,
 )
@@ -138,6 +141,32 @@ class ForgedFullShapeCompletePort(MalformedCompletePort):
         return result
 
 
+class TypedFailingPort:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def advance_once(self, **kwargs):
+        self.calls += 1
+        cause = OSError("V32_OKX_TRANSPORT_SERVER_TIME_FAILED")
+        cause.failure_code = "V32_OKX_TRANSPORT_SERVER_TIME_FAILED"
+        cause.failure_context = {
+            "failure_codes": [
+                "V32_OKX_TRANSPORT_SERVER_TIME_FAILED",
+                "PUBLIC_TIMEOUT",
+            ]
+        }
+        top = ValueError("V32_PUBLIC_SOURCE_TRANSPORT_FAILED")
+        top.failure_code = "V32_PUBLIC_SOURCE_TRANSPORT_FAILED"
+        top.failure_evidence_binding = {
+            "path": "runtime/source/transport-failure.json",
+            "schema_id": "theory_paper_v32_public_source_transport_failure_v1",
+            "digest_field": "public_source_transport_failure_digest",
+            "semantic_digest": "a" * 64,
+            "physical_sha256": "b" * 64,
+        }
+        raise top from cause
+
+
 class CapturePort:
     def __init__(self) -> None:
         self.calls = 0
@@ -164,6 +193,9 @@ class CapturePort:
             "transport_status": "RESPONSE_CAPTURED",
             "source_request_id": attempt["source_request_id"],
             "received_at": "2026-08-07T01:00:02Z",
+            "captured_at": "2026-08-07T01:00:02Z",
+            "final_url": OKX_V32_MARK_PRICE_URL,
+            "http_status": 200,
             "raw_payload": raw,
         }
 
@@ -261,6 +293,64 @@ class V32ActualCapabilityQualificationControllerTests(unittest.TestCase):
         self.assertEqual("FAILED_CLOSED", failed["checkpoint"]["status"])
         self.assertEqual("NO_ADVANCE_TERMINAL", terminal["boundary_kind"])
         self.assertEqual(failed["checkpoint"], terminal["checkpoint"])
+
+    def test_typed_failure_chain_is_stable_and_terminal_without_exception_prose(self):
+        controller = LocalV32ActualCapabilityQualificationControllerStore(
+            self.project, "typed-failure-controller"
+        )
+        port = TypedFailingPort()
+        ports = {
+            capability: port
+            for capability in ("PUBLIC_SOURCE", "CURRENT_CODEX", "OUTCOME_MONITOR")
+        }
+        clock = SequenceClock(
+            [
+                "2026-08-07T00:13:30Z",
+                "2026-08-07T00:13:59Z",
+                "2026-08-07T00:14:01Z",
+            ]
+        )
+        for _ in range(2):
+            self._advance_controller(
+                controller=controller,
+                ports=ports,
+                clock=clock,
+                controller_id="typed-failure-controller",
+            )
+        failed = self._advance_controller(
+            controller=controller,
+            ports=ports,
+            clock=clock,
+            controller_id="typed-failure-controller",
+        )
+        terminal = self._advance_controller(
+            controller=controller,
+            ports=ports,
+            clock=clock,
+            controller_id="typed-failure-controller",
+        )
+        self.assertEqual(1, port.calls)
+        self.assertEqual(
+            "ATTEMPT_FAILED:PUBLIC_SOURCE:"
+            "V32_PUBLIC_SOURCE_TRANSPORT_FAILED:"
+            "V32_OKX_TRANSPORT_SERVER_TIME_FAILED:PUBLIC_TIMEOUT",
+            failed["checkpoint"]["failure_code"],
+        )
+        self.assertNotIn("ValueError", failed["checkpoint"]["failure_code"])
+        self.assertEqual(
+            {
+                "path": "runtime/source/transport-failure.json",
+                "schema_id": (
+                    "theory_paper_v32_public_source_transport_failure_v1"
+                ),
+                "digest_field": "public_source_transport_failure_digest",
+                "semantic_digest": "a" * 64,
+                "physical_sha256": "b" * 64,
+            },
+            failed["checkpoint"]["failure_evidence_binding"],
+        )
+        self.assertEqual("NO_ADVANCE_TERMINAL", terminal["boundary_kind"])
+        self.assertEqual(1, port.calls)
 
     def test_resume_fields_are_paired_and_complete_clears_resume_state(self):
         pending = PendingPort().advance_once(
@@ -589,6 +679,11 @@ class V32ActualCapabilityQualificationControllerTests(unittest.TestCase):
         self.assertEqual("NO_ADVANCE_TERMINAL", terminal["boundary_kind"])
         self.assertEqual(failed["checkpoint"], terminal["checkpoint"])
         self.assertEqual(1, seal.call_count)
+        self.assertEqual(
+            "QUALIFICATION_SEAL_FAILED:UNCLASSIFIED_STRUCTURAL_FAILURE",
+            failed["checkpoint"]["failure_code"],
+        )
+        self.assertNotIn("RuntimeError", failed["checkpoint"]["failure_code"])
         self.assertEqual(
             ready["revision"] + 2,
             len(list(controller.events.glob("*.json"))),

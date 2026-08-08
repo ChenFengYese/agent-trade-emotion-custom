@@ -12,6 +12,7 @@ from .v32_public_market_graph_projection import (
     verify_v32_verified_graph_dependency_registry_v1,
 )
 from .v32_public_source_collector import (
+    verify_durable_v32_public_component_no_response_failure_v1,
     verify_durable_v32_public_source_qualification,
     verify_v32_public_market_analysis_bundle,
 )
@@ -46,6 +47,26 @@ class V32InfrastructurePublicEvidenceVerifier:
         except (TypeError, ValueError) as exc:
             raise V32PublicEvidenceVerificationError(
                 "V32_PUBLIC_EVIDENCE_SOURCE_QUALIFICATION_INVALID"
+            ) from exc
+
+    def replay_durable_component_no_response_failure(
+        self,
+        *,
+        store: Any,
+        qualification_id: str,
+        component_id: str,
+        binding: Mapping[str, str],
+    ) -> Mapping[str, Any]:
+        try:
+            return verify_durable_v32_public_component_no_response_failure_v1(
+                store=store,
+                qualification_id=qualification_id,
+                component_id=component_id,
+                binding=binding,
+            )
+        except (TypeError, ValueError) as exc:
+            raise V32PublicEvidenceVerificationError(
+                "V32_PUBLIC_EVIDENCE_COMPONENT_FAILURE_INVALID"
             ) from exc
 
     def verify_public_market_graph_projection(

@@ -52,10 +52,17 @@ from trade_system.theory_paper_v2.domain.governance.v32_workspace_freeze import 
     build_v32_workspace_freeze_receipt_v1,
 )
 from trade_system.theory_paper_v2.domain.governance.v32_preflight_gate_subject import (
+    DIGEST_FIELD as PREFLIGHT_SUBJECT_DIGEST_FIELD,
+    FAILED_PRE_NETWORK_SUBJECT_DIGESTS,
     GATE_ANCHOR_ROLES,
     GATE_IMPLEMENTATION_PATHS,
     PRODUCTION_ROOT_PATHS,
     build_v32_typed_preflight_gate_subject_v1,
+    verify_v32_typed_preflight_gate_subject_v1,
+)
+from trade_system.theory_paper_v2.domain.governance.v32_qualification_identity import (
+    FAILED_V32_QUALIFICATION_RUN_ID,
+    FAILED_V32_TARGET_RUN_ID,
 )
 from trade_system.theory_paper_v2.domain.v31_sentiment_native_projection_v2 import (
     build_v31_native_sentiment_source_registry,
@@ -120,6 +127,7 @@ from trade_system.theory_paper_v2.infrastructure.authority.v32_current_research 
     V32_CURRENT_RESEARCH_AUTHORITY_PATH,
     V32CurrentResearchAuthorityError,
     load_v32_current_research_authority,
+    replay_v32_actual_capability_qualification_receipt,
 )
 from trade_system.theory_paper_v2.infrastructure.authority import (
     v32_current_research as loader_implementation,
@@ -128,6 +136,7 @@ from trade_system.theory_paper_v2.infrastructure.authority import (
 
 TARGET_RUN = "v32-target-btcusdt-20260807t001200z"
 QUALIFICATION_RUN = "v32-qualification-btcusdt-20260807t000600z"
+AUTHORITY_ROOT = f".runtime/v32/qualifications/{QUALIFICATION_RUN}"
 LOADER_MODULE = (
     "trade_system.theory_paper_v2.infrastructure.authority.v32_current_research"
 )
@@ -242,7 +251,7 @@ def build_gate_evidence_set(
             )
             subject_binding = write_document(
                 root,
-                f"config/v32/{directory}/subjects/{gate_id.lower()}.json",
+                f"{AUTHORITY_ROOT}/{directory}/subjects/{gate_id.lower()}.json",
                 subject,
             )
         else:
@@ -257,7 +266,7 @@ def build_gate_evidence_set(
         )
         gate_binding = write_document(
             root,
-            f"config/v32/{directory}/gates/{gate_id.lower()}.json",
+            f"{AUTHORITY_ROOT}/{directory}/gates/{gate_id.lower()}.json",
             gate,
         )
         subjects[gate_id] = subject
@@ -377,7 +386,7 @@ def build_fixture(
     )
     theory_semantic_document_binding = write_document(
         root,
-        "config/v32/theory-semantic-document.json",
+        f"{AUTHORITY_ROOT}/theory-semantic-document.json",
         theory_semantic_document,
     )
 
@@ -477,7 +486,7 @@ def build_fixture(
         ignored_runtime_roots=[".runtime"],
     )
     workspace_binding = write_document(
-        root, "config/v32/support/workspace-freeze.json", workspace
+        root, f"{AUTHORITY_ROOT}/support/workspace-freeze.json", workspace
     )
 
     association = build_v32_association_preregistration(
@@ -485,7 +494,7 @@ def build_fixture(
         frozen_at="2026-08-07T00:00:00Z",
     )
     association_binding = write_document(
-        root, "config/v32/support/association.json", association
+        root, f"{AUTHORITY_ROOT}/support/association.json", association
     )
     evaluation = build_v32_evaluation_contract(
         association_preregistration=association,
@@ -493,7 +502,7 @@ def build_fixture(
         frozen_at="2026-08-07T00:00:00Z",
     )
     evaluation_binding = write_document(
-        root, "config/v32/support/evaluation.json", evaluation
+        root, f"{AUTHORITY_ROOT}/support/evaluation.json", evaluation
     )
     clock = build_v32_clock_and_tick_policy_v1(
         run_scope_id=TARGET_RUN,
@@ -503,25 +512,25 @@ def build_fixture(
         clock["analysis_clock"]["minimum_decision_spacing_seconds"] = 1
         clock = self_digest(clock, CLOCK_DIGEST_FIELD)
     clock_binding = write_document(
-        root, "config/v32/support/clock.json", clock
+        root, f"{AUTHORITY_ROOT}/support/clock.json", clock
     )
     outcome_adapter = build_v32_public_outcome_adapter_contract_v1(
         run_scope_id=TARGET_RUN,
         frozen_at="2026-08-07T00:00:00Z",
     )
     outcome_adapter_binding = write_document(
-        root, "config/v32/support/outcome-adapter.json", outcome_adapter
+        root, f"{AUTHORITY_ROOT}/support/outcome-adapter.json", outcome_adapter
     )
     recovery = build_v32_recovery_supervision_policy_v1(
         policy_id="v32-recovery-policy-fixture",
         frozen_at="2026-08-07T00:00:00Z",
     )
     recovery_binding = write_document(
-        root, "config/v32/support/recovery.json", recovery
+        root, f"{AUTHORITY_ROOT}/support/recovery.json", recovery
     )
     twelve_axis = build_v31_native_sentiment_source_registry()
     twelve_axis_binding = write_document(
-        root, "config/v32/support/twelve-axis.json", twelve_axis
+        root, f"{AUTHORITY_ROOT}/support/twelve-axis.json", twelve_axis
     )
 
     context = build_v32_context_compaction_policy_v1(
@@ -554,31 +563,31 @@ def build_fixture(
     component_bindings = {
         "context_compaction_policy": write_revision_document(
             root,
-            "config/v32/support/revision/context.json",
+            f"{AUTHORITY_ROOT}/support/revision/context.json",
             context,
             CONTEXT_POLICY_DIGEST_FIELD,
         ),
         "unknown_subjective_policy": write_revision_document(
             root,
-            "config/v32/support/revision/unknown.json",
+            f"{AUTHORITY_ROOT}/support/revision/unknown.json",
             unknown,
             UNKNOWN_POLICY_DIGEST_FIELD,
         ),
         "data_gap_manual_policy": write_revision_document(
             root,
-            "config/v32/support/revision/data-gap.json",
+            f"{AUTHORITY_ROOT}/support/revision/data-gap.json",
             data_gap,
             DATA_GAP_POLICY_DIGEST_FIELD,
         ),
         "cycle_audit_policy": write_revision_document(
             root,
-            "config/v32/support/revision/audit.json",
+            f"{AUTHORITY_ROOT}/support/revision/audit.json",
             audit,
             AUDIT_POLICY_DIGEST_FIELD,
         ),
         "environment_capability_profile": write_revision_document(
             root,
-            "config/v32/support/revision/environment.json",
+            f"{AUTHORITY_ROOT}/support/revision/environment.json",
             environment,
             ENVIRONMENT_DIGEST_FIELD,
         ),
@@ -607,7 +616,7 @@ def build_fixture(
         ],
     )
     revision_support_binding = write_document(
-        root, "config/v32/support/revision-bundle.json", revision_support
+        root, f"{AUTHORITY_ROOT}/support/revision-bundle.json", revision_support
     )
 
     support_documents = {
@@ -665,7 +674,7 @@ def build_fixture(
         support_bindings=support_digests,
     )
     contract_binding = write_document(
-        root, "config/v32/experiment-contract.json", contract
+        root, f"{AUTHORITY_ROOT}/experiment-contract.json", contract
     )
     approval = build_v32_theory_approval_receipt_v1(
         approval_id="v32-approval-fixture",
@@ -676,7 +685,9 @@ def build_fixture(
             THEORY_DOCUMENT_DIGEST_FIELD
         ],
     )
-    approval_binding = write_document(root, "config/v32/theory-approval.json", approval)
+    approval_binding = write_document(
+        root, f"{AUTHORITY_ROOT}/theory-approval.json", approval
+    )
     manifest = build_v32_runtime_manifest_v1(
         manifest_id="v32-manifest-fixture",
         created_at="2026-08-07T00:03:00Z",
@@ -691,7 +702,9 @@ def build_fixture(
         fresh_trace_paths=trace,
         implementation_bindings=implementation_bindings,
     )
-    manifest_binding = write_document(root, "config/v32/runtime-manifest.json", manifest)
+    manifest_binding = write_document(
+        root, f"{AUTHORITY_ROOT}/runtime-manifest.json", manifest
+    )
 
     (
         qualification_gate_subjects,
@@ -730,7 +743,7 @@ def build_fixture(
         predecessor_retirement_digest=None,
     )
     qualification_phase_binding = write_document(
-        root, "config/v32/qualification/phase-a.json", qualification_phase
+        root, f"{AUTHORITY_ROOT}/qualification/phase-a.json", qualification_phase
     )
     qualification_authorization = build_v32_authorization_receipt_v1(
         authorization_id="v32-qualification-authorization",
@@ -746,7 +759,7 @@ def build_fixture(
     )
     qualification_authorization_binding = write_document(
         root,
-        "config/v32/qualification/authorization.json",
+        f"{AUTHORITY_ROOT}/qualification/authorization.json",
         qualification_authorization,
     )
     qualification_authority = build_v32_authority_v1(
@@ -764,7 +777,7 @@ def build_fixture(
         qualification_retirement_binding=None,
     )
     qualification_authority_binding = write_document(
-        root, "config/v32/qualification/authority.json", qualification_authority
+        root, f"{AUTHORITY_ROOT}/qualification/authority.json", qualification_authority
     )
     capability_roots: dict[str, dict] = {}
     capability_root_bindings: dict[str, dict] = {}
@@ -789,9 +802,10 @@ def build_fixture(
             },
             "full_replay_fixture_digest",
         )
+        slug = capability.lower().replace("_", "-")
         root_binding = write_document(
             root,
-            f"config/v32/qualification/actual/{capability.lower()}-root.json",
+            f"{AUTHORITY_ROOT}/evidence/roots/{slug}.json",
             root_document,
         )
         started_at, completed_at = capability_times[capability]
@@ -807,7 +821,7 @@ def build_fixture(
         )
         receipt_binding = write_document(
             root,
-            f"config/v32/qualification/actual/{capability.lower()}-receipt.json",
+            f"{AUTHORITY_ROOT}/evidence/seal-bundle/receipts/{slug}.json",
             receipt,
         )
         capability_roots[capability] = root_document
@@ -824,7 +838,9 @@ def build_fixture(
         capability_evidence_bindings=actual_capability_receipt_bindings,
     )
     qualification_receipt_binding = write_document(
-        root, "config/v32/qualification/capability-receipt.json", qualification_receipt
+        root,
+        f"{AUTHORITY_ROOT}/evidence/seal-bundle/qualification-receipt.json",
+        qualification_receipt,
     )
     retirement = build_v32_qualification_retirement_receipt_v1(
         retirement_id="v32-qualification-retirement",
@@ -835,7 +851,7 @@ def build_fixture(
         qualification_receipt_binding=qualification_receipt_binding,
     )
     retirement_binding = write_document(
-        root, "config/v32/qualification/retirement.json", retirement
+        root, f"{AUTHORITY_ROOT}/qualification/retirement.json", retirement
     )
 
     (
@@ -881,7 +897,7 @@ def build_fixture(
         ],
     )
     target_phase_binding = write_document(
-        root, "config/v32/target/phase-a.json", target_phase
+        root, f"{AUTHORITY_ROOT}/target/phase-a.json", target_phase
     )
     target_authorization = build_v32_authorization_receipt_v1(
         authorization_id="v32-target-authorization",
@@ -896,7 +912,7 @@ def build_fixture(
         qualification_retirement_binding=retirement_binding,
     )
     target_authorization_binding = write_document(
-        root, "config/v32/target/authorization.json", target_authorization
+        root, f"{AUTHORITY_ROOT}/target/authorization.json", target_authorization
     )
     target_authority = build_v32_authority_v1(
         authority_id="v32-target-authority",
@@ -1035,6 +1051,59 @@ class V32CurrentResearchAuthorityTests(unittest.TestCase):
                     (actual_binding["schema_id"], actual_binding["digest_field"]),
                 )
 
+    def test_pre_network_compatibility_is_exact_failed_identity_and_digest_only(self) -> None:
+        gate_id = "Q2"
+        old_paths = (
+            "trade_system/theory_paper_v2/application/"
+            "v32_actual_capability_qualification_controller.py",
+            "trade_system/theory_paper_v2/infrastructure/authority/"
+            "v32_actual_capability_attempt_ports.py",
+            "trade_system/theory_paper_v2/infrastructure/"
+            "v32_okx_public_bundle_transport.py",
+            "trade_system/theory_paper_v2/infrastructure/"
+            "v32_public_source_collector.py",
+            "trade_system/theory_paper_v2/presentation/"
+            "v32_qualification_composition.py",
+        )
+        subject = self.fixture["qualification_gate_subjects"][gate_id]
+        with self.assertRaisesRegex(ValueError, "IMPLEMENTATION_INVALID"):
+            build_v32_typed_preflight_gate_subject_v1(
+                subject_id="arbitrary-new-pre-network-shape",
+                gate_id=gate_id,
+                profile=QUALIFICATION_PHASE_PROFILE,
+                run_id="v32-arbitrary-new-qualification",
+                target_run_id="v32-arbitrary-new-target",
+                evaluated_at="2026-08-07T00:04:00Z",
+                implementation_bindings={path: token(path) for path in old_paths},
+                anchor_bindings=subject["anchor_bindings"],
+            )
+
+        forged_historical = copy.deepcopy(subject)
+        forged_historical["run_id"] = FAILED_V32_QUALIFICATION_RUN_ID
+        forged_historical["target_run_id"] = FAILED_V32_TARGET_RUN_ID
+        forged_historical = self_digest(
+            forged_historical, PREFLIGHT_SUBJECT_DIGEST_FIELD
+        )
+        with self.assertRaisesRegex(ValueError, "HISTORICAL_SUBJECT_INVALID"):
+            verify_v32_typed_preflight_gate_subject_v1(forged_historical)
+
+        historical_root = (
+            Path(__file__).resolve().parents[1]
+            / ".runtime/v32/qualification/qualification/subjects"
+        )
+        if historical_root.is_dir():
+            for historical_gate, expected_digest in (
+                FAILED_PRE_NETWORK_SUBJECT_DIGESTS.items()
+            ):
+                with self.subTest(historical_gate=historical_gate):
+                    historical = load_json_strict(
+                        historical_root / f"{historical_gate.lower()}.json"
+                    )
+                    self.assertEqual(
+                        expected_digest,
+                        verify_v32_typed_preflight_gate_subject_v1(historical),
+                    )
+
     def test_full_loader_requires_and_invokes_all_owning_replayers(self) -> None:
         calls: list[str] = []
         base = fixture_capability_verifiers()
@@ -1123,6 +1192,63 @@ class V32CurrentResearchAuthorityTests(unittest.TestCase):
             "CAPABILITY_EVIDENCE_ROOT_INVALID:PUBLIC_SOURCE",
         ):
             self.load(root, fixture)
+
+    def test_capability_evidence_root_alias_is_rejected_even_when_fully_rebound(self) -> None:
+        root, fixture = self.fresh_fixture()
+        capability = "PUBLIC_SOURCE"
+        original = fixture["capability_roots"][capability]
+        alias_binding = write_document(
+            root,
+            f"{AUTHORITY_ROOT}/evidence/roots/public-source-alias.json",
+            original,
+        )
+        started_at, completed_at = (
+            fixture["actual_capability_receipts"][capability]["started_at"],
+            fixture["actual_capability_receipts"][capability]["completed_at"],
+        )
+        receipt = build_v32_actual_capability_receipt_v1(
+            capability=capability,
+            receipt_id="v32-public-source-aliased-root",
+            qualification_run_id=QUALIFICATION_RUN,
+            target_run_id=TARGET_RUN,
+            started_at=started_at,
+            completed_at=completed_at,
+            qualification_authority_binding=fixture[
+                "qualification_authority_binding"
+            ],
+            evidence_root_binding=alias_binding,
+        )
+        receipt_binding = rewrite_document(
+            root,
+            fixture["actual_capability_receipt_bindings"][capability]["path"],
+            receipt,
+            ACTUAL_CAPABILITY_RECEIPT_SPECS[capability][1],
+        )
+        qualification_receipt = copy.deepcopy(fixture["qualification_receipt"])
+        qualification_receipt["capability_evidence_bindings"][capability] = (
+            receipt_binding
+        )
+        qualification_receipt = self_digest(
+            qualification_receipt, QUALIFICATION_RECEIPT_DIGEST_FIELD
+        )
+        qualification_receipt_binding = rewrite_document(
+            root,
+            fixture["qualification_receipt_binding"]["path"],
+            qualification_receipt,
+            QUALIFICATION_RECEIPT_DIGEST_FIELD,
+        )
+        with self.assertRaisesRegex(
+            V32CurrentResearchAuthorityError,
+            "CAPABILITY_EVIDENCE_ROOT_INVALID:PUBLIC_SOURCE",
+        ):
+            replay_v32_actual_capability_qualification_receipt(
+                root,
+                qualification_authority_binding=fixture[
+                    "qualification_authority_binding"
+                ],
+                qualification_receipt_binding=qualification_receipt_binding,
+                capability_verifiers=fixture_capability_verifiers(),
+            )
 
     def test_actual_capability_receipts_must_postdate_qualification_authority(self) -> None:
         root, fixture = self.fresh_fixture()
@@ -1274,7 +1400,8 @@ class V32CurrentResearchAuthorityTests(unittest.TestCase):
         approval_path.unlink()
         approval_path.symlink_to(outside)
         with self.assertRaisesRegex(
-            V32CurrentResearchAuthorityError, "THEORY_APPROVAL_BINDING_INVALID"
+            V32CurrentResearchAuthorityError,
+            "QUALIFICATION_RUNTIME_NAMESPACE_INVALID",
         ):
             self.load()
 

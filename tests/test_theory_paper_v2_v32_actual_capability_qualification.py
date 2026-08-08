@@ -34,6 +34,9 @@ from trade_system.theory_paper_v2.application.v32_durable_source_replay import (
 from trade_system.theory_paper_v2.application.v32_outcome_tick_composition import (
     initialize_v32_outcome_tick_runtime,
 )
+from trade_system.theory_paper_v2.infrastructure.v32_okx_public_outcome_adapter import (
+    OKX_V32_MARK_PRICE_URL,
+)
 from trade_system.theory_paper_v2.domain.contracts.canonical import (
     canonical_bytes,
     canonical_digest,
@@ -396,6 +399,9 @@ class CapturePort:
             "transport_status": "RESPONSE_CAPTURED",
             "source_request_id": attempt["source_request_id"],
             "received_at": "2026-08-07T01:00:02Z",
+            "captured_at": "2026-08-07T01:00:02Z",
+            "final_url": OKX_V32_MARK_PRICE_URL,
+            "http_status": 200,
             "raw_payload": raw,
         }
 
@@ -636,18 +642,18 @@ class V32ActualCapabilityQualificationTests(unittest.TestCase):
 
     def _assert_stage_write_failure_is_atomic(self, failure_index: int) -> None:
         attempts, replayers = self._lightweight_completed_attempts()
-        from trade_system.theory_paper_v2.domain.contracts.canonical import (
-            write_once_json as real_write_once_json,
+        from trade_system.theory_paper_v2.infrastructure.authority.v32_secure_write_once_store import (
+            _write_new_payload_at as real_write_new_payload_at,
         )
 
         calls = 0
 
-        def fail_stage_write(path, document):
+        def fail_stage_write(parent_fd, leaf, payload):
             nonlocal calls
             calls += 1
             if calls == failure_index:
                 raise OSError(f"injected stage failure {failure_index}")
-            return real_write_once_json(path, document)
+            return real_write_new_payload_at(parent_fd, leaf, payload)
 
         with patch.object(
             self.store,
@@ -655,7 +661,7 @@ class V32ActualCapabilityQualificationTests(unittest.TestCase):
             return_value=replayers,
         ), patch(
             "trade_system.theory_paper_v2.infrastructure.authority."
-            "v32_actual_capability_replay.write_once_json",
+            "v32_secure_write_once_store._write_new_payload_at",
             side_effect=fail_stage_write,
         ), self.assertRaisesRegex(ValueError, "BATCH_WRITE_FAILED"):
             seal_v32_actual_capability_qualification_from_completed_attempts(
@@ -683,7 +689,7 @@ class V32ActualCapabilityQualificationTests(unittest.TestCase):
             return_value=replayers,
         ), patch(
             "trade_system.theory_paper_v2.infrastructure.authority."
-            "v32_actual_capability_replay.os.replace",
+            "v32_secure_write_once_store.os.rename",
             side_effect=OSError("injected atomic publish failure"),
         ), self.assertRaisesRegex(ValueError, "BATCH_WRITE_FAILED"):
             seal_v32_actual_capability_qualification_from_completed_attempts(

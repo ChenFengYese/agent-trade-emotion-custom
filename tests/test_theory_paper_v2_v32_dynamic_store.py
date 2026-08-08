@@ -122,13 +122,36 @@ def _open(store: LocalV32DynamicStore, checkpoint: dict) -> dict:
     )
 
 
+def _writer(store: LocalV32DynamicStore):
+    writer = getattr(store, "_test_lane_artifact_writer", None)
+    if writer is None:
+        from trade_system.theory_paper_v2.infrastructure.v32_local_analysis_lane import (
+            LocalV32AnalysisLane,
+        )
+
+        owner = object.__new__(LocalV32AnalysisLane)
+        owner._dynamic = store
+        # Low-level Store tests replace the trusted constructor attestation
+        # explicitly.  Production behavior is covered by the unpatched forged
+        # owner rejection below and by LocalV32AnalysisLane integration tests.
+        with mock.patch(
+            "trade_system.theory_paper_v2.infrastructure."
+            "v32_local_analysis_lane."
+            "_is_formally_constructing_local_v32_analysis_lane",
+            return_value=True,
+        ):
+            writer = store._claim_local_analysis_lane_artifact_writer(owner=owner)
+        setattr(store, "_test_lane_artifact_writer", writer)
+    return writer
+
+
 def _persist_cycle_documents(
     store: LocalV32DynamicStore, checkpoint: dict, documents: dict[str, dict]
 ) -> dict:
     current = dict(checkpoint)
     for index, (role, document) in enumerate(documents.items(), start=1):
         current = dict(
-            store.persist_artifact(
+            _writer(store).persist_verified_artifact(
                 run_id=RUN_ID,
                 cycle_index=1,
                 role=role,
@@ -144,6 +167,80 @@ def _persist_cycle_documents(
 
 
 class V32DynamicStoreTests(unittest.TestCase):
+    def test_lane_writer_is_single_claim_and_wrong_capability_writes_nothing(
+        self,
+    ) -> None:
+        from trade_system.theory_paper_v2.infrastructure.v32_local_analysis_lane import (
+            LocalV32AnalysisLane,
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store, initial = _initialize(root)
+            with self.assertRaisesRegex(
+                V32DynamicStoreError, "LANE_WRITER_OWNER_INVALID"
+            ):
+                store._claim_local_analysis_lane_artifact_writer(
+                    owner=object()
+                )
+            forged_owner = object.__new__(LocalV32AnalysisLane)
+            forged_owner._dynamic = store
+            with self.assertRaisesRegex(
+                V32DynamicStoreError, "LANE_WRITER_OWNER_INVALID"
+            ):
+                store._claim_local_analysis_lane_artifact_writer(
+                    owner=forged_owner
+                )
+            self.assertEqual(
+                [], store.load_checkpoint(run_id=RUN_ID)["artifact_bindings"]
+            )
+            writer = _writer(store)
+            with self.assertRaisesRegex(
+                V32DynamicStoreError, "LANE_WRITER_ALREADY_CLAIMED"
+            ):
+                second_owner = object.__new__(LocalV32AnalysisLane)
+                second_owner._dynamic = store
+                with mock.patch(
+                    "trade_system.theory_paper_v2.infrastructure."
+                    "v32_local_analysis_lane."
+                    "_is_formally_constructing_local_v32_analysis_lane",
+                    return_value=True,
+                ):
+                    store._claim_local_analysis_lane_artifact_writer(
+                        owner=second_owner
+                    )
+
+            theory, _ = _theory()
+            ref = f"{STORE_ROOT}/shared/theory/forged.json"
+            with self.assertRaisesRegex(
+                V32DynamicStoreError, "LANE_WRITE_CAPABILITY_INVALID"
+            ):
+                store._persist_artifact_with_lane_capability(
+                    capability=object(),
+                    run_id=RUN_ID,
+                    cycle_index=0,
+                    role="theory",
+                    relative_ref=ref,
+                    document=theory,
+                    expected_checkpoint_digest=initial[CHECKPOINT_DIGEST_FIELD],
+                    recorded_at="2026-08-07T00:01:00Z",
+                )
+            self.assertFalse((root / ref).exists())
+            self.assertEqual(
+                [], store.load_checkpoint(run_id=RUN_ID)["artifact_bindings"]
+            )
+
+            recorded = writer.persist_verified_artifact(
+                run_id=RUN_ID,
+                cycle_index=0,
+                role="theory",
+                relative_ref=ref,
+                document=theory,
+                expected_checkpoint_digest=initial[CHECKPOINT_DIGEST_FIELD],
+                recorded_at="2026-08-07T00:01:00Z",
+            )
+            self.assertEqual(1, len(recorded["artifact_bindings"]))
+
     def test_public_acceptance_replay_returns_detached_verified_bindings(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             store = LocalV32DynamicStore(Path(temporary))
@@ -393,7 +490,7 @@ class V32DynamicStoreTests(unittest.TestCase):
             store, initial = _initialize(Path(temporary))
             theory, _ = _theory()
             ref = f"{STORE_ROOT}/shared/theory/theory.json"
-            recorded = store.persist_artifact(
+            recorded = _writer(store).persist_verified_artifact(
                 run_id=RUN_ID,
                 cycle_index=0,
                 role="theory",
@@ -407,7 +504,7 @@ class V32DynamicStoreTests(unittest.TestCase):
             self.assertEqual(64, len(binding["semantic_digest"]))
             self.assertEqual(64, len(binding["physical_sha256"]))
 
-            replay = store.persist_artifact(
+            replay = _writer(store).persist_verified_artifact(
                 run_id=RUN_ID,
                 cycle_index=0,
                 role="theory",
@@ -418,7 +515,7 @@ class V32DynamicStoreTests(unittest.TestCase):
             )
             self.assertEqual(recorded, replay)
             with self.assertRaisesRegex(V32DynamicStoreError, "WRITE_ONCE_CONFLICT"):
-                store.persist_artifact(
+                _writer(store).persist_verified_artifact(
                     run_id=RUN_ID,
                     cycle_index=0,
                     role="theory",
@@ -437,7 +534,7 @@ class V32DynamicStoreTests(unittest.TestCase):
                 frozen_at="2026-08-07T00:00:00Z",
             )
             ref = f"{STORE_ROOT}/shared/clock/policy.json"
-            recorded = store.persist_artifact(
+            recorded = _writer(store).persist_verified_artifact(
                 run_id=RUN_ID,
                 cycle_index=0,
                 role="support_clock_policy",
@@ -492,7 +589,7 @@ class V32DynamicStoreTests(unittest.TestCase):
                 frozen_at="2026-08-07T00:00:00Z",
             )
             ref = f"{STORE_ROOT}/shared/clock/policy.json"
-            recorded = store.persist_artifact(
+            recorded = _writer(store).persist_verified_artifact(
                 run_id=RUN_ID,
                 cycle_index=0,
                 role="support_clock_policy",
@@ -594,7 +691,7 @@ class V32DynamicStoreTests(unittest.TestCase):
                 store, "_replace_checkpoint", side_effect=RuntimeError("crash")
             ):
                 with self.assertRaisesRegex(RuntimeError, "crash"):
-                    store.persist_artifact(
+                    _writer(store).persist_verified_artifact(
                         run_id=RUN_ID,
                         cycle_index=0,
                         role="theory",
@@ -605,7 +702,7 @@ class V32DynamicStoreTests(unittest.TestCase):
                     )
             self.assertTrue((Path(temporary) / ref).is_file())
             self.assertEqual([], store.load_checkpoint(run_id=RUN_ID)["artifact_bindings"])
-            recovered = store.persist_artifact(
+            recovered = _writer(store).persist_verified_artifact(
                 run_id=RUN_ID,
                 cycle_index=0,
                 role="theory",
@@ -622,7 +719,7 @@ class V32DynamicStoreTests(unittest.TestCase):
             store, initial = _initialize(root)
             theory, _ = _theory()
             ref = f"{STORE_ROOT}/shared/theory/theory.json"
-            recorded = store.persist_artifact(
+            recorded = _writer(store).persist_verified_artifact(
                 run_id=RUN_ID,
                 cycle_index=0,
                 role="theory",
@@ -669,7 +766,7 @@ class V32DynamicStoreTests(unittest.TestCase):
             for ref in invalid_refs:
                 with self.subTest(ref=ref):
                     with self.assertRaises(V32DynamicStoreError):
-                        store.persist_artifact(
+                        _writer(store).persist_verified_artifact(
                             run_id=RUN_ID,
                             cycle_index=0,
                             role="theory",
@@ -687,7 +784,7 @@ class V32DynamicStoreTests(unittest.TestCase):
             link.parent.mkdir(parents=True, exist_ok=True)
             os.symlink(outside, link)
             with self.assertRaisesRegex(V32DynamicStoreError, "SYMLINK"):
-                store.persist_artifact(
+                _writer(store).persist_verified_artifact(
                     run_id=RUN_ID,
                     cycle_index=0,
                     role="theory",
@@ -705,7 +802,7 @@ class V32DynamicStoreTests(unittest.TestCase):
                 "arbitrary_digest",
             )
             with self.assertRaisesRegex(V32DynamicStoreError, "SCHEMA_NOT_ALLOWED"):
-                store.persist_artifact(
+                _writer(store).persist_verified_artifact(
                     run_id=RUN_ID,
                     cycle_index=0,
                     role="theory",
@@ -729,7 +826,7 @@ class V32DynamicStoreTests(unittest.TestCase):
                 ACCEPTANCE_DIGEST_FIELD,
             )
             with self.assertRaisesRegex(V32DynamicStoreError, "MARKET_CLAIM"):
-                store.persist_artifact(
+                _writer(store).persist_verified_artifact(
                     run_id=RUN_ID,
                     cycle_index=1,
                     role="analysis_acceptance",

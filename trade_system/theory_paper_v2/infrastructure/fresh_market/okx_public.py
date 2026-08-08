@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Callable, Mapping
+from typing import Any, Callable, Mapping, Protocol
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from ...domain.contracts.canonical import canonical_digest
@@ -50,6 +50,10 @@ class OkxPublicCollectionError(ValueError):
     """A fail-closed OKX public collection error."""
 
 
+class _PublicOpener(Protocol):
+    def open(self, request: urllib.request.Request, timeout: float) -> Any: ...
+
+
 def _validate_public_url(url: str) -> None:
     parsed = urlsplit(url)
     if (
@@ -72,11 +76,17 @@ class OkxUrllibPublicHttpTransport:
         *,
         clock: Callable[[], datetime] | None = None,
         max_response_bytes: int = _MAX_RESPONSE_BYTES,
+        opener: _PublicOpener | None = None,
+        capture_http_errors: bool = False,
     ) -> None:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         if max_response_bytes < 1 or max_response_bytes > _MAX_RESPONSE_BYTES:
             raise OkxPublicCollectionError("EVIDENCE_LINEAGE_INVALID")
         self._max_response_bytes = max_response_bytes
+        self._opener = opener
+        if not isinstance(capture_http_errors, bool):
+            raise OkxPublicCollectionError("EVIDENCE_LINEAGE_INVALID")
+        self._capture_http_errors = capture_http_errors
 
     def get(self, url: str, timeout: float) -> HttpCapture:
         _validate_public_url(url)
@@ -91,16 +101,24 @@ class OkxUrllibPublicHttpTransport:
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            opened = (
+                urllib.request.urlopen(request, timeout=timeout)
+                if self._opener is None
+                else self._opener.open(request, timeout=timeout)
+            )
+            with opened as response:
                 final_url = response.geturl()
-                _validate_public_url(final_url)
-                if final_url != url:
-                    raise OkxPublicCollectionError("EVIDENCE_LINEAGE_INVALID")
                 body = response.read(self._max_response_bytes + 1)
                 if len(body) > self._max_response_bytes:
                     raise OkxPublicCollectionError("EVIDENCE_LINEAGE_INVALID")
                 received_at = self._clock()
                 require_utc(received_at)
+                if not self._capture_http_errors:
+                    _validate_public_url(final_url)
+                    if final_url != url:
+                        raise OkxPublicCollectionError(
+                            "EVIDENCE_LINEAGE_INVALID"
+                        )
                 return HttpCapture(
                     status=int(response.status),
                     headers={key: value for key, value in response.headers.items()},
@@ -108,10 +126,31 @@ class OkxUrllibPublicHttpTransport:
                     received_at=received_at,
                     final_url=final_url,
                 )
+        except urllib.error.HTTPError as exc:
+            if not self._capture_http_errors:
+                raise OkxPublicCollectionError(
+                    "EVIDENCE_SOURCE_UNAVAILABLE"
+                ) from None
+            body = exc.read(self._max_response_bytes + 1)
+            if len(body) > self._max_response_bytes:
+                raise OkxPublicCollectionError("EVIDENCE_LINEAGE_INVALID") from None
+            received_at = self._clock()
+            require_utc(received_at)
+            return HttpCapture(
+                status=int(exc.code),
+                headers={
+                    key: value
+                    for key, value in (
+                        exc.headers.items() if exc.headers is not None else ()
+                    )
+                },
+                body=body,
+                received_at=received_at,
+                final_url=exc.geturl(),
+            )
         except OkxPublicCollectionError:
             raise
         except (
-            urllib.error.HTTPError,
             urllib.error.URLError,
             TimeoutError,
             OSError,

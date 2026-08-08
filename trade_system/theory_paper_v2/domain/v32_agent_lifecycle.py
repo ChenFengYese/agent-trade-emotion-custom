@@ -92,7 +92,6 @@ from .v31_sentiment_native_projection_v2 import (
 )
 from .v32_dynamic_action_plan import (
     BLOCK_REASONS,
-    CONDITION_QUALITY_CAP_UNITS,
     DIGEST_FIELD as ACTION_PLAN_DIGEST_FIELD,
     FEASIBILITY_STATES,
     SCHEMA_ID as ACTION_PLAN_SCHEMA_ID,
@@ -605,7 +604,7 @@ _ACTION_EVALUATION_RISK_FIELDS = frozenset(
     {
         "reference_risk_upper_bound",
         "subjective_plausibility_tier",
-        "residual_uncertainty_quality",
+        "residual_uncertainty_tier",
         "agent_reference_risk_ceiling",
         "calculation_policy",
     }
@@ -1767,32 +1766,36 @@ def _risk_arithmetic(value: Any) -> dict[str, str]:
     ):
         raise V32AgentLifecycleError(code)
     subjective_tier = _text(value.get("subjective_plausibility_tier"), code)
-    residual_quality = _text(value.get("residual_uncertainty_quality"), code)
+    residual_tier = _text(value.get("residual_uncertainty_tier"), code)
     if (
         subjective_tier not in SUBJECTIVE_TIER_RISK_CAP_UNITS
-        or residual_quality not in CONDITION_QUALITY_CAP_UNITS
+        or residual_tier not in SUBJECTIVE_TIER_RISK_CAP_UNITS
     ):
         raise V32AgentLifecycleError(code)
+    residual_clarity_cap_units = 100 - SUBJECTIVE_TIER_RISK_CAP_UNITS[
+        residual_tier
+    ]
     cap_units = min(
         SUBJECTIVE_TIER_RISK_CAP_UNITS[subjective_tier],
-        CONDITION_QUALITY_CAP_UNITS[residual_quality],
+        residual_clarity_cap_units,
     )
     ceiling = upper * Decimal(cap_units) / Decimal("100")
     if value.get("agent_reference_risk_ceiling") != canonical_decimal(ceiling):
         raise V32AgentLifecycleError(code)
     if (
         value.get("calculation_policy")
-        != "AGENT_CEILING_ONLY_UPPER_BOUND_TIMES_MIN_SUBJECTIVE_TIER_AND_RESIDUAL_OBJECTIVE_QUALITY_DERIVED_BY_SEALED_PLAN"
+        != "AGENT_CEILING_ONLY_UPPER_BOUND_TIMES_MIN_SUBJECTIVE_TIER_CAP_AND_COMPLEMENT_OF_RESIDUAL_UNCERTAINTY_TIER_DERIVED_BY_SEALED_PLAN"
     ):
         raise V32AgentLifecycleError(code)
     return {
         "reference_risk_upper_bound": canonical_decimal(upper),
         "subjective_plausibility_tier": subjective_tier,
-        "residual_uncertainty_quality": residual_quality,
+        "residual_uncertainty_tier": residual_tier,
         "agent_reference_risk_ceiling": canonical_decimal(ceiling),
         "calculation_policy": (
-            "AGENT_CEILING_ONLY_UPPER_BOUND_TIMES_MIN_SUBJECTIVE_TIER_AND_"
-            "RESIDUAL_OBJECTIVE_QUALITY_DERIVED_BY_SEALED_PLAN"
+            "AGENT_CEILING_ONLY_UPPER_BOUND_TIMES_MIN_SUBJECTIVE_TIER_CAP_"
+            "AND_COMPLEMENT_OF_RESIDUAL_UNCERTAINTY_TIER_DERIVED_BY_"
+            "SEALED_PLAN"
         ),
     }
 

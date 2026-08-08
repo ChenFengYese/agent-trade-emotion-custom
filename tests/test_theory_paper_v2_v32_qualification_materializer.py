@@ -3,7 +3,10 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import hashlib
+import inspect
 import json
+import os
 import shutil
 import unittest
 from unittest.mock import patch
@@ -21,6 +24,10 @@ from trade_system.theory_paper_v2.application.v32_agent_semantic_compiler import
 )
 from trade_system.theory_paper_v2.domain.governance.v32_authorization import (
     AUTHORITY_DIGEST_FIELD,
+)
+from trade_system.theory_paper_v2.domain.governance.v32_qualification_identity import (
+    FAILED_V32_QUALIFICATION_RUN_ID,
+    FAILED_V32_TARGET_RUN_ID,
 )
 from trade_system.theory_paper_v2.domain.v32_agent_lifecycle import (
     AGENT_INPUT_CONTEXT_DIGEST_FIELD,
@@ -49,6 +56,9 @@ from trade_system.theory_paper_v2.infrastructure.authority.v32_qualification_mon
 )
 from trade_system.theory_paper_v2.infrastructure.v32_current_root_agent_mailbox import (
     LocalV32CurrentRootAgentMailbox,
+)
+from trade_system.theory_paper_v2.infrastructure.v32_okx_public_outcome_adapter import (
+    OKX_V32_MARK_PRICE_URL,
 )
 from trade_system.theory_paper_v2.infrastructure.v32_cycle_source_admission_store import (
     LocalV32CycleSourceAdmissionStore,
@@ -104,6 +114,9 @@ class PublicMarkCapture:
             "transport_status": "RESPONSE_CAPTURED",
             "source_request_id": attempt["source_request_id"],
             "received_at": iso(received),
+            "captured_at": iso(self.clock.current),
+            "final_url": OKX_V32_MARK_PRICE_URL,
+            "http_status": 200,
             "raw_payload": raw,
         }
 
@@ -118,7 +131,121 @@ def normalized_binding(binding: dict) -> dict:
     }
 
 
+LEGACY_FAILED_RUNTIME_ROOT = ".runtime/v32/qualification"
+
+
+def tree_fingerprint(root: Path) -> tuple[tuple[str, str, str], ...]:
+    """Hash a whole tree without following links or normalizing its paths."""
+
+    if not root.exists() and not root.is_symlink():
+        return ()
+    rows: list[tuple[str, str, str]] = []
+    for current, directories, files in os.walk(root, followlinks=False):
+        current_path = Path(current)
+        for name in sorted((*directories, *files)):
+            path = current_path / name
+            relative = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                rows.append((relative, "SYMLINK", os.readlink(path)))
+            elif path.is_dir():
+                rows.append((relative, "DIRECTORY", ""))
+            else:
+                rows.append(
+                    (
+                        relative,
+                        "FILE",
+                        hashlib.sha256(path.read_bytes()).hexdigest(),
+                    )
+                )
+    return tuple(rows)
+
+
 class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
+    def test_formal_production_api_signatures_expose_no_runtime_injection(self):
+        expected = {
+            qualification_composition.prepare_v32_qualification_from_committed_workspace_v1: (
+                "target_run_id",
+                "qualification_run_id",
+            ),
+            qualification_composition.advance_v32_qualification_once_v1: (
+                "target_run_id",
+                "qualification_run_id",
+            ),
+            qualification_composition.read_and_claim_v32_qualification_agent_request_v1: (
+                "target_run_id",
+                "qualification_run_id",
+            ),
+            qualification_composition.submit_v32_qualification_agent_delivery_v1: (
+                "target_run_id",
+                "qualification_run_id",
+                "stage",
+                "expected_request_digest",
+                "payload_utf8",
+            ),
+            qualification_composition.finalize_v32_target_authority_from_completed_qualification_v1: (
+                "target_run_id",
+                "qualification_run_id",
+            ),
+        }
+        forbidden = {
+            "project_root",
+            "runtime_root_relative_ref",
+            "controller_store",
+            "clock",
+            "capability_verifiers",
+            "qualification_authority_binding",
+            "qualification_receipt_binding",
+        }
+        for function, names in expected.items():
+            with self.subTest(function=function.__name__):
+                signature = inspect.signature(function)
+                self.assertEqual(names, tuple(signature.parameters))
+                self.assertFalse(forbidden.intersection(signature.parameters))
+                self.assertTrue(
+                    all(
+                        parameter.kind is inspect.Parameter.KEYWORD_ONLY
+                        and parameter.default is inspect.Parameter.empty
+                        for parameter in signature.parameters.values()
+                    )
+                )
+
+    def test_production_run_ids_cannot_inject_or_reuse_runtime_paths(self):
+        invalid = (
+            "../qualification",
+            "v32/qualification",
+            "V32-QUALIFICATION",
+            "v32 qualification",
+            ".runtime",
+        )
+        for value in invalid:
+            with self.subTest(value=value), self.assertRaisesRegex(
+                qualification_composition.V32QualificationCompositionError,
+                "RUN_ID_INVALID",
+            ):
+                qualification_composition._ids(
+                    "v32-production-api-target", value
+                )
+        first = qualification_composition._runtime_paths(
+            "v32-qualification-one"
+        )
+        second = qualification_composition._runtime_paths(
+            "v32-qualification-two"
+        )
+        self.assertNotEqual(first["root"], second["root"])
+        self.assertTrue(first["root"].startswith(".runtime/v32/qualifications/"))
+        for target, qualification in (
+            (FAILED_V32_TARGET_RUN_ID, "v32-new-qualification"),
+            ("v32-new-target", FAILED_V32_QUALIFICATION_RUN_ID),
+            (FAILED_V32_QUALIFICATION_RUN_ID, "v32-new-qualification"),
+        ):
+            with self.subTest(
+                target=target, qualification=qualification
+            ), self.assertRaisesRegex(
+                qualification_composition.V32QualificationCompositionError,
+                "RUN_ID_TOMBSTONED",
+            ):
+                qualification_composition._ids(target, qualification)
+
     def test_materializer_revalidates_each_generated_time_at_and_after_hard_boundary(self):
         packet = semantic_fixture.lifecycle_fixture._proposal_packet(
             profile=V32_QUALIFICATION_CONTEXT_PROFILE
@@ -221,7 +348,7 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
             )
             materializer = LocalV32QualificationMaterializer(
                 project_root=project,
-                authority_root_relative_ref="config/v32",
+                authority_root_relative_ref=authority_fixture.AUTHORITY_ROOT,
                 material_store=material_store,
                 source_store=LocalV32CycleSourceAdmissionStore(project / source_root),
                 admitted_source_store=LocalV32CycleSourceAdmissionStore(
@@ -402,23 +529,43 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                 "QUALIFICATION_MONITOR_PROBE_SCHEDULED", boundaries
             )
 
-    def test_four_fixed_production_apis_reach_one_shot_probe_without_surface_injection(self):
+    def test_five_fixed_production_apis_reach_target_authority_without_surface_injection(self):
         with TemporaryDirectory() as folder:
             project = Path(folder)
             production_fixture = authority_fixture.build_fixture(project)
-            shutil.rmtree(project / "config/v32")
+            shutil.rmtree(project / authority_fixture.AUTHORITY_ROOT)
             current_pointer = project / "config/theory_paper_v32.current_research_authority.v1.json"
             if current_pointer.exists():
                 current_pointer.unlink()
             (project / ".gitignore").write_text(
                 ".runtime/v32/qualification/\n"
+                ".runtime/v32/qualifications/\n"
                 "config/theory_paper_v32.current_research_authority.v1.json\n",
                 encoding="utf-8",
             )
             authority_fixture.git(project, "add", ".")
             authority_fixture.git(project, "commit", "-m", "qualification production fixture")
+            legacy_marker = (
+                project
+                / LEGACY_FAILED_RUNTIME_ROOT
+                / "controller/checkpoints/terminal-failed-closed.json"
+            )
+            legacy_marker.parent.mkdir(parents=True, exist_ok=True)
+            legacy_bytes = b'{"historical":"FAILED_CLOSED","retry":false}\n'
+            legacy_marker.write_bytes(legacy_bytes)
+            legacy_auxiliary = legacy_marker.parent.parent / "receipts/failure.json"
+            legacy_auxiliary.parent.mkdir(parents=True, exist_ok=True)
+            legacy_auxiliary.write_bytes(b'{"receipt":"permanent"}\n')
+            legacy_raw = legacy_marker.parent.parent / "raw/provider.bin"
+            legacy_raw.parent.mkdir(parents=True, exist_ok=True)
+            legacy_raw.write_bytes(b"frozen-old-runtime\x00\x01")
+            legacy_root = project / LEGACY_FAILED_RUNTIME_ROOT
+            legacy_before = tree_fingerprint(legacy_root)
             target_run = "v32-production-api-target"
             qualification_run = "v32-production-api-qualification"
+            runtime_paths = qualification_composition._runtime_paths(
+                qualification_run
+            )
             clock = StepClock(datetime(2026, 8, 7, 0, 0, tzinfo=UTC))
             base = datetime(2026, 8, 7, 0, 1, tzinfo=UTC)
             with patch.object(source_fixture, "BASE", base), patch.object(
@@ -461,6 +608,34 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                         "qualification_monitor_probes"
                     ],
                     1,
+                )
+                self.assertTrue(
+                    (
+                        project
+                        / runtime_paths["root"]
+                        / "qualification/authority.json"
+                    ).is_file()
+                )
+                self.assertEqual(legacy_bytes, legacy_marker.read_bytes())
+                self.assertEqual(
+                    qualification_run,
+                    prepared["qualification_authority"]["run_id"],
+                )
+                environment_profile = json.loads(
+                    (
+                        project
+                        / runtime_paths["root"]
+                        / "support/revision/environment.json"
+                    ).read_text(encoding="utf-8")
+                )
+                self.assertEqual(
+                    [
+                        qualification_composition.V32_PUBLIC_HTTPS_ROUTE_POLICY_ID
+                    ],
+                    [
+                        row["adapter_id"]
+                        for row in environment_profile["localization_adapters"]
+                    ],
                 )
                 clock.queued = [
                     base - timedelta(seconds=2),
@@ -505,7 +680,7 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                 proposal_materials = proposal_claim["input_materials"]
                 proposal_packet = proposal_materials["canonical_packet_original"]
                 material_store = LocalV32QualificationMaterialStore(
-                    project, qualification_composition.MATERIAL_ROOT
+                    project, runtime_paths["material"]
                 )
                 actual_chain = {
                     "graph_registry": material_store.load("support_graph_registry"),
@@ -591,7 +766,7 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                     controller_revisions.append(revision)
                     schedule_path = (
                         project
-                        / qualification_composition.PROBE_ROOT
+                        / runtime_paths["probe"]
                         / "v32-qualification-monitor-probe-v1"
                         / "schedule.json"
                     )
@@ -606,7 +781,7 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                     )
 
                 probe = LocalV32QualificationMonitorProbeStore(
-                    project / qualification_composition.PROBE_ROOT,
+                    project / runtime_paths["probe"],
                     capture_port=capture,
                     clock=clock,
                 )
@@ -634,6 +809,21 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                 self.assertIn(
                     "QUALIFICATION_RECEIPT_SEALED", boundaries
                 )
+                target_authority = qualification_composition.finalize_v32_target_authority_from_completed_qualification_v1(
+                    target_run_id=target_run,
+                    qualification_run_id=qualification_run,
+                )
+                self.assertEqual(
+                    "TARGET_AUTHORITY_READY", target_authority["status"]
+                )
+                self.assertTrue(target_authority["full_loader_verified"])
+                self.assertEqual(
+                    target_run,
+                    target_authority["application_projection"]["authority"][
+                        "run_id"
+                    ],
+                )
+                self.assertEqual(legacy_before, tree_fingerprint(legacy_root))
 
 
 if __name__ == "__main__":

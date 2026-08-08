@@ -654,6 +654,38 @@ def _validate_non_execution_boundary(document: Mapping[str, Any], *, role: str) 
         raise V32DynamicStoreError("V32_DYNAMIC_STORE_ACCEPTANCE_CLAIM_INVALID")
 
 
+class _LocalV32AnalysisLaneArtifactWriter:
+    """Opaque, store-bound write capability issued once to the formal lane."""
+
+    __slots__ = ("__store", "__capability")
+
+    def __init__(self, store: "LocalV32DynamicStore", capability: object) -> None:
+        self.__store = store
+        self.__capability = capability
+
+    def persist_verified_artifact(
+        self,
+        *,
+        run_id: str,
+        cycle_index: int,
+        role: str,
+        relative_ref: str,
+        document: Mapping[str, Any],
+        expected_checkpoint_digest: str,
+        recorded_at: str,
+    ) -> Mapping[str, Any]:
+        return self.__store._persist_artifact_with_lane_capability(
+            capability=self.__capability,
+            run_id=run_id,
+            cycle_index=cycle_index,
+            role=role,
+            relative_ref=relative_ref,
+            document=document,
+            expected_checkpoint_digest=expected_checkpoint_digest,
+            recorded_at=recorded_at,
+        )
+
+
 class LocalV32DynamicStore:
     """Durable owner for one local V3.2 research checkpoint and its artifacts."""
 
@@ -676,6 +708,48 @@ class LocalV32DynamicStore:
             str, tuple[tuple[int, int, int, int, int], dict[str, Any]]
         ] = {}
         self._accepted_prefix_replay_cache: dict[str, str] = {}
+        # The formal analysis lane receives the only raw artifact writer once.
+        # This is component capability isolation for the trusted local process,
+        # not a claim of resistance to malicious Python memory introspection.
+        self.__lane_artifact_capability = object()
+        self.__lane_artifact_writer_claimed = False
+        self.__lane_artifact_claim_lock = threading.Lock()
+
+    def _claim_local_analysis_lane_artifact_writer(
+        self,
+        *,
+        owner: object,
+    ) -> _LocalV32AnalysisLaneArtifactWriter:
+        """Issue the sole store-bound writer; a second lane cannot acquire it."""
+
+        # Runtime import avoids a module cycle while requiring the exact formal
+        # lane type, this Store, and the Lane module's temporary post-validation
+        # constructor marker.  Merely allocating the type with ``object.__new__``
+        # cannot satisfy that marker.
+        from .v32_local_analysis_lane import (
+            LocalV32AnalysisLane,
+            _is_formally_constructing_local_v32_analysis_lane,
+        )
+
+        if (
+            type(owner) is not LocalV32AnalysisLane
+            or getattr(owner, "_dynamic", None) is not self
+            or not _is_formally_constructing_local_v32_analysis_lane(
+                owner=owner, store=self
+            )
+        ):
+            raise V32DynamicStoreError(
+                "V32_DYNAMIC_STORE_LANE_WRITER_OWNER_INVALID"
+            )
+        with self.__lane_artifact_claim_lock:
+            if self.__lane_artifact_writer_claimed:
+                raise V32DynamicStoreError(
+                    "V32_DYNAMIC_STORE_LANE_WRITER_ALREADY_CLAIMED"
+                )
+            self.__lane_artifact_writer_claimed = True
+            return _LocalV32AnalysisLaneArtifactWriter(
+                self, self.__lane_artifact_capability
+            )
 
     def _assert_root(self) -> None:
         if (
@@ -1314,9 +1388,10 @@ class LocalV32DynamicStore:
             updated_at=record_time,
         )
 
-    def persist_artifact(
+    def _persist_artifact_with_lane_capability(
         self,
         *,
+        capability: object,
         run_id: str,
         cycle_index: int,
         role: str,
@@ -1325,6 +1400,18 @@ class LocalV32DynamicStore:
         expected_checkpoint_digest: str,
         recorded_at: str,
     ) -> Mapping[str, Any]:
+        """Persist at the sole production edge after capability identity check.
+
+        Ordinary store holders do not possess the opaque identity.  The writer
+        issued once to ``LocalV32AnalysisLane`` is the only production caller.
+        """
+        if (
+            capability is not self.__lane_artifact_capability
+            or not self.__lane_artifact_writer_claimed
+        ):
+            raise V32DynamicStoreError(
+                "V32_DYNAMIC_STORE_LANE_WRITE_CAPABILITY_INVALID"
+            )
         with self._lock():
             return self._persist_artifact_locked(
                 run_id=run_id,

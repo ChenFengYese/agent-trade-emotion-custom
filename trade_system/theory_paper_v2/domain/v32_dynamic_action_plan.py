@@ -96,6 +96,9 @@ TRAILING_MODES = (
 RISK_INCREASING_ACTIONS = frozenset(
     {"OPEN_PROBE", "ADD", "REENTER", "REVERSE"}
 )
+INSTRUMENT_CHURN_ACTION_KINDS = frozenset(
+    {"OPEN_PROBE", "REENTER", "REVERSE"}
+)
 REFERENCE_RISK_QUANTUM = Decimal("0.000001")
 CURRENT_PILOT_REFERENCE_RISK_ENVELOPE = Decimal("1")
 CURRENT_PILOT_REENTRY_WINDOW_SECONDS = 86400
@@ -138,11 +141,6 @@ PATH_MODIFIER_RISK_CAPS = {
     "INVALIDATES_PATH": 0,
 }
 UNKNOWN_PATH_MODIFIER_RISK_CAP = 50
-CONDITION_QUALITY_CAP_UNITS = {
-    "BLOCKED": 0,
-    "DEGRADED": 50,
-    "QUALIFIED": 100,
-}
 MAX_ACTION_CANDIDATES = 16
 REENTRY_MAX_ATTEMPTS = 2
 CURRENT_DIRECTIONAL_ZERO_RISK_MARKET_REGIMES = (
@@ -410,6 +408,7 @@ _STATE_FIELDS = frozenset(
         "reference_risk_unit_budget",
         "subjective_tier_cap_units",
         "directional_subjective_tier_cap_units",
+        "residual_uncertainty_tier",
         "residual_uncertainty_cap_units",
         "risk_bottleneck_cap_units",
         "path_modifier_candidate_assessments",
@@ -459,6 +458,34 @@ def _instrument_churn_budget_id(*, run_id: str, instrument: str) -> str:
     """Return the sole reentry-ledger identity for one run/instrument."""
 
     return f"instrument-churn::{run_id}::{instrument}"
+
+
+def v32_action_consumes_instrument_churn_budget_v1(
+    *, action_kind: str, reentry_budget_status: str
+) -> bool:
+    """Classify one selected action against the sole instrument churn ledger.
+
+    Canonical REENTER always remains a counted reentry action.  Once the same
+    run/instrument ledger is active, selecting OPEN_PROBE or REVERSE is also a
+    churn attempt regardless of direction.  An initial OPEN_PROBE while the
+    ledger is INACTIVE is the original probe and does not consume reentry room.
+    """
+
+    action = _text(action_kind, "V32_ACTION_INSTRUMENT_CHURN_ACTION_INVALID")
+    status = _text(
+        reentry_budget_status, "V32_ACTION_INSTRUMENT_CHURN_STATUS_INVALID"
+    )
+    if action not in ACTION_KINDS:
+        raise V32DynamicActionPlanError(
+            "V32_ACTION_INSTRUMENT_CHURN_ACTION_INVALID"
+        )
+    if status not in REENTRY_BUDGET_STATUSES:
+        raise V32DynamicActionPlanError(
+            "V32_ACTION_INSTRUMENT_CHURN_STATUS_INVALID"
+        )
+    return action == "REENTER" or (
+        status != "INACTIVE" and action in INSTRUMENT_CHURN_ACTION_KINDS
+    )
 
 
 def _time(value: Any, code: str) -> str:
@@ -587,16 +614,44 @@ def legal_v32_dynamic_action_keys_v1(reference_context: str) -> tuple[tuple[str,
 def _allocate_cluster_risk(
     *,
     reference_risk_budget: Decimal,
+    raw_reference_risk_budget: Decimal,
+    directional_subjective_tier_cap_units: Mapping[str, int],
     cluster_ids: Sequence[str],
     clusters: Mapping[str, Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Allocate quantized risk by discrete LOW/HIGH units, never raw scores."""
+    """Allocate quantized risk without letting one direction lift the other.
+
+    LOW/HIGH units may split the already-scaled global envelope, but every
+    direction remains bounded by its own ordinal cap against the raw envelope.
+    """
 
     if reference_risk_budget < 0 or reference_risk_budget > Decimal("100"):
         raise V32DynamicActionPlanError("V32_ACTION_REFERENCE_RISK_BUDGET_INVALID")
+    if (
+        raw_reference_risk_budget < reference_risk_budget
+        or raw_reference_risk_budget < 0
+        or raw_reference_risk_budget > Decimal("100")
+    ):
+        raise V32DynamicActionPlanError("V32_ACTION_REFERENCE_RISK_BUDGET_INVALID")
     units_exact = reference_risk_budget / REFERENCE_RISK_QUANTUM
-    if units_exact != units_exact.to_integral_value():
+    raw_units_exact = raw_reference_risk_budget / REFERENCE_RISK_QUANTUM
+    if (
+        units_exact != units_exact.to_integral_value()
+        or raw_units_exact != raw_units_exact.to_integral_value()
+    ):
         raise V32DynamicActionPlanError("V32_ACTION_REFERENCE_RISK_QUANTUM_INVALID")
+    if (
+        not isinstance(directional_subjective_tier_cap_units, Mapping)
+        or set(directional_subjective_tier_cap_units) != {"LONG", "SHORT"}
+    ):
+        raise V32DynamicActionPlanError("V32_ACTION_SUBJECTIVE_TIER_CAP_INVALID")
+    directional_caps = {
+        direction: _frozen_cap_units(
+            directional_subjective_tier_cap_units[direction],
+            "V32_ACTION_SUBJECTIVE_TIER_CAP_INVALID",
+        )
+        for direction in ("LONG", "SHORT")
+    }
     ordered = sorted(cluster_ids)
     if not ordered:
         if reference_risk_budget != 0:
@@ -604,6 +659,7 @@ def _allocate_cluster_risk(
         return []
     tiers: dict[str, str] = {}
     allocation_units: dict[str, int] = {}
+    cluster_directions: dict[str, str] = {}
     for cluster_id in ordered:
         cluster = clusters.get(cluster_id)
         if cluster is None:
@@ -612,23 +668,95 @@ def _allocate_cluster_risk(
         units = TIER_ALLOCATION_UNITS.get(tier)
         if units is None or units <= 0:
             raise V32DynamicActionPlanError("V32_ACTION_CLUSTER_TIER_NOT_ELIGIBLE")
+        direction = cluster.get("direction")
+        if direction not in {"LONG", "SHORT"}:
+            raise V32DynamicActionPlanError(
+                "V32_ACTION_RISK_CLUSTER_DIRECTION_INVALID"
+            )
         tiers[cluster_id] = tier
         allocation_units[cluster_id] = units
+        cluster_directions[cluster_id] = direction
+
+    def apportion(total: int, weights: Mapping[str, int]) -> dict[str, int]:
+        denominator = sum(weights.values())
+        if total < 0 or denominator <= 0:
+            raise V32DynamicActionPlanError(
+                "V32_ACTION_REFERENCE_RISK_BUDGET_INVALID"
+            )
+        result = {
+            key: total * weight // denominator for key, weight in weights.items()
+        }
+        remainders = {
+            key: total * weight % denominator for key, weight in weights.items()
+        }
+        missing = total - sum(result.values())
+        for key in sorted(weights, key=lambda item: (-remainders[item], item))[
+            :missing
+        ]:
+            result[key] += 1
+        return result
+
     total_units = int(units_exact)
-    total_weight = sum(allocation_units.values())
-    allocated_units = {
-        cluster_id: total_units * allocation_units[cluster_id] // total_weight
-        for cluster_id in ordered
+    raw_units = int(raw_units_exact)
+    direction_weights = {
+        direction: sum(
+            allocation_units[cluster_id]
+            for cluster_id in ordered
+            if cluster_directions[cluster_id] == direction
+        )
+        for direction in ("LONG", "SHORT")
     }
-    remainders = {
-        cluster_id: total_units * allocation_units[cluster_id] % total_weight
-        for cluster_id in ordered
+    direction_capacities = {
+        direction: raw_units * directional_caps[direction] // 100
+        if direction_weights[direction] > 0
+        else 0
+        for direction in ("LONG", "SHORT")
     }
-    remainder_units = total_units - sum(allocated_units.values())
-    for cluster_id in sorted(ordered, key=lambda item: (-remainders[item], item))[
-        :remainder_units
-    ]:
-        allocated_units[cluster_id] += 1
+    if total_units > sum(direction_capacities.values()):
+        raise V32DynamicActionPlanError("V32_ACTION_DIRECTIONAL_RISK_CAP_INVALID")
+
+    direction_allocations = {"LONG": 0, "SHORT": 0}
+    remaining = total_units
+    while remaining:
+        active_weights = {
+            direction: direction_weights[direction]
+            for direction in ("LONG", "SHORT")
+            if direction_weights[direction] > 0
+            and direction_allocations[direction] < direction_capacities[direction]
+        }
+        if not active_weights:
+            raise V32DynamicActionPlanError("V32_ACTION_DIRECTIONAL_RISK_CAP_INVALID")
+        proposed = apportion(remaining, active_weights)
+        added = 0
+        for direction in active_weights:
+            room = direction_capacities[direction] - direction_allocations[direction]
+            increment = min(room, proposed[direction])
+            direction_allocations[direction] += increment
+            added += increment
+        if added == 0:
+            # This is reachable only when fewer quanta remain than active
+            # directions.  Stable direction order is the deterministic tie-break.
+            for direction in sorted(active_weights):
+                if remaining == 0:
+                    break
+                if direction_allocations[direction] < direction_capacities[direction]:
+                    direction_allocations[direction] += 1
+                    remaining -= 1
+            continue
+        remaining -= added
+
+    allocated_units: dict[str, int] = {}
+    for direction in ("LONG", "SHORT"):
+        direction_cluster_weights = {
+            cluster_id: allocation_units[cluster_id]
+            for cluster_id in ordered
+            if cluster_directions[cluster_id] == direction
+        }
+        if not direction_cluster_weights:
+            continue
+        allocated_units.update(
+            apportion(direction_allocations[direction], direction_cluster_weights)
+        )
     return [
         {
             "cluster_id": cluster_id,
@@ -771,7 +899,7 @@ def _risk_availability(
     hypotheses: Mapping[str, Mapping[str, Any]],
     market_regime_state: Mapping[str, Any],
     current_pit_evidence_refs: frozenset[str],
-) -> tuple[dict[str, Any], int, dict[str, int], int, int, Decimal]:
+) -> tuple[dict[str, Any], int, dict[str, int], str, int, int, Decimal]:
     """Derive evidence-chain diagnostics and the only lawful risk scalars.
 
     Hypothesis coverage is retained for diagnosis.  Source-admission coverage
@@ -839,9 +967,12 @@ def _risk_availability(
     ]
     if len(residual_tiers) != 2:
         raise V32DynamicActionPlanError("V32_ACTION_RESIDUAL_SUPPORT_INVALID")
-    residual_clarity = 100 - max(
-        SUBJECTIVE_TIER_RISK_CAP_UNITS[tier] for tier in residual_tiers
+    residual_uncertainty_tier = max(
+        residual_tiers, key=lambda tier: SUBJECTIVE_TIER_ORDER[tier]
     )
+    residual_clarity = 100 - SUBJECTIVE_TIER_RISK_CAP_UNITS[
+        residual_uncertainty_tier
+    ]
     effective = compute_v32_effective_reference_risk_v1(
         raw_reference_risk_budget=raw_budget,
         eligible_cluster_tiers=[
@@ -863,6 +994,7 @@ def _risk_availability(
         normalized,
         absolute_support,
         directional_support,
+        residual_uncertainty_tier,
         residual_clarity,
         bottleneck,
         distributable,
@@ -2118,37 +2250,6 @@ def build_v32_dynamic_action_plan_v1(
                     "V32_ACTION_NONDIRECTIONAL_REGIME_EVIDENCE_REQUIRED"
                 )
 
-    # Once one instrument-wide ledger is active, the same directional thesis
-    # may consume retry allowance only through a typed REENTER candidate.
-    # Relabeling it OPEN_PROBE or REVERSE must never evade cooldown/exhaustion
-    # or the durable attempt/risk counters.
-    if (
-        not regime_is_nondirectional
-        and normalized_reentry_budget["status"] != "INACTIVE"
-    ):
-        failure_refs = set(normalized_reentry_budget["failure_evidence_refs"])
-        for candidate in normalized_candidates:
-            disguised_reentry = (
-                candidate["action_kind"] in {"OPEN_PROBE", "REVERSE"}
-                and candidate["direction"]
-                == normalized_reentry_budget["direction"]
-            )
-            if not disguised_reentry:
-                continue
-            blocked_without_risk = (
-                candidate["plan_state"] == "CONDITIONAL"
-                and candidate["feasibility"] == "BLOCKED"
-                and candidate["risk_tranche_id"] is None
-            )
-            churn_reason_is_bound = (
-                candidate["block_reason"] != "REENTRY_COOLDOWN_OR_BUDGET"
-                or failure_refs.issubset(candidate["blocking_evidence_refs"])
-            )
-            if not blocked_without_risk or not churn_reason_is_bound:
-                raise V32DynamicActionPlanError(
-                    "V32_ACTION_REENTRY_CHURN_BREAKER_MUST_BLOCK_DISGUISED_RISK"
-                )
-
     selected = _text(selected_candidate_id, "V32_ACTION_SELECTED_CANDIDATE_INVALID")
     if selected not in candidate_map or candidate_map[selected]["feasibility"] != "ELIGIBLE":
         raise V32DynamicActionPlanError("V32_ACTION_SELECTED_CANDIDATE_INVALID")
@@ -2275,6 +2376,7 @@ def build_v32_dynamic_action_plan_v1(
             normalized_availability,
             subjective_tier_cap_units,
             directional_subjective_tier_cap_units,
+            residual_uncertainty_tier,
             residual_uncertainty_cap_units,
             risk_bottleneck_cap_units,
             distributable_budget,
@@ -2289,6 +2391,10 @@ def build_v32_dynamic_action_plan_v1(
         )
         pre_modifier_allocations = _allocate_cluster_risk(
             reference_risk_budget=distributable_budget,
+            raw_reference_risk_budget=reference_budget,
+            directional_subjective_tier_cap_units=(
+                directional_subjective_tier_cap_units
+            ),
             cluster_ids=eligible_cluster_ids,
             clusters=clusters,
         )
@@ -2445,6 +2551,37 @@ def build_v32_dynamic_action_plan_v1(
         if candidate_map[selected]["action_kind"] in RISK_INCREASING_ACTIONS
         else Decimal("0")
     )
+    selected_candidate = candidate_map[selected]
+    selected_consumes_instrument_churn = (
+        selected_reference_risk > 0
+        and v32_action_consumes_instrument_churn_budget_v1(
+            action_kind=selected_candidate["action_kind"],
+            reentry_budget_status=normalized_reentry_budget["status"],
+        )
+    )
+    if selected_consumes_instrument_churn:
+        cumulative = Decimal(
+            normalized_reentry_budget["cumulative_reference_risk"]
+        )
+        maximum = Decimal(
+            normalized_reentry_budget["max_cumulative_reference_risk"]
+        )
+        remaining = maximum - cumulative
+        if (
+            normalized_reentry_budget["status"] not in {"AVAILABLE", "RESET"}
+            or normalized_reentry_budget["attempts_used"]
+            >= normalized_reentry_budget["max_attempts"]
+            or remaining <= 0
+            or selected_reference_risk > remaining
+        ):
+            error_code = (
+                "V32_ACTION_REENTRY_SELECTED_BUDGET_EXCEEDED"
+                if selected_candidate["action_kind"] == "REENTER"
+                else "V32_ACTION_INSTRUMENT_CHURN_SELECTED_BUDGET_EXCEEDED"
+            )
+            raise V32DynamicActionPlanError(
+                error_code
+            )
 
     document = {
         "schema_id": SCHEMA_ID,
@@ -2462,6 +2599,7 @@ def build_v32_dynamic_action_plan_v1(
         "directional_subjective_tier_cap_units": (
             directional_subjective_tier_cap_units
         ),
+        "residual_uncertainty_tier": residual_uncertainty_tier,
         "residual_uncertainty_cap_units": residual_uncertainty_cap_units,
         "risk_bottleneck_cap_units": risk_bottleneck_cap_units,
         "path_modifier_candidate_assessments": sorted(
@@ -2562,10 +2700,10 @@ __all__ = [
     "ACTION_DIRECTIONS",
     "ACTION_KINDS",
     "BLOCK_REASONS",
-    "CONDITION_QUALITY_CAP_UNITS",
     "DIGEST_FIELD",
     "ENTRY_MODES",
     "FEASIBILITY_STATES",
+    "INSTRUMENT_CHURN_ACTION_KINDS",
     "PLAN_STATES",
     "REFERENCE_CONTEXTS",
     "REFERENCE_RISK_QUANTUM",
@@ -2583,5 +2721,6 @@ __all__ = [
     "build_v32_dynamic_action_plan_v1",
     "compute_v32_effective_reference_risk_v1",
     "legal_v32_dynamic_action_keys_v1",
+    "v32_action_consumes_instrument_churn_budget_v1",
     "verify_v32_dynamic_action_plan_v1",
 ]

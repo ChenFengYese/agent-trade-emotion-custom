@@ -101,11 +101,12 @@ def _risk_arithmetic() -> dict[str, str]:
     return {
         "reference_risk_upper_bound": "1",
         "subjective_plausibility_tier": "HIGH",
-        "residual_uncertainty_quality": "DEGRADED",
+        "residual_uncertainty_tier": "LOW",
         "agent_reference_risk_ceiling": "0.5",
         "calculation_policy": (
-            "AGENT_CEILING_ONLY_UPPER_BOUND_TIMES_MIN_SUBJECTIVE_TIER_AND_"
-            "RESIDUAL_OBJECTIVE_QUALITY_DERIVED_BY_SEALED_PLAN"
+            "AGENT_CEILING_ONLY_UPPER_BOUND_TIMES_MIN_SUBJECTIVE_TIER_CAP_"
+            "AND_COMPLEMENT_OF_RESIDUAL_UNCERTAINTY_TIER_DERIVED_BY_"
+            "SEALED_PLAN"
         ),
     }
 

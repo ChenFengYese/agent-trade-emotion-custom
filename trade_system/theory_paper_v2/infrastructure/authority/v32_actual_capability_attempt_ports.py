@@ -56,6 +56,7 @@ from ..v32_outcome_tick_store import LocalV32OutcomeTickStore
 from ..v32_public_evidence_verifier import V32InfrastructurePublicEvidenceVerifier
 from ..v32_public_source_collector import (
     V32PublicMarketBundleTransport,
+    V32PublicSourceCollectorError,
     V32RawFirstOkxPublicBundleCollector,
 )
 from ..v32_tick_supervisor_store import LocalV32TickSupervisorStore
@@ -327,16 +328,31 @@ class V32PublicSourceQualificationAttemptPort:
             + "/attempt-reservation.json"
         )
         if not source_store.artifact_exists(relative_ref=attempt_relative_ref):
-            V32RawFirstOkxPublicBundleCollector(
-                transport=self.transport,
-                clock=self.clock,
-                store=source_store,
-            ).collect_and_qualify(
-                qualification_id=self.source_qualification_id,
-                run_id=str(qualification_authority["run_id"]),
-                cycle_index=1,
-                active_authority=self.active_authority_projection,
-            )
+            try:
+                V32RawFirstOkxPublicBundleCollector(
+                    transport=self.transport,
+                    clock=self.clock,
+                    store=source_store,
+                ).collect_and_qualify(
+                    qualification_id=self.source_qualification_id,
+                    run_id=str(qualification_authority["run_id"]),
+                    cycle_index=1,
+                    active_authority=self.active_authority_projection,
+                )
+            except V32PublicSourceCollectorError as exc:
+                binding = exc.failure_evidence_binding
+                if binding is not None:
+                    exc.failure_evidence_binding = {
+                        "path": (
+                            f"{self.source_store_root}/"
+                            f"{binding['relative_ref']}"
+                        ),
+                        "schema_id": binding["schema_id"],
+                        "digest_field": binding["digest_field"],
+                        "semantic_digest": binding["semantic_digest"],
+                        "physical_sha256": binding["physical_sha256"],
+                    }
+                raise exc from None
         if not source_store.artifact_exists(
             relative_ref=qualification_relative_ref
         ):

@@ -43,11 +43,16 @@ from .v32_actual_capability_qualification import (
 class V32ActualCapabilityQualificationControllerError(ValueError):
     """The durable qualification controller failed closed."""
 
+    def __init__(self, failure_code: str) -> None:
+        super().__init__(failure_code)
+        self.failure_code = failure_code
+
 
 SCHEMA_ID = "theory_paper_v32_actual_capability_controller_checkpoint_v1"
 DIGEST_FIELD = "actual_capability_controller_checkpoint_digest"
-SCHEMA_VERSION = "1.0.0"
+SCHEMA_VERSION = "1.1.0"
 _HEX_64 = re.compile(r"^[0-9a-f]{64}$")
+_STABLE_FAILURE_CODE = re.compile(r"^[A-Z][A-Z0-9_:.-]{0,159}$")
 _BINDING_FIELDS = frozenset(
     {"path", "schema_id", "digest_field", "semantic_digest", "physical_sha256"}
 )
@@ -79,6 +84,7 @@ _CHECKPOINT_FIELDS = frozenset(
         "status",
         "capability_states",
         "qualification_receipt_binding",
+        "failure_evidence_binding",
         "created_at",
         "updated_at",
         "last_boundary_kind",
@@ -119,6 +125,40 @@ def _time(value: Any, code: str) -> str:
     ):
         raise V32ActualCapabilityQualificationControllerError(code)
     return text
+
+
+def _stable_exception_failure_chain(exc: BaseException) -> str:
+    """Return only typed stable codes; never persist exception prose."""
+
+    codes: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen and len(codes) < 8:
+        seen.add(id(current))
+        candidate = getattr(current, "failure_code", None)
+        if (
+            isinstance(candidate, str)
+            and _STABLE_FAILURE_CODE.fullmatch(candidate) is not None
+            and candidate not in codes
+        ):
+            codes.append(candidate)
+        context = getattr(current, "failure_context", None)
+        context_codes = (
+            context.get("failure_codes") if isinstance(context, Mapping) else None
+        )
+        if isinstance(context_codes, (list, tuple)):
+            for code in context_codes:
+                if (
+                    isinstance(code, str)
+                    and _STABLE_FAILURE_CODE.fullmatch(code) is not None
+                    and code not in codes
+                    and len(codes) < 8
+                ):
+                    codes.append(code)
+        current = current.__cause__ or current.__context__
+    if not codes:
+        return "UNCLASSIFIED_STRUCTURAL_FAILURE"
+    return ":".join(codes)
 
 
 def _moment(value: Any, code: str) -> datetime:
@@ -278,6 +318,7 @@ def build_v32_actual_capability_controller_genesis_v1(
                 for capability in ATTEMPT_ORDER
             },
             "qualification_receipt_binding": None,
+            "failure_evidence_binding": None,
             "created_at": when,
             "updated_at": when,
             "last_boundary_kind": "CONTROLLER_INITIALIZED",
@@ -337,6 +378,7 @@ def verify_v32_actual_capability_controller_checkpoint_v1(
                 "V32_ACTUAL_CONTROLLER_CHECKPOINT_INVALID"
             )
         receipt = document["qualification_receipt_binding"]
+        failure_binding = document["failure_evidence_binding"]
         failure = document["failure_code"]
         intrinsic = _overall_status(states)
         if status in {"READY", "RUNNING", "READY_TO_SEAL"} and status != intrinsic:
@@ -344,7 +386,12 @@ def verify_v32_actual_capability_controller_checkpoint_v1(
                 "V32_ACTUAL_CONTROLLER_CHECKPOINT_INVALID"
             )
         if status == "COMPLETE":
-            if intrinsic != "READY_TO_SEAL" or receipt is None or failure is not None:
+            if (
+                intrinsic != "READY_TO_SEAL"
+                or receipt is None
+                or failure is not None
+                or failure_binding is not None
+            ):
                 raise V32ActualCapabilityQualificationControllerError(
                     "V32_ACTUAL_CONTROLLER_CHECKPOINT_INVALID"
                 )
@@ -356,7 +403,16 @@ def verify_v32_actual_capability_controller_checkpoint_v1(
                 raise V32ActualCapabilityQualificationControllerError(
                     "V32_ACTUAL_CONTROLLER_CHECKPOINT_INVALID"
                 )
-        elif receipt is not None or failure is not None:
+            if failure_binding is not None:
+                _binding(
+                    failure_binding,
+                    "V32_ACTUAL_CONTROLLER_FAILURE_EVIDENCE_INVALID",
+                )
+        elif (
+            receipt is not None
+            or failure is not None
+            or failure_binding is not None
+        ):
             raise V32ActualCapabilityQualificationControllerError(
                 "V32_ACTUAL_CONTROLLER_CHECKPOINT_INVALID"
             )
@@ -576,6 +632,7 @@ def _next_checkpoint(
     status: str | None = None,
     boundary: str,
     qualification_receipt_binding: Mapping[str, Any] | None = None,
+    failure_evidence_binding: Mapping[str, Any] | None = None,
     failure_code: str | None = None,
 ) -> dict[str, Any]:
     candidate = {
@@ -591,6 +648,11 @@ def _next_checkpoint(
             None
             if qualification_receipt_binding is None
             else dict(qualification_receipt_binding)
+        ),
+        "failure_evidence_binding": (
+            None
+            if failure_evidence_binding is None
+            else dict(failure_evidence_binding)
         ),
         "updated_at": _time(updated_at, "V32_ACTUAL_CONTROLLER_TIME_INVALID"),
         "last_boundary_kind": boundary,
@@ -702,7 +764,10 @@ def advance_v32_actual_capability_qualification_controller_once(
                 updated_at=seal_boundary_at,
                 status="FAILED_CLOSED",
                 boundary="QUALIFICATION_SEAL_FAILED_CLOSED",
-                failure_code=f"QUALIFICATION_SEAL_FAILED:{type(exc).__name__}",
+                failure_code=(
+                    "QUALIFICATION_SEAL_FAILED:"
+                    f"{_stable_exception_failure_chain(exc)}"
+                ),
             )
             controller_store.append(failed)
             return {
@@ -840,12 +905,28 @@ def advance_v32_actual_capability_qualification_controller_once(
                 if progress_validated
                 else _clock(clock)
             )
+        supplied_failure_binding = getattr(
+            exc, "failure_evidence_binding", None
+        )
+        durable_failure_binding = None
+        if supplied_failure_binding is not None:
+            try:
+                durable_failure_binding = _binding(
+                    supplied_failure_binding,
+                    "V32_ACTUAL_CONTROLLER_FAILURE_EVIDENCE_INVALID",
+                )
+            except V32ActualCapabilityQualificationControllerError:
+                durable_failure_binding = None
         failed = _next_checkpoint(
             checkpoint,
             updated_at=failure_at,
             status="FAILED_CLOSED",
             boundary=f"ATTEMPT_FAILED_CLOSED:{capability}",
-            failure_code=f"ATTEMPT_FAILED:{capability}:{type(exc).__name__}",
+            failure_evidence_binding=durable_failure_binding,
+            failure_code=(
+                f"ATTEMPT_FAILED:{capability}:"
+                f"{_stable_exception_failure_chain(exc)}"
+            ),
         )
         controller_store.append(failed)
         return {"runtime_status": "FAILED_CLOSED", "boundary_kind": f"ATTEMPT_FAILED_CLOSED:{capability}", "checkpoint": failed}

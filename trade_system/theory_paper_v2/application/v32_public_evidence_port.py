@@ -14,6 +14,9 @@ GRAPH_PROJECTION_SCHEMA_ID = "theory_paper_v32_public_market_graph_projection_v1
 GRAPH_PROJECTION_DIGEST_FIELD = "public_market_graph_projection_digest"
 GRAPH_REGISTRY_SCHEMA_ID = "theory_paper_v32_verified_graph_dependency_registry_v1"
 GRAPH_REGISTRY_DIGEST_FIELD = "graph_dependency_registry_digest"
+OKX_PUBLIC_BASE_URL = "https://www.okx.com"
+RAW_BUNDLE_SCHEMA_ID = "theory_paper_v32_okx_public_market_bundle_raw_v1"
+RAW_BUNDLE_SCHEMA_VERSION = "1.2.0"
 
 
 class V32PublicEvidenceVerificationError(ValueError):
@@ -34,6 +37,15 @@ class V32PublicEvidenceVerifierPort(Protocol):
         qualification_id: str,
         active_authority: Mapping[str, Any],
     ) -> Any: ...
+
+    def replay_durable_component_no_response_failure(
+        self,
+        *,
+        store: Any,
+        qualification_id: str,
+        component_id: str,
+        binding: Mapping[str, str],
+    ) -> Mapping[str, Any]: ...
 
     def verify_public_market_graph_projection(
         self,
@@ -61,6 +73,9 @@ __all__ = [
     "GRAPH_REGISTRY_DIGEST_FIELD",
     "GRAPH_REGISTRY_SCHEMA_ID",
     "INFORMATION_EVENT_DIGEST_FIELD",
+    "OKX_PUBLIC_BASE_URL",
+    "RAW_BUNDLE_SCHEMA_ID",
+    "RAW_BUNDLE_SCHEMA_VERSION",
     "SOURCE_ATTEMPT_DIGEST_FIELD",
     "SOURCE_ATTEMPT_SCHEMA_ID",
     "V32PublicEvidenceVerificationError",

@@ -53,6 +53,18 @@ class V32PublicTransportUnavailableError(OSError):
     remain structural failures and must never be relabelled as network noise.
     """
 
+    def __init__(
+        self,
+        failure_code: str,
+        *,
+        coverage_failure_code: str = "PUBLIC_TRANSPORT_IO_FAILURE",
+        failure_at: str,
+    ) -> None:
+        super().__init__(failure_code)
+        self.failure_code = failure_code
+        self.coverage_failure_code = coverage_failure_code
+        self.failure_at = failure_at
+
 
 SCHEMA_VERSION = "1.0.0"
 
@@ -104,15 +116,20 @@ RAW_EVIDENCE_ROLE_SPEC = {
     ),
 }
 TICK_STATUSES = ("OBSERVED_PUBLIC_MARK", "UNKNOWN_COVERAGE_LOSS")
-COVERAGE_FAILURE_CODES = (
+TRANSPORT_COVERAGE_FAILURE_CODES = (
     "PUBLIC_CONNECTION_FAILURE",
     "PUBLIC_DNS_UNAVAILABLE",
     "PUBLIC_TIMEOUT",
     "PUBLIC_TLS_FAILURE",
     "PUBLIC_TRANSPORT_IO_FAILURE",
+)
+RESPONSE_BACKED_COVERAGE_FAILURE_CODES = (
     "PUBLIC_PROVIDER_UNAVAILABLE",
     "PUBLIC_DATA_EMPTY",
-    "PUBLIC_DATUM_MISSING",
+)
+COVERAGE_FAILURE_CODES = (
+    *TRANSPORT_COVERAGE_FAILURE_CODES,
+    *RESPONSE_BACKED_COVERAGE_FAILURE_CODES,
 )
 
 _HEX_64 = re.compile(r"^[0-9a-f]{64}$")
@@ -742,14 +759,17 @@ def build_v32_outcome_observation_tick(
         if conflict_state != "NONE":
             raise V32OutcomeTickError("V32_TICK_OBSERVED_CONFLICT_INVALID")
     else:
-        if binding["evidence_kind"] == "PUBLIC_RAW_CAPTURE":
-            raise V32OutcomeTickError("V32_TICK_COVERAGE_FAILURE_RECEIPT_REQUIRED")
         if value is not None or provider_as_of is not None:
             raise V32OutcomeTickError("V32_TICK_UNKNOWN_VALUE_FORBIDDEN")
         if quality != "UNKNOWN" or missingness != "UNKNOWN":
             raise V32OutcomeTickError("V32_TICK_UNKNOWN_QUALITY_INVALID")
         if conflict_state not in COVERAGE_FAILURE_CODES:
             raise V32OutcomeTickError("V32_TICK_COVERAGE_FAILURE_CODE_INVALID")
+        if conflict_state in TRANSPORT_COVERAGE_FAILURE_CODES:
+            if binding["evidence_kind"] != "PUBLIC_TRANSPORT_FAILURE_RECEIPT":
+                raise V32OutcomeTickError("V32_TICK_FAILURE_RECEIPT_REQUIRED")
+        elif binding["evidence_kind"] != "PUBLIC_RAW_CAPTURE":
+            raise V32OutcomeTickError("V32_TICK_RESPONSE_RAW_REQUIRED")
         observed_value = None
         provider_text = None
     return self_digest(

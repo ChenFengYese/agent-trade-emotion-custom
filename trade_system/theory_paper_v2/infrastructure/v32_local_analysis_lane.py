@@ -24,6 +24,7 @@ from pathlib import Path, PurePosixPath
 import re
 import threading
 from typing import Any, Mapping, Protocol, Sequence
+import weakref
 
 from ..application.v32_action_plan_continuity import (
     compose_v32_action_plan_continuity_v1,
@@ -82,6 +83,7 @@ from ..domain.v32_agent_lifecycle import (
     build_v32_agent_input_context_v1,
     build_v32_selection_canonical_packet_v1,
     build_v32_two_stage_commit_envelope_v1,
+    v32_lifecycle_verification_scope_v1,
     verify_v32_agent_consumption_v1,
     verify_v32_agent_delivery_v1,
     verify_v32_agent_input_context_v1,
@@ -121,6 +123,9 @@ from ..domain.v32_tick_supervisor import (
 )
 from ..domain.v32_timeframe_cache import (
     DIGEST_FIELD as TIMEFRAME_DIGEST_FIELD,
+    verify_v32_timeframe_invalidation_bindings_v1,
+    verify_v32_timeframe_payload_bindings_v1,
+    verify_v32_timeframe_production_policy_v1,
     verify_v32_timeframe_context_state_v1,
     verify_v32_timeframe_context_transition_v1,
 )
@@ -132,6 +137,7 @@ from .v32_dynamic_store import (
     CHECKPOINT_DIGEST_FIELD as RESEARCH_CHECKPOINT_DIGEST_FIELD,
     LocalV32DynamicStore,
     STORE_ROOT as RESEARCH_STORE_ROOT,
+    V32DynamicStoreError,
 )
 from .v32_outcome_tick_store import LocalV32OutcomeTickStore
 from .v32_public_market_graph_projection import (
@@ -162,6 +168,10 @@ FAILURE_EVIDENCE_DIGEST_FIELD = "local_analysis_failure_evidence_digest"
 _HEX_64 = re.compile(r"^[0-9a-f]{64}$")
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, threading.RLock] = {}
+_FORMAL_LANE_CONSTRUCTION_GUARD = threading.Lock()
+_FORMAL_LANE_CONSTRUCTION_REGISTRY: weakref.WeakKeyDictionary[
+    object, LocalV32DynamicStore
+] = weakref.WeakKeyDictionary()
 _PUBLIC_BINDING_FIELDS = (
     "relative_ref",
     "schema_id",
@@ -234,6 +244,47 @@ _REVISION_MATERIAL_FIELDS = frozenset(
 
 class V32LocalAnalysisLaneError(ValueError):
     """The concrete local analysis lane failed closed."""
+
+
+@contextmanager
+def _formally_constructing_local_v32_analysis_lane(
+    *, owner: object, store: LocalV32DynamicStore
+):
+    """Temporarily attest that ``owner`` passed this module's constructor.
+
+    The marker exists only around the Store claim.  It is a trusted-process
+    component boundary, not protection against malicious monkeypatching or
+    Python private-memory introspection.
+    """
+
+    if type(owner) is not LocalV32AnalysisLane:
+        raise V32LocalAnalysisLaneError(
+            "V32_LOCAL_ANALYSIS_CONSTRUCTION_OWNER_INVALID"
+        )
+    with _FORMAL_LANE_CONSTRUCTION_GUARD:
+        if owner in _FORMAL_LANE_CONSTRUCTION_REGISTRY:
+            raise V32LocalAnalysisLaneError(
+                "V32_LOCAL_ANALYSIS_CONSTRUCTION_ALREADY_REGISTERED"
+            )
+        _FORMAL_LANE_CONSTRUCTION_REGISTRY[owner] = store
+    try:
+        yield
+    finally:
+        with _FORMAL_LANE_CONSTRUCTION_GUARD:
+            if _FORMAL_LANE_CONSTRUCTION_REGISTRY.get(owner) is store:
+                del _FORMAL_LANE_CONSTRUCTION_REGISTRY[owner]
+
+
+def _is_formally_constructing_local_v32_analysis_lane(
+    *, owner: object, store: LocalV32DynamicStore
+) -> bool:
+    """Return whether the exact Lane is inside its verified claim boundary."""
+
+    with _FORMAL_LANE_CONSTRUCTION_GUARD:
+        return (
+            type(owner) is LocalV32AnalysisLane
+            and _FORMAL_LANE_CONSTRUCTION_REGISTRY.get(owner) is store
+        )
 
 
 class V32AnalysisClockPort(Protocol):
@@ -600,26 +651,90 @@ class LocalV32AnalysisLane:
             raise V32LocalAnalysisLaneError("V32_LOCAL_ANALYSIS_SOURCE_STORE_INVALID")
         if not isinstance(mailbox, LocalV32CurrentRootAgentMailbox):
             raise V32LocalAnalysisLaneError("V32_LOCAL_ANALYSIS_MAILBOX_INVALID")
+        if not callable(getattr(source_collector, "collect_and_qualify", None)):
+            raise V32LocalAnalysisLaneError(
+                "V32_LOCAL_ANALYSIS_SOURCE_COLLECTOR_INVALID"
+            )
+        if not callable(qualification_id_factory):
+            raise V32LocalAnalysisLaneError(
+                "V32_LOCAL_ANALYSIS_QUALIFICATION_ID_FACTORY_INVALID"
+            )
+        if not callable(getattr(clock, "timestamp", None)):
+            raise V32LocalAnalysisLaneError("V32_LOCAL_ANALYSIS_CLOCK_INVALID")
+        required_material_methods = (
+            "build_timeframe_context",
+            "build_proposal_packet",
+            "lossless_context_package",
+            "build_authorized_revision_cycle_registry",
+            "build_outcome_schedule_set",
+        )
+        if any(
+            not callable(getattr(material_port, method_name, None))
+            for method_name in required_material_methods
+        ):
+            raise V32LocalAnalysisLaneError("V32_LOCAL_ANALYSIS_MATERIAL_PORT_INVALID")
+        public_verifier = (
+            public_evidence_verifier
+            if public_evidence_verifier is not None
+            else V32InfrastructurePublicEvidenceVerifier()
+        )
+        required_public_verifier_methods = (
+            "verify_graph_dependency_registry",
+            "verify_public_market_analysis_bundle",
+            "verify_public_market_graph_projection",
+        )
+        if any(
+            not callable(getattr(public_verifier, method_name, None))
+            for method_name in required_public_verifier_methods
+        ):
+            raise V32LocalAnalysisLaneError(
+                "V32_LOCAL_ANALYSIS_PUBLIC_VERIFIER_INVALID"
+            )
+        if not isinstance(active_authority_projection, Mapping):
+            raise V32LocalAnalysisLaneError("V32_LOCAL_ANALYSIS_AUTHORITY_INVALID")
+        authority = deepcopy(dict(active_authority_projection))
+        try:
+            verify_v32_active_authority_projection(authority)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise V32LocalAnalysisLaneError(
+                "V32_LOCAL_ANALYSIS_AUTHORITY_INVALID"
+            ) from exc
+        run_root = Path(dynamic_store.run_root).absolute()
+        if (
+            not run_root.is_dir()
+            or run_root.is_symlink()
+            or run_root.resolve(strict=True)
+            != Path(dynamic_store.run_root).resolve(strict=True)
+        ):
+            raise V32LocalAnalysisLaneError("V32_LOCAL_ANALYSIS_ROOT_INVALID")
         self._dynamic = dynamic_store
         self._outcome = outcome_store
         self._source = source_store
         self._admitted_source = admitted_source_store
         self._collector = source_collector
         self._mailbox = mailbox
-        self._authority = deepcopy(dict(active_authority_projection))
+        self._authority = authority
         self._qualification_id_factory = qualification_id_factory
         self._clock = clock
         self._material = material_port
-        self._public = public_evidence_verifier or V32InfrastructurePublicEvidenceVerifier()
-        self.run_root = Path(dynamic_store.run_root).absolute()
-        if (
-            not self.run_root.is_dir()
-            or self.run_root.is_symlink()
-            or self.run_root.resolve(strict=True)
-            != Path(dynamic_store.run_root).resolve(strict=True)
-        ):
-            raise V32LocalAnalysisLaneError("V32_LOCAL_ANALYSIS_ROOT_INVALID")
+        self._public = public_verifier
+        self.run_root = run_root
         self._physical_root = self.run_root.resolve(strict=True)
+        # Claim only after every constructor input/root check succeeds.  A
+        # rejected partial lane must not consume the store's sole writer.
+        try:
+            with _formally_constructing_local_v32_analysis_lane(
+                owner=self, store=dynamic_store
+            ):
+                self._artifact_writer = (
+                    dynamic_store._claim_local_analysis_lane_artifact_writer(
+                        owner=self
+                    )
+                )
+        except V32DynamicStoreError as exc:
+            raise V32LocalAnalysisLaneError(
+                "V32_LOCAL_ANALYSIS_ARTIFACT_WRITER_UNAVAILABLE"
+            ) from exc
 
     def _safe_path(self, relative_ref: str) -> Path:
         lexical = PurePosixPath(relative_ref)
@@ -812,7 +927,7 @@ class LocalV32AnalysisLane:
                     "V32_LOCAL_ANALYSIS_ROLE_WRITE_ONCE_CONFLICT"
                 )
             return checkpoint
-        return self._dynamic.persist_artifact(
+        return self._artifact_writer.persist_verified_artifact(
             run_id=run_id,
             cycle_index=cycle,
             role=role,
@@ -1212,6 +1327,9 @@ class LocalV32AnalysisLane:
         )
         pit = self._document(dynamic, cycle=cycle, role="support_pit_registry")
         assert bundle is not None and pit is not None
+        # A persisted bundle is untrusted input on every resumed invocation.
+        # Re-run its owning verifier before any timeframe projection or replay.
+        self._public.verify_public_market_analysis_bundle(bundle)
         projection = self._document(
             dynamic, cycle=cycle, role="public_market_graph_projection"
         )
@@ -1289,17 +1407,35 @@ class LocalV32AnalysisLane:
                 permit=permit,
             )
         timeframe = self._document(dynamic, cycle=cycle, role="timeframe_context")
-        if timeframe is None:
+        timeframe_is_new = timeframe is None
+        if timeframe_is_new:
             timeframe = self._material.build_timeframe_context(
                 permit=permit,
                 public_market_analysis_bundle=bundle,
                 previous_timeframe_context=previous_documents["timeframe_context"],
             )
+        assert timeframe is not None
+        if previous_documents["timeframe_context"] is None:
             verify_v32_timeframe_context_state_v1(timeframe)
-            if previous_documents["timeframe_context"] is not None:
-                verify_v32_timeframe_context_transition_v1(
-                    previous_documents["timeframe_context"], timeframe
-                )
+        else:
+            verify_v32_timeframe_context_transition_v1(
+                previous_state=previous_documents["timeframe_context"],
+                current_state=timeframe,
+            )
+        verify_v32_timeframe_payload_bindings_v1(
+            timeframe_context_state=timeframe,
+            public_market_analysis_bundle=bundle,
+        )
+        verify_v32_timeframe_production_policy_v1(
+            timeframe_context_state=timeframe,
+            public_market_analysis_bundle=bundle,
+        )
+        verify_v32_timeframe_invalidation_bindings_v1(
+            timeframe_context_state=timeframe,
+            public_market_analysis_bundle=bundle,
+            previous_state=previous_documents["timeframe_context"],
+        )
+        if timeframe_is_new:
             return self._persist_and_return(
                 run_id=run_id,
                 cycle=cycle,
@@ -2308,16 +2444,20 @@ class LocalV32AnalysisLane:
             if failure is not None:
                 return self._advance("FAILURE_SEALED", canonical_digest(failure))
             try:
-                self._validate_supervisor_chain(
-                    permit=permit,
-                    before=supervisor_checkpoint_before_permit,
-                    opened=supervisor_open_checkpoint,
-                )
-                return self._advance_once(
-                    permit=permit,
-                    before=supervisor_checkpoint_before_permit,
-                    opened=supervisor_open_checkpoint,
-                )
+                # Share only exact, owner-bound lifecycle validations within
+                # this one wake.  The scope clears on return/failure and never
+                # crosses a wake, thread, task, process, or custom Mapping.
+                with v32_lifecycle_verification_scope_v1():
+                    self._validate_supervisor_chain(
+                        permit=permit,
+                        before=supervisor_checkpoint_before_permit,
+                        opened=supervisor_open_checkpoint,
+                    )
+                    return self._advance_once(
+                        permit=permit,
+                        before=supervisor_checkpoint_before_permit,
+                        opened=supervisor_open_checkpoint,
+                    )
             except BaseException as exc:
                 if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                     raise
@@ -2350,7 +2490,11 @@ class LocalV32AnalysisLane:
                 raise V32LocalAnalysisLaneError(
                     "V32_LOCAL_ANALYSIS_COMPLETION_DURABILITY_MISMATCH"
                 )
-            expected = self._build_completion_envelope(permit=permit)
+            # Completion replay is another single-call verification boundary.
+            # Deduplicate only exact successful lifecycle checks inside this
+            # call; the scope is cleared before returning to the caller.
+            with v32_lifecycle_verification_scope_v1():
+                expected = self._build_completion_envelope(permit=permit)
             # completed_at is a sealed lane time.  Replay every semantic field
             # while retaining that original time rather than asking the clock
             # for a second value.

@@ -75,11 +75,60 @@ from trade_system.theory_paper_v2.domain.v32_tick_supervisor import (
     build_v32_analysis_tick_permit,
     build_v32_tick_supervisor_checkpoint,
 )
+from trade_system.theory_paper_v2.domain.v32_timeframe_cache import (
+    FRAME_ROLES,
+    V32TimeframeCacheError,
+    build_v32_context_frame_v1,
+    build_v32_timeframe_context_state_v1,
+    verify_v32_timeframe_context_state_v1,
+    verify_v32_timeframe_production_policy_v1,
+)
 
 
 def _binding(name: str, document: dict, schema_id: str, digest_field: str) -> dict:
     return lifecycle_fixture._embedded(
         f"acceptance/{name}", document, schema_id, digest_field
+    )
+
+
+def _resign_timeframe_frame(
+    state: dict, *, role: str, changes: dict[str, object]
+) -> dict:
+    original = next(row for row in state["frames"] if row["role"] == role)
+    values = {
+        key: deepcopy(original[key])
+        for key in (
+            "frame_id",
+            "role",
+            "update_mode",
+            "created_at",
+            "as_of",
+            "available_at",
+            "expires_at",
+            "payload_digest",
+            "source_refs",
+            "dependency_groups",
+            "invalidation_event_types",
+        )
+    }
+    values.update(changes)
+    rebuilt = build_v32_context_frame_v1(
+        **values,
+        previous_frame=None,
+        decision_time=state["decision_time"],
+    )
+    frames = [
+        rebuilt if row["role"] == role else deepcopy(row)
+        for row in state["frames"]
+    ]
+    return build_v32_timeframe_context_state_v1(
+        run_id=state["run_id"],
+        cycle_index=state["cycle_index"],
+        decision_time=state["decision_time"],
+        state_mode=state["state_mode"],
+        previous_state=None,
+        frames=frames,
+        observed_invalidation_events=state["observed_invalidation_events"],
     )
 
 
@@ -714,6 +763,56 @@ class V32CycleAcceptanceTests(unittest.TestCase):
             watchdog["max_inactivity_seconds"],
             contract["inactivity_policy"]["review_after_seconds"],
         )
+
+    def test_formal_acceptance_rejects_resigned_frame_policy_drift(self) -> None:
+        baseline = self.fx["timeframe"]
+        bundle = self.fx["market"]["analysis_bundle"]
+        mutations = {
+            "long_ttl": {"expires_at": "2026-09-07T00:15:00Z"},
+            "source_refs": {"source_refs": ["raw/forged.body"]},
+            "dependencies_and_invalidators": {
+                "dependency_groups": ["FORGED_DEPENDENCY"],
+                "invalidation_event_types": ["REGULATORY_CHANGE"],
+            },
+            "frame_id": {"frame_id": "v32:forged:frame"},
+            "time": {"created_at": "2026-08-07T00:14:59Z"},
+        }
+        for role in FRAME_ROLES:
+            for mutation_name, changes in mutations.items():
+                with self.subTest(role=role, mutation=mutation_name):
+                    forged = _resign_timeframe_frame(
+                        baseline, role=role, changes=deepcopy(changes)
+                    )
+                    verify_v32_timeframe_context_state_v1(forged)
+                    with self.assertRaisesRegex(
+                        V32TimeframeCacheError,
+                        f"PRODUCTION_FRAME_POLICY_MISMATCH:{role}",
+                    ):
+                        verify_v32_timeframe_production_policy_v1(
+                            timeframe_context_state=forged,
+                            public_market_analysis_bundle=bundle,
+                        )
+
+                    kwargs = self._kwargs()
+                    kwargs["components"][
+                        "current_timeframe_context_state"
+                    ] = forged
+                    kwargs["component_bindings"][
+                        "current_timeframe_context_state"
+                    ] = _binding(
+                        f"forged-timeframe-{role.lower()}-{mutation_name}",
+                        forged,
+                        *COMPONENT_SPECS["current_timeframe_context_state"],
+                    )
+                    with self.assertRaisesRegex(
+                        V32CycleAcceptanceError,
+                        "V32_CYCLE_ACCEPTANCE_COMPONENT_REPLAY_INVALID",
+                    ) as captured:
+                        build_v32_analysis_cycle_acceptance_receipt_v1(**kwargs)
+                    self.assertIn(
+                        f"PRODUCTION_FRAME_POLICY_MISMATCH:{role}",
+                        str(captured.exception.__cause__),
+                    )
 
     def test_schedule_is_exact_three_horizon_and_not_current_outcome(self) -> None:
         self.assertEqual(

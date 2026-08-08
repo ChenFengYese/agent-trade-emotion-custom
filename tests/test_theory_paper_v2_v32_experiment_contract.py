@@ -134,6 +134,80 @@ class V32ExperimentContractTests(unittest.TestCase):
             risk["dependency_cluster_aggregation"],
         )
 
+    def test_objective_reference_risk_inputs_are_frozen_outside_agent_control(
+        self,
+    ) -> None:
+        risk = _contract()["risk_policy"]
+        self.assertEqual(
+            "FIXED_ONE_USDT_STRESS_REFERENCE_NO_ACCOUNT_OR_EXECUTION_CLAIM",
+            risk["mode"],
+        )
+        self.assertEqual("NON_ACCOUNT_RESEARCH_STRESS_USDT", risk["reference_risk_unit"])
+        policy = risk[
+            "objective_reference_risk_input_policy"
+        ]
+        self.assertEqual("contract-value", policy["contract_value_datum_id"])
+        self.assertEqual(
+            "contract-multiplier", policy["contract_multiplier_datum_id"]
+        )
+        self.assertEqual("price-tick", policy["price_tick_datum_id"])
+        self.assertEqual("quantity-step", policy["quantity_step_datum_id"])
+        self.assertEqual(
+            "minimum-quantity", policy["minimum_quantity_datum_id"]
+        )
+        self.assertEqual(
+            "CONTRACT_VALUE_TIMES_CONTRACT_MULTIPLIER",
+            policy["multiplier_reference_derivation"],
+        )
+        self.assertEqual(
+            {
+                "fee_stress_reference": "0.002",
+                "slippage_stress_reference": "0.001",
+                "funding_bound_reference": "0.001",
+                "tail_gap_reference": "0.005",
+            },
+            policy["frozen_non_account_research_stress_policy"]["rates"],
+        )
+        self.assertEqual(
+            "FROZEN_NON_ACCOUNT_RESEARCH_STRESS_NOT_ACTUAL_FEE_OR_FILL_OR_MAX_LOSS",
+            policy["frozen_non_account_research_stress_policy"][
+                "policy_label"
+            ],
+        )
+        self.assertEqual(
+            "USDT_PER_CONTRACT",
+            policy["frozen_non_account_research_stress_policy"][
+                "stress_reference_unit"
+            ],
+        )
+        self.assertEqual(
+            {
+                "actual_account_fee_tier": "UNKNOWN_NOT_ACCESSED",
+                "actual_slippage": "UNKNOWN_NOT_OBSERVED",
+                "actual_tail_max_loss": "UNKNOWN_NOT_DEFINED",
+            },
+            policy["frozen_non_account_research_stress_policy"][
+                "unknown_retention"
+            ],
+        )
+        self.assertEqual(
+            "SEPARATE_AUTHORIZATION_AND_QUALIFICATION_REQUIRED",
+            policy["frozen_non_account_research_stress_policy"][
+                "future_account_or_execution_adapter_policy"
+            ],
+        )
+        self.assertTrue(policy["agent_override_forbidden"])
+
+        tampered = deepcopy(_contract())
+        tampered["risk_policy"]["objective_reference_risk_input_policy"][
+            "frozen_non_account_research_stress_policy"
+        ]["rates"]["fee_stress_reference"] = "0.003"
+        tampered = self_digest(tampered, DIGEST_FIELD)
+        with self.assertRaisesRegex(
+            V32ExperimentContractError, "RECONSTRUCTION_MISMATCH"
+        ):
+            verify_v32_experiment_contract_v1(tampered)
+
     def test_opposite_candidates_do_not_force_positive_weight_or_trade(self) -> None:
         contract = _contract()
         self.assertEqual(
@@ -154,13 +228,35 @@ class V32ExperimentContractTests(unittest.TestCase):
         reentry = contract["action_policy"]["reentry_budget_policy"]
         self.assertEqual(86400, reentry["rolling_window_seconds"])
         self.assertEqual("1", reentry["max_cumulative_reference_risk"])
+        self.assertEqual(
+            "NON_ACCOUNT_RESEARCH_STRESS_USDT",
+            reentry["max_cumulative_reference_risk_unit"],
+        )
         self.assertEqual(2, reentry["max_attempts"])
         self.assertTrue(reentry["exhausted_remains_locked_after_cooldown_expiry"])
         self.assertEqual("ONE_GLOBAL_CHURN_BREAKER_PER_INSTRUMENT", reentry["scope"])
         self.assertTrue(reentry["reset_before_original_window_expiry_forbidden"])
         self.assertEqual(
+            ["OPEN_PROBE", "REVERSE"],
+            reentry["same_direction_risk_aliases_require_normalization"],
+        )
+        self.assertEqual(
             ["OPEN_PROBE", "REENTER", "REVERSE"],
-            reentry["same_direction_risk_aliases_cannot_bypass"],
+            reentry["active_ledger_counted_action_kinds"],
+        )
+        self.assertFalse(reentry["initial_inactive_open_probe_counts"])
+        self.assertTrue(reentry["opposite_direction_aliases_are_not_free"])
+        self.assertEqual(
+            "ANY_DIRECTION_SAME_INSTRUMENT",
+            reentry["active_ledger_direction_scope"],
+        )
+        self.assertEqual(
+            "REENTER", reentry["canonical_same_direction_action_kind"]
+        )
+        self.assertIn(
+            "COUNTED_ACTIVE_LEDGER_INSTRUMENT_CHURN_ACTION_OPEN_PROBE_"
+            "REENTER_OR_REVERSE",
+            reentry["consecutive_failure_transition"],
         )
         self.assertIn("NOT_FILL_OR_POSITION", reentry["current_pilot_attempt_basis"])
         self.assertEqual(

@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 import unittest
 
 from tests import test_theory_paper_v2_v32_dynamic_action_plan as action_fixture
 from trade_system.theory_paper_v2.application.v32_action_plan_continuity import (
     DIGEST_FIELD as CONTINUITY_DIGEST_FIELD,
     V32ActionPlanContinuityError,
+    _selected_counted_instrument_churn_reference_risk,
     _verify_reentry_budget_continuity,
     compose_v32_action_plan_continuity_v1,
     verify_v32_action_plan_continuity_v1,
@@ -161,63 +163,6 @@ def _build_plan(
     args["reentry_budget_state"]["budget_id"] = (
         f"instrument-churn::{state['run_id']}::{instrument}"
     )
-    if args["reentry_budget_state"]["status"] != "INACTIVE":
-        direction = args["reentry_budget_state"]["direction"]
-        failure_refs = list(args["reentry_budget_state"]["failure_evidence_refs"])
-        disguised_ids: set[str] = set()
-        removed_tranche_ids: set[str] = set()
-        for candidate in args["candidates"]:
-            if (
-                candidate["action_kind"] in {"OPEN_PROBE", "REVERSE"}
-                and candidate["direction"] == direction
-            ):
-                disguised_ids.add(candidate["candidate_id"])
-                if candidate["risk_tranche_id"] is not None:
-                    removed_tranche_ids.add(candidate["risk_tranche_id"])
-                candidate.update(
-                    {
-                        "feasibility": "BLOCKED",
-                        "block_reason": "REENTRY_COOLDOWN_OR_BUDGET",
-                        "blocking_evidence_refs": failure_refs,
-                        "risk_tranche_id": None,
-                    }
-                )
-        args["risk_tranches"] = [
-            row
-            for row in args["risk_tranches"]
-            if row["tranche_id"] not in removed_tranche_ids
-        ]
-        args["reentry_obligations"] = [
-            row
-            for row in args["reentry_obligations"]
-            if row["source_tranche_id"] not in removed_tranche_ids
-        ]
-        if args["selected_candidate_id"] in disguised_ids:
-            args["selected_candidate_id"] = next(
-                row["candidate_id"]
-                for row in args["candidates"]
-                if row["feasibility"] == "ELIGIBLE"
-                and row["action_kind"] in {"OPEN_PROBE", "REENTER"}
-            )
-        args["alternative_candidate_rank"] = [
-            row["candidate_id"]
-            for row in args["candidates"]
-            if row["candidate_id"] != args["selected_candidate_id"]
-        ]
-        risk_shadow_ids = [
-            row["candidate_id"]
-            for row in args["candidates"]
-            if row["feasibility"] == "ELIGIBLE"
-            and row["action_kind"] in {"OPEN_PROBE", "ADD", "REENTER", "REVERSE"}
-        ]
-        if args["selected_candidate_id"] == "wait":
-            args["wait_assessment"] = action_fixture._wait(
-                [
-                    row
-                    for row in _wait_comparisons()
-                    if row["candidate_id"] in risk_shadow_ids
-                ]
-            )
     args["plan_id"] = f"plan-cycle-{state['cycle_index']}-{action_kind.lower()}"
     review_at = _time(
         datetime.fromisoformat(state["as_of"].replace("Z", "+00:00"))
@@ -406,6 +351,130 @@ def _reset_transition(
 
 
 class V32ActionPlanContinuityTests(unittest.TestCase):
+    def test_only_selected_eligible_positive_risk_instrument_churn_is_counted(
+        self,
+    ) -> None:
+        plan = {
+            "reentry_budget_state": {"status": "AVAILABLE"},
+            "selected_candidate_id": "selected",
+            "selected_candidate_reference_risk_budget": "0.2",
+            "candidates": [
+                {
+                    "candidate_id": "selected",
+                    "action_kind": "REENTER",
+                    "feasibility": "ELIGIBLE",
+                },
+                {
+                    "candidate_id": "unselected",
+                    "action_kind": "REENTER",
+                    "feasibility": "ELIGIBLE",
+                },
+            ],
+        }
+        self.assertEqual(
+            Decimal("0.2"),
+            _selected_counted_instrument_churn_reference_risk(plan),
+        )
+        for action_kind in ("OPEN_PROBE", "REVERSE"):
+            with self.subTest(action_kind=action_kind, status="AVAILABLE"):
+                counted = deepcopy(plan)
+                counted["candidates"][0]["action_kind"] = action_kind
+                self.assertEqual(
+                    Decimal("0.2"),
+                    _selected_counted_instrument_churn_reference_risk(counted),
+                )
+        for action_kind, status, feasibility, risk in (
+            ("OPEN_PROBE", "INACTIVE", "ELIGIBLE", "0.2"),
+            ("REVERSE", "INACTIVE", "ELIGIBLE", "0.2"),
+            ("ADD", "AVAILABLE", "ELIGIBLE", "0.2"),
+            ("REENTER", "AVAILABLE", "BLOCKED", "0.2"),
+            ("REENTER", "AVAILABLE", "ELIGIBLE", "0"),
+        ):
+            with self.subTest(
+                action_kind=action_kind,
+                status=status,
+                feasibility=feasibility,
+                risk=risk,
+            ):
+                not_counted = deepcopy(plan)
+                candidate = not_counted["candidates"][0]
+                candidate["action_kind"] = action_kind
+                candidate["feasibility"] = feasibility
+                not_counted["reentry_budget_state"]["status"] = status
+                not_counted["selected_candidate_reference_risk_budget"] = risk
+                self.assertEqual(
+                    Decimal("0"),
+                    _selected_counted_instrument_churn_reference_risk(
+                        not_counted
+                    ),
+                )
+
+    def test_active_long_ledger_counts_short_open_probe_and_reverse_next_cycle(
+        self,
+    ) -> None:
+        previous_state = _genesis_state()
+        current_state = _next_state(
+            previous_state,
+            cycle_index=2,
+            as_of=START + timedelta(minutes=5),
+        )
+        for action_kind in ("OPEN_PROBE", "REVERSE"):
+            with self.subTest(action_kind=action_kind):
+                previous_budget = action_fixture._available_reentry_budget()
+                previous_budget.update(
+                    {
+                        "attempts_used": 0,
+                        "cumulative_reference_risk": "0",
+                        "consecutive_failures": 0,
+                        "cooldown_until": None,
+                    }
+                )
+                current_budget = deepcopy(previous_budget)
+                current_budget.update(
+                    {
+                        "attempts_used": 1,
+                        "cumulative_reference_risk": "0.2",
+                    }
+                )
+                previous_plan = {
+                    "reentry_budget_state": previous_budget,
+                    "selected_candidate_id": "selected-short",
+                    "selected_candidate_reference_risk_budget": "0.2",
+                    "candidates": [
+                        {
+                            "candidate_id": "selected-short",
+                            "action_kind": action_kind,
+                            "direction": "SHORT",
+                            "feasibility": "ELIGIBLE",
+                        }
+                    ],
+                }
+                current_plan = {"reentry_budget_state": current_budget}
+                _verify_reentry_budget_continuity(
+                    previous_state=previous_state,
+                    current_state=current_state,
+                    previous_plan=previous_plan,
+                    current_plan=current_plan,
+                )
+
+                undercounted = deepcopy(current_plan)
+                undercounted["reentry_budget_state"].update(
+                    {
+                        "attempts_used": 0,
+                        "cumulative_reference_risk": "0",
+                    }
+                )
+                with self.assertRaisesRegex(
+                    V32ActionPlanContinuityError,
+                    "REENTRY_COUNTER_TRANSITION_INVALID",
+                ):
+                    _verify_reentry_budget_continuity(
+                        previous_state=previous_state,
+                        current_state=current_state,
+                        previous_plan=previous_plan,
+                        current_plan=undercounted,
+                    )
+
     def test_instrument_churn_reset_waits_for_absolute_window_and_cannot_rotate_identity(self) -> None:
         before_expiry = _reset_transition(
             current_as_of=START + timedelta(minutes=15)
@@ -589,8 +658,8 @@ class V32ActionPlanContinuityTests(unittest.TestCase):
                 current_plan=no_fresh_failure,
             )
 
-        unselected = deepcopy(previous_plan)
-        unselected["candidates"][0]["action_kind"] = "OPEN_PROBE"
+        not_churn = deepcopy(previous_plan)
+        not_churn["candidates"][0]["action_kind"] = "ADD"
         with self.assertRaisesRegex(
             V32ActionPlanContinuityError,
             "REENTRY_COUNTER_TRANSITION_INVALID",
@@ -598,7 +667,7 @@ class V32ActionPlanContinuityTests(unittest.TestCase):
             _verify_reentry_budget_continuity(
                 previous_state=previous_state,
                 current_state=current_state,
-                previous_plan=unselected,
+                previous_plan=not_churn,
                 current_plan=current_plan,
             )
 

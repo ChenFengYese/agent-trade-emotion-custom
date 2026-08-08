@@ -5,12 +5,13 @@ import unittest
 from unittest.mock import patch
 
 from tests.test_theory_paper_v2_v32_dynamic_research import (
-EXPIRES,
+    EXPIRES,
     _cluster,
     _cycle_two_kwargs,
     _hypothesis,
     _kwargs,
     _row,
+    _set_regime_features,
 )
 from trade_system.theory_paper_v2.application.v32_dynamic_state_continuity import (
     GRAPH_REGISTRY_DIGEST_FIELD,
@@ -110,10 +111,13 @@ def _registry(
 
 def _registries(
     state: dict[str, object],
+    *,
+    regime_feature_family_overrides: dict[str, str] | None = None,
 ) -> tuple[dict[str, object], dict[str, object]]:
     sources: set[str] = set()
     groups: set[str] = set()
     dependencies_by_source: dict[str, set[str]] = {}
+    regime_feature_family_overrides = regime_feature_family_overrides or {}
 
     def bind(source_refs: list[str], dependency_groups: list[str]) -> None:
         for source_ref in source_refs:
@@ -222,6 +226,29 @@ def _registries(
         "transition_evidence_refs",
     ):
         sources.update(state["market_regime_state"][field])
+    default_regime_feature_families = {
+        "DIRECTIONAL_PERSISTENCE": "PRICE_ACTION",
+        "REVERSAL_FREQUENCY": "PRICE_ACTION",
+        "EXECUTION_CHURN_PRESSURE": "TRADE_FLOW",
+        "REALIZED_VOLATILITY": "PRICE_ACTION",
+        "DIRECTIONAL_IMBALANCE": "TRADE_FLOW",
+    }
+    for index, assessment in enumerate(
+        state["market_regime_state"]["regime_feature_assessments"]
+    ):
+        feature_type = assessment["feature_type"]
+        family = regime_feature_family_overrides.get(
+            feature_type, default_regime_feature_families[feature_type]
+        )
+        dependency = f"dep:regime-feature:{feature_type.lower()}"
+        request = f"REQUEST:FIXTURE:REGIME_FEATURE:{index}"
+        family_group = f"OBSERVABLE_FAMILY:{family}"
+        groups.update({dependency, request, family_group})
+        for evidence_ref in assessment["evidence_refs"]:
+            sources.add(evidence_ref)
+            dependencies_by_source.setdefault(evidence_ref, set()).update(
+                {dependency, request, family_group}
+            )
     for index, evidence_ref in enumerate(
         state["market_regime_state"]["transition_evidence_refs"]
     ):
@@ -862,15 +889,65 @@ class V32DynamicStateContinuityTests(unittest.TestCase):
         residual_high = build_v32_dynamic_research_state_v1(**residual_values)
         _compose(residual_high)
 
+    def test_nondirectional_regime_features_require_current_typed_pit_evidence(
+        self,
+    ) -> None:
+        for regime in ("CHOPPY", "VOLATILITY_WITHOUT_DIRECTION"):
+            with self.subTest(regime=regime):
+                values = _kwargs()
+                _set_regime_features(values, regime)
+                state = build_v32_dynamic_research_state_v1(**values)
+                _compose(state)
+
+        values = _kwargs()
+        _set_regime_features(values, "CHOPPY")
+        state = build_v32_dynamic_research_state_v1(**values)
+        pit, graph = _registries(
+            state,
+            regime_feature_family_overrides={
+                "EXECUTION_CHURN_PRESSURE": "PRICE_ACTION"
+            },
+        )
+        with self.assertRaisesRegex(
+            V32DynamicStateContinuityError,
+            "V32_CONTINUITY_REGIME_FEATURE_OBSERVABLE_FAMILY_INVALID",
+        ):
+            _compose(state, pit=pit, graph=graph)
+
+        pit, graph = _registries(state)
+        missing_ref = "regime:trade-churn"
+        pit_without_feature_ref = _registry(
+            state,
+            kind="pit",
+            members=[item for item in pit["members"] if item != missing_ref],
+        )
+        with self.assertRaisesRegex(
+            V32DynamicStateContinuityError,
+            "V32_CONTINUITY_STATE_EVIDENCE_NOT_CURRENT_PIT",
+        ):
+            _compose(state, pit=pit_without_feature_ref, graph=graph)
+
     def test_regime_transition_uses_asymmetric_evidence_gate(self) -> None:
-        for initial_regime in ("NEUTRAL", "TRANSITION"):
+        for initial_regime in (
+            "NEUTRAL",
+            "TRANSITION",
+            "CHOPPY",
+            "VOLATILITY_WITHOUT_DIRECTION",
+        ):
             with self.subTest(initial_regime=initial_regime):
                 initial = _kwargs()
-                initial["market_regime_state"]["regime"] = initial_regime
+                if initial_regime in {
+                    "CHOPPY",
+                    "VOLATILITY_WITHOUT_DIRECTION",
+                }:
+                    _set_regime_features(initial, initial_regime)
+                else:
+                    initial["market_regime_state"]["regime"] = initial_regime
                 previous = build_v32_dynamic_research_state_v1(**initial)
 
                 values = _next_kwargs(previous)
                 values["market_regime_state"]["regime"] = "TREND_UP"
+                values["market_regime_state"]["regime_feature_assessments"] = []
                 values["market_regime_state"]["transition_evidence_refs"] = [
                     "fresh:regime-price"
                 ]

@@ -2,12 +2,17 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+import copy
+import http.client
 from pathlib import Path
 import tempfile
 import unittest
+import urllib.error
+import urllib.parse
 
 from trade_system.theory_paper_v2.domain.contracts.canonical import (
     canonical_bytes,
+    loads_json_strict,
     self_digest,
 )
 from trade_system.theory_paper_v2.domain.v32_cycle_source_admission import (
@@ -20,17 +25,28 @@ from trade_system.theory_paper_v2.domain.v31_sentiment_native_projection_v2 impo
 from trade_system.theory_paper_v2.infrastructure.v32_cycle_source_admission_store import (
     LocalV32CycleSourceAdmissionStore,
 )
+from trade_system.theory_paper_v2.infrastructure.v32_okx_public_bundle_transport import (
+    V32OkxPublicBundleTransport,
+)
 from trade_system.theory_paper_v2.infrastructure.v32_public_source_collector import (
     ANALYSIS_BUNDLE_DIGEST_FIELD,
     ANALYSIS_BUNDLE_SCHEMA_ID,
     AXIS_EVIDENCE_DIGEST_FIELD,
     AXIS_SOURCE_ASSESSMENT_DIGEST_FIELD,
+    COMPONENT_CAPTURE_DIGEST_FIELD,
+    COMPONENT_NO_RESPONSE_FAILURE_DIGEST_FIELD,
     RAW_BUNDLE_SCHEMA_ID,
+    RAW_BUNDLE_SCHEMA_VERSION,
+    TRANSPORT_FAILURE_DIGEST_FIELD,
     PIT_DATUM_DIGEST_FIELD,
     V32PublicSourceCollectorError,
     V32RawFirstOkxPublicBundleCollector,
     verify_durable_v32_public_source_qualification,
+    verify_durable_v32_public_source_transport_failure_v1,
+    verify_v32_public_component_capture_v1,
+    verify_v32_public_component_no_response_failure_v1,
     verify_v32_public_market_analysis_bundle,
+    verify_v32_public_source_transport_failure_v1,
 )
 
 
@@ -92,6 +108,8 @@ def component(
         "response_received_at": ts(BASE + timedelta(seconds=3)),
         "attempt_number": 1,
         "retry_allowed": False,
+        "raw_binding": None,
+        "failure_evidence_binding": None,
     }
 
 
@@ -227,7 +245,7 @@ def raw_bundle(*, unknown_optional: bool = False) -> dict:
                 if optional
                 else None
             ),
-            error_code=None if optional else "PUBLIC_OPEN_INTEREST_UNAVAILABLE",
+            error_code=None if optional else "PUBLIC_TRANSPORT_IO_FAILURE",
         ),
         component(
             "FUNDING_RATE",
@@ -246,7 +264,7 @@ def raw_bundle(*, unknown_optional: bool = False) -> dict:
                 if optional
                 else None
             ),
-            error_code=None if optional else "PUBLIC_FUNDING_UNAVAILABLE",
+            error_code=None if optional else "PUBLIC_TRANSPORT_IO_FAILURE",
         ),
         component(
             "ORDER_BOOK",
@@ -265,7 +283,7 @@ def raw_bundle(*, unknown_optional: bool = False) -> dict:
                 if optional
                 else None
             ),
-            error_code=None if optional else "PUBLIC_BOOK_UNAVAILABLE",
+            error_code=None if optional else "PUBLIC_TRANSPORT_IO_FAILURE",
         ),
         component(
             "RECENT_TRADES",
@@ -291,12 +309,12 @@ def raw_bundle(*, unknown_optional: bool = False) -> dict:
                 if optional
                 else None
             ),
-            error_code=None if optional else "PUBLIC_TRADES_UNAVAILABLE",
+            error_code=None if optional else "PUBLIC_TRANSPORT_IO_FAILURE",
         ),
     ]
     return {
         "schema_id": RAW_BUNDLE_SCHEMA_ID,
-        "schema_version": "1.0.0",
+        "schema_version": RAW_BUNDLE_SCHEMA_VERSION,
         "base_url": "https://www.okx.com",
         "venue": "OKX",
         "instrument_id": "BTC-USDT-SWAP",
@@ -327,14 +345,130 @@ class BundleTransport:
         self.fail = fail
         self.calls = 0
 
-    def fetch_once(self, *, instrument_id: str) -> bytes:
+    def fetch_once(self, *, instrument_id: str, raw_body_sink) -> bytes:
         self.calls += 1
         if instrument_id != "BTC-USDT-SWAP":
             raise AssertionError("instrument drift")
         if self.fail:
             raise TimeoutError("fixture transport failure")
         assert self.bundle is not None
-        return canonical_bytes(self.bundle)
+        bundle = copy.deepcopy(self.bundle)
+        for component in bundle["components"]:
+            if component["body_utf8"] is None:
+                component["raw_binding"] = None
+                component["failure_evidence_binding"] = dict(
+                    raw_body_sink.seal_component_no_response_failure(
+                        component_id=component["component_id"],
+                        method=component["method"],
+                        path=component["path"],
+                        query=component["query"],
+                        request_started_at=component["request_started_at"],
+                        failure_at=component["response_received_at"],
+                        response_present=False,
+                        body_present=False,
+                        http_status=None,
+                        response_final_url=None,
+                        failure_codes=[
+                            f"V32_OKX_TRANSPORT_{component['component_id']}_FAILED",
+                            component["error_code"],
+                        ],
+                        route_policy_id=(
+                            "V32_SYSTEM_PUBLIC_HTTPS_NON_CREDENTIAL_NO_REDIRECT_V1"
+                        ),
+                        attempt_number=1,
+                        retry_allowed=False,
+                    )
+                )
+                continue
+            component["raw_binding"] = dict(
+                raw_body_sink.seal_component_capture(
+                    component_id=component["component_id"],
+                    payload=component["body_utf8"].encode("utf-8"),
+                    method=component["method"],
+                    path=component["path"],
+                    query=component["query"],
+                    http_status=component["http_status"],
+                    final_url=component_final_url(component),
+                    request_started_at=component["request_started_at"],
+                    response_received_at=component["response_received_at"],
+                    capture_completed_at=component["response_received_at"],
+                    route_policy_id=(
+                        "V32_SYSTEM_PUBLIC_HTTPS_NON_CREDENTIAL_NO_REDIRECT_V1"
+                    ),
+                )
+            )
+            component["failure_evidence_binding"] = None
+        return canonical_bytes(bundle)
+
+
+class TypedBodyFailureTransport:
+    def __init__(self, failure_body: bytes = b'{"code":"500","msg":"unavailable"}') -> None:
+        self.calls = 0
+        self.failure_body = failure_body
+
+    def fetch_once(self, *, instrument_id: str, raw_body_sink) -> bytes:
+        self.calls += 1
+        failure_body = self.failure_body
+        failure_binding = raw_body_sink.seal_component_capture(
+            component_id="SERVER_TIME",
+            payload=failure_body,
+            method="GET",
+            path="/api/v5/public/time",
+            query={},
+            http_status=503,
+            final_url="https://www.okx.com/api/v5/public/time",
+            request_started_at=ts(BASE + timedelta(seconds=2)),
+            response_received_at=ts(BASE + timedelta(seconds=3)),
+            capture_completed_at=ts(BASE + timedelta(seconds=3)),
+            route_policy_id=(
+                "V32_SYSTEM_PUBLIC_HTTPS_NON_CREDENTIAL_NO_REDIRECT_V1"
+            ),
+        )
+        error = OSError("V32_OKX_TRANSPORT_SERVER_TIME_RESPONSE_INVALID")
+        error.failure_code = "V32_OKX_TRANSPORT_SERVER_TIME_RESPONSE_INVALID"
+        error.failure_context = {
+            "component_id": "SERVER_TIME",
+            "method": "GET",
+            "path": "/api/v5/public/time",
+            "query": {},
+            "request_started_at": ts(BASE + timedelta(seconds=2)),
+            "failure_at": ts(BASE + timedelta(seconds=3)),
+            "response_received_at": ts(BASE + timedelta(seconds=3)),
+            "capture_completed_at": ts(BASE + timedelta(seconds=3)),
+            "final_url": "https://www.okx.com/api/v5/public/time",
+            "request_dispatched": True,
+            "response_present": True,
+            "body_present": True,
+            "http_status": 503,
+            "route_policy_id": (
+                "V32_SYSTEM_PUBLIC_HTTPS_NON_CREDENTIAL_NO_REDIRECT_V1"
+            ),
+            "failure_codes": [
+                "V32_OKX_TRANSPORT_SERVER_TIME_RESPONSE_INVALID",
+                "PUBLIC_PROVIDER_UNAVAILABLE",
+            ],
+            "attempt_number": 1,
+            "retry_allowed": False,
+        }
+        error.failure_response_body = failure_body
+        error.failure_raw_binding = failure_binding
+        raise error
+
+
+def component_final_url(component: dict) -> str:
+    encoded = urllib.parse.urlencode(sorted(component["query"].items()))
+    base = "https://www.okx.com" + component["path"]
+    return base if not encoded else f"{base}?{encoded}"
+
+
+def component_capture_ref(qualification_id: str, component_id: str) -> str:
+    slug = component_id.lower().replace("_", "-")
+    return f"qualifications/{qualification_id}/component-captures/{slug}.json"
+
+
+def component_failure_ref(qualification_id: str, component_id: str) -> str:
+    slug = component_id.lower().replace("_", "-")
+    return f"qualifications/{qualification_id}/component-failures/{slug}.json"
 
 
 class RecordingStore(LocalV32CycleSourceAdmissionStore):
@@ -345,6 +479,91 @@ class RecordingStore(LocalV32CycleSourceAdmissionStore):
     def write_raw(self, *, relative_ref: str, payload: bytes) -> dict[str, str]:
         self.writes.append(relative_ref)
         return super().write_raw(relative_ref=relative_ref, payload=payload)
+
+
+class FailingComponentCaptureStore(RecordingStore):
+    def write_document(self, *, relative_ref, document, digest_field):
+        if "/component-captures/" in relative_ref:
+            raise OSError("injected capture publish crash")
+        return super().write_document(
+            relative_ref=relative_ref,
+            document=document,
+            digest_field=digest_field,
+        )
+
+
+class FailingComponentFailureStore(RecordingStore):
+    def write_document(self, *, relative_ref, document, digest_field):
+        if "/component-failures/" in relative_ref:
+            raise OSError("injected no-response receipt publish crash")
+        return super().write_document(
+            relative_ref=relative_ref,
+            document=document,
+            digest_field=digest_field,
+        )
+
+
+class ReadFailureResponse:
+    status = 200
+
+    def __init__(
+        self, final_url: str, error: BaseException | None = None
+    ) -> None:
+        self.final_url = final_url
+        self.error = error or OSError("injected response body read failure")
+
+    def read(self, amount: int = -1) -> bytes:
+        raise self.error
+
+    def geturl(self) -> str:
+        return self.final_url
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return None
+
+
+class BodyResponse(ReadFailureResponse):
+    def __init__(self, final_url: str, payload: bytes) -> None:
+        super().__init__(final_url)
+        self.payload = payload
+
+    def read(self, amount: int = -1) -> bytes:
+        return self.payload if amount < 0 else self.payload[:amount]
+
+
+class RaisingReader:
+    def __init__(self, error: BaseException | None = None) -> None:
+        self.error = error or OSError("injected HTTPError body read failure")
+
+    def read(self, amount: int = -1) -> bytes:
+        raise self.error
+
+    def close(self) -> None:
+        return None
+
+
+class OneOutcomeOpener:
+    def __init__(self, outcome) -> None:
+        self.outcome = outcome
+        self.calls = 0
+
+    def open(self, request, timeout):
+        self.calls += 1
+        if isinstance(self.outcome, BaseException):
+            raise self.outcome
+        return self.outcome
+
+
+class ComponentFailureClock:
+    def __init__(self) -> None:
+        self.tick = 0
+
+    def __call__(self) -> str:
+        self.tick += 1
+        return ts(BASE + timedelta(seconds=2, microseconds=self.tick))
 
 
 def authority() -> dict:
@@ -429,11 +648,52 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
         request_raw_indices = [
             index
             for index, ref in enumerate(store.writes)
-            if "/raw/requests/" in ref
+            if "/raw/requests/" in ref and ref.endswith(".body")
+        ]
+        component_capture_refs = [
+            ref for ref in store.writes if "/component-captures/" in ref
         ]
         self.assertEqual(12, len(request_raw_indices))
-        self.assertLess(raw_index, min(request_raw_indices))
-        self.assertLess(max(request_raw_indices), capture_index)
+        self.assertEqual(12, len(component_capture_refs))
+        self.assertLess(max(request_raw_indices), raw_index)
+        for index, component in enumerate(raw_bundle()["components"]):
+            slug = component["component_id"].lower().replace("_", "-")
+            body_ref = (
+                "qualifications/q-v32-public-source/raw/requests/"
+                f"{slug}.body"
+            )
+            capture_ref = (
+                "qualifications/q-v32-public-source/component-captures/"
+                f"{slug}.json"
+            )
+            self.assertLess(store.writes.index(body_ref), store.writes.index(capture_ref))
+            if index + 1 < 12:
+                next_slug = (
+                    raw_bundle()["components"][index + 1]["component_id"]
+                    .lower()
+                    .replace("_", "-")
+                )
+                next_body_ref = (
+                    "qualifications/q-v32-public-source/raw/requests/"
+                    f"{next_slug}.body"
+                )
+                self.assertLess(
+                    store.writes.index(capture_ref), store.writes.index(next_body_ref)
+                )
+            sealed_capture = store.read_document(
+                relative_ref=capture_ref,
+                digest_field=COMPONENT_CAPTURE_DIGEST_FIELD,
+            )
+            self.assertEqual(
+                sealed_capture[COMPONENT_CAPTURE_DIGEST_FIELD],
+                verify_v32_public_component_capture_v1(sealed_capture),
+            )
+            self.assertEqual(component["component_id"], sealed_capture["component_id"])
+            self.assertEqual(component_final_url(component), sealed_capture["final_url"])
+            self.assertEqual(1, sealed_capture["attempt_number"])
+            self.assertFalse(sealed_capture["retry_allowed"])
+            self.assertFalse(sealed_capture["executable"])
+        self.assertLess(raw_index, capture_index)
         replay = verify_durable_v32_public_source_qualification(
             store=store,
             qualification_id="q-v32-public-source",
@@ -445,7 +705,7 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
         )
 
     def test_optional_sources_remain_unknown_not_zero_and_other_is_retained(self) -> None:
-        _, _, _, result = self.execute(
+        store, transport, _, result = self.execute(
             bundle=raw_bundle(unknown_optional=True), qid="q-unknown-optional"
         )
         analysis = result.public_market_analysis_bundle
@@ -479,6 +739,115 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
         other = analysis["axis_source_evidence"][-1]
         self.assertEqual("OTHER", other["status"])
         self.assertTrue(other["other_retained"])
+        request_by_component = {
+            row["component_id"]: row
+            for row in analysis["request_raw_bindings"]
+        }
+        for component_id in (
+            "OPEN_INTEREST",
+            "FUNDING_RATE",
+            "ORDER_BOOK",
+            "RECENT_TRADES",
+        ):
+            binding = request_by_component[component_id][
+                "failure_evidence_binding"
+            ]
+            self.assertEqual(
+                component_failure_ref("q-unknown-optional", component_id),
+                binding["relative_ref"],
+            )
+            receipt = store.read_document(
+                relative_ref=binding["relative_ref"],
+                digest_field=COMPONENT_NO_RESPONSE_FAILURE_DIGEST_FIELD,
+                expected_semantic_digest=binding["semantic_digest"],
+                expected_physical_sha256=binding["physical_sha256"],
+            )
+            self.assertEqual(
+                receipt[COMPONENT_NO_RESPONSE_FAILURE_DIGEST_FIELD],
+                verify_v32_public_component_no_response_failure_v1(receipt),
+            )
+            self.assertFalse(receipt["response_present"])
+            self.assertFalse(receipt["body_present"])
+            self.assertIsNone(receipt["http_status"])
+            self.assertIsNone(receipt["response_final_url"])
+        verify_durable_v32_public_source_qualification(
+            store=store,
+            qualification_id="q-unknown-optional",
+            active_authority=authority(),
+        )
+        self.assertEqual(1, transport.calls)
+
+    def test_missing_tampered_or_swapped_no_response_receipt_fails_replay(self) -> None:
+        for case in ("missing", "tampered", "swapped"):
+            with self.subTest(case=case):
+                qid = f"q-no-response-{case}"
+                store, transport, _, _ = self.execute(
+                    bundle=raw_bundle(unknown_optional=True), qid=qid
+                )
+                oi_path = store.root / component_failure_ref(
+                    qid, "OPEN_INTEREST"
+                )
+                funding_path = store.root / component_failure_ref(
+                    qid, "FUNDING_RATE"
+                )
+                if case == "missing":
+                    oi_path.unlink()
+                elif case == "tampered":
+                    receipt = store.read_document(
+                        relative_ref=component_failure_ref(
+                            qid, "OPEN_INTEREST"
+                        ),
+                        digest_field=COMPONENT_NO_RESPONSE_FAILURE_DIGEST_FIELD,
+                    )
+                    receipt["failure_at"] = ts(
+                        BASE + timedelta(seconds=4)
+                    )
+                    oi_path.write_bytes(canonical_bytes(receipt) + b"\n")
+                else:
+                    oi_bytes = oi_path.read_bytes()
+                    funding_bytes = funding_path.read_bytes()
+                    oi_path.write_bytes(funding_bytes)
+                    funding_path.write_bytes(oi_bytes)
+                with self.assertRaisesRegex(
+                    V32PublicSourceCollectorError,
+                    "NO_RESPONSE|DURABLE_REPLAY_FAILED",
+                ):
+                    verify_durable_v32_public_source_qualification(
+                        store=store,
+                        qualification_id=qid,
+                        active_authority=authority(),
+                    )
+                self.assertEqual(1, transport.calls)
+
+    def test_no_response_receipt_sink_failure_stops_before_aggregate(self) -> None:
+        qid = "q-no-response-sink-failure"
+        store = FailingComponentFailureStore(self.root / qid)
+        transport = BundleTransport(raw_bundle(unknown_optional=True))
+        collector = V32RawFirstOkxPublicBundleCollector(
+            transport=transport,
+            clock=SequenceClock(),
+            store=store,
+        )
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "QUALIFICATION_FAILED"
+        ):
+            collector.collect_and_qualify(
+                qualification_id=qid,
+                run_id=RUN_ID,
+                cycle_index=1,
+                active_authority=authority(),
+            )
+        self.assertEqual(1, transport.calls)
+        self.assertFalse(
+            store.artifact_exists(
+                relative_ref=f"qualifications/{qid}/raw/public-market-bundle.body"
+            )
+        )
+        self.assertFalse(
+            store.artifact_exists(
+                relative_ref=f"qualifications/{qid}/qualification.json"
+            )
+        )
 
     def test_axis_rows_bind_exact_frozen_source_roles_and_claim_ceilings(self) -> None:
         _, _, _, result = self.execute(qid="q-axis-source-roles")
@@ -675,6 +1044,31 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
                 )
             )
 
+    def test_legacy_raw_bundle_schema_stops_at_explicit_compatibility_boundary(
+        self,
+    ) -> None:
+        bundle = raw_bundle()
+        bundle["schema_version"] = "1.1.0"
+        store = RecordingStore(self.root / "legacy-raw-schema")
+        transport = BundleTransport(bundle)
+        collector = V32RawFirstOkxPublicBundleCollector(
+            transport=transport,
+            clock=SequenceClock(),
+            store=store,
+        )
+
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError,
+            "V32_PUBLIC_SOURCE_RAW_BUNDLE_SCHEMA_VERSION_UNSUPPORTED",
+        ):
+            collector.collect_and_qualify(
+                qualification_id="q-legacy-raw-schema",
+                run_id=RUN_ID,
+                cycle_index=1,
+                active_authority=authority(),
+            )
+        self.assertEqual(1, transport.calls)
+
     def test_transport_failure_consumes_attempt_without_retry(self) -> None:
         store = RecordingStore(self.root / "transport-failure")
         transport = BundleTransport(None, fail=True)
@@ -696,10 +1090,315 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
                 active_authority=authority(),
             )
         self.assertEqual(1, transport.calls)
+        receipt_ref = (
+            "qualifications/q-transport-failure/transport-failure.json"
+        )
+        receipt = store.read_document(
+            relative_ref=receipt_ref,
+            digest_field=TRANSPORT_FAILURE_DIGEST_FIELD,
+        )
+        verify_v32_public_source_transport_failure_v1(receipt)
+        self.assertEqual(
+            ["V32_PUBLIC_SOURCE_TRANSPORT_FAILED", "PUBLIC_TIMEOUT"],
+            receipt["failure_codes"],
+        )
+        self.assertEqual("AGGREGATE_PUBLIC_BUNDLE", receipt["component_id"])
+        self.assertTrue(receipt["request_dispatched"])
+        self.assertFalse(receipt["response_present"])
+        self.assertFalse(receipt["body_present"])
+        self.assertIsNone(receipt["failure_raw_binding"])
+        self.assertIsNone(receipt["response_final_url"])
+        self.assertFalse(receipt["credential_data_accessed"])
+        self.assertLess(
+            store.writes.index(
+                "qualifications/q-transport-failure/attempt-reservation.json"
+            ),
+            store.writes.index(receipt_ref),
+        )
+
+    def test_body_read_failures_bind_real_final_url_without_forging_empty_body(self) -> None:
+        expected_url = "https://www.okx.com/api/v5/public/time"
+        cases = (
+            (
+                "http-error-read",
+                urllib.error.HTTPError(
+                    expected_url,
+                    503,
+                    "unavailable",
+                    hdrs=None,
+                    fp=RaisingReader(),
+                ),
+                True,
+                503,
+                expected_url,
+            ),
+            (
+                "success-read",
+                ReadFailureResponse(expected_url),
+                True,
+                200,
+                expected_url,
+            ),
+            (
+                "success-value-read",
+                ReadFailureResponse(
+                    expected_url, ValueError("closed response stream")
+                ),
+                True,
+                200,
+                expected_url,
+            ),
+            (
+                "success-incomplete-read",
+                ReadFailureResponse(
+                    expected_url,
+                    http.client.IncompleteRead(b"partial", 10),
+                ),
+                True,
+                200,
+                expected_url,
+            ),
+            (
+                "http-error-incomplete-read",
+                urllib.error.HTTPError(
+                    expected_url,
+                    503,
+                    "unavailable",
+                    hdrs=None,
+                    fp=RaisingReader(
+                        http.client.IncompleteRead(b"partial", 10)
+                    ),
+                ),
+                True,
+                503,
+                expected_url,
+            ),
+            ("no-response", TimeoutError("timeout"), False, None, None),
+        )
+        for label, outcome, response_present, status, final_url in cases:
+            with self.subTest(label=label):
+                qid = f"q-{label}"
+                store = RecordingStore(self.root / qid)
+                opener = OneOutcomeOpener(outcome)
+                transport = V32OkxPublicBundleTransport(
+                    clock=ComponentFailureClock(), opener=opener
+                )
+                collector = V32RawFirstOkxPublicBundleCollector(
+                    transport=transport,
+                    clock=SequenceClock(),
+                    store=store,
+                )
+                with self.assertRaisesRegex(
+                    V32PublicSourceCollectorError, "TRANSPORT_FAILED"
+                ):
+                    collector.collect_and_qualify(
+                        qualification_id=qid,
+                        run_id=RUN_ID,
+                        cycle_index=1,
+                        active_authority=authority(),
+                    )
+                receipt = store.read_document(
+                    relative_ref=f"qualifications/{qid}/transport-failure.json",
+                    digest_field=TRANSPORT_FAILURE_DIGEST_FIELD,
+                )
+                self.assertEqual(response_present, receipt["response_present"])
+                self.assertEqual(status, receipt["http_status"])
+                self.assertEqual(final_url, receipt["response_final_url"])
+                self.assertFalse(receipt["body_present"])
+                self.assertIsNone(receipt["failure_raw_binding"])
+                self.assertEqual(
+                    receipt[TRANSPORT_FAILURE_DIGEST_FIELD],
+                    verify_durable_v32_public_source_transport_failure_v1(
+                        receipt, store=store
+                    ),
+                )
+                self.assertFalse(
+                    store.artifact_exists(
+                        relative_ref=(
+                            f"qualifications/{qid}/raw/requests/server-time.body"
+                        )
+                    )
+                )
+                self.assertEqual(1, opener.calls)
+
+    def test_post_capture_server_time_parse_failure_binds_final_url_durably(self) -> None:
+        qid = "q-server-time-post-capture-parse-failure"
+        expected_url = "https://www.okx.com/api/v5/public/time"
+        response_body = canonical_bytes(
+            {"code": "0", "msg": "", "data": [{"ts": "invalid"}]}
+        )
+        store = RecordingStore(self.root / qid)
+        opener = OneOutcomeOpener(BodyResponse(expected_url, response_body))
+        collector = V32RawFirstOkxPublicBundleCollector(
+            transport=V32OkxPublicBundleTransport(
+                clock=ComponentFailureClock(), opener=opener
+            ),
+            clock=SequenceClock(),
+            store=store,
+        )
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "TRANSPORT_FAILED"
+        ):
+            collector.collect_and_qualify(
+                qualification_id=qid,
+                run_id=RUN_ID,
+                cycle_index=1,
+                active_authority=authority(),
+            )
+        receipt = store.read_document(
+            relative_ref=f"qualifications/{qid}/transport-failure.json",
+            digest_field=TRANSPORT_FAILURE_DIGEST_FIELD,
+        )
+        self.assertEqual(expected_url, receipt["response_final_url"])
+        self.assertTrue(receipt["response_present"])
+        self.assertTrue(receipt["body_present"])
+        self.assertEqual(200, receipt["http_status"])
+        self.assertEqual(
+            receipt[TRANSPORT_FAILURE_DIGEST_FIELD],
+            verify_durable_v32_public_source_transport_failure_v1(
+                receipt, store=store
+            ),
+        )
+        capture = store.read_document(
+            relative_ref=component_capture_ref(qid, "SERVER_TIME"),
+            digest_field=COMPONENT_CAPTURE_DIGEST_FIELD,
+        )
+        self.assertEqual(expected_url, capture["final_url"])
+        self.assertEqual(len(response_body), capture["body_length_bytes"])
+        self.assertEqual(1, opener.calls)
+
+    def test_failure_response_body_is_sealed_before_typed_failure_receipt(self) -> None:
+        store = RecordingStore(self.root / "transport-body-failure")
+        transport = TypedBodyFailureTransport()
+        collector = V32RawFirstOkxPublicBundleCollector(
+            transport=transport, clock=SequenceClock(), store=store
+        )
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "TRANSPORT_FAILED"
+        ):
+            collector.collect_and_qualify(
+                qualification_id="q-transport-body-failure",
+                run_id=RUN_ID,
+                cycle_index=1,
+                active_authority=authority(),
+            )
+        raw_ref = (
+            "qualifications/q-transport-body-failure/raw/requests/server-time.body"
+        )
+        receipt_ref = (
+            "qualifications/q-transport-body-failure/transport-failure.json"
+        )
+        receipt = store.read_document(
+            relative_ref=receipt_ref,
+            digest_field=TRANSPORT_FAILURE_DIGEST_FIELD,
+        )
+        verify_v32_public_source_transport_failure_v1(receipt)
+        verify_durable_v32_public_source_transport_failure_v1(
+            receipt, store=store
+        )
+        self.assertEqual(1, transport.calls)
+        self.assertTrue(receipt["response_present"])
+        self.assertTrue(receipt["body_present"])
+        self.assertEqual(503, receipt["http_status"])
+        self.assertEqual(
+            "https://www.okx.com/api/v5/public/time",
+            receipt["response_final_url"],
+        )
+        self.assertEqual(ts(BASE + timedelta(seconds=3)), receipt["failure_at"])
+        self.assertEqual(
+            [
+                "V32_PUBLIC_SOURCE_TRANSPORT_FAILED",
+                "V32_OKX_TRANSPORT_SERVER_TIME_RESPONSE_INVALID",
+                "PUBLIC_PROVIDER_UNAVAILABLE",
+            ],
+            receipt["failure_codes"],
+        )
+        self.assertEqual(
+            b'{"code":"500","msg":"unavailable"}',
+            store.read_raw(
+                relative_ref=raw_ref,
+                expected_sha256=receipt["failure_raw_binding"]["physical_sha256"],
+            ),
+        )
+        self.assertLess(store.writes.index(raw_ref), store.writes.index(receipt_ref))
+        tampered = copy.deepcopy(receipt)
+        tampered["failure_raw_binding"]["relative_ref"] = (
+            "qualifications/q-transport-body-failure/raw/requests/ticker.body"
+        )
+        tampered = self_digest(tampered, TRANSPORT_FAILURE_DIGEST_FIELD)
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError,
+            "TRANSPORT_FAILURE_INVALID",
+        ):
+            verify_durable_v32_public_source_transport_failure_v1(
+                tampered, store=store
+            )
+
+    def test_zero_byte_failure_replays_from_capture_and_mismatch_fails_closed(self) -> None:
+        qid = "q-zero-byte-failure-capture"
+        store = RecordingStore(self.root / qid)
+        transport = TypedBodyFailureTransport(b"")
+        collector = V32RawFirstOkxPublicBundleCollector(
+            transport=transport,
+            clock=SequenceClock(),
+            store=store,
+        )
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "TRANSPORT_FAILED"
+        ):
+            collector.collect_and_qualify(
+                qualification_id=qid,
+                run_id=RUN_ID,
+                cycle_index=1,
+                active_authority=authority(),
+            )
+        receipt = store.read_document(
+            relative_ref=f"qualifications/{qid}/transport-failure.json",
+            digest_field=TRANSPORT_FAILURE_DIGEST_FIELD,
+        )
+        self.assertEqual(
+            receipt[TRANSPORT_FAILURE_DIGEST_FIELD],
+            verify_durable_v32_public_source_transport_failure_v1(
+                receipt, store=store
+            ),
+        )
+        capture = store.read_document(
+            relative_ref=component_capture_ref(qid, "SERVER_TIME"),
+            digest_field=COMPONENT_CAPTURE_DIGEST_FIELD,
+        )
+        self.assertEqual(0, capture["body_length_bytes"])
+        self.assertEqual(503, capture["http_status"])
+        self.assertEqual(
+            b"",
+            store.read_raw(
+                relative_ref=capture["body_binding"]["relative_ref"],
+                expected_sha256=capture["body_binding"]["physical_sha256"],
+            ),
+        )
+        forged = copy.deepcopy(receipt)
+        forged["http_status"] = 429
+        forged = self_digest(forged, TRANSPORT_FAILURE_DIGEST_FIELD)
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError,
+            "TRANSPORT_FAILURE_CAPTURE_MISMATCH",
+        ):
+            verify_durable_v32_public_source_transport_failure_v1(
+                forged, store=store
+            )
+        (store.root / component_capture_ref(qid, "SERVER_TIME")).unlink()
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError,
+            "COMPONENT_CAPTURE_REPLAY_FAILED",
+        ):
+            verify_durable_v32_public_source_transport_failure_v1(
+                receipt, store=store
+            )
+        self.assertEqual(1, transport.calls)
 
     def test_adapter_programming_defect_is_not_relabelled_as_transport(self) -> None:
         class DefectiveTransport:
-            def fetch_once(self, *, instrument_id: str) -> bytes:
+            def fetch_once(self, *, instrument_id: str, raw_body_sink) -> bytes:
+                del raw_body_sink
                 raise ValueError("adapter schema defect")
 
         store = RecordingStore(self.root / "adapter-defect")
@@ -734,13 +1433,173 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
         component_path.write_bytes(b"{}")
         with self.assertRaisesRegex(
             V32PublicSourceCollectorError,
-            "COMPONENT_RAW_REPLAY_MISMATCH|DURABLE_REPLAY_FAILED",
+            "COMPONENT_RAW_REPLAY_MISMATCH|COMPONENT_CAPTURE_REPLAY_FAILED|DURABLE_REPLAY_FAILED",
         ):
             verify_durable_v32_public_source_qualification(
                 store=store,
                 qualification_id="q-tamper",
                 active_authority=authority(),
             )
+
+    def test_missing_tampered_or_swapped_capture_bundle_fails_durable_replay(self) -> None:
+        for case in ("missing", "tampered", "swapped"):
+            with self.subTest(case=case):
+                qid = f"q-capture-{case}"
+                store, transport, _, _ = self.execute(qid=qid)
+                server_path = store.root / component_capture_ref(qid, "SERVER_TIME")
+                ticker_path = store.root / component_capture_ref(qid, "TICKER")
+                if case == "missing":
+                    server_path.unlink()
+                elif case == "tampered":
+                    document = store.read_document(
+                        relative_ref=component_capture_ref(qid, "SERVER_TIME"),
+                        digest_field=COMPONENT_CAPTURE_DIGEST_FIELD,
+                    )
+                    document["http_status"] = 201
+                    server_path.write_bytes(canonical_bytes(document) + b"\n")
+                else:
+                    server_bytes = server_path.read_bytes()
+                    ticker_bytes = ticker_path.read_bytes()
+                    server_path.write_bytes(ticker_bytes)
+                    ticker_path.write_bytes(server_bytes)
+                with self.assertRaisesRegex(
+                    V32PublicSourceCollectorError,
+                    "COMPONENT_CAPTURE|DURABLE_REPLAY_FAILED",
+                ):
+                    verify_durable_v32_public_source_qualification(
+                        store=store,
+                        qualification_id=qid,
+                        active_authority=authority(),
+                    )
+                self.assertEqual(1, transport.calls)
+
+    def test_capture_publish_crash_leaves_raw_tail_and_never_qualifies(self) -> None:
+        qid = "q-capture-publish-crash"
+        store = FailingComponentCaptureStore(self.root / qid)
+        transport = BundleTransport(raw_bundle())
+        collector = V32RawFirstOkxPublicBundleCollector(
+            transport=transport,
+            clock=SequenceClock(),
+            store=store,
+        )
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "QUALIFICATION_FAILED"
+        ):
+            collector.collect_and_qualify(
+                qualification_id=qid,
+                run_id=RUN_ID,
+                cycle_index=1,
+                active_authority=authority(),
+            )
+        self.assertEqual(1, transport.calls)
+        self.assertTrue(
+            store.artifact_exists(
+                relative_ref=(
+                    f"qualifications/{qid}/raw/requests/server-time.body"
+                )
+            )
+        )
+        self.assertFalse(
+            store.artifact_exists(
+                relative_ref=component_capture_ref(qid, "SERVER_TIME")
+            )
+        )
+        self.assertFalse(
+            store.artifact_exists(
+                relative_ref=f"qualifications/{qid}/qualification.json"
+            )
+        )
+
+    def test_capture_clock_rollback_fails_after_raw_without_qualification(self) -> None:
+        class RollbackTransport:
+            calls = 0
+
+            def fetch_once(self, *, instrument_id: str, raw_body_sink) -> bytes:
+                self.calls += 1
+                raw_body_sink.seal_component_capture(
+                    component_id="SERVER_TIME",
+                    payload=b"",
+                    method="GET",
+                    path="/api/v5/public/time",
+                    query={},
+                    http_status=200,
+                    final_url="https://www.okx.com/api/v5/public/time",
+                    request_started_at=ts(BASE + timedelta(seconds=2)),
+                    response_received_at=ts(BASE + timedelta(seconds=3)),
+                    capture_completed_at=ts(BASE + timedelta(seconds=2)),
+                    route_policy_id=(
+                        "V32_SYSTEM_PUBLIC_HTTPS_NON_CREDENTIAL_NO_REDIRECT_V1"
+                    ),
+                )
+                raise AssertionError("unreachable")
+
+        qid = "q-capture-clock-rollback"
+        store = RecordingStore(self.root / qid)
+        transport = RollbackTransport()
+        collector = V32RawFirstOkxPublicBundleCollector(
+            transport=transport,
+            clock=SequenceClock(),
+            store=store,
+        )
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "QUALIFICATION_FAILED"
+        ):
+            collector.collect_and_qualify(
+                qualification_id=qid,
+                run_id=RUN_ID,
+                cycle_index=1,
+                active_authority=authority(),
+            )
+        self.assertEqual(1, transport.calls)
+        self.assertEqual(
+            b"",
+            store.read_raw(
+                relative_ref=f"qualifications/{qid}/raw/requests/server-time.body"
+            ),
+        )
+        self.assertFalse(
+            store.artifact_exists(
+                relative_ref=f"qualifications/{qid}/qualification.json"
+            )
+        )
+
+    def test_aggregate_metadata_mismatch_rejects_captured_response(self) -> None:
+        class MismatchTransport(BundleTransport):
+            def fetch_once(self, *, instrument_id: str, raw_body_sink) -> bytes:
+                raw = super().fetch_once(
+                    instrument_id=instrument_id,
+                    raw_body_sink=raw_body_sink,
+                )
+                document = loads_json_strict(raw)
+                document["components"][2]["request_started_at"] = ts(
+                    BASE + timedelta(seconds=2, microseconds=1)
+                )
+                return canonical_bytes(document)
+
+        qid = "q-capture-aggregate-mismatch"
+        store = RecordingStore(self.root / qid)
+        transport = MismatchTransport(raw_bundle())
+        collector = V32RawFirstOkxPublicBundleCollector(
+            transport=transport,
+            clock=SequenceClock(),
+            store=store,
+        )
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError,
+            "COMPONENT_CAPTURE_AGGREGATE_MISMATCH",
+        ):
+            collector.collect_and_qualify(
+                qualification_id=qid,
+                run_id=RUN_ID,
+                cycle_index=1,
+                active_authority=authority(),
+            )
+        self.assertEqual(1, transport.calls)
+        self.assertFalse(
+            store.artifact_exists(
+                relative_ref=f"qualifications/{qid}/qualification.json"
+            )
+        )
 
     def test_self_resigned_analysis_datum_cannot_drop_its_raw_binding(self) -> None:
         _, _, _, result = self.execute(qid="q-analysis-resign")

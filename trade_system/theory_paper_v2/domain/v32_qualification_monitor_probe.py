@@ -21,13 +21,14 @@ from .governance.v32_authorization import (
     QUALIFICATION_PROFILE,
     verify_v32_authority_v1,
 )
+from .v32_outcome_tick import TRANSPORT_COVERAGE_FAILURE_CODES
 
 
 class V32QualificationMonitorProbeError(ValueError):
     """A qualification monitor probe document failed closed."""
 
 
-SCHEMA_VERSION = "1.0.0"
+SCHEMA_VERSION = "1.1.0"
 SCHEDULE_SCHEMA_ID = "theory_paper_v32_qualification_monitor_probe_v1"
 SCHEDULE_DIGEST_FIELD = "qualification_monitor_probe_digest"
 ATTEMPT_SCHEMA_ID = "theory_paper_v32_qualification_monitor_probe_attempt_v1"
@@ -80,6 +81,7 @@ _CAPTURE_FIELDS = frozenset(
     {
         "schema_id", "schema_version", "probe_id", "attempt_digest",
         "requested_at", "captured_at", "transport_status", "network_request_count",
+        "response_received_at", "http_status", "final_url",
         "raw_payload_base64", "raw_payload_sha256", "failure_code",
         "retry_allowed", "source_scope", "external_execution_authority",
         "executable", "account_access", "order_submission",
@@ -349,6 +351,9 @@ def build_v32_qualification_monitor_probe_capture_v1(
     requested_at: str,
     captured_at: str,
     transport_status: str,
+    response_received_at: str | None,
+    http_status: int | None,
+    final_url: str | None,
     raw_payload: bytes | None,
     failure_code: str | None,
 ) -> dict[str, Any]:
@@ -361,19 +366,36 @@ def build_v32_qualification_monitor_probe_capture_v1(
         _moment(attempt["reserved_at"], "V32_PROBE_RESERVED_AT_INVALID")
         <= requested
         <= _moment(attempt["expires_at"], "V32_PROBE_EXPIRES_INVALID")
-        and requested
-        <= captured
-        <= _moment(attempt["expires_at"], "V32_PROBE_EXPIRES_INVALID")
     ):
         raise V32QualificationMonitorProbeError("V32_PROBE_CAPTURE_TIME_INVALID")
     if transport_status == "RESPONSE_CAPTURED":
-        if not isinstance(raw_payload, bytes) or not raw_payload or failure_code is not None:
+        response_received = _moment(
+            response_received_at, "V32_PROBE_RESPONSE_TIME_INVALID"
+        )
+        if (
+            not isinstance(http_status, int)
+            or isinstance(http_status, bool)
+            or not 100 <= http_status <= 599
+            or not isinstance(final_url, str)
+            or not final_url
+            or final_url != final_url.strip()
+            or not isinstance(raw_payload, bytes)
+            or failure_code is not None
+        ):
             raise V32QualificationMonitorProbeError("V32_PROBE_CAPTURE_INVALID")
         encoded = base64.b64encode(raw_payload).decode("ascii")
         raw_sha = hashlib.sha256(raw_payload).hexdigest()
     elif transport_status == "NO_RESPONSE":
-        if raw_payload is not None or not isinstance(failure_code, str) or not failure_code:
+        if (
+            response_received_at is not None
+            or http_status is not None
+            or final_url is not None
+            or raw_payload is not None
+            or not isinstance(failure_code, str)
+            or failure_code not in TRANSPORT_COVERAGE_FAILURE_CODES
+        ):
             raise V32QualificationMonitorProbeError("V32_PROBE_CAPTURE_INVALID")
+        response_received = None
         encoded = None
         raw_sha = None
     else:
@@ -388,6 +410,15 @@ def build_v32_qualification_monitor_probe_capture_v1(
             "captured_at": _time(captured_at, "V32_PROBE_CAPTURE_TIME_INVALID"),
             "transport_status": transport_status,
             "network_request_count": 1,
+            "response_received_at": (
+                None
+                if response_received is None
+                else _time(
+                    response_received_at, "V32_PROBE_RESPONSE_TIME_INVALID"
+                )
+            ),
+            "http_status": http_status,
+            "final_url": final_url,
             "raw_payload_base64": encoded,
             "raw_payload_sha256": raw_sha,
             "failure_code": failure_code,
@@ -412,6 +443,9 @@ def verify_v32_qualification_monitor_probe_capture_v1(
             requested_at=document["requested_at"],
             captured_at=document["captured_at"],
             transport_status=document["transport_status"],
+            response_received_at=document["response_received_at"],
+            http_status=document["http_status"],
+            final_url=document["final_url"],
             raw_payload=raw,
             failure_code=document["failure_code"],
         )

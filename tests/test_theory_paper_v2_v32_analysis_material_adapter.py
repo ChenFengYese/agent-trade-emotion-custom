@@ -44,11 +44,16 @@ from trade_system.theory_paper_v2.infrastructure.v32_analysis_material_adapter i
     LocalV32AnalysisMaterialAdapter,
     read_current_v32_strategy_agent_request_v1,
 )
+
+
 from trade_system.theory_paper_v2.infrastructure.v32_current_root_agent_mailbox import (
     LocalV32CurrentRootAgentMailbox,
 )
 from trade_system.theory_paper_v2.infrastructure.v32_local_analysis_lane import (
     build_v32_required_data_gap_escalations_v1,
+)
+from trade_system.theory_paper_v2.infrastructure.v32_public_source_collector import (
+    ANALYSIS_BUNDLE_DIGEST_FIELD,
 )
 
 
@@ -228,6 +233,111 @@ class V32AnalysisMaterialAdapterTests(unittest.TestCase):
             self.proposal["matured_outcome_receipt_bindings"], []
         )
         self.assertFalse(self.proposal["executable"])
+
+    def test_production_delta_carries_only_unchanged_strategic_semantics(self):
+        permit = deepcopy(self.permit)
+        permit["analysis_cycle_index"] = 2
+        permit["analysis_decision_at"] = "2026-08-07T00:30:00Z"
+        unchanged = deepcopy(self.market["analysis_bundle"])
+        unchanged["qualification_id"] = "q-material-delta-0002"
+        unchanged["cycle_index"] = 2
+        unchanged = self_digest(unchanged, ANALYSIS_BUNDLE_DIGEST_FIELD)
+
+        carried = self.adapter.build_timeframe_context(
+            permit=permit,
+            public_market_analysis_bundle=unchanged,
+            previous_timeframe_context=self.timeframe,
+        )
+        self.assertEqual(
+            {
+                "STRATEGIC_CONTEXT": "CARRIED_FORWARD",
+                "TACTICAL_DELTA": "REFRESHED",
+                "TRIGGER": "REFRESHED",
+            },
+            {row["role"]: row["update_mode"] for row in carried["frames"]},
+        )
+        prior_strategic = next(
+            row
+            for row in self.timeframe["frames"]
+            if row["role"] == "STRATEGIC_CONTEXT"
+        )
+        current_strategic = next(
+            row
+            for row in carried["frames"]
+            if row["role"] == "STRATEGIC_CONTEXT"
+        )
+        for field in (
+            "frame_id",
+            "created_at",
+            "as_of",
+            "available_at",
+            "expires_at",
+            "payload_digest",
+            "source_refs",
+            "dependency_groups",
+            "invalidation_event_types",
+        ):
+            self.assertEqual(prior_strategic[field], current_strategic[field])
+        self.assertEqual(
+            prior_strategic["frame_digest"],
+            current_strategic["previous_frame_digest"],
+        )
+
+        changed = deepcopy(unchanged)
+        changed["closed_bar_series"]["4H"][-1]["volume_contracts"] = "10001"
+        changed = self_digest(changed, ANALYSIS_BUNDLE_DIGEST_FIELD)
+        refreshed = self.adapter.build_timeframe_context(
+            permit=permit,
+            public_market_analysis_bundle=changed,
+            previous_timeframe_context=self.timeframe,
+        )
+        refreshed_strategic = next(
+            row
+            for row in refreshed["frames"]
+            if row["role"] == "STRATEGIC_CONTEXT"
+        )
+        self.assertEqual("REFRESHED", refreshed_strategic["update_mode"])
+        self.assertNotEqual(
+            prior_strategic["payload_digest"],
+            refreshed_strategic["payload_digest"],
+        )
+
+    def test_expired_strategic_frame_refreshes_and_tamper_never_hits_cache(self):
+        permit = deepcopy(self.permit)
+        permit["analysis_cycle_index"] = 2
+        permit["analysis_decision_at"] = "2026-08-08T00:30:00Z"
+        unchanged = deepcopy(self.market["analysis_bundle"])
+        unchanged["qualification_id"] = "q-material-expiry-0002"
+        unchanged["cycle_index"] = 2
+        unchanged = self_digest(unchanged, ANALYSIS_BUNDLE_DIGEST_FIELD)
+
+        refreshed = self.adapter.build_timeframe_context(
+            permit=permit,
+            public_market_analysis_bundle=unchanged,
+            previous_timeframe_context=self.timeframe,
+        )
+        strategic = next(
+            row
+            for row in refreshed["frames"]
+            if row["role"] == "STRATEGIC_CONTEXT"
+        )
+        self.assertEqual("REFRESHED", strategic["update_mode"])
+        self.assertTrue(refreshed["strategic_rebuild_required"])
+        self.assertEqual(
+            ["STRATEGIC_TTL_EXPIRED"],
+            [row["event_type"] for row in refreshed["observed_invalidation_events"]],
+        )
+
+        tampered = deepcopy(unchanged)
+        tampered["closed_bar_series"]["4H"][-1]["volume_contracts"] = "10002"
+        with self.assertRaisesRegex(
+            ValueError, "PUBLIC_BUNDLE_INVALID"
+        ):
+            self.adapter.build_timeframe_context(
+                permit=permit,
+                public_market_analysis_bundle=tampered,
+                previous_timeframe_context=self.timeframe,
+            )
 
     def test_lossless_package_is_not_created_when_complete_packet_fits_inline(self):
         proposal_binding = _binding(

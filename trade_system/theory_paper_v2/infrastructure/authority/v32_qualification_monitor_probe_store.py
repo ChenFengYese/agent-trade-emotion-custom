@@ -18,7 +18,10 @@ from ...domain.contracts.canonical import (
     load_json_strict,
     write_once_json,
 )
-from ...domain.v32_outcome_tick import V32PublicTransportUnavailableError
+from ...domain.v32_outcome_tick import (
+    TRANSPORT_COVERAGE_FAILURE_CODES,
+    V32PublicTransportUnavailableError,
+)
 from ...domain.v32_qualification_monitor_probe import (
     ATTEMPT_DIGEST_FIELD,
     CAPTURE_DIGEST_FIELD,
@@ -56,6 +59,10 @@ _FILES = {
 }
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, threading.RLock] = {}
+_EXPECTED_OKX_MARK_URL = (
+    "https://www.okx.com/api/v5/public/mark-price"
+    "?instType=SWAP&instId=BTC-USDT-SWAP"
+)
 
 
 def _moment(value: Any, code: str) -> datetime:
@@ -316,65 +323,95 @@ class LocalV32QualificationMonitorProbeStore:
                     captured = self.capture_port.capture_public_mark(
                         attempt=attempt, requested_at=requested_at
                     )
-                except V32PublicTransportUnavailableError:
+                except V32PublicTransportUnavailableError as exc:
+                    physical_code = getattr(
+                        exc,
+                        "coverage_failure_code",
+                        "PUBLIC_TRANSPORT_IO_FAILURE",
+                    )
+                    if physical_code not in TRANSPORT_COVERAGE_FAILURE_CODES:
+                        raise V32QualificationMonitorProbeStoreError(
+                            "V32_PROBE_TRANSPORT_FAILURE_CODE_INVALID"
+                        ) from exc
                     captured = {
                         "transport_status": "NO_RESPONSE",
-                        "failure_at": _clock(self.clock),
-                        "failure_code": "PUBLIC_PROVIDER_UNAVAILABLE",
+                        "source_request_id": attempt["source_request_id"],
+                        "failure_at": str(exc.failure_at),
+                        "failure_code": physical_code,
                     }
-                terminal_at = (
-                    str(captured.get("received_at"))
-                    if captured.get("transport_status") == "RESPONSE_CAPTURED"
-                    else str(captured.get("failure_at"))
-                )
-                if _moment(terminal_at, "V32_PROBE_CLOCK_INVALID") > _moment(
-                    schedule["expires_at"], "V32_PROBE_EXPIRES_INVALID"
-                ):
-                    failure = build_v32_qualification_monitor_probe_failure_v1(
-                        schedule=schedule,
-                        attempt=attempt,
-                        capture=None,
-                        failed_at=terminal_at,
-                        failure_code=(
-                            "QUALIFICATION_MONITOR_PROBE_RESPONSE_AFTER_WINDOW"
-                        ),
+                if not isinstance(captured, Mapping):
+                    raise V32QualificationMonitorProbeStoreError(
+                        "V32_PROBE_CAPTURE_RESULT_INVALID"
                     )
-                    self._write("failure", failure)
-                    return {
-                        "status": "FAILED_CLOSED",
-                        "boundary_kind": (
-                            "QUALIFICATION_MONITOR_PROBE_RESPONSE_AFTER_WINDOW"
-                        ),
-                        "state_changed": True,
-                        "observed_state_digest": failure[FAILURE_DIGEST_FIELD],
-                        "failure": failure,
+                transport_status = captured.get("transport_status")
+                expected_fields = (
+                    {
+                        "transport_status",
+                        "source_request_id",
+                        "received_at",
+                        "captured_at",
+                        "final_url",
+                        "http_status",
+                        "raw_payload",
                     }
-                if captured.get("transport_status") == "RESPONSE_CAPTURED":
+                    if transport_status == "RESPONSE_CAPTURED"
+                    else {
+                        "transport_status",
+                        "source_request_id",
+                        "failure_at",
+                        "failure_code",
+                    }
+                    if transport_status == "NO_RESPONSE"
+                    else set()
+                )
+                if (
+                    set(captured) != expected_fields
+                    or captured.get("source_request_id")
+                    != attempt["source_request_id"]
+                    or (
+                        transport_status == "NO_RESPONSE"
+                        and captured.get("failure_code")
+                        not in TRANSPORT_COVERAGE_FAILURE_CODES
+                    )
+                ):
+                    raise V32QualificationMonitorProbeStoreError(
+                        "V32_PROBE_CAPTURE_RESULT_INVALID"
+                    )
+                if transport_status == "RESPONSE_CAPTURED":
                     capture = build_v32_qualification_monitor_probe_capture_v1(
                         attempt=attempt,
                         schedule=schedule,
                         requested_at=requested_at,
-                        captured_at=str(captured["received_at"]),
+                        captured_at=str(captured["captured_at"]),
                         transport_status="RESPONSE_CAPTURED",
+                        response_received_at=str(captured["received_at"]),
+                        http_status=captured["http_status"],
+                        final_url=captured["final_url"],
                         raw_payload=captured["raw_payload"],
                         failure_code=None,
                     )
                     self._write("capture", capture)
-                elif captured.get("transport_status") == "NO_RESPONSE":
-                    failure = build_v32_qualification_monitor_probe_failure_v1(
-                        schedule=schedule,
+                elif transport_status == "NO_RESPONSE":
+                    capture = build_v32_qualification_monitor_probe_capture_v1(
                         attempt=attempt,
-                        capture=None,
-                        failed_at=str(captured["failure_at"]),
-                        failure_code="QUALIFICATION_MONITOR_PROBE_PUBLIC_SOURCE_UNAVAILABLE",
+                        schedule=schedule,
+                        requested_at=requested_at,
+                        captured_at=str(captured["failure_at"]),
+                        transport_status="NO_RESPONSE",
+                        response_received_at=None,
+                        http_status=None,
+                        final_url=None,
+                        raw_payload=None,
+                        failure_code=str(captured["failure_code"]),
                     )
-                    self._write("failure", failure)
+                    self._write("capture", capture)
                     return {
-                        "status": "FAILED_CLOSED",
-                        "boundary_kind": "QUALIFICATION_MONITOR_PROBE_PUBLIC_SOURCE_UNAVAILABLE",
+                        "status": "PENDING",
+                        "boundary_kind": (
+                            "QUALIFICATION_MONITOR_PROBE_NO_RESPONSE_CAPTURED"
+                        ),
                         "state_changed": True,
-                        "observed_state_digest": failure[FAILURE_DIGEST_FIELD],
-                        "failure": failure,
+                        "observed_state_digest": capture[CAPTURE_DIGEST_FIELD],
                     }
                 else:
                     raise V32QualificationMonitorProbeStoreError(
@@ -389,6 +426,174 @@ class LocalV32QualificationMonitorProbeStore:
             capture = prefix["capture"]
             if prefix["observation"] is None:
                 normalized_at = _clock(self.clock)
+                captured_at = str(capture["captured_at"])
+                failure_at = max(
+                    _moment(normalized_at, "V32_PROBE_CLOCK_INVALID"),
+                    _moment(captured_at, "V32_PROBE_CAPTURE_TIME_INVALID"),
+                ).isoformat().replace("+00:00", "Z")
+                if _moment(captured_at, "V32_PROBE_CAPTURE_TIME_INVALID") < _moment(
+                    capture["requested_at"], "V32_PROBE_REQUEST_TIME_INVALID"
+                ):
+                    failure = build_v32_qualification_monitor_probe_failure_v1(
+                        schedule=schedule,
+                        attempt=attempt,
+                        capture=capture,
+                        failed_at=failure_at,
+                        failure_code=(
+                            "QUALIFICATION_MONITOR_PROBE_CAPTURE_CLOCK_INVALID"
+                        ),
+                    )
+                    self._write("failure", failure)
+                    return {
+                        "status": "FAILED_CLOSED",
+                        "boundary_kind": (
+                            "QUALIFICATION_MONITOR_PROBE_CAPTURE_CLOCK_INVALID"
+                        ),
+                        "state_changed": True,
+                        "observed_state_digest": failure[FAILURE_DIGEST_FIELD],
+                        "failure": failure,
+                    }
+                if _moment(captured_at, "V32_PROBE_CAPTURE_TIME_INVALID") > _moment(
+                    schedule["expires_at"], "V32_PROBE_EXPIRES_INVALID"
+                ):
+                    failure = build_v32_qualification_monitor_probe_failure_v1(
+                        schedule=schedule,
+                        attempt=attempt,
+                        capture=capture,
+                        failed_at=failure_at,
+                        failure_code=(
+                            "QUALIFICATION_MONITOR_PROBE_RESPONSE_AFTER_WINDOW"
+                        ),
+                    )
+                    self._write("failure", failure)
+                    return {
+                        "status": "FAILED_CLOSED",
+                        "boundary_kind": (
+                            "QUALIFICATION_MONITOR_PROBE_RESPONSE_AFTER_WINDOW"
+                        ),
+                        "state_changed": True,
+                        "observed_state_digest": failure[FAILURE_DIGEST_FIELD],
+                        "failure": failure,
+                    }
+                if capture["transport_status"] == "NO_RESPONSE":
+                    physical_code = str(capture["failure_code"])
+                    if physical_code not in TRANSPORT_COVERAGE_FAILURE_CODES:
+                        raise V32QualificationMonitorProbeStoreError(
+                            "V32_PROBE_TRANSPORT_FAILURE_CODE_INVALID"
+                        )
+                    failure = build_v32_qualification_monitor_probe_failure_v1(
+                        schedule=schedule,
+                        attempt=attempt,
+                        capture=capture,
+                        failed_at=failure_at,
+                        failure_code=(
+                            "QUALIFICATION_MONITOR_PROBE_PUBLIC_SOURCE_UNAVAILABLE:"
+                            + physical_code
+                        ),
+                    )
+                    self._write("failure", failure)
+                    return {
+                        "status": "FAILED_CLOSED",
+                        "boundary_kind": (
+                            "QUALIFICATION_MONITOR_PROBE_PUBLIC_SOURCE_UNAVAILABLE"
+                        ),
+                        "state_changed": True,
+                        "observed_state_digest": failure[FAILURE_DIGEST_FIELD],
+                        "failure": failure,
+                    }
+                response_received_at = str(capture["response_received_at"])
+                if (
+                    _moment(
+                        response_received_at, "V32_PROBE_RESPONSE_TIME_INVALID"
+                    )
+                    < _moment(capture["requested_at"], "V32_PROBE_REQUEST_TIME_INVALID")
+                    or _moment(
+                        response_received_at, "V32_PROBE_RESPONSE_TIME_INVALID"
+                    )
+                    > _moment(captured_at, "V32_PROBE_CAPTURE_TIME_INVALID")
+                ):
+                    failure = build_v32_qualification_monitor_probe_failure_v1(
+                        schedule=schedule,
+                        attempt=attempt,
+                        capture=capture,
+                        failed_at=failure_at,
+                        failure_code=(
+                            "QUALIFICATION_MONITOR_PROBE_RESPONSE_CLOCK_INVALID"
+                        ),
+                    )
+                    self._write("failure", failure)
+                    return {
+                        "status": "FAILED_CLOSED",
+                        "boundary_kind": (
+                            "QUALIFICATION_MONITOR_PROBE_RESPONSE_CLOCK_INVALID"
+                        ),
+                        "state_changed": True,
+                        "observed_state_digest": failure[FAILURE_DIGEST_FIELD],
+                        "failure": failure,
+                    }
+                if capture["final_url"] != _EXPECTED_OKX_MARK_URL:
+                    failure = build_v32_qualification_monitor_probe_failure_v1(
+                        schedule=schedule,
+                        attempt=attempt,
+                        capture=capture,
+                        failed_at=failure_at,
+                        failure_code=(
+                            "QUALIFICATION_MONITOR_PROBE_RESPONSE_IDENTITY_INVALID"
+                        ),
+                    )
+                    self._write("failure", failure)
+                    return {
+                        "status": "FAILED_CLOSED",
+                        "boundary_kind": (
+                            "QUALIFICATION_MONITOR_PROBE_RESPONSE_IDENTITY_INVALID"
+                        ),
+                        "state_changed": True,
+                        "observed_state_digest": failure[FAILURE_DIGEST_FIELD],
+                        "failure": failure,
+                    }
+                http_status = int(capture["http_status"])
+                if http_status == 429 or 500 <= http_status <= 599:
+                    failure = build_v32_qualification_monitor_probe_failure_v1(
+                        schedule=schedule,
+                        attempt=attempt,
+                        capture=capture,
+                        failed_at=failure_at,
+                        failure_code=(
+                            "QUALIFICATION_MONITOR_PROBE_PUBLIC_SOURCE_UNAVAILABLE:"
+                            "PUBLIC_PROVIDER_UNAVAILABLE"
+                        ),
+                    )
+                    self._write("failure", failure)
+                    return {
+                        "status": "FAILED_CLOSED",
+                        "boundary_kind": (
+                            "QUALIFICATION_MONITOR_PROBE_PUBLIC_SOURCE_UNAVAILABLE"
+                        ),
+                        "state_changed": True,
+                        "observed_state_digest": failure[FAILURE_DIGEST_FIELD],
+                        "failure": failure,
+                    }
+                if http_status != 200:
+                    failure = build_v32_qualification_monitor_probe_failure_v1(
+                        schedule=schedule,
+                        attempt=attempt,
+                        capture=capture,
+                        failed_at=failure_at,
+                        failure_code=(
+                            "QUALIFICATION_MONITOR_PROBE_HTTP_STATUS_STRUCTURAL:"
+                            + str(http_status)
+                        ),
+                    )
+                    self._write("failure", failure)
+                    return {
+                        "status": "FAILED_CLOSED",
+                        "boundary_kind": (
+                            "QUALIFICATION_MONITOR_PROBE_HTTP_STATUS_STRUCTURAL"
+                        ),
+                        "state_changed": True,
+                        "observed_state_digest": failure[FAILURE_DIGEST_FIELD],
+                        "failure": failure,
+                    }
                 if _moment(normalized_at, "V32_PROBE_CLOCK_INVALID") > _moment(
                     schedule["expires_at"], "V32_PROBE_EXPIRES_INVALID"
                 ):

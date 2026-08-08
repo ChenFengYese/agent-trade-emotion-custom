@@ -9,7 +9,8 @@ portfolio state, or execution.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from copy import deepcopy
+from datetime import UTC, datetime, timedelta
 import re
 from typing import Any, Mapping, Sequence
 
@@ -37,6 +38,47 @@ INVALIDATION_EVENT_TYPES = (
     "STRATEGIC_TTL_EXPIRED",
     "AUTHORIZED_FORCED_REBUILD",
 )
+
+# This is the single owner of the production REFRESHED-frame policy.  Adapters
+# may project it, but must not redefine TTLs, dependency groups, or invalidators.
+_PRODUCTION_FRAME_SPECS = {
+    "STRATEGIC_CONTEXT": {
+        "ttl_seconds": 86_400,
+        "dependency_groups": (
+            "MULTI_TIMEFRAME_PRICE",
+            "PUBLIC_EVENT_AND_REGIME",
+        ),
+        "invalidation_event_types": (
+            "AUTHORIZED_FORCED_REBUILD",
+            "CROSS_ASSET_REGIME_BREAK",
+            "EXTREME_VOLATILITY",
+            "MACRO_POLICY_RELEASE",
+            "REGULATORY_CHANGE",
+            "SOURCE_REVISION",
+            "SOURCE_SCHEMA_DRIFT",
+            "STRATEGIC_TTL_EXPIRED",
+        ),
+    },
+    "TACTICAL_DELTA": {
+        "ttl_seconds": 3_600,
+        "dependency_groups": (
+            "DERIVATIVES_AND_LIQUIDITY",
+            "TACTICAL_PRICE",
+        ),
+        "invalidation_event_types": (
+            "EXTREME_VOLATILITY",
+            "SOURCE_REVISION",
+        ),
+    },
+    "TRIGGER": {
+        "ttl_seconds": 900,
+        "dependency_groups": ("PUBLIC_TRIGGER_AND_MARKET_MICROSTRUCTURE",),
+        "invalidation_event_types": (
+            "EXTREME_VOLATILITY",
+            "SOURCE_SCHEMA_DRIFT",
+        ),
+    },
+}
 
 _HEX_64 = re.compile(r"^[0-9a-f]{64}$")
 _FRAME_FIELDS = frozenset(
@@ -136,6 +178,315 @@ def _positive_int(value: Any, code: str, *, upper: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= upper:
         raise V32TimeframeCacheError(code)
     return value
+
+
+def _series_subset(
+    series: Mapping[str, Any], *tokens: str
+) -> dict[str, Any]:
+    return {
+        str(key): deepcopy(value)
+        for key, value in sorted(series.items())
+        if any(token in str(key).upper() for token in tokens)
+    }
+
+
+def project_v32_timeframe_source_refs_v1(
+    public_market_analysis_bundle: Mapping[str, Any],
+) -> list[str]:
+    """Project the exact production raw-source references from a verified bundle.
+
+    The public-market bundle remains owned by its public-evidence module.  The
+    caller must run that owning verifier first; this pure function only performs
+    the deterministic cross-module projection used by timeframe construction
+    and replay.
+    """
+
+    code = "V32_CACHE_PUBLIC_BUNDLE_SOURCE_REFS_INVALID"
+    if not isinstance(public_market_analysis_bundle, Mapping):
+        raise V32TimeframeCacheError(code)
+    try:
+        aggregate = public_market_analysis_bundle["aggregate_raw_binding"]
+        request_bindings = public_market_analysis_bundle["request_raw_bindings"]
+        if (
+            not isinstance(aggregate, Mapping)
+            or isinstance(request_bindings, (str, bytes))
+            or not isinstance(request_bindings, Sequence)
+        ):
+            raise V32TimeframeCacheError(code)
+        refs = {_text(aggregate.get("relative_ref"), code)}
+        for row in request_bindings:
+            if not isinstance(row, Mapping):
+                raise V32TimeframeCacheError(code)
+            raw_binding = row.get("raw_binding")
+            if raw_binding is None:
+                continue
+            if not isinstance(raw_binding, Mapping):
+                raise V32TimeframeCacheError(code)
+            refs.add(_text(raw_binding.get("relative_ref"), code))
+        return sorted(refs)
+    except (KeyError, TypeError, ValueError) as exc:
+        if isinstance(exc, V32TimeframeCacheError):
+            raise
+        raise V32TimeframeCacheError(code) from exc
+
+
+def project_v32_refreshed_frame_policy_v1(
+    *,
+    role: str,
+    run_id: str,
+    decision_time: str,
+    public_market_analysis_bundle: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Project all non-payload fields fixed for one production REFRESHED frame."""
+
+    code = "V32_CACHE_PRODUCTION_FRAME_POLICY_INVALID"
+    normalized_role = _text(role, code)
+    if normalized_role not in FRAME_ROLES:
+        raise V32TimeframeCacheError(code)
+    run = _text(run_id, code)
+    decision = _moment(decision_time, code)
+    if not isinstance(public_market_analysis_bundle, Mapping):
+        raise V32TimeframeCacheError(code)
+    try:
+        spec = _PRODUCTION_FRAME_SPECS[normalized_role]
+        as_of = _time(public_market_analysis_bundle["as_of"], code)
+        available_at = _time(public_market_analysis_bundle["available_at"], code)
+    except (KeyError, TypeError, ValueError) as exc:
+        if isinstance(exc, V32TimeframeCacheError):
+            raise
+        raise V32TimeframeCacheError(code) from exc
+    expires_at = (
+        decision + timedelta(seconds=int(spec["ttl_seconds"]))
+    ).isoformat().replace("+00:00", "Z")
+    return {
+        "frame_id": f"v32:{run}:{normalized_role.lower()}",
+        "created_at": _time(decision_time, code),
+        "as_of": as_of,
+        "available_at": available_at,
+        "expires_at": expires_at,
+        "source_refs": project_v32_timeframe_source_refs_v1(
+            public_market_analysis_bundle
+        ),
+        "dependency_groups": sorted(spec["dependency_groups"]),
+        "invalidation_event_types": sorted(spec["invalidation_event_types"]),
+    }
+
+
+def verify_v32_timeframe_production_policy_v1(
+    *,
+    timeframe_context_state: Mapping[str, Any],
+    public_market_analysis_bundle: Mapping[str, Any],
+) -> str:
+    """Bind every REFRESHED frame to the one frozen production policy.
+
+    A CARRIED_FORWARD frame is accepted here only for STRATEGIC_CONTEXT.  Its
+    immutable fields intentionally remain bound to the exact predecessor by the
+    transition verifier, rather than being rewritten to the current bundle.
+    Callers replaying a delta must therefore verify that transition first.
+    """
+
+    supplied = _verify_state_shape_and_digest(timeframe_context_state)
+    if not isinstance(public_market_analysis_bundle, Mapping):
+        raise V32TimeframeCacheError(
+            "V32_CACHE_PRODUCTION_POLICY_PUBLIC_BUNDLE_INVALID"
+        )
+    if (
+        public_market_analysis_bundle.get("run_id")
+        != timeframe_context_state.get("run_id")
+        or public_market_analysis_bundle.get("cycle_index")
+        != timeframe_context_state.get("cycle_index")
+    ):
+        raise V32TimeframeCacheError(
+            "V32_CACHE_PRODUCTION_POLICY_PUBLIC_BUNDLE_SCOPE_INVALID"
+        )
+    frames = {row["role"]: row for row in timeframe_context_state["frames"]}
+    for role in FRAME_ROLES:
+        frame = frames[role]
+        if frame["update_mode"] == "CARRIED_FORWARD":
+            if role != "STRATEGIC_CONTEXT":
+                raise V32TimeframeCacheError(
+                    f"V32_CACHE_PRODUCTION_POLICY_CARRY_INVALID:{role}"
+                )
+            continue
+        expected = project_v32_refreshed_frame_policy_v1(
+            role=role,
+            run_id=timeframe_context_state["run_id"],
+            decision_time=timeframe_context_state["decision_time"],
+            public_market_analysis_bundle=public_market_analysis_bundle,
+        )
+        if any(frame.get(field) != value for field, value in expected.items()):
+            raise V32TimeframeCacheError(
+                f"V32_CACHE_PRODUCTION_FRAME_POLICY_MISMATCH:{role}"
+            )
+    return supplied
+
+
+def project_v32_timeframe_payloads_v1(
+    public_market_analysis_bundle: Mapping[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """Project the exact three frame payloads from one verified public bundle.
+
+    The caller must first run the owning public-bundle verifier.  Keeping this
+    pure projection in Domain lets both the producer and final acceptance
+    independently bind every frame to the same current market material.
+    """
+
+    code = "V32_CACHE_PUBLIC_BUNDLE_PROJECTION_INVALID"
+    if not isinstance(public_market_analysis_bundle, Mapping):
+        raise V32TimeframeCacheError(code)
+    try:
+        bundle_digest = _digest(
+            public_market_analysis_bundle["public_market_analysis_bundle_digest"],
+            code,
+        )
+        series = public_market_analysis_bundle["closed_bar_series"]
+        axis_evidence = public_market_analysis_bundle["axis_source_evidence"]
+        request_bindings = public_market_analysis_bundle["request_raw_bindings"]
+        if (
+            not isinstance(series, Mapping)
+            or isinstance(axis_evidence, (str, bytes))
+            or not isinstance(axis_evidence, Sequence)
+            or isinstance(request_bindings, (str, bytes))
+            or not isinstance(request_bindings, Sequence)
+        ):
+            raise V32TimeframeCacheError(code)
+        axis_rows: list[dict[str, Any]] = []
+        for row in axis_evidence:
+            if not isinstance(row, Mapping):
+                raise V32TimeframeCacheError(code)
+            axis_rows.append(
+                {
+                    key: deepcopy(value)
+                    for key, value in sorted(row.items())
+                    if key
+                    not in {
+                        "observed_at",
+                        "available_at",
+                        "raw_bundle_sha256",
+                        "axis_source_evidence_digest",
+                    }
+                }
+            )
+        coverage: list[dict[str, Any]] = []
+        for row in request_bindings:
+            if not isinstance(row, Mapping):
+                raise V32TimeframeCacheError(code)
+            coverage.append(
+                {
+                    "component_id": row["component_id"],
+                    "status": row["status"],
+                    "error_code": row["error_code"],
+                }
+            )
+        return {
+            "STRATEGIC_CONTEXT": {
+                "axis_source_registry_digest": public_market_analysis_bundle[
+                    "axis_source_registry_digest"
+                ],
+                "axis_semantics": axis_rows,
+                "source_coverage": coverage,
+                "slow_series": _series_subset(series, "4H", "1D", "24H"),
+            },
+            "TACTICAL_DELTA": {
+                "bundle_digest": bundle_digest,
+                "datums": deepcopy(public_market_analysis_bundle["datums"]),
+                "tactical_series": _series_subset(series, "15M", "1H", "60M"),
+            },
+            "TRIGGER": {
+                "bundle_digest": bundle_digest,
+                "request_raw_bindings": deepcopy(request_bindings),
+                "fast_series": _series_subset(series, "1M", "5M", "15M"),
+                "as_of": public_market_analysis_bundle["as_of"],
+            },
+        }
+    except (KeyError, TypeError, ValueError) as exc:
+        if isinstance(exc, V32TimeframeCacheError):
+            raise
+        raise V32TimeframeCacheError(code) from exc
+
+
+def verify_v32_timeframe_payload_bindings_v1(
+    *,
+    timeframe_context_state: Mapping[str, Any],
+    public_market_analysis_bundle: Mapping[str, Any],
+) -> dict[str, str]:
+    """Verify that every accepted frame is derived from the current bundle."""
+
+    _verify_state_shape_and_digest(timeframe_context_state)
+    payloads = project_v32_timeframe_payloads_v1(public_market_analysis_bundle)
+    frames = {
+        row["role"]: row
+        for row in timeframe_context_state["frames"]
+        if isinstance(row, Mapping) and row.get("role") in FRAME_ROLES
+    }
+    if set(frames) != set(FRAME_ROLES):
+        raise V32TimeframeCacheError("V32_CACHE_FRAME_ROLE_SET_INVALID")
+    expected = {role: canonical_digest(payloads[role]) for role in FRAME_ROLES}
+    for role in FRAME_ROLES:
+        if frames[role].get("payload_digest") != expected[role]:
+            raise V32TimeframeCacheError(
+                f"V32_CACHE_FRAME_PAYLOAD_BINDING_MISMATCH:{role}"
+            )
+    return expected
+
+
+def verify_v32_timeframe_invalidation_bindings_v1(
+    *,
+    timeframe_context_state: Mapping[str, Any],
+    public_market_analysis_bundle: Mapping[str, Any],
+    previous_state: Mapping[str, Any] | None,
+) -> None:
+    """Bind typed invalidations to current PIT evidence or the prior TTL."""
+
+    _verify_state_shape_and_digest(timeframe_context_state)
+    run_id = timeframe_context_state["run_id"]
+    cycle = timeframe_context_state["cycle_index"]
+    events = timeframe_context_state["observed_invalidation_events"]
+    try:
+        pit_members = set(public_market_analysis_bundle["pit_member_digests"])
+    except (KeyError, TypeError) as exc:
+        raise V32TimeframeCacheError(
+            "V32_CACHE_INVALIDATION_SOURCE_BUNDLE_INVALID"
+        ) from exc
+    if any(_HEX_64.fullmatch(str(value)) is None for value in pit_members):
+        raise V32TimeframeCacheError(
+            "V32_CACHE_INVALIDATION_SOURCE_BUNDLE_INVALID"
+        )
+    prior_strategic: Mapping[str, Any] | None = None
+    if previous_state is not None:
+        _verify_state_shape_and_digest(previous_state)
+        if (
+            previous_state.get("run_id") != run_id
+            or previous_state.get("cycle_index") != cycle - 1
+        ):
+            raise V32TimeframeCacheError(
+                "V32_CACHE_INVALIDATION_PREVIOUS_STATE_INVALID"
+            )
+        prior_strategic = next(
+            row
+            for row in previous_state["frames"]
+            if row["role"] == "STRATEGIC_CONTEXT"
+        )
+    for event in events:
+        if event["event_type"] == "STRATEGIC_TTL_EXPIRED":
+            expected_id = f"v32:{run_id}:strategic-ttl-expired:{cycle:04d}"
+            if (
+                prior_strategic is None
+                or event["event_id"] != expected_id
+                or event["occurred_at"] != prior_strategic["expires_at"]
+                or event["available_at"] != prior_strategic["expires_at"]
+                or event["evidence_refs"] != [prior_strategic["frame_digest"]]
+            ):
+                raise V32TimeframeCacheError(
+                    "V32_CACHE_TTL_INVALIDATION_BINDING_INVALID"
+                )
+            continue
+        # Current production has no owning source schema that can prove that a
+        # PIT member semantically represents the claimed macro/regulatory/etc.
+        # Reject such injection instead of accepting a digest-only label.
+        raise V32TimeframeCacheError(
+            "V32_CACHE_EXTERNAL_INVALIDATION_SOURCE_UNQUALIFIED"
+        )
 
 
 def _event(row: Any, *, decision_time: datetime) -> dict[str, Any]:
@@ -548,6 +899,19 @@ def verify_v32_timeframe_context_state_v1(
     return supplied
 
 
+def verify_v32_timeframe_context_state_intrinsic_v1(
+    document: Mapping[str, Any],
+) -> str:
+    """Verify one stored state's exact shape/digest without replaying its parent.
+
+    This verifier is only for a predecessor that has already been loaded through
+    its owning accepted-state store.  A new delta must still pass
+    ``verify_v32_timeframe_context_transition_v1`` against that predecessor.
+    """
+
+    return _verify_state_shape_and_digest(document)
+
+
 def verify_v32_timeframe_context_transition_v1(
     *, previous_state: Mapping[str, Any], current_state: Mapping[str, Any]
 ) -> str:
@@ -572,6 +936,13 @@ __all__ = [
     "V32TimeframeCacheError",
     "build_v32_context_frame_v1",
     "build_v32_timeframe_context_state_v1",
+    "project_v32_refreshed_frame_policy_v1",
+    "project_v32_timeframe_payloads_v1",
+    "project_v32_timeframe_source_refs_v1",
+    "verify_v32_timeframe_invalidation_bindings_v1",
+    "verify_v32_timeframe_payload_bindings_v1",
+    "verify_v32_timeframe_production_policy_v1",
     "verify_v32_timeframe_context_state_v1",
+    "verify_v32_timeframe_context_state_intrinsic_v1",
     "verify_v32_timeframe_context_transition_v1",
 ]

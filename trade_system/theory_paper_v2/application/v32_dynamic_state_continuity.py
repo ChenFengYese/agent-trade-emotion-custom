@@ -25,6 +25,8 @@ from ..domain.contracts.canonical import self_digest, verify_self_digest
 from ..domain.v32_dynamic_research import (
     DIGEST_FIELD as DYNAMIC_STATE_DIGEST_FIELD,
     NON_DIRECTIONAL_MARKET_REGIMES,
+    REGIME_FEATURE_REQUIRED_COMBINATIONS,
+    REGIME_FEATURE_REQUIRED_OBSERVABLE_FAMILIES,
     V32DynamicResearchError,
     verify_v32_dynamic_research_state_v1,
 )
@@ -1439,6 +1441,8 @@ def _verify_complete_state_registry_coverage(
     pit_refs.update(regime["evidence_refs"])
     pit_refs.update(regime["counter_evidence_refs"])
     pit_refs.update(regime["transition_evidence_refs"])
+    for assessment in regime["regime_feature_assessments"]:
+        pit_refs.update(assessment["evidence_refs"])
     for unknown in state["unknowns"]:
         graph_refs.update(unknown["dependency_refs"])
     for zone in state["zones"]:
@@ -1486,6 +1490,62 @@ def _verify_complete_state_registry_coverage(
             raise V32DynamicStateContinuityError(
                 "V32_CONTINUITY_EVIDENCE_DEPENDENCY_CLOSURE_INCOMPLETE"
             )
+
+
+def _verify_regime_feature_assessment_evidence(
+    *,
+    state: Mapping[str, Any],
+    pit_members: frozenset[str],
+    evidence_dependency_closure: Mapping[str, frozenset[str]],
+) -> None:
+    """Bind typed regime features to current PIT observable families.
+
+    The Agent may classify a feature, but it may not use one decorative or
+    unrelated reference to manufacture CHOPPY or directionless volatility.
+    Each feature must cite a compatible typed observable family, and the two
+    guarded regimes require at least two refs spanning at least two families.
+    """
+
+    regime = state["market_regime_state"]
+    assessments = regime["regime_feature_assessments"]
+    all_refs: set[str] = set()
+    all_qualifying_families: set[str] = set()
+    for assessment in assessments:
+        feature_type = assessment["feature_type"]
+        refs = set(assessment["evidence_refs"])
+        if not refs.issubset(pit_members):
+            raise V32DynamicStateContinuityError(
+                "V32_CONTINUITY_REGIME_FEATURE_EVIDENCE_NOT_CURRENT_PIT"
+            )
+        required_families = REGIME_FEATURE_REQUIRED_OBSERVABLE_FAMILIES[
+            feature_type
+        ]
+        qualifying_families: set[str] = set()
+        for evidence_ref in refs:
+            groups = evidence_dependency_closure.get(evidence_ref)
+            if not groups:
+                raise V32DynamicStateContinuityError(
+                    "V32_CONTINUITY_REGIME_FEATURE_EVIDENCE_CLOSURE_MISSING"
+                )
+            qualifying_families.update(
+                group.partition(":")[2]
+                for group in groups
+                if group.startswith("OBSERVABLE_FAMILY:")
+                and group.partition(":")[2] in required_families
+            )
+        if not qualifying_families:
+            raise V32DynamicStateContinuityError(
+                "V32_CONTINUITY_REGIME_FEATURE_OBSERVABLE_FAMILY_INVALID"
+            )
+        all_refs.update(refs)
+        all_qualifying_families.update(qualifying_families)
+    if (
+        regime["regime"] in REGIME_FEATURE_REQUIRED_COMBINATIONS
+        and (len(all_refs) < 2 or len(all_qualifying_families) < 2)
+    ):
+        raise V32DynamicStateContinuityError(
+            "V32_CONTINUITY_REGIME_FEATURE_DIVERSITY_INVALID"
+        )
 
 
 def _verify_market_regime_continuity(
@@ -1793,6 +1853,11 @@ def compose_v32_dynamic_state_continuity_v1(
         graph_members=graph_members,
         evidence_dependency_closure=evidence_dependency_closure,
     )
+    _verify_regime_feature_assessment_evidence(
+        state=current_state,
+        pit_members=pit_members,
+        evidence_dependency_closure=evidence_dependency_closure,
+    )
     high_directional_refs = _high_directional_evidence_refs(
         verified_public_market_analysis_bundle,
         evidence_dependency_closure=evidence_dependency_closure,
@@ -1952,8 +2017,9 @@ def compose_v32_dynamic_state_continuity_v1(
             "PREVIOUS_STATE_AND_PIT_CUTOFF_NOT_PREVIOUS_STATE_USAGE"
         ),
         "complete_registry_policy": (
-            "ALL_ZONE_HYPOTHESIS_MODIFIER_EVIDENCE_IN_PIT_AND_ALL_"
-            "UNKNOWN_ZONE_HYPOTHESIS_MODIFIER_CLUSTER_DEPENDENCIES_IN_GRAPH"
+            "ALL_REGIME_FEATURE_ZONE_HYPOTHESIS_MODIFIER_EVIDENCE_IN_PIT_"
+            "TYPED_REGIME_FEATURE_OBSERVABLE_FAMILY_BINDING_AND_ALL_UNKNOWN_"
+            "ZONE_HYPOTHESIS_MODIFIER_CLUSTER_DEPENDENCIES_IN_GRAPH"
         ),
         "source_scope": "PUBLIC_NON_ACCOUNT_ONLY",
         "external_execution_authority": "NONE_LOCAL_SIMULATION",

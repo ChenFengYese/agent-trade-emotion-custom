@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from decimal import Decimal
 import unittest
 
 from tests import test_theory_paper_v2_v32_agent_lifecycle as lifecycle_fixture
@@ -11,6 +12,7 @@ from trade_system.theory_paper_v2.application.v32_agent_semantic_compiler import
     SELECTION_COMPILE_RECEIPT_DIGEST_FIELD,
     SELECTION_SEMANTIC_OUTPUT_DIGEST_FIELD,
     V32AgentSemanticCompilerError,
+    _validate_evaluation_plan_binding,
     build_v32_proposal_semantic_output_v1,
     build_v32_selection_semantic_output_v1,
     canonical_v32_agent_semantic_json_v1,
@@ -21,6 +23,7 @@ from trade_system.theory_paper_v2.application.v32_agent_semantic_compiler import
     verify_v32_selection_semantic_compile_receipt_v1,
 )
 from trade_system.theory_paper_v2.domain.contracts.canonical import (
+    canonical_decimal,
     canonical_digest,
     self_digest,
 )
@@ -41,7 +44,11 @@ from trade_system.theory_paper_v2.domain.v32_agent_lifecycle import (
     build_v32_agent_consumption_v1,
     build_v32_agent_delivery_v1,
     build_v32_agent_input_context_v1,
+    build_v32_proposal_canonical_packet_v1,
     build_v32_selection_canonical_packet_v1,
+)
+from trade_system.theory_paper_v2.domain.v32_agent_market_graph_view import (
+    seal_v32_agent_market_graph_view_v1,
 )
 from trade_system.theory_paper_v2.domain.v32_dynamic_action_plan import (
     build_v32_dynamic_action_plan_v1,
@@ -122,17 +129,22 @@ def _risk_arithmetic() -> dict[str, str]:
     return {
         "reference_risk_upper_bound": "1",
         "subjective_plausibility_tier": "HIGH",
-        "residual_uncertainty_quality": "QUALIFIED",
+        "residual_uncertainty_tier": "EXTREME_UNCERTAINTY",
         "agent_reference_risk_ceiling": "1",
         "calculation_policy": (
-            "AGENT_CEILING_ONLY_UPPER_BOUND_TIMES_MIN_SUBJECTIVE_TIER_AND_"
-            "RESIDUAL_OBJECTIVE_QUALITY_DERIVED_BY_SEALED_PLAN"
+            "AGENT_CEILING_ONLY_UPPER_BOUND_TIMES_MIN_SUBJECTIVE_TIER_CAP_"
+            "AND_COMPLEMENT_OF_RESIDUAL_UNCERTAINTY_TIER_DERIVED_BY_"
+            "SEALED_PLAN"
         ),
     }
 
 
-def _candidate_rows(plan: dict | None = None) -> list[dict]:
-    risk_digest = canonical_digest(_risk_arithmetic())
+def _candidate_rows(
+    plan: dict | None = None,
+    *,
+    risk_arithmetic: dict[str, str] | None = None,
+) -> list[dict]:
+    risk_digest = canonical_digest(risk_arithmetic or _risk_arithmetic())
     rows = [
         {
             "candidate_id": "open-long",
@@ -178,6 +190,8 @@ def _candidate_rows(plan: dict | None = None) -> list[dict]:
         }
         for row in rows:
             candidate = plan_candidates[row["candidate_id"]]
+            row["feasibility"] = candidate["feasibility"]
+            row["block_reasons"] = [candidate["block_reason"]]
             row["evidence_refs"] = sorted(
                 set(candidate["cluster_ids"])
                 | set(candidate["hypothesis_ids"])
@@ -188,7 +202,7 @@ def _candidate_rows(plan: dict | None = None) -> list[dict]:
                     sum(
                         (
                             __import__("decimal").Decimal(
-                                allocations[cluster_id]
+                                allocations.get(cluster_id, "0")
                             )
                             for cluster_id in candidate["cluster_ids"]
                         ),
@@ -383,6 +397,7 @@ def _market_bound_dynamic_state(proposal_packet: dict) -> dict:
                     "opposing_refs"
                 ][0]
             ],
+            "regime_feature_assessments": [],
             "expires_at": original["market_regime_state"]["expires_at"],
             "previous_regime": None,
             "transition_evidence_refs": [],
@@ -400,11 +415,35 @@ def _plan_variants(
     *,
     max_wait_cycles_before_review: int = 8,
     max_inactivity_seconds: int = 7200,
+    reference_input_overrides: dict[str, str] | None = None,
+    tranche_field_overrides: dict | None = None,
 ) -> list[dict]:
     variants: list[dict] = []
     candidate_order = ["open-long", "open-short", "wait"]
     for selected in candidate_order:
         args = deepcopy(action_fixture._flat_args(dynamic_state=dynamic_state))
+        for tranche in args["risk_tranches"]:
+            tranche.update(tranche_field_overrides or {})
+            entry = Decimal(tranche["conditional_entry_reference"])
+            exposure = Decimal("0.01")
+            objective_inputs = {
+                "multiplier_reference": "0.01",
+                "fee_stress_reference": canonical_decimal(
+                    exposure * entry * Decimal("0.002")
+                ),
+                "slippage_stress_reference": canonical_decimal(
+                    exposure * entry * Decimal("0.001")
+                ),
+                "funding_bound_reference": canonical_decimal(
+                    exposure * entry * Decimal("0.001")
+                ),
+                "tail_gap_reference": canonical_decimal(
+                    exposure * entry * Decimal("0.005")
+                ),
+                "reference_scale_quantum": "0.01",
+            }
+            objective_inputs.update(reference_input_overrides or {})
+            tranche.update(objective_inputs)
         args["wait_assessment"]["review_deadline"] = "2026-08-07T00:30:00Z"
         args["inactivity_opportunity_watchdog"][
             "next_watchdog_review_at"
@@ -504,6 +543,117 @@ def _plan_variants(
             }
         )
     return sorted(variants, key=lambda row: row["candidate_id"])
+
+
+def _zero_risk_variants(dynamic_state: dict) -> list[dict]:
+    args = deepcopy(action_fixture._flat_args(dynamic_state=dynamic_state))
+    clusters = {
+        row["cluster_id"]: row for row in dynamic_state["dependency_clusters"]
+    }
+    for candidate in args["candidates"]:
+        if candidate["cluster_ids"]:
+            candidate["hypothesis_ids"] = sorted(
+                {
+                    hypothesis_id
+                    for cluster_id in candidate["cluster_ids"]
+                    for hypothesis_id in clusters[cluster_id][
+                        "member_hypothesis_ids"
+                    ]
+                }
+            )
+        if candidate["action_kind"] == "OPEN_PROBE":
+            candidate.update(
+                {
+                    "feasibility": "BLOCKED",
+                    "block_reason": "COST_OR_LIQUIDITY",
+                    "blocking_evidence_refs": [
+                        "objective-reference-risk-inputs-unavailable"
+                    ],
+                    "risk_tranche_id": None,
+                }
+            )
+    args["risk_tranches"] = []
+    args["reentry_obligations"] = []
+    args["selected_candidate_id"] = "wait"
+    args["alternative_candidate_rank"] = ["open-long", "open-short"]
+    args["wait_assessment"]["review_deadline"] = "2026-08-07T00:30:00Z"
+    args["inactivity_opportunity_watchdog"]["next_watchdog_review_at"] = (
+        "2026-08-07T00:30:00Z"
+    )
+    args["inactivity_opportunity_watchdog"]["inactivity_since"] = dynamic_state[
+        "as_of"
+    ]
+    args["inactivity_opportunity_watchdog"][
+        "model_adaptation_inactivity_since"
+    ] = dynamic_state["as_of"]
+    plan = build_v32_dynamic_action_plan_v1(**args)
+    return [
+        {
+            "variant_id": "variant::wait",
+            "candidate_id": "wait",
+            "dynamic_action_plan": plan,
+            "dynamic_action_plan_digest": plan["dynamic_action_plan_digest"],
+        }
+    ]
+
+
+def _packet_without_contract_datum(packet: dict, datum_id: str) -> dict:
+    documents = deepcopy(packet["support_documents"])
+    view = deepcopy(documents["agent_market_graph_view"])
+    before = len(view["current_non_bar_datums"])
+    view["current_non_bar_datums"] = [
+        row
+        for row in view["current_non_bar_datums"]
+        if row["datum_id"] != datum_id
+    ]
+    if len(view["current_non_bar_datums"]) != before - 1:
+        raise AssertionError(f"fixture datum not found: {datum_id}")
+    view["content_counts"]["current_non_bar_datum_count"] -= 1
+    view = seal_v32_agent_market_graph_view_v1(view)
+    documents["agent_market_graph_view"] = view
+    bindings = deepcopy(packet["support_bindings"])
+    bindings["agent_market_graph_view"] = lifecycle_fixture._embedded(
+        "semantic-agent-market-view-missing-contract-spec",
+        view,
+        "theory_paper_v32_agent_market_graph_view_v1",
+        "agent_market_graph_view_digest",
+    )
+    return build_v32_proposal_canonical_packet_v1(
+        run_id=packet["run_id"],
+        cycle_index=packet["cycle_index"],
+        context_profile=packet["context_profile"],
+        context_mode=packet["context_mode"],
+        prepared_at=packet["prepared_at"],
+        decision_time=packet["decision_time"],
+        authority_document=packet["authority_document"],
+        authority_binding=packet["authority_binding"],
+        theory_semantic_document=packet["theory_semantic_document"],
+        theory_semantic_document_binding=packet[
+            "theory_semantic_document_binding"
+        ],
+        support_documents=documents,
+        support_bindings=bindings,
+        previous_dynamic_research_state=packet[
+            "previous_dynamic_research_state"
+        ],
+        previous_dynamic_research_state_binding=packet[
+            "previous_dynamic_research_state_binding"
+        ],
+        previous_dynamic_action_plan=packet["previous_dynamic_action_plan"],
+        previous_dynamic_action_plan_binding=packet[
+            "previous_dynamic_action_plan_binding"
+        ],
+        previous_timeframe_context_state=packet[
+            "previous_timeframe_context_state"
+        ],
+        previous_timeframe_context_state_binding=packet[
+            "previous_timeframe_context_state_binding"
+        ],
+        matured_outcome_receipts=packet["matured_outcome_receipts"],
+        matured_outcome_receipt_bindings=packet[
+            "matured_outcome_receipt_bindings"
+        ],
+    )
 
 
 def _full_fixture(
@@ -607,6 +757,30 @@ def _full_fixture(
     return locals()
 
 
+class V32AgentSemanticRiskBindingUnitTests(unittest.TestCase):
+    def test_compiler_binds_residual_tier_and_its_deterministic_complement(
+        self,
+    ) -> None:
+        plan = build_v32_dynamic_action_plan_v1(**action_fixture._flat_args())
+        evaluation = {
+            "risk_arithmetic": _risk_arithmetic(),
+            "candidate_rows": _candidate_rows(plan),
+        }
+        _validate_evaluation_plan_binding(evaluation=evaluation, plan=plan)
+        self.assertEqual(
+            100,
+            plan["residual_uncertainty_cap_units"],
+        )
+
+        drifted = deepcopy(evaluation)
+        drifted["risk_arithmetic"]["residual_uncertainty_tier"] = "LOW"
+        with self.assertRaisesRegex(
+            V32AgentSemanticCompilerError,
+            "V32_AGENT_RISK_ARITHMETIC_BINDING_INVALID",
+        ):
+            _validate_evaluation_plan_binding(evaluation=drifted, plan=plan)
+
+
 class V32AgentSemanticCompilerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -696,6 +870,42 @@ class V32AgentSemanticCompilerTests(unittest.TestCase):
                     plan["current_executable_reference_risk_budget"], "0"
                 )
 
+    def test_objective_reference_inputs_are_derived_per_tranche(self) -> None:
+        rates = {
+            "fee_stress_reference": Decimal("0.002"),
+            "slippage_stress_reference": Decimal("0.001"),
+            "funding_bound_reference": Decimal("0.001"),
+            "tail_gap_reference": Decimal("0.005"),
+        }
+        for variant in self.fx["proposal_receipt"]["sealed_plan_variants"]:
+            for tranche in variant["dynamic_action_plan"]["risk_tranches"]:
+                with self.subTest(tranche_id=tranche["tranche_id"]):
+                    exposure = Decimal("0.01")
+                    entry = Decimal(tranche["conditional_entry_reference"])
+                    self.assertEqual("0.01", tranche["multiplier_reference"])
+                    self.assertEqual("0.01", tranche["reference_scale_quantum"])
+                    self.assertGreaterEqual(
+                        Decimal(tranche["derived_reference_scale"]),
+                        Decimal("0.01"),
+                    )
+                    for field, rate in rates.items():
+                        self.assertEqual(
+                            canonical_decimal(exposure * entry * rate),
+                            tranche[field],
+                        )
+                    prices = [
+                        tranche["conditional_entry_reference"],
+                        tranche["protective_stop_reference"],
+                        tranche["minimum_noise_execution_buffer"],
+                        *[
+                            target["reference_price"]
+                            for target in tranche["take_profit_targets"]
+                        ],
+                    ]
+                    self.assertTrue(
+                        all(Decimal(price) % Decimal("0.1") == 0 for price in prices)
+                    )
+
     def test_evaluation_candidate_risk_cannot_drift_from_plan_allocations(
         self,
     ) -> None:
@@ -717,6 +927,127 @@ class V32AgentSemanticCompilerTests(unittest.TestCase):
                 candidate_rows=candidate_rows,
                 sealed_plan_variants=_plan_variants(state),
             )
+
+    def test_self_resigned_objective_reference_inputs_cannot_be_agent_selected(
+        self,
+    ) -> None:
+        state = self.fx["proposal_output"]["current_dynamic_research_state"]
+        cases = {
+            "multiplier_reference": "0.02",
+            "fee_stress_reference": "0.003",
+            "slippage_stress_reference": "0.002",
+            "funding_bound_reference": "0.002",
+            "tail_gap_reference": "0.006",
+            "reference_scale_quantum": "0.02",
+        }
+        for field, value in cases.items():
+            variants = _plan_variants(
+                state, reference_input_overrides={field: value}
+            )
+            output = deepcopy(self.fx["proposal_output"])
+            output["sealed_plan_variants"] = variants
+            output = self_digest(
+                output, PROPOSAL_SEMANTIC_OUTPUT_DIGEST_FIELD
+            )
+            delivery, _, consumption, _ = self._proposal_chain_for_payload(
+                canonical_v32_agent_semantic_json_v1(output)
+            )
+            with self.subTest(field=field), self.assertRaisesRegex(
+                V32AgentSemanticCompilerError,
+                "V32_AGENT_OBJECTIVE_REFERENCE_INPUT_BINDING_INVALID",
+            ):
+                compile_v32_proposal_delivery_v1(
+                    proposal_input_context=self.fx["proposal_context"],
+                    proposal_delivery=delivery,
+                    proposal_consumption=consumption,
+                    compiled_at="2026-08-07T00:16:40Z",
+                )
+
+    def test_positive_risk_prices_must_align_to_observed_tick(self) -> None:
+        state = self.fx["proposal_output"]["current_dynamic_research_state"]
+        variants = _plan_variants(
+            state,
+            tranche_field_overrides={"conditional_entry_reference": "100.05"},
+        )
+        output = deepcopy(self.fx["proposal_output"])
+        output["sealed_plan_variants"] = variants
+        output = self_digest(output, PROPOSAL_SEMANTIC_OUTPUT_DIGEST_FIELD)
+        delivery, _, consumption, _ = self._proposal_chain_for_payload(
+            canonical_v32_agent_semantic_json_v1(output)
+        )
+        with self.assertRaisesRegex(
+            V32AgentSemanticCompilerError,
+            "V32_AGENT_OBJECTIVE_REFERENCE_INPUT_BINDING_INVALID",
+        ):
+            compile_v32_proposal_delivery_v1(
+                proposal_input_context=self.fx["proposal_context"],
+                proposal_delivery=delivery,
+                proposal_consumption=consumption,
+                compiled_at="2026-08-07T00:16:40Z",
+            )
+
+    def test_missing_contract_spec_allows_zero_risk_only(self) -> None:
+        for datum_id in (
+            "contract-value",
+            "contract-multiplier",
+            "price-tick",
+            "quantity-step",
+            "minimum-quantity",
+        ):
+            packet = _packet_without_contract_datum(
+                self.fx["proposal_packet"], datum_id
+            )
+            context, _ = _context(
+                "PROPOSAL", packet, created_at="2026-08-07T00:16:00Z"
+            )
+            state = _market_bound_dynamic_state(packet)
+            positive_variants = _plan_variants(state)
+            with self.subTest(datum_id=datum_id), self.assertRaisesRegex(
+                V32AgentSemanticCompilerError,
+                "V32_AGENT_OBJECTIVE_REFERENCE_INPUTS_UNAVAILABLE",
+            ):
+                build_v32_proposal_semantic_output_v1(
+                    proposal_input_context=context,
+                    current_dynamic_research_state=state,
+                    reference_context="FLAT_RESEARCH_INTENT",
+                    risk_arithmetic=_risk_arithmetic(),
+                    candidate_rows=_candidate_rows(
+                        positive_variants[0]["dynamic_action_plan"]
+                    ),
+                    sealed_plan_variants=positive_variants,
+                )
+
+        packet = _packet_without_contract_datum(
+            self.fx["proposal_packet"], "contract-multiplier"
+        )
+        context, _ = _context(
+            "PROPOSAL", packet, created_at="2026-08-07T00:16:00Z"
+        )
+        state = _market_bound_dynamic_state(packet)
+        zero_risk_variants = _zero_risk_variants(state)
+        zero_risk_arithmetic = _risk_arithmetic()
+        zero_risk_arithmetic["subjective_plausibility_tier"] = (
+            "EXTREME_UNCERTAINTY"
+        )
+        zero_risk_arithmetic["agent_reference_risk_ceiling"] = "0"
+        output = build_v32_proposal_semantic_output_v1(
+            proposal_input_context=context,
+            current_dynamic_research_state=state,
+            reference_context="FLAT_RESEARCH_INTENT",
+            risk_arithmetic=zero_risk_arithmetic,
+            candidate_rows=_candidate_rows(
+                zero_risk_variants[0]["dynamic_action_plan"],
+                risk_arithmetic=zero_risk_arithmetic,
+            ),
+            sealed_plan_variants=zero_risk_variants,
+        )
+        self.assertEqual(["wait"], output["eligible_candidate_ids"])
+        self.assertEqual(
+            [],
+            output["sealed_plan_variants"][0]["dynamic_action_plan"][
+                "risk_tranches"
+            ],
+        )
 
     def test_resigned_state_cannot_exceed_contract_hypothesis_ttl(self) -> None:
         state = deepcopy(

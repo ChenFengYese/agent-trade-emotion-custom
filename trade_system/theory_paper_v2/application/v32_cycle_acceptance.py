@@ -151,6 +151,9 @@ from ..domain.v32_timeframe_cache import (
     DIGEST_FIELD as TIMEFRAME_DIGEST_FIELD,
     SCHEMA_ID as TIMEFRAME_SCHEMA_ID,
     V32TimeframeCacheError,
+    verify_v32_timeframe_invalidation_bindings_v1,
+    verify_v32_timeframe_payload_bindings_v1,
+    verify_v32_timeframe_production_policy_v1,
     verify_v32_timeframe_context_state_v1,
     verify_v32_timeframe_context_transition_v1,
 )
@@ -899,6 +902,25 @@ def _replay_components(
                 previous_state=previous_timeframe_context_state,
                 current_state=components["current_timeframe_context_state"],
             )
+        verify_v32_timeframe_payload_bindings_v1(
+            timeframe_context_state=components["current_timeframe_context_state"],
+            public_market_analysis_bundle=components[
+                "public_market_analysis_bundle"
+            ],
+        )
+        verify_v32_timeframe_production_policy_v1(
+            timeframe_context_state=components["current_timeframe_context_state"],
+            public_market_analysis_bundle=components[
+                "public_market_analysis_bundle"
+            ],
+        )
+        verify_v32_timeframe_invalidation_bindings_v1(
+            timeframe_context_state=components["current_timeframe_context_state"],
+            public_market_analysis_bundle=components[
+                "public_market_analysis_bundle"
+            ],
+            previous_state=previous_timeframe_context_state,
+        )
 
         proposal_context_digest = verify_v32_agent_input_context_v1(
             components["proposal_input_context"],

@@ -20,7 +20,14 @@ from ..domain.v32_qualification_monitor_probe import (
     verify_v32_qualification_monitor_probe_attempt_intrinsic_v1,
 )
 from .fresh_market.binance_usdm import PublicHttpTransport
-from .fresh_market.okx_public import OkxUrllibPublicHttpTransport
+from .fresh_market.okx_public import (
+    OkxPublicCollectionError,
+    OkxUrllibPublicHttpTransport,
+)
+from .v32_public_https_route import (
+    V32SystemPublicHttpsOpener,
+    classify_v32_public_https_failure_v1,
+)
 
 
 OKX_V32_MARK_PRICE_URL = (
@@ -28,6 +35,16 @@ OKX_V32_MARK_PRICE_URL = (
     "?instType=SWAP&instId=BTC-USDT-SWAP"
 )
 MAX_V32_MARK_RESPONSE_BYTES = 1024 * 1024
+_PHYSICAL_COVERAGE_FAILURES = frozenset(
+    {
+        "PUBLIC_CONNECTION_FAILURE",
+        "PUBLIC_DNS_UNAVAILABLE",
+        "PUBLIC_TIMEOUT",
+        "PUBLIC_TLS_FAILURE",
+        "PUBLIC_TRANSPORT_IO_FAILURE",
+        "PUBLIC_PROVIDER_UNAVAILABLE",
+    }
+)
 
 
 class V32OkxPublicOutcomeAdapterError(ValueError):
@@ -55,6 +72,20 @@ def _timestamp(value: datetime) -> str:
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
+def _transport_unavailable(
+    suffix: str, exc: BaseException, *, failure_at: str
+) -> V32PublicTransportUnavailableError:
+    if suffix not in _PHYSICAL_COVERAGE_FAILURES:
+        raise V32OkxPublicOutcomeAdapterError(
+            f"V32_OKX_CAPTURE_ROUTE_OR_IDENTITY_INVALID:{suffix}"
+        ) from None
+    return V32PublicTransportUnavailableError(
+        f"V32_OKX_PUBLIC_TRANSPORT_UNAVAILABLE:{suffix}",
+        coverage_failure_code=suffix,
+        failure_at=failure_at,
+    )
+
+
 class V32OkxPublicMarkCaptureAdapter:
     """Perform the one exact public GET authorized by a V3.2 tick attempt."""
 
@@ -78,6 +109,8 @@ class V32OkxPublicMarkCaptureAdapter:
         self._transport = transport or OkxUrllibPublicHttpTransport(
             clock=self._clock,
             max_response_bytes=MAX_V32_MARK_RESPONSE_BYTES,
+            opener=V32SystemPublicHttpsOpener(),
+            capture_http_errors=True,
         )
 
     def capture_public_mark(
@@ -116,29 +149,40 @@ class V32OkxPublicMarkCaptureAdapter:
             response = self._transport.get(
                 OKX_V32_MARK_PRICE_URL, float(self._timeout)
             )
+        except OkxPublicCollectionError as exc:
+            if str(exc) != "EVIDENCE_SOURCE_UNAVAILABLE":
+                raise V32OkxPublicOutcomeAdapterError(
+                    "V32_OKX_CAPTURE_TRANSPORT_CONTRACT_INVALID"
+                ) from exc
+            suffix = classify_v32_public_https_failure_v1(
+                exc.__cause__ if exc.__cause__ is not None else exc
+            )
+            failure_at = _timestamp(self._clock())
+            raise _transport_unavailable(
+                suffix, exc, failure_at=failure_at
+            ) from None
         except (TimeoutError, ConnectionError, OSError) as exc:
             # Only typed transport unavailability can become coverage loss.
             # Adapter/schema/identity defects remain structural and propagate.
-            raise V32PublicTransportUnavailableError(
-                "V32_OKX_PUBLIC_TRANSPORT_UNAVAILABLE"
-            ) from exc
+            suffix = classify_v32_public_https_failure_v1(exc)
+            failure_at = _timestamp(self._clock())
+            raise _transport_unavailable(
+                suffix, exc, failure_at=failure_at
+            ) from None
         received = response.received_at.astimezone(UTC)
-        if received < requested or response.final_url != OKX_V32_MARK_PRICE_URL:
-            raise V32OkxPublicOutcomeAdapterError(
-                "V32_OKX_CAPTURE_RESPONSE_IDENTITY_INVALID"
-            )
         received_at = _timestamp(received)
-        if response.status != 200:
-            return {
-                "transport_status": "NO_RESPONSE",
-                "source_request_id": request_id,
-                "failure_at": received_at,
-                "failure_code": "PUBLIC_PROVIDER_UNAVAILABLE",
-            }
+        captured_at = _timestamp(self._clock())
+        if (
+            isinstance(response.status, bool)
+            or not isinstance(response.status, int)
+            or not 100 <= response.status <= 599
+        ):
+            raise V32OkxPublicOutcomeAdapterError(
+                "V32_OKX_CAPTURE_HTTP_STATUS_INVALID"
+            )
         raw = response.body
         if (
             not isinstance(raw, bytes)
-            or not raw
             or len(raw) > MAX_V32_MARK_RESPONSE_BYTES
         ):
             raise V32OkxPublicOutcomeAdapterError(
@@ -148,6 +192,9 @@ class V32OkxPublicMarkCaptureAdapter:
             "transport_status": "RESPONSE_CAPTURED",
             "source_request_id": request_id,
             "received_at": received_at,
+            "captured_at": captured_at,
+            "final_url": response.final_url,
+            "http_status": int(response.status),
             "raw_payload": raw,
         }
 
