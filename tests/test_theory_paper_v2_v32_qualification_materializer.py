@@ -26,6 +26,8 @@ from trade_system.theory_paper_v2.domain.governance.v32_authorization import (
     AUTHORITY_DIGEST_FIELD,
 )
 from trade_system.theory_paper_v2.domain.governance.v32_qualification_identity import (
+    FAILED_V32_FUNDING_TIME_QUALIFICATION_RUN_ID,
+    FAILED_V32_FUNDING_TIME_TARGET_RUN_ID,
     FAILED_V32_OPENAPI_ROUTE_QUALIFICATION_RUN_ID,
     FAILED_V32_OPENAPI_ROUTE_TARGET_RUN_ID,
     FAILED_V32_QUALIFICATION_RUN_ID,
@@ -263,6 +265,18 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
             ),
             (
                 FAILED_V32_OPENAPI_ROUTE_QUALIFICATION_RUN_ID,
+                "v32-new-qualification",
+            ),
+            (
+                FAILED_V32_FUNDING_TIME_TARGET_RUN_ID,
+                "v32-new-qualification",
+            ),
+            (
+                "v32-new-target",
+                FAILED_V32_FUNDING_TIME_QUALIFICATION_RUN_ID,
+            ),
+            (
+                FAILED_V32_FUNDING_TIME_QUALIFICATION_RUN_ID,
                 "v32-new-qualification",
             ),
         ):

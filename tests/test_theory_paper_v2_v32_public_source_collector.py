@@ -9,6 +9,7 @@ import tempfile
 import unittest
 import urllib.error
 import urllib.parse
+from unittest.mock import patch
 
 from trade_system.theory_paper_v2.domain.contracts.canonical import (
     canonical_bytes,
@@ -30,31 +31,42 @@ from trade_system.theory_paper_v2.domain.v31_sentiment_native_projection_v2 impo
 from trade_system.theory_paper_v2.infrastructure.v32_cycle_source_admission_store import (
     LocalV32CycleSourceAdmissionStore,
 )
+from trade_system.theory_paper_v2.infrastructure import (
+    v32_public_source_collector as collector_module,
+)
 from trade_system.theory_paper_v2.infrastructure.v32_okx_public_bundle_transport import (
     V32OkxPublicBundleTransport,
 )
 from trade_system.theory_paper_v2.infrastructure.v32_public_source_collector import (
     ANALYSIS_BUNDLE_DIGEST_FIELD,
     ANALYSIS_BUNDLE_SCHEMA_ID,
+    ANALYSIS_BUNDLE_SCHEMA_VERSION,
     AXIS_EVIDENCE_DIGEST_FIELD,
     AXIS_SOURCE_ASSESSMENT_DIGEST_FIELD,
     COMPONENT_CAPTURE_DIGEST_FIELD,
     COMPONENT_CAPTURE_SCHEMA_VERSION,
     COMPONENT_NO_RESPONSE_FAILURE_DIGEST_FIELD,
+    COMPONENT_NO_RESPONSE_FAILURE_SCHEMA_ID,
     COMPONENT_NO_RESPONSE_FAILURE_SCHEMA_VERSION,
     RAW_BUNDLE_SCHEMA_ID,
     RAW_BUNDLE_SCHEMA_VERSION,
     TRANSPORT_FAILURE_DIGEST_FIELD,
     TRANSPORT_FAILURE_SCHEMA_VERSION,
     PIT_DATUM_DIGEST_FIELD,
+    PIT_DATUM_SCHEMA_VERSION,
+    VALIDATION_FAILURE_DIGEST_FIELD,
     V32PublicSourceCollectorError,
     V32RawFirstOkxPublicBundleCollector,
+    assess_current_v32_public_source_validation_failure_reproduction_v1,
+    recover_durable_v32_public_source_failure_v1,
     verify_durable_v32_public_source_qualification,
+    verify_durable_v32_public_source_validation_failure_v1,
     verify_durable_v32_public_source_transport_failure_v1,
     verify_v32_public_component_capture_v1,
     verify_v32_public_component_no_response_failure_v1,
     verify_v32_public_market_analysis_bundle,
     verify_v32_public_source_transport_failure_v1,
+    verify_v32_public_source_validation_failure_v1,
 )
 
 
@@ -265,7 +277,10 @@ def raw_bundle(*, unknown_optional: bool = False) -> dict:
                         {
                             "instId": "BTC-USDT-SWAP",
                             "fundingRate": "-0.0001",
-                            "fundingTime": str(SERVER_MS - 1000),
+                            "prevFundingTime": str(SERVER_MS - 3_600_000),
+                            "fundingTime": str(SERVER_MS + 3_600_000),
+                            "nextFundingTime": str(SERVER_MS + 7_200_000),
+                            "ts": str(SERVER_MS - 1000),
                         }
                     ]
                 )
@@ -282,8 +297,20 @@ def raw_bundle(*, unknown_optional: bool = False) -> dict:
                 okx_body(
                     [
                         {
-                            "bids": [["59999", "10", "0", "1"]],
-                            "asks": [["60001", "8", "0", "1"]],
+                            "bids": [
+                                ["59999", "10", "0", "1"],
+                                ["59998", "9", "0", "1"],
+                                ["59997", "8", "0", "1"],
+                                ["59996", "7", "0", "1"],
+                                ["59995", "6", "0", "1"],
+                            ],
+                            "asks": [
+                                ["60001", "8", "0", "1"],
+                                ["60002", "9", "0", "1"],
+                                ["60003", "10", "0", "1"],
+                                ["60004", "11", "0", "1"],
+                                ["60005", "12", "0", "1"],
+                            ],
                             "ts": str(SERVER_MS - 1000),
                         }
                     ]
@@ -302,12 +329,16 @@ def raw_bundle(*, unknown_optional: bool = False) -> dict:
                     [
                         {
                             "instId": "BTC-USDT-SWAP",
+                            "tradeId": "fixture-trade-1",
+                            "px": "60000",
                             "side": "buy",
                             "sz": "2",
                             "ts": str(SERVER_MS - 1000),
                         },
                         {
                             "instId": "BTC-USDT-SWAP",
+                            "tradeId": "fixture-trade-2",
+                            "px": "60001",
                             "side": "sell",
                             "sz": "1",
                             "ts": str(SERVER_MS - 1000),
@@ -331,6 +362,21 @@ def raw_bundle(*, unknown_optional: bool = False) -> dict:
     }
 
 
+def resign_analysis(document: dict) -> dict:
+    document["pit_member_digests"] = sorted(
+        [row[PIT_DATUM_DIGEST_FIELD] for row in document["datums"]]
+        + [
+            row["public_source_event_digest"]
+            for row in document["information_events"]
+        ]
+        + [
+            row[AXIS_EVIDENCE_DIGEST_FIELD]
+            for row in document["axis_source_evidence"]
+        ]
+    )
+    return self_digest(document, ANALYSIS_BUNDLE_DIGEST_FIELD)
+
+
 class SequenceClock:
     def __init__(self) -> None:
         self.values = iter(
@@ -345,6 +391,17 @@ class SequenceClock:
 
     def __call__(self) -> str:
         return next(self.values)
+
+
+class DeadAfterFirstClock:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self) -> str:
+        self.calls += 1
+        if self.calls == 1:
+            return ts(BASE + timedelta(seconds=1))
+        raise OSError("injected permanent clock failure")
 
 
 class BundleTransport:
@@ -599,6 +656,12 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
+    def test_current_failure_reproduction_assessment_is_publicly_exported(self) -> None:
+        self.assertIn(
+            "assess_current_v32_public_source_validation_failure_reproduction_v1",
+            collector_module.__all__,
+        )
+
     def execute(
         self, *, bundle: dict | None = None, qid: str = "q-v32-public-source"
     ):
@@ -623,6 +686,9 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
         analysis = result.public_market_analysis_bundle
         self.assertEqual(ANALYSIS_BUNDLE_SCHEMA_ID, analysis["schema_id"])
         self.assertEqual(
+            ANALYSIS_BUNDLE_SCHEMA_VERSION, analysis["schema_version"]
+        )
+        self.assertEqual(
             analysis[ANALYSIS_BUNDLE_DIGEST_FIELD],
             verify_v32_public_market_analysis_bundle(analysis),
         )
@@ -631,8 +697,40 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
             all(row["attempt_number"] == 1 for row in analysis["request_raw_bindings"])
         )
         self.assertGreaterEqual(len(analysis["datums"]), 500)
+        self.assertTrue(
+            all(
+                row["available_at"] == analysis["available_at"]
+                for row in analysis["datums"]
+                if row["status"] == "DERIVED"
+            )
+        )
         self.assertEqual({"15M", "1H", "4H", "1D"}, set(analysis["closed_bar_series"]))
         self.assertTrue(all(len(rows) == 20 for rows in analysis["closed_bar_series"].values()))
+        datums = {row["datum_id"]: row for row in analysis["datums"]}
+        funding = datums["funding-rate"]
+        next_funding = datums["next-funding-settlement-time-ms"]
+        self.assertEqual(PIT_DATUM_SCHEMA_VERSION, funding["schema_version"])
+        self.assertEqual(
+            ts(BASE + timedelta(seconds=2)), funding["observed_at"]
+        )
+        self.assertEqual(funding["observed_at"], funding["provider_observed_at"])
+        self.assertEqual(
+            ts(datetime.fromtimestamp((SERVER_MS + 3_600_000) / 1000, tz=UTC)),
+            funding["effective_at"],
+        )
+        self.assertEqual(
+            str(SERVER_MS + 7_200_000), next_funding["value"]
+        )
+        self.assertGreater(next_funding["effective_at"], analysis["available_at"])
+        self.assertLessEqual(analysis["as_of"], analysis["available_at"])
+        self.assertNotEqual(funding["effective_at"], analysis["as_of"])
+        instrument = datums["contract-value"]
+        self.assertIsNone(instrument["provider_observed_at"])
+        self.assertEqual(
+            "LOCAL_CAPTURE_NO_PROVIDER_CLOCK",
+            instrument["clock_uncertainty_status"],
+        )
+        self.assertEqual(instrument["observed_at"], instrument["available_at"])
         self.assertEqual(
             [
                 "PRICE_DIRECTIONAL_PRESSURE",
@@ -1018,7 +1116,7 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
                 {
                     "instId": "BTC-USDT-SWAP",
                     "markPx": "60000",
-                    "ts": str(int((BASE + timedelta(seconds=5)).timestamp() * 1000)),
+                    "ts": str(int((BASE + timedelta(seconds=9)).timestamp() * 1000)),
                 }
             ]
         )
@@ -1027,7 +1125,9 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
         collector = V32RawFirstOkxPublicBundleCollector(
             transport=transport, clock=SequenceClock(), store=store
         )
-        with self.assertRaisesRegex(V32PublicSourceCollectorError, "PROVIDER_TIME_TRAVEL"):
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "PROVIDER_TIME_TRAVEL"
+        ) as raised:
             collector.collect_and_qualify(
                 qualification_id="q-time-travel",
                 run_id=RUN_ID,
@@ -1041,6 +1141,34 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
             )
         )
         self.assertEqual(12, len([ref for ref in store.writes if "/raw/requests/" in ref]))
+        receipt = store.read_document(
+            relative_ref="qualifications/q-time-travel/validation-failure.json",
+            digest_field=VALIDATION_FAILURE_DIGEST_FIELD,
+        )
+        self.assertEqual(
+            receipt[VALIDATION_FAILURE_DIGEST_FIELD],
+            verify_v32_public_source_validation_failure_v1(receipt),
+        )
+        self.assertEqual(
+            receipt[VALIDATION_FAILURE_DIGEST_FIELD],
+            verify_durable_v32_public_source_validation_failure_v1(
+                receipt, store=store
+            ),
+        )
+        forged = deepcopy(receipt)
+        forged["failed_at"] = ts(BASE + timedelta(seconds=99))
+        forged = self_digest(forged, VALIDATION_FAILURE_DIGEST_FIELD)
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "REPLAY_INVALID"
+        ):
+            verify_durable_v32_public_source_validation_failure_v1(
+                forged, store=store
+            )
+        self.assertEqual(
+            receipt[VALIDATION_FAILURE_DIGEST_FIELD],
+            raised.exception.failure_evidence_binding["semantic_digest"],
+        )
+        self.assertEqual(12, len(receipt["component_evidence_bindings"]))
         with self.assertRaisesRegex(V32PublicSourceCollectorError, "ATTEMPT_ALREADY_CONSUMED"):
             collector.collect_and_qualify(
                 qualification_id="q-time-travel",
@@ -1049,6 +1177,698 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
                 active_authority=authority(),
             )
         self.assertEqual(1, transport.calls)
+
+    def test_validation_failure_replays_optional_no_response_evidence(self) -> None:
+        bundle = raw_bundle(unknown_optional=True)
+        mark = next(
+            row
+            for row in bundle["components"]
+            if row["component_id"] == "MARK_PRICE"
+        )
+        mark["body_utf8"] = okx_body(
+            [
+                {
+                    "instId": "BTC-USDT-SWAP",
+                    "markPx": "60000",
+                    "ts": str(
+                        int(
+                            (BASE + timedelta(seconds=9)).timestamp()
+                            * 1000
+                        )
+                    ),
+                }
+            ]
+        )
+        store = RecordingStore(self.root / "mixed-validation-failure")
+        collector = V32RawFirstOkxPublicBundleCollector(
+            transport=BundleTransport(bundle),
+            clock=SequenceClock(),
+            store=store,
+        )
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "PROVIDER_TIME_TRAVEL"
+        ):
+            collector.collect_and_qualify(
+                qualification_id="q-mixed-validation-failure",
+                run_id=RUN_ID,
+                cycle_index=1,
+                active_authority=authority(),
+            )
+        receipt = store.read_document(
+            relative_ref=(
+                "qualifications/q-mixed-validation-failure/"
+                "validation-failure.json"
+            ),
+            digest_field=VALIDATION_FAILURE_DIGEST_FIELD,
+        )
+        for component_id in (
+            "OPEN_INTEREST",
+            "FUNDING_RATE",
+            "ORDER_BOOK",
+            "RECENT_TRADES",
+        ):
+            self.assertEqual(
+                COMPONENT_NO_RESPONSE_FAILURE_SCHEMA_ID,
+                receipt["component_evidence_bindings"][component_id][
+                    "schema_id"
+                ],
+            )
+        self.assertEqual(
+            receipt[VALIDATION_FAILURE_DIGEST_FIELD],
+            verify_durable_v32_public_source_validation_failure_v1(
+                receipt, store=store
+            ),
+        )
+
+    def test_validation_failure_replay_binds_actual_document_bytes(self) -> None:
+        bundle = raw_bundle()
+        mark = next(
+            row
+            for row in bundle["components"]
+            if row["component_id"] == "MARK_PRICE"
+        )
+        mark["body_utf8"] = okx_body(
+            [
+                {
+                    "instId": "BTC-USDT-SWAP",
+                    "markPx": "60000",
+                    "ts": str(
+                        int(
+                            (BASE + timedelta(seconds=9)).timestamp()
+                            * 1000
+                        )
+                    ),
+                }
+            ]
+        )
+        store = RecordingStore(self.root / "physical-binding")
+        collector = V32RawFirstOkxPublicBundleCollector(
+            transport=BundleTransport(bundle),
+            clock=SequenceClock(),
+            store=store,
+        )
+        with self.assertRaises(V32PublicSourceCollectorError):
+            collector.collect_and_qualify(
+                qualification_id="q-physical-binding",
+                run_id=RUN_ID,
+                cycle_index=1,
+                active_authority=authority(),
+            )
+        receipt = store.read_document(
+            relative_ref=(
+                "qualifications/q-physical-binding/validation-failure.json"
+            ),
+            digest_field=VALIDATION_FAILURE_DIGEST_FIELD,
+        )
+        capture_path = store.root / (
+            "qualifications/q-physical-binding/capture.json"
+        )
+        capture_path.write_bytes(b" " + capture_path.read_bytes())
+        with self.assertRaises(V32PublicSourceCollectorError):
+            verify_durable_v32_public_source_validation_failure_v1(
+                receipt, store=store
+            )
+
+    def test_staleness_is_measured_at_aggregate_availability(self) -> None:
+        values = iter(
+            [
+                ts(BASE + timedelta(seconds=1)),
+                ts(BASE + timedelta(seconds=2)),
+                ts(BASE + timedelta(seconds=200)),
+                ts(BASE + timedelta(seconds=201)),
+            ]
+        )
+        store = RecordingStore(self.root / "slow-aggregate")
+        collector = V32RawFirstOkxPublicBundleCollector(
+            transport=BundleTransport(raw_bundle()),
+            clock=values.__next__,
+            store=store,
+        )
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "COMPONENT_STALE"
+        ):
+            collector.collect_and_qualify(
+                qualification_id="q-slow-aggregate",
+                run_id=RUN_ID,
+                cycle_index=1,
+                active_authority=authority(),
+            )
+
+    def test_late_formalization_failure_is_durable_and_recoverable(self) -> None:
+        values = iter(
+            [
+                ts(BASE + timedelta(seconds=1)),
+                ts(BASE + timedelta(seconds=2)),
+                ts(BASE + timedelta(seconds=4)),
+                ts(BASE + timedelta(seconds=1001)),
+                ts(BASE + timedelta(seconds=1002)),
+                ts(BASE + timedelta(seconds=1003)),
+            ]
+        )
+        qid = "q-late-formalization"
+        store = RecordingStore(self.root / qid)
+        transport = BundleTransport(raw_bundle())
+        collector = V32RawFirstOkxPublicBundleCollector(
+            transport=transport,
+            clock=values.__next__,
+            store=store,
+        )
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "FRESHNESS_INVALID"
+        ):
+            collector.collect_and_qualify(
+                qualification_id=qid,
+                run_id=RUN_ID,
+                cycle_index=1,
+                active_authority=authority(),
+            )
+        recovered = recover_durable_v32_public_source_failure_v1(
+            store=store,
+            qualification_id=qid,
+            active_authority=authority(),
+            expected_run_id=RUN_ID,
+            expected_cycle_index=1,
+        )
+        self.assertEqual(
+            "POST_CAPTURE_FORMALIZATION",
+            recovered["failure"]["failure_phase"],
+        )
+        self.assertEqual(
+            "V32_PUBLIC_SOURCE_FRESHNESS_INVALID",
+            recovered["failure"]["failure_code"],
+        )
+        self.assertEqual(1, transport.calls)
+
+    def test_microsecond_provider_ahead_preserves_knowledge_safe_as_of(self) -> None:
+        bundle = raw_bundle()
+        mark = next(
+            row
+            for row in bundle["components"]
+            if row["component_id"] == "MARK_PRICE"
+        )
+        mark["response_received_at"] = ts(
+            BASE + timedelta(seconds=3, microseconds=500_500)
+        )
+        mark["body_utf8"] = okx_body(
+            [
+                {
+                    "instId": "BTC-USDT-SWAP",
+                    "markPx": "60000",
+                    "ts": str(
+                        int(
+                            (
+                                BASE
+                                + timedelta(seconds=3, microseconds=501_000)
+                            ).timestamp()
+                            * 1000
+                        )
+                    ),
+                }
+            ]
+        )
+        _, _, _, result = self.execute(
+            bundle=bundle, qid="q-microsecond-as-of"
+        )
+        analysis = result.public_market_analysis_bundle
+        self.assertEqual(mark["response_received_at"], analysis["as_of"])
+        self.assertTrue(
+            all(
+                row["observed_at"] is None
+                or row["source_component_id"]
+                in {"SERVER_TIME", "INSTRUMENT"}
+                or row["observed_at"] <= analysis["as_of"]
+                for row in analysis["datums"]
+            )
+        )
+
+    def test_derived_provider_ahead_uses_source_clock_but_aggregate_availability(self) -> None:
+        bundle = raw_bundle()
+        trades = next(
+            row
+            for row in bundle["components"]
+            if row["component_id"] == "RECENT_TRADES"
+        )
+        trades["body_utf8"] = okx_body(
+            [
+                {
+                    "instId": "BTC-USDT-SWAP",
+                    "tradeId": "ahead-trade-1",
+                    "px": "60000",
+                    "side": "buy",
+                    "sz": "1",
+                    "ts": str(
+                        int(
+                            (
+                                BASE
+                                + timedelta(seconds=3, milliseconds=500)
+                            ).timestamp()
+                            * 1000
+                        )
+                    ),
+                }
+            ]
+        )
+        _, _, _, result = self.execute(
+            bundle=bundle, qid="q-derived-provider-ahead"
+        )
+        count = next(
+            row
+            for row in result.public_market_analysis_bundle["datums"]
+            if row["datum_id"] == "recent-trade-count"
+        )
+        self.assertEqual(ts(BASE + timedelta(seconds=3)), count["observed_at"])
+        self.assertEqual(
+            ts(BASE + timedelta(seconds=4)), count["available_at"]
+        )
+        self.assertEqual(500, count["provider_clock_ahead_milliseconds"])
+        self.assertEqual(
+            "WITHIN_BOUND_PROVIDER_AHEAD_NORMALIZED_TO_SOURCE_CLOCK",
+            count["clock_uncertainty_status"],
+        )
+
+    def test_static_bundle_rejects_resigned_as_of_bar_gap_and_funding_time(self) -> None:
+        _, _, _, result = self.execute(qid="q-static-time-forgery")
+        original = result.public_market_analysis_bundle
+
+        forged_as_of = deepcopy(original)
+        forged_as_of["as_of"] = ts(BASE - timedelta(days=2))
+        forged_as_of = self_digest(
+            forged_as_of, ANALYSIS_BUNDLE_DIGEST_FIELD
+        )
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "AS_OF_RECONSTRUCTION_MISMATCH"
+        ):
+            verify_v32_public_market_analysis_bundle(forged_as_of)
+
+        forged_gap = deepcopy(original)
+        forged_gap["closed_bar_series"]["15M"][10]["open_time_ms"] += 1
+        forged_gap["closed_bar_series"]["15M"][10]["close_time_ms"] += 1
+        forged_gap = self_digest(forged_gap, ANALYSIS_BUNDLE_DIGEST_FIELD)
+        with self.assertRaises(V32PublicSourceCollectorError):
+            verify_v32_public_market_analysis_bundle(forged_gap)
+
+        forged_funding = deepcopy(original)
+        funding = next(
+            row
+            for row in forged_funding["datums"]
+            if row["datum_id"] == "funding-rate"
+        )
+        funding["effective_at"] = ts(BASE + timedelta(days=99))
+        funding.update(self_digest(funding, PIT_DATUM_DIGEST_FIELD))
+        forged_funding["pit_member_digests"] = sorted(
+            [row[PIT_DATUM_DIGEST_FIELD] for row in forged_funding["datums"]]
+            + [
+                row["public_source_event_digest"]
+                for row in forged_funding["information_events"]
+            ]
+            + [
+                row[AXIS_EVIDENCE_DIGEST_FIELD]
+                for row in forged_funding["axis_source_evidence"]
+            ]
+        )
+        forged_funding = self_digest(
+            forged_funding, ANALYSIS_BUNDLE_DIGEST_FIELD
+        )
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "FUNDING_TIME_INVALID"
+        ):
+            verify_v32_public_market_analysis_bundle(forged_funding)
+
+    def test_raw_candles_and_trade_sample_reject_malformed_or_over_limit_rows(self) -> None:
+        malformed = raw_bundle()
+        candles = next(
+            row
+            for row in malformed["components"]
+            if row["component_id"] == "CLOSED_CANDLES_15M"
+        )
+        candle_body = loads_json_strict(candles["body_utf8"])
+        candle_body["data"].append(["malformed"])
+        candles["body_utf8"] = okx_body(candle_body["data"])
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "CLOSED_BAR_INVALID"
+        ):
+            self.execute(bundle=malformed, qid="q-malformed-candle-row")
+
+        oversized = raw_bundle()
+        trades = next(
+            row
+            for row in oversized["components"]
+            if row["component_id"] == "RECENT_TRADES"
+        )
+        trades["body_utf8"] = okx_body(
+            [
+                {
+                    "instId": "BTC-USDT-SWAP",
+                    "tradeId": f"over-limit-{index}",
+                    "px": "60000",
+                    "side": "buy" if index % 2 == 0 else "sell",
+                    "sz": "1",
+                    "ts": str(SERVER_MS - 1000),
+                }
+                for index in range(101)
+            ]
+        )
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "RECENT_TRADES_INVALID"
+        ):
+            self.execute(bundle=oversized, qid="q-over-limit-trades")
+
+        duplicated = raw_bundle()
+        trades = next(
+            row
+            for row in duplicated["components"]
+            if row["component_id"] == "RECENT_TRADES"
+        )
+        body = loads_json_strict(trades["body_utf8"])
+        body["data"][1]["tradeId"] = body["data"][0]["tradeId"]
+        trades["body_utf8"] = okx_body(body["data"])
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "RECENT_TRADES_INVALID"
+        ):
+            self.execute(bundle=duplicated, qid="q-duplicate-trade-id")
+
+    def test_static_bundle_rejects_ohlc_effective_time_and_trade_metadata_forgery(self) -> None:
+        _, _, _, result = self.execute(qid="q-static-role-forgery")
+        original = result.public_market_analysis_bundle
+
+        forged_bar = deepcopy(original)
+        forged_bar["closed_bar_series"]["15M"][0]["high"] = "1"
+        forged_bar = self_digest(
+            forged_bar, ANALYSIS_BUNDLE_DIGEST_FIELD
+        )
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "BAR_RECONSTRUCTION_MISMATCH"
+        ):
+            verify_v32_public_market_analysis_bundle(forged_bar)
+
+        forged_effective = deepcopy(original)
+        mark = next(
+            row
+            for row in forged_effective["datums"]
+            if row["datum_id"] == "mark-price"
+        )
+        mark["effective_at"] = ts(BASE + timedelta(days=99))
+        mark.update(self_digest(mark, PIT_DATUM_DIGEST_FIELD))
+        forged_effective = resign_analysis(forged_effective)
+        with self.assertRaises(V32PublicSourceCollectorError):
+            verify_v32_public_market_analysis_bundle(forged_effective)
+
+        forged_count = deepcopy(original)
+        count = next(
+            row
+            for row in forged_count["datums"]
+            if row["datum_id"] == "recent-trade-count"
+        )
+        count["value"] = "999"
+        count.update(self_digest(count, PIT_DATUM_DIGEST_FIELD))
+        forged_count = resign_analysis(forged_count)
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "TRADE_SAMPLE_INVALID"
+        ):
+            verify_v32_public_market_analysis_bundle(forged_count)
+
+    def test_datum_contract_rejects_resigned_value_unit_metric_source_and_derivation(self) -> None:
+        _, _, _, result = self.execute(qid="q-datum-contract")
+        original = result.public_market_analysis_bundle
+        ticker_event_id = next(
+            row["event_id"]
+            for row in original["information_events"]
+            if row["component_id"] == "TICKER"
+        )
+        mutations = (
+            {"value": "not-a-number"},
+            {"unit": "BTC"},
+            {"metric_kind": "PUBLIC_MAGIC_PRICE"},
+            {
+                "source_component_id": "TICKER",
+                "source_event_id": ticker_event_id,
+            },
+            {"derivation": "DERIVED_BY_ASSERTION"},
+        )
+        for index, mutation in enumerate(mutations):
+            with self.subTest(mutation=mutation):
+                forged = deepcopy(original)
+                mark = next(
+                    row
+                    for row in forged["datums"]
+                    if row["datum_id"] == "mark-price"
+                )
+                mark.update(mutation)
+                mark.update(self_digest(mark, PIT_DATUM_DIGEST_FIELD))
+                forged = resign_analysis(forged)
+                with self.assertRaises(V32PublicSourceCollectorError):
+                    verify_v32_public_market_analysis_bundle(forged)
+
+    def test_event_and_axis_schema_versions_are_exact(self) -> None:
+        _, _, _, result = self.execute(qid="q-member-schema-version")
+        original = result.public_market_analysis_bundle
+
+        forged_event = deepcopy(original)
+        event = forged_event["information_events"][0]
+        event["schema_version"] = "9.9.9"
+        event.update(
+            self_digest(event, "public_source_event_digest")
+        )
+        forged_event = resign_analysis(forged_event)
+        with self.assertRaises(V32PublicSourceCollectorError):
+            verify_v32_public_market_analysis_bundle(forged_event)
+
+        forged_axis = deepcopy(original)
+        axis = forged_axis["axis_source_evidence"][0]
+        axis["schema_version"] = "9.9.9"
+        axis.update(self_digest(axis, AXIS_EVIDENCE_DIGEST_FIELD))
+        forged_axis = resign_analysis(forged_axis)
+        with self.assertRaises(V32PublicSourceCollectorError):
+            verify_v32_public_market_analysis_bundle(forged_axis)
+
+    def test_order_book_requires_five_sorted_non_crossed_levels(self) -> None:
+        cases = []
+        too_shallow = raw_bundle()
+        book = next(
+            row
+            for row in too_shallow["components"]
+            if row["component_id"] == "ORDER_BOOK"
+        )
+        body = loads_json_strict(book["body_utf8"])
+        body["data"][0]["bids"] = body["data"][0]["bids"][:4]
+        book["body_utf8"] = okx_body(body["data"])
+        cases.append(("shallow", too_shallow))
+
+        unsorted = raw_bundle()
+        book = next(
+            row
+            for row in unsorted["components"]
+            if row["component_id"] == "ORDER_BOOK"
+        )
+        body = loads_json_strict(book["body_utf8"])
+        body["data"][0]["bids"][1][0] = "60000"
+        book["body_utf8"] = okx_body(body["data"])
+        cases.append(("unsorted", unsorted))
+
+        crossed = raw_bundle()
+        book = next(
+            row
+            for row in crossed["components"]
+            if row["component_id"] == "ORDER_BOOK"
+        )
+        body = loads_json_strict(book["body_utf8"])
+        body["data"][0]["asks"][0][0] = "59998"
+        book["body_utf8"] = okx_body(body["data"])
+        cases.append(("crossed", crossed))
+
+        for label, bundle in cases:
+            with self.subTest(label=label), self.assertRaisesRegex(
+                V32PublicSourceCollectorError, "ORDER_BOOK_INVALID"
+            ):
+                self.execute(bundle=bundle, qid=f"q-book-{label}")
+
+    def test_static_book_group_recomputes_spread_and_declares_raw_replay_dependency(self) -> None:
+        _, _, _, result = self.execute(qid="q-book-static")
+        original = result.public_market_analysis_bundle
+        imbalance = next(
+            row
+            for row in original["datums"]
+            if row["datum_id"] == "book-top5-imbalance"
+        )
+        self.assertIn(
+            "VERIFICATION:DURABLE_RAW_REPLAY_REQUIRED_FOR_BOOK_TOP5_IMBALANCE",
+            imbalance["dependency_group_ids"],
+        )
+
+        forged_spread = deepcopy(original)
+        spread = next(
+            row
+            for row in forged_spread["datums"]
+            if row["datum_id"] == "book-spread-bps"
+        )
+        spread["value"] = "999999"
+        spread.update(self_digest(spread, PIT_DATUM_DIGEST_FIELD))
+        forged_spread = resign_analysis(forged_spread)
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "BOOK_INVALID"
+        ):
+            verify_v32_public_market_analysis_bundle(forged_spread)
+
+        forged_dependency = deepcopy(original)
+        imbalance = next(
+            row
+            for row in forged_dependency["datums"]
+            if row["datum_id"] == "book-top5-imbalance"
+        )
+        imbalance["dependency_group_ids"].remove(
+            "VERIFICATION:DURABLE_RAW_REPLAY_REQUIRED_FOR_BOOK_TOP5_IMBALANCE"
+        )
+        imbalance.update(self_digest(imbalance, PIT_DATUM_DIGEST_FIELD))
+        forged_dependency = resign_analysis(forged_dependency)
+        with self.assertRaises(V32PublicSourceCollectorError):
+            verify_v32_public_market_analysis_bundle(forged_dependency)
+
+    def test_permanent_clock_failure_seals_uncertain_terminal_receipt(self) -> None:
+        qid = "q-permanent-clock-failure"
+        store = RecordingStore(self.root / qid)
+        transport = BundleTransport(raw_bundle())
+        collector = V32RawFirstOkxPublicBundleCollector(
+            transport=transport,
+            clock=DeadAfterFirstClock(),
+            store=store,
+        )
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "CLOCK_FAILED"
+        ) as raised:
+            collector.collect_and_qualify(
+                qualification_id=qid,
+                run_id=RUN_ID,
+                cycle_index=1,
+                active_authority=authority(),
+            )
+        self.assertEqual(0, transport.calls)
+        receipt = store.read_document(
+            relative_ref=f"qualifications/{qid}/validation-failure.json",
+            digest_field=VALIDATION_FAILURE_DIGEST_FIELD,
+        )
+        self.assertEqual("PRE_AGGREGATE_RAW_VALIDATION", receipt["failure_phase"])
+        self.assertEqual(
+            "ATTEMPT_STARTED_AT_LAST_KNOWN_UNCERTAIN",
+            receipt["failure_time_source"],
+        )
+        self.assertTrue(receipt["failure_time_uncertain"])
+        self.assertEqual(ts(BASE + timedelta(seconds=1)), receipt["failed_at"])
+        self.assertEqual(
+            receipt[VALIDATION_FAILURE_DIGEST_FIELD],
+            verify_durable_v32_public_source_validation_failure_v1(
+                receipt, store=store
+            ),
+        )
+        self.assertEqual(
+            receipt[VALIDATION_FAILURE_DIGEST_FIELD],
+            raised.exception.failure_evidence_binding["semantic_digest"],
+        )
+        recovered = recover_durable_v32_public_source_failure_v1(
+            store=store,
+            qualification_id=qid,
+            active_authority=authority(),
+            expected_run_id=RUN_ID,
+            expected_cycle_index=1,
+        )
+        self.assertEqual(
+            "ATTEMPT_STARTED_AT_LAST_KNOWN_UNCERTAIN",
+            recovered["failure"]["failure_time_source"],
+        )
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "ATTEMPT_ALREADY_CONSUMED"
+        ):
+            collector.collect_and_qualify(
+                qualification_id=qid,
+                run_id=RUN_ID,
+                cycle_index=1,
+                active_authority=authority(),
+            )
+        self.assertEqual(0, transport.calls)
+
+    def test_funding_schedule_cannot_predate_provider_observation(self) -> None:
+        bundle = raw_bundle()
+        funding = next(
+            row
+            for row in bundle["components"]
+            if row["component_id"] == "FUNDING_RATE"
+        )
+        body = loads_json_strict(funding["body_utf8"])
+        body["data"][0]["fundingTime"] = str(SERVER_MS - 3_600_000)
+        funding["body_utf8"] = okx_body(body["data"])
+        store = RecordingStore(self.root / "funding-before-observation")
+        collector = V32RawFirstOkxPublicBundleCollector(
+            transport=BundleTransport(bundle),
+            clock=SequenceClock(),
+            store=store,
+        )
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "FUNDING_RATE_INVALID"
+        ):
+            collector.collect_and_qualify(
+                qualification_id="q-funding-before-observation",
+                run_id=RUN_ID,
+                cycle_index=1,
+                active_authority=authority(),
+            )
+
+    def test_build_or_verifier_failure_is_sealed_and_replayable(self) -> None:
+        store = RecordingStore(self.root / "analysis-build-failure")
+        collector = V32RawFirstOkxPublicBundleCollector(
+            transport=BundleTransport(raw_bundle()),
+            clock=SequenceClock(),
+            store=store,
+        )
+        with patch.object(
+            collector_module,
+            "verify_v32_public_market_analysis_bundle",
+            side_effect=TypeError("private implementation detail"),
+        ):
+            with self.assertRaisesRegex(
+                V32PublicSourceCollectorError,
+                "ANALYSIS_BUILD_OR_VERIFY_FAILED",
+            ):
+                collector.collect_and_qualify(
+                    qualification_id="q-analysis-build-failure",
+                    run_id=RUN_ID,
+                    cycle_index=1,
+                    active_authority=authority(),
+                )
+            receipt = store.read_document(
+                relative_ref=(
+                    "qualifications/q-analysis-build-failure/"
+                    "validation-failure.json"
+                ),
+                digest_field=VALIDATION_FAILURE_DIGEST_FIELD,
+            )
+            self.assertEqual(
+                "REPRODUCED_EXACT_FAILURE",
+                assess_current_v32_public_source_validation_failure_reproduction_v1(
+                    receipt, store=store
+                ),
+            )
+        self.assertEqual(
+            receipt[VALIDATION_FAILURE_DIGEST_FIELD],
+            verify_durable_v32_public_source_validation_failure_v1(
+                receipt, store=store
+            ),
+        )
+        self.assertEqual(
+            "NO_LONGER_REPRODUCES_AFTER_CODE_CHANGE",
+            assess_current_v32_public_source_validation_failure_reproduction_v1(
+                receipt, store=store
+            ),
+        )
+        recovered = recover_durable_v32_public_source_failure_v1(
+            store=store,
+            qualification_id="q-analysis-build-failure",
+            active_authority=authority(),
+            expected_run_id=RUN_ID,
+            expected_cycle_index=1,
+        )
+        self.assertEqual(
+            "NO_LONGER_REPRODUCES_AFTER_CODE_CHANGE",
+            recovered["current_reproduction_status"],
+        )
 
     def test_missing_or_wrong_source_fails_after_aggregate_raw_is_sealed(self) -> None:
         cases = []
@@ -1073,6 +1893,21 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
                     cycle_index=1,
                     active_authority=authority(),
                 )
+            recovered = recover_durable_v32_public_source_failure_v1(
+                store=store,
+                qualification_id=f"q-{label}",
+                active_authority=authority(),
+                expected_run_id=RUN_ID,
+                expected_cycle_index=1,
+            )
+            self.assertEqual(
+                "PRE_CAPTURE_AGGREGATE_VALIDATION",
+                recovered["failure"]["failure_phase"],
+            )
+            self.assertTrue(
+                recovered["failure"]["failure_code"].endswith(code)
+            )
+            self.assertEqual(1, transport.calls)
             self.assertEqual(1, transport.calls)
             self.assertTrue(
                 store.artifact_exists(
@@ -1210,6 +2045,82 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
             ),
             store.writes.index(receipt_ref),
         )
+
+    def test_durable_transport_failure_requires_owning_receipt_and_attempt(self) -> None:
+        qid = "q-durable-transport-owner"
+        store = RecordingStore(self.root / qid)
+        collector = V32RawFirstOkxPublicBundleCollector(
+            transport=BundleTransport(None, fail=True),
+            clock=SequenceClock(),
+            store=store,
+        )
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "TRANSPORT_FAILED"
+        ):
+            collector.collect_and_qualify(
+                qualification_id=qid,
+                run_id=RUN_ID,
+                cycle_index=1,
+                active_authority=authority(),
+            )
+        receipt = store.read_document(
+            relative_ref=f"qualifications/{qid}/transport-failure.json",
+            digest_field=TRANSPORT_FAILURE_DIGEST_FIELD,
+        )
+
+        empty_store = RecordingStore(self.root / "empty-transport-owner")
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "DURABLE_OWNER_INVALID"
+        ):
+            verify_durable_v32_public_source_transport_failure_v1(
+                receipt, store=empty_store
+            )
+
+        unsealed = deepcopy(receipt)
+        unsealed["failure_at"] = ts(BASE + timedelta(seconds=99))
+        unsealed = self_digest(
+            unsealed, TRANSPORT_FAILURE_DIGEST_FIELD
+        )
+        self.assertEqual(
+            unsealed[TRANSPORT_FAILURE_DIGEST_FIELD],
+            verify_v32_public_source_transport_failure_v1(unsealed),
+        )
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "DURABLE_OWNER_INVALID"
+        ):
+            verify_durable_v32_public_source_transport_failure_v1(
+                unsealed, store=store
+            )
+
+        swapped_qid = "q-durable-transport-owner-swapped"
+        swapped_store = RecordingStore(self.root / swapped_qid)
+        swapped_collector = V32RawFirstOkxPublicBundleCollector(
+            transport=BundleTransport(None, fail=True),
+            clock=SequenceClock(),
+            store=swapped_store,
+        )
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "TRANSPORT_FAILED"
+        ):
+            swapped_collector.collect_and_qualify(
+                qualification_id=swapped_qid,
+                run_id=RUN_ID,
+                cycle_index=1,
+                active_authority=authority(),
+            )
+        attempt_ref = f"qualifications/{qid}/attempt-reservation.json"
+        swapped_attempt_ref = (
+            f"qualifications/{swapped_qid}/attempt-reservation.json"
+        )
+        (store.root / attempt_ref).write_bytes(
+            (swapped_store.root / swapped_attempt_ref).read_bytes()
+        )
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "ATTEMPT_INVALID"
+        ):
+            verify_durable_v32_public_source_transport_failure_v1(
+                receipt, store=store
+            )
 
     def test_body_read_failures_bind_real_final_url_without_forging_empty_body(self) -> None:
         expected_url = "https://openapi.okx.com/api/v5/public/time"

@@ -54,6 +54,7 @@ from trade_system.theory_paper_v2.infrastructure.v32_local_analysis_lane import 
 )
 from trade_system.theory_paper_v2.infrastructure.v32_public_source_collector import (
     ANALYSIS_BUNDLE_DIGEST_FIELD,
+    PIT_DATUM_DIGEST_FIELD,
 )
 
 
@@ -284,7 +285,27 @@ class V32AnalysisMaterialAdapterTests(unittest.TestCase):
         )
 
         changed = deepcopy(unchanged)
-        changed["closed_bar_series"]["4H"][-1]["volume_contracts"] = "10001"
+        changed_bar = changed["closed_bar_series"]["4H"][-1]
+        changed_bar["volume_contracts"] = "10001"
+        changed_datum_id = (
+            f"bar-4h-{changed_bar['open_time_ms']}-volume"
+        )
+        changed_datum_index = next(
+            index
+            for index, row in enumerate(changed["datums"])
+            if row["datum_id"] == changed_datum_id
+        )
+        changed_datum = changed["datums"][changed_datum_index]
+        prior_datum_digest = changed_datum[PIT_DATUM_DIGEST_FIELD]
+        changed_datum["value"] = "10001"
+        changed_datum = self_digest(changed_datum, PIT_DATUM_DIGEST_FIELD)
+        changed["datums"][changed_datum_index] = changed_datum
+        changed["pit_member_digests"] = sorted(
+            changed_datum[PIT_DATUM_DIGEST_FIELD]
+            if digest == prior_datum_digest
+            else digest
+            for digest in changed["pit_member_digests"]
+        )
         changed = self_digest(changed, ANALYSIS_BUNDLE_DIGEST_FIELD)
         refreshed = self.adapter.build_timeframe_context(
             permit=permit,

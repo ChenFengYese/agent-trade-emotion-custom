@@ -4,16 +4,27 @@ from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 from tests.test_theory_paper_v2_v32_public_source_collector import (
     BundleTransport,
     RUN_ID,
+    SERVER_MS,
     SequenceClock,
     authority,
     raw_bundle,
 )
-from trade_system.theory_paper_v2.domain.contracts.canonical import self_digest
+from trade_system.theory_paper_v2.domain.contracts.canonical import (
+    canonical_bytes,
+    canonical_digest,
+    loads_json_strict,
+    self_digest,
+)
+from trade_system.theory_paper_v2.infrastructure import (
+    v32_public_market_graph_projection as graph_projection_module,
+)
 from trade_system.theory_paper_v2.infrastructure.v32_cycle_source_admission_store import (
     LocalV32CycleSourceAdmissionStore,
 )
@@ -21,6 +32,7 @@ from trade_system.theory_paper_v2.infrastructure.v32_public_market_graph_project
     EVIDENCE_DEPENDENCY_CLOSURE_DIGEST_FIELD,
     GRAPH_PROJECTION_DIGEST_FIELD,
     GRAPH_REGISTRY_DIGEST_FIELD,
+    PROJECTION_CLOSURE_DIGEST_FIELD,
     V32PublicMarketGraphProjectionError,
     build_v32_public_market_graph_projection_v1,
     build_v32_verified_graph_dependency_registry_v1,
@@ -30,6 +42,9 @@ from trade_system.theory_paper_v2.infrastructure.v32_public_market_graph_project
 from trade_system.theory_paper_v2.infrastructure.v32_public_source_collector import (
     ANALYSIS_BUNDLE_DIGEST_FIELD,
     V32RawFirstOkxPublicBundleCollector,
+)
+from trade_system.theory_paper_v2.infrastructure.v32_incremental_market_graph import (
+    verify_v32_market_knowledge_graph_transition,
 )
 
 
@@ -56,6 +71,117 @@ class V32PublicMarketGraphProjectionTests(unittest.TestCase):
             analysis_bundle=self.analysis,
             decision_time="2026-08-07T00:00:06Z",
         )
+
+    def _collect_analysis_for_cycle(
+        self, *, cycle_index: int, base: datetime, bundle: dict | None = None
+    ) -> dict:
+        class CycleClock:
+            def __init__(self, start: datetime) -> None:
+                self.values = iter(
+                    [
+                        start + timedelta(seconds=1),
+                        start + timedelta(seconds=2),
+                        start + timedelta(seconds=4),
+                        start + timedelta(seconds=5),
+                        start + timedelta(seconds=6),
+                    ]
+                )
+
+            def __call__(self) -> str:
+                return next(self.values).isoformat().replace("+00:00", "Z")
+
+        bundle = raw_bundle() if bundle is None else deepcopy(bundle)
+        request_started_at = (base + timedelta(seconds=2)).isoformat().replace(
+            "+00:00", "Z"
+        )
+        response_received_at = (base + timedelta(seconds=3)).isoformat().replace(
+            "+00:00", "Z"
+        )
+        for component in bundle["components"]:
+            component["request_started_at"] = request_started_at
+            component["response_received_at"] = response_received_at
+        store = LocalV32CycleSourceAdmissionStore(
+            Path(self.temp.name) / f"cycle-{cycle_index:04d}"
+        )
+        return V32RawFirstOkxPublicBundleCollector(
+            transport=BundleTransport(bundle),
+            clock=CycleClock(base),
+            store=store,
+        ).collect_and_qualify(
+            qualification_id=f"q-v32-graph-projection-cycle-{cycle_index:04d}",
+            run_id=RUN_ID,
+            cycle_index=cycle_index,
+            active_authority=authority(),
+        ).public_market_analysis_bundle
+
+    def _rolling_bundle(self, *, fifteen_minute_steps: int) -> dict:
+        shifted_server_ms = SERVER_MS + (900_000 * fifteen_minute_steps)
+        shifted = raw_bundle()
+        intervals = {
+            "CLOSED_CANDLES_15M": 900_000,
+            "CLOSED_CANDLES_1H": 3_600_000,
+            "CLOSED_CANDLES_4H": 14_400_000,
+            "CLOSED_CANDLES_1D": 86_400_000,
+        }
+
+        def shifted_candles(interval_ms: int) -> list[list[str]]:
+            bucket = (shifted_server_ms // interval_ms) * interval_ms
+            rows: list[list[str]] = []
+            for index in range(20):
+                opened = bucket - ((20 - index) * interval_ms)
+                close = 60_000 + index
+                rows.append(
+                    [
+                        str(opened),
+                        str(close - 1),
+                        str(close + 3),
+                        str(close - 4),
+                        str(close),
+                        str(100 + index),
+                        str(100 + index),
+                        str((100 + index) * close),
+                        "1",
+                    ]
+                )
+            return rows
+
+        def shift_provider_times(value: object) -> object:
+            if isinstance(value, list):
+                return [shift_provider_times(item) for item in value]
+            if not isinstance(value, dict):
+                return value
+            result: dict[str, object] = {}
+            for key, item in value.items():
+                if key in {
+                    "ts",
+                    "prevFundingTime",
+                    "fundingTime",
+                    "nextFundingTime",
+                } and isinstance(item, str) and item.isdigit():
+                    result[key] = str(
+                        int(item) + (900_000 * fifteen_minute_steps)
+                    )
+                else:
+                    result[key] = shift_provider_times(item)
+            return result
+
+        for component in shifted["components"]:
+            component_id = component["component_id"]
+            if component_id in intervals:
+                interval_ms = intervals[component_id]
+                component["query"]["after"] = str(
+                    (shifted_server_ms // interval_ms) * interval_ms
+                )
+                body = {
+                    "code": "0",
+                    "msg": "",
+                    "data": shifted_candles(interval_ms),
+                }
+            else:
+                body = loads_json_strict(component["body_utf8"])
+                body = shift_provider_times(body)
+            component["body_utf8"] = canonical_bytes(body).decode("utf-8")
+        return shifted
 
     def test_graph_node_presence_is_not_misreported_as_native_axis_coverage(self) -> None:
         self.assertEqual(12, len(self.projection["source_event_node_ids"]))
@@ -138,6 +264,19 @@ class V32PublicMarketGraphProjectionTests(unittest.TestCase):
         self.assertEqual(
             self.analysis[ANALYSIS_BUNDLE_DIGEST_FIELD],
             self.projection["analysis_bundle_digest"],
+        )
+
+    def test_cycle1_builds_closure_from_complete_graph_once(self) -> None:
+        with mock.patch.object(
+            graph_projection_module,
+            "_build_evidence_dependency_closure",
+            wraps=graph_projection_module._build_evidence_dependency_closure,
+        ) as full_history_builder:
+            rebuilt = build_v32_public_market_graph_projection_v1(self.analysis)
+        full_history_builder.assert_called_once_with(rebuilt["knowledge_graph"])
+        self.assertEqual(
+            canonical_digest(rebuilt["evidence_dependency_closure"]),
+            rebuilt[PROJECTION_CLOSURE_DIGEST_FIELD],
         )
 
     def test_graph_edges_are_explicitly_noncausal(self) -> None:
@@ -251,36 +390,10 @@ class V32PublicMarketGraphProjectionTests(unittest.TestCase):
             )
 
     def test_second_cycle_appends_graph_revision_and_binds_predecessor(self) -> None:
-        class DelayedClock:
-            def __init__(self) -> None:
-                base = datetime(2026, 8, 7, 0, 15, tzinfo=UTC)
-                self.values = iter(
-                    [
-                        base + timedelta(seconds=1),
-                        base + timedelta(seconds=2),
-                        base + timedelta(seconds=4),
-                        base + timedelta(seconds=5),
-                        base + timedelta(seconds=6),
-                    ]
-                )
-
-            def __call__(self) -> str:
-                return next(self.values).isoformat().replace("+00:00", "Z")
-
-        bundle = raw_bundle()
-        for component in bundle["components"]:
-            component["request_started_at"] = "2026-08-07T00:15:02Z"
-            component["response_received_at"] = "2026-08-07T00:15:03Z"
-        store = LocalV32CycleSourceAdmissionStore(Path(self.temp.name) / "cycle2")
-        collector = V32RawFirstOkxPublicBundleCollector(
-            transport=BundleTransport(bundle), clock=DelayedClock(), store=store
-        )
-        second = collector.collect_and_qualify(
-            qualification_id="q-v32-graph-projection-cycle2",
-            run_id=RUN_ID,
+        second = self._collect_analysis_for_cycle(
             cycle_index=2,
-            active_authority=authority(),
-        ).public_market_analysis_bundle
+            base=datetime(2026, 8, 7, 0, 0, 7, tzinfo=UTC),
+        )
         with self.assertRaisesRegex(
             V32PublicMarketGraphProjectionError,
             "PREVIOUS_PROJECTION_REQUIRED",
@@ -310,7 +423,7 @@ class V32PublicMarketGraphProjectionTests(unittest.TestCase):
             graph_projection=transitioned,
             analysis_bundle=second,
             previous_projection=self.projection,
-            decision_time="2026-08-07T00:15:06Z",
+            decision_time="2026-08-07T00:00:13Z",
         )
         self.assertEqual(
             transitioned_registry[GRAPH_REGISTRY_DIGEST_FIELD],
@@ -327,6 +440,311 @@ class V32PublicMarketGraphProjectionTests(unittest.TestCase):
             if row["node_id"] == "market-axis:LIQUIDITY_RESILIENCE"
         ]
         self.assertEqual([1, 2], [row["revision"] for row in axis_history])
+        self.assertEqual(
+            graph_projection_module._build_evidence_dependency_closure(
+                transitioned["knowledge_graph"]
+            ),
+            transitioned["evidence_dependency_closure"],
+        )
+        self.assertEqual(
+            transitioned["evidence_dependency_closure"],
+            transitioned_registry["evidence_dependency_closure"],
+        )
+        self.assertEqual(
+            canonical_digest(transitioned["evidence_dependency_closure"]),
+            transitioned[PROJECTION_CLOSURE_DIGEST_FIELD],
+        )
+
+    def test_rolling_15m_window_keeps_cumulative_dependencies_complete(
+        self,
+    ) -> None:
+        base = datetime(2026, 8, 7, 0, 15, 0, tzinfo=UTC)
+        second = self._collect_analysis_for_cycle(
+            cycle_index=2,
+            base=base,
+            bundle=self._rolling_bundle(fifteen_minute_steps=1),
+        )
+        transitioned = build_v32_public_market_graph_projection_v1(
+            second,
+            previous_projection=self.projection,
+        )
+        self.assertEqual(
+            transitioned[GRAPH_PROJECTION_DIGEST_FIELD],
+            verify_v32_public_market_graph_projection_v1(
+                transitioned,
+                analysis_bundle=second,
+                previous_projection=self.projection,
+            ),
+        )
+        self.assertEqual(
+            sorted(transitioned["knowledge_graph"]["dependency_index"]),
+            transitioned["dependency_group_ids"],
+        )
+        self.assertEqual(
+            transitioned["dependency_group_ids"],
+            sorted(
+                {
+                    dependency
+                    for row in transitioned["evidence_dependency_closure"]
+                    for dependency in row["dependency_group_ids"]
+                }
+            ),
+        )
+        registry = build_v32_verified_graph_dependency_registry_v1(
+            graph_projection=transitioned,
+            analysis_bundle=second,
+            previous_projection=self.projection,
+            decision_time=(base + timedelta(seconds=6)).isoformat().replace(
+                "+00:00", "Z"
+            ),
+        )
+        self.assertEqual(
+            registry[GRAPH_REGISTRY_DIGEST_FIELD],
+            verify_v32_verified_graph_dependency_registry_v1(
+                registry,
+                graph_projection=transitioned,
+                analysis_bundle=second,
+                previous_projection=self.projection,
+            ),
+        )
+
+    def test_self_resigned_untouched_predecessor_closure_tamper_is_rejected(
+        self,
+    ) -> None:
+        second_base = datetime(2026, 8, 7, 0, 15, 0, tzinfo=UTC)
+        second = self._collect_analysis_for_cycle(
+            cycle_index=2,
+            base=second_base,
+            bundle=self._rolling_bundle(fifteen_minute_steps=1),
+        )
+        transitioned = build_v32_public_market_graph_projection_v1(
+            second,
+            previous_projection=self.projection,
+        )
+        delta_node_ids = {
+            row["node_id"] for row in transitioned["graph_delta"]["node_revisions"]
+        }
+        untouched_index = next(
+            index
+            for index, row in enumerate(
+                transitioned["evidence_dependency_closure"]
+            )
+            if set(row["node_ids"]).isdisjoint(delta_node_ids)
+        )
+        forged = deepcopy(transitioned)
+        original = forged["evidence_dependency_closure"][untouched_index]
+        original_node_ids = list(original["node_ids"])
+        original_association_ids = list(original["association_ids"])
+        original["evidence_refs"] = sorted(
+            [f"{original['evidence_refs'][0]}:SELF_RESIGNED_TAMPER"]
+        )
+        forged["evidence_dependency_closure"][untouched_index] = self_digest(
+            original,
+            EVIDENCE_DEPENDENCY_CLOSURE_DIGEST_FIELD,
+        )
+        forged[PROJECTION_CLOSURE_DIGEST_FIELD] = canonical_digest(
+            forged["evidence_dependency_closure"]
+        )
+        forged = self_digest(forged, GRAPH_PROJECTION_DIGEST_FIELD)
+        self.assertEqual(
+            original_node_ids,
+            forged["evidence_dependency_closure"][untouched_index]["node_ids"],
+        )
+        self.assertEqual(
+            original_association_ids,
+            forged["evidence_dependency_closure"][untouched_index][
+                "association_ids"
+            ],
+        )
+
+        third_base = datetime(2026, 8, 7, 0, 30, 0, tzinfo=UTC)
+        third = self._collect_analysis_for_cycle(
+            cycle_index=3,
+            base=third_base,
+            bundle=self._rolling_bundle(fifteen_minute_steps=2),
+        )
+        with self.assertRaisesRegex(
+            V32PublicMarketGraphProjectionError,
+            "PREVIOUS_PROJECTION_INVALID",
+        ):
+            build_v32_public_market_graph_projection_v1(
+                third,
+                previous_projection=forged,
+            )
+
+    def test_v32_transition_rejects_self_resigned_dependency_index_tamper(
+        self,
+    ) -> None:
+        second = self._collect_analysis_for_cycle(
+            cycle_index=2,
+            base=datetime(2026, 8, 7, 0, 0, 7, tzinfo=UTC),
+        )
+        transitioned = build_v32_public_market_graph_projection_v1(
+            second,
+            previous_projection=self.projection,
+        )
+        forged_graph = deepcopy(transitioned["knowledge_graph"])
+        first_group = next(iter(forged_graph["dependency_index"]))
+        forged_graph["dependency_index"][first_group][
+            "node_revision_refs"
+        ].append("market-datum:invented@999")
+        forged_graph = self_digest(forged_graph, "graph_digest")
+        with self.assertRaises(ValueError):
+            verify_v32_market_knowledge_graph_transition(
+                self.projection["knowledge_graph"],
+                transitioned["graph_delta"],
+                forged_graph,
+                decision_at=transitioned["available_at"],
+            )
+
+    def test_self_resigned_predecessor_closure_tamper_is_rejected(self) -> None:
+        second = self._collect_analysis_for_cycle(
+            cycle_index=2,
+            base=datetime(2026, 8, 7, 0, 0, 7, tzinfo=UTC),
+        )
+        forged = deepcopy(self.projection)
+        closure_row = forged["evidence_dependency_closure"][0]
+        invented_dependency = "ACTOR:INVENTED_PREDECESSOR_CLOSURE"
+        closure_row["dependency_group_ids"] = sorted(
+            [*closure_row["dependency_group_ids"], invented_dependency]
+        )
+        forged["evidence_dependency_closure"][0] = self_digest(
+            closure_row, EVIDENCE_DEPENDENCY_CLOSURE_DIGEST_FIELD
+        )
+        forged["dependency_group_ids"] = sorted(
+            [*forged["dependency_group_ids"], invented_dependency]
+        )
+        forged[PROJECTION_CLOSURE_DIGEST_FIELD] = canonical_digest(
+            forged["evidence_dependency_closure"]
+        )
+        forged = self_digest(forged, GRAPH_PROJECTION_DIGEST_FIELD)
+
+        with self.assertRaisesRegex(
+            V32PublicMarketGraphProjectionError,
+            "PREVIOUS_PROJECTION_INVALID",
+        ):
+            build_v32_public_market_graph_projection_v1(
+                second, previous_projection=forged
+            )
+
+    def test_cycle16_uses_bounded_delta_closure_without_full_history_rebuild(
+        self,
+    ) -> None:
+        class HistoryReadForbidden(list):
+            def __iter__(self):
+                raise AssertionError(
+                    "incremental closure must not inspect cumulative graph history"
+                )
+
+        graph_delta = self.projection["graph_delta"]
+        accumulated_graph = deepcopy(self.projection["knowledge_graph"])
+        accumulated_graph["revision"] = 16
+        accumulated_graph["node_history"] = HistoryReadForbidden(
+            [
+                deepcopy(row)
+                for _ in range(16)
+                for row in graph_delta["node_revisions"]
+            ]
+        )
+        accumulated_graph["association_history"] = HistoryReadForbidden(
+            [
+                deepcopy(row)
+                for _ in range(16)
+                for row in graph_delta["association_revisions"]
+            ]
+        )
+
+        with mock.patch.object(
+            graph_projection_module,
+            "_build_evidence_dependency_closure",
+            side_effect=AssertionError(
+                "cycle 2+ must not rebuild closure from cumulative history"
+            ),
+        ) as full_history_builder:
+            started = time.perf_counter()
+            closure = (
+                graph_projection_module._build_incremental_evidence_dependency_closure(
+                    previous_projection=self.projection,
+                    graph=accumulated_graph,
+                    graph_delta=graph_delta,
+                )
+            )
+            elapsed = time.perf_counter() - started
+            full_history_builder.assert_not_called()
+
+        self.assertEqual(
+            16 * len(graph_delta["node_revisions"]),
+            len(accumulated_graph["node_history"]),
+        )
+        self.assertEqual(
+            16 * len(graph_delta["association_revisions"]),
+            len(accumulated_graph["association_history"]),
+        )
+        self.assertEqual(
+            self.projection["evidence_dependency_closure"],
+            closure,
+        )
+        self.assertLess(elapsed, 1.0)
+
+    def test_complete_cycle16_projection_and_registry_stay_below_120_seconds(
+        self,
+    ) -> None:
+        fixture_started = time.perf_counter()
+        origin = datetime(2026, 8, 7, 0, 0, 0, tzinfo=UTC)
+        previous = self.projection
+        final_analysis: dict | None = None
+        final_predecessor: dict | None = None
+        cycle_started: float | None = None
+        for cycle_index in range(2, 17):
+            base = origin + timedelta(seconds=7 * (cycle_index - 1))
+            analysis = self._collect_analysis_for_cycle(
+                cycle_index=cycle_index,
+                base=base,
+            )
+            if cycle_index == 16:
+                final_analysis = analysis
+                final_predecessor = previous
+                cycle_started = time.perf_counter()
+            previous = build_v32_public_market_graph_projection_v1(
+                analysis,
+                previous_projection=previous,
+            )
+
+        self.assertIsNotNone(final_analysis)
+        self.assertIsNotNone(final_predecessor)
+        self.assertIsNotNone(cycle_started)
+        decision_time = (
+            origin + timedelta(seconds=(7 * 15) + 6)
+        ).isoformat().replace("+00:00", "Z")
+        registry = build_v32_verified_graph_dependency_registry_v1(
+            graph_projection=previous,
+            analysis_bundle=final_analysis,
+            previous_projection=final_predecessor,
+            decision_time=decision_time,
+        )
+        self.assertEqual(
+            registry[GRAPH_REGISTRY_DIGEST_FIELD],
+            verify_v32_verified_graph_dependency_registry_v1(
+                registry,
+                graph_projection=previous,
+                analysis_bundle=final_analysis,
+                previous_projection=final_predecessor,
+            ),
+        )
+        cycle_elapsed = time.perf_counter() - cycle_started
+        fixture_elapsed = time.perf_counter() - fixture_started
+
+        graph = previous["knowledge_graph"]
+        self.assertEqual(16, graph["revision"])
+        self.assertEqual(610, len(self.projection["graph_delta"]["node_revisions"]))
+        self.assertEqual(
+            605,
+            len(self.projection["graph_delta"]["association_revisions"]),
+        )
+        self.assertEqual(9_760, len(graph["node_history"]))
+        self.assertEqual(9_680, len(graph["association_history"]))
+        self.assertLess(cycle_elapsed, 120.0)
+        self.assertLess(fixture_elapsed, 120.0)
 
 
 if __name__ == "__main__":

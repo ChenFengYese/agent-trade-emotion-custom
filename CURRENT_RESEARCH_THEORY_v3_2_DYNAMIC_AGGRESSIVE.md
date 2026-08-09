@@ -1,14 +1,14 @@
 # 当前研究理论 V3.2：动态进攻与可撤销风险
 
-版本：`3.2.2-candidate`
+版本：`3.2.3-candidate`
 
-状态：`3.2.2_OPENAPI_AND_RECOVERY_REVISION_PRECOMMIT / TWO_QUALIFICATIONS_FAILED_CLOSED / NO_TARGET_AUTHORITY / NO_EXPERIMENT`
+状态：`3.2.3_PUBLIC_TIME_AND_FAILURE_REPLAY_REVISION_PRECOMMIT / FOUR_QUALIFICATIONS_FAILED_CLOSED / NO_TARGET_AUTHORITY / NO_TARGET_RUN / NO_OUTCOME`
 
-日期：2026-08-07（2026-08-08 两次授权修订）
+日期：2026-08-07（2026-08-09 第四资格后修订）
 
 继承：`CORE_TRADING_THEORY_v2_1.md`、`CURRENT_RESEARCH_THEORY_v3_1_DRAFT_FOR_REVIEW.md` 与 V3.1.1 的 raw-first、Supervisor、十二轴、关联预注册和资格修复。
 
-候选 V3.2 计划权限边界：`PUBLIC_NON_ACCOUNT_ONLY / LOCAL / NONE_LOCAL_SIMULATION / executable=false`。2026-08-08 第二次修订取消 0–100 主观分值的风险映射，增加显式混沌状态、耐久重入预算、增量依赖投影和未来执行逃生舱边界；这些条款已进入本地实验合同、28 组件正式接纳、runtime closure 和 full loader。第一版已提交为 `d5478d9463961a65d7167642c0c67e6c275f6ebf`，其 post-commit V3.2 `502/502` 与全 Theory Paper V2 `1187/1187` 通过。随后两份资格 `v32-qualification-btcusdt-20260808t150343z` 与 `v32-qualification-btcusdt-20260808t220933z` 分别在各自唯一 PUBLIC_SOURCE 尝试中永久 `FAILED_CLOSED`；后者保存了旧 `www.okx.com` 返回的 Cloudflare HTTP 403 原始证据。两份失败资格、attempt 和 checkpoint 永不重试、删除或改写；target authority、target genesis、正式 cycle 和 outcome 均未创建。当前候选只把活动 V3.2 迁移到 OKX 官方 Global REST `openapi.okx.com` 身份，并补齐 Phase B 中断恢复与 Target Agent 许可/截止/材料 owning binding；旧 V31 和两份失败资格仅按精确摘要历史重放。本地 PASS 不等于实际 Codex、公开来源或 monitor 已资格化。
+候选 V3.2 计划权限边界：`PUBLIC_NON_ACCOUNT_ONLY / LOCAL / NONE_LOCAL_SIMULATION / executable=false`。2026-08-08 修订取消 0–100 主观分值的风险映射，增加显式混沌状态、耐久全方向重入预算、增量依赖投影和 future-only 执行逃生舱边界；这些语义已经进入本地实验合同、28 组件正式接纳、runtime closure 和 full loader。四份资格 `v32-qualification-btcusdt-20260808t150343z`、`v32-qualification-btcusdt-20260808t220933z`、`v32-qualification-btcusdt-20260809t010844z`、`v32-qualification-btcusdt-20260809t030358z` 均在各自唯一 PUBLIC_SOURCE attempt 永久 `FAILED_CLOSED`，不得重试、删除、改写或用当前代码重签。第四资格取得 `12/12` 份 HTTP 200 原始响应，但旧 collector 把 OKX `fundingTime` 误作 observation time 并纳入 PIT `as_of`，形成实现假阳性的 `V32_PUBLIC_SOURCE_PROVIDER_TIME_TRAVEL`；这不表示未来数据真的进入决策。当前 `3.2.3-candidate` 只版本化修正资金费四时钟与历史失败事实/当前代码复现分层；尚未产生本轮最终测试数、commit、第五资格、CURRENT_CODEX、固定 monitor、target authority/genesis/cycle 或 outcome。既有测试与 commit 只保留各自历史证据边界，本地 PASS 不等于实际 Codex、公开来源或 monitor 已资格化。
 
 明确不授权：paper/live、真实账户、订单发送、凭据、资金、真实组合写回。本文的仓位、限价、止损和执行讨论在当前阶段均为条件行为规划；只有未来独立权限和执行合同才能转为订单。
 
@@ -121,7 +121,9 @@ Agent 可以分析“护盘、出货、轧空、获利了结、恐慌踩踏”�
 
 ## 6. 数据层与动态关系图
 
-数据层继续遵守点时性：`event_time <= available_at <= decision_time`，保存 revision、来源、raw digest、missingness 和 dependency group。只有来源或测量合同能确定性验证客观质量时才保存 `quality`；否则使用 `status/admission/reason/claim ceiling`，不得合成质量分数。
+数据层继续遵守点时性，但不再用含混的 `event_time <= available_at` 表达所有时间角色。每个 datum 分离：原始 provider 时钟 `provider_observed_at`、按冻结 clock-skew policy 形成的知识安全 `observed_at`、本地实际接收并保存的 `available_at`，以及可选事件/结算生效时刻 `effective_at`。PIT 硬门是 `available_at <= decision_time`；provider 时钟超过冻结容差才失败关闭，容差内必须原样保留 `provider_observed_at`，不得用本地时钟覆盖。datum、bundle 和 axis 的 `as_of` 只能由相应市场组件的知识安全 `observed_at` 派生，不能由 SERVER_TIME、INSTRUMENT metadata、`effective_at` 或未来 schedule 推进。所有对象继续保存 revision、来源、raw digest、missingness 和 dependency group；只有来源或测量合同能确定性验证客观质量时才保存 `quality`，否则使用 `status/admission/reason/claim ceiling`，不得合成质量分数。
+
+OKX funding 的唯一时间映射是：响应行 `ts → provider_observed_at`；在冻结 clock-skew policy 下由它形成知识安全 `observed_at`；`fundingTime → funding-rate datum.effective_at`；`nextFundingTime → 独立 next-funding-settlement-time schedule datum.effective_at`。`fundingTime` 是当前返回 funding-rate 的生效/结算时刻，可能晚于观察；`nextFundingTime` 是下一结算日程。二者都不得冒充 observation time 或推进 PIT `as_of`。
 
 V3.2 图结构固定为：
 
@@ -285,7 +287,7 @@ HIGH                 当前方向风险上限单位 100
 
 ### 9.1 依赖身份与增量风险聚类
 
-共享主要事实、失效位或行为机制的假说仍组成 `HypothesisDependencyCluster`，以防同一走势被写成五个故事后放大五倍风险。但完整依赖闭包只在资格、初始全量轮、重大 regime 变化或缓存失效时重建；普通 15 分钟轮使用已封存 cluster identity、24 小时同类证据窗口和新 delta 增量更新。运行时不得在 Proposal、Selection、acceptance 和 audit 各重复计算一遍图闭包。
+共享主要事实、失效位或行为机制的假说仍组成 `HypothesisDependencyCluster`，以防同一走势被写成五个故事后放大五倍风险。普通 15 分钟轮的**构造路径**使用已封存 cluster identity、24 小时同类证据窗口和新 delta 增量更新，不重新生成不变的历史 revision；但 owning verifier 仍须在当前投影的单次验证作用域内，从累计图完整重建当前 evidence dependency closure，并与提交的完整 closure 精确比较，不能把未触及的旧行视为天然可信。Proposal、Selection、acceptance 和 audit 只能复用同一作用域/阶段已经完成的 owning-verifier 结果与封存材料，不得各自重复发起全图验证。
 
 cluster 的有效档位取仍可行动成员中的最高离散档位；成员共享 cluster 只产生一个风险单位。跨 cluster 的差异必须来自预先封存的来源、实质观测机制与失效条件，不由 Agent 在看到动作预算后临时声明。这里的 `mechanism-distinct evidence` 只是防止同一观测被重复计数的合同条件，不等于、也不声称统计独立。缓存只减少重复计算，正式原件、成员全集和物理绑定仍可全量重放；任何文件身份变化或谱系冲突都使缓存失效。
 
@@ -662,7 +664,7 @@ Proposal 阶段必须为所有合法动作给出理由，禁止 selected。中�
 
 V3.2 新增强制项：如果至少一个 probe 通过硬门，Agent 选择 WAIT 时必须逐项解释为什么该 probe 被机会价值、成本或风险支配；“不确定”本身不是理由。但当 typed regime 为 `CHOPPY/VOLATILITY_WITHOUT_DIRECTION` 时，方向风险为零是合法结论，不能被 WAIT 机会成本条款反向强迫开仓。完整来源工件和累计图继续耐久保存；Agent 接收由这些原件确定性构造的有界市场图视图，正常 delta 轮复用已验证 cluster/closure 缓存，只传播依赖变化。任何必需对象数或 UTF-8/canonical 字节超限都在调用前失败关闭，禁止任意截断、摘要补写或依赖聊天记忆。
 
-具体对象上限、authority 双重绑定和跨周期 PIT availability 规则以 `V3_2_SYSTEM_AND_EXPERIMENT_DESIGN_2026-08-07.md` 为规范：市场图视图、proposal、selection、完整 Agent input 和单次 UTF-8 delivery 均有独立硬上限；Cycle 1 必须重放当前 availability registry，Cycle 2+ 还必须重放前一 registry。容量上限不再直接导出“对象过大即拒绝”，而是先执行下述可逆传输压缩和强制依赖闭包分片；只有完整路径仍无法交付时才失败关闭。旧 V3.1 Q0–Q8/74 路径的只读通过只证明旧冻结链未漂移，不能代替 V3.2 authority。
+具体对象上限、authority 双重绑定和跨周期 PIT availability 规则以 `V3_2_SYSTEM_AND_EXPERIMENT_DESIGN_2026-08-07.md` 为规范：市场图视图、proposal、selection、完整 Agent input 和单次 UTF-8 delivery 均有独立硬上限；Cycle 1 必须重放当前 availability registry，Cycle 2+ 还必须重放前一 registry。容量上限不再直接导出“对象过大即拒绝”，而是先执行下述可逆传输压缩和强制依赖闭包分片；只有完整路径仍无法交付时才失败关闭。普通 delta 轮只在构造路径传播变化；owning verification 仍对当前完整 closure 重建一次，并由同一作用域/阶段的后续步骤复用。旧 V3.1 Q0–Q8/74 路径的只读通过只证明旧冻结链未漂移，不能代替 V3.2 authority。
 
 ### 18.4 可逆传输压缩：容量不是删证据的许可证
 
@@ -714,7 +716,7 @@ Agent 可创建独立 `UnknownSubjectiveAssessment`，但不得把它写回 datu
 
 人工取得的数据只能形成 `MANUAL_PUBLIC_EVIDENCE` 新 revision：
 
-- `observed_at` 可以是官方内容所述事件时间，`available_at` 必须是系统实际收到并保存该人工证据的时间，禁止借发布日期倒填可得时间；
+- 官方内容所述事件/生效时刻写入 `event_time/effective_at`；只有来源合同明确它是观测时钟时才可写入 `provider_observed_at/observed_at`。`available_at` 必须是系统实际收到并保存该人工证据的时间，禁止借发布日期倒填可得时间，也禁止用未来生效/日程时刻推进 PIT `as_of`；
 - 只允许公开官方页面或官方公开导出，不允许账户页面、凭据、私有群、付费私有数据或无法保存原件的转述；
 - 经来源、时间、raw 字节、提取映射和 dependency group 验证后，只能进入 `available_at` 之后的未来 cycle；
 - 不得修改已 accepted cycle、已预留/已失败 outcome、旧 UNKNOWN 或旧 failure receipt，也不得伪装为自动采集；
@@ -766,7 +768,7 @@ authority 只能在明确提交边界后生成。资格工作树必须绑定 bra
 2. proposal/selection compaction manifest、shard set、required-root plan、replay receipt，ObjectiveUnknown/SubjectiveAssessment/DataGap/ManualAdmission registries，EnvironmentConformanceReceipt 与 RecoveryTraceRegistry 必须进入正式 cycle acceptance closure，零项也显式登记；
 3. `CycleAuditNarrative`、人工操作说明渲染、环境说明报告和 `SupervisorAlert` 只能是派生非授权视图。
 
-截至当前工作树，这些对象已经进入本地 production composition、28 组件 acceptance、实验合同、authority builder/runtime closure 与 full loader；actual-capability 路径也已按 Domain 纯合同、Application Protocol、Infrastructure 固定实现完成分层，并在 `COMPLETE` 前物理重开证据 binding。第一版提交及 post-commit replay 已完成，但实际资格暴露的网络本地化、失败证据和 successor 命名空间修订尚须完成第二次全量回归、旧 74 路径重放、显式提交与 exact-commit post-commit replay。当前只有一份永久失败的 qualification authority，没有 target authority、target run 或 outcome；不能仅凭局部修复启动实验。
+截至当前工作树，这些对象已经进入本地 production composition、28 组件 acceptance、实验合同、authority builder/runtime closure 与 full loader；actual-capability 路径也已按 Domain 纯合同、Application Protocol、Infrastructure 固定实现完成分层，并在 `COMPLETE` 前物理重开 evidence binding。先前“一份/两份失败资格、等待第二次提交”的状态已被后续资格历史 superseded：当前四份资格均永久 `FAILED_CLOSED`，没有 target authority、target run 或 outcome。当前修订只完成资金费四时钟与失败证据分层的候选语义，仍须按需求记录完成一致化、验证、显式提交和 exact post-commit replay；不能仅凭局部修复启动实验，也不得预写第五资格结果。
 
 ---
 

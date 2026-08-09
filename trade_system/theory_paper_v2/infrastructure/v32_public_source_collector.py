@@ -39,6 +39,7 @@ from ..domain.v31_sentiment_native_projection_v2 import (
     verify_v31_native_sentiment_source_registry,
 )
 from ..domain.v32_runtime_support_contracts import (
+    MAX_PROVIDER_CLOCK_AHEAD_MILLISECONDS,
     V32_PUBLIC_REQUEST_HEADER_POLICY_ID,
     V32_PUBLIC_REQUEST_HEADERS_DIGEST,
 )
@@ -49,6 +50,7 @@ from ..domain.governance.v32_qualification_identity import (
 from ..domain.v32_cycle_source_admission import (
     ACTIVE_AUTHORITY_PROJECTION_DIGEST_FIELD,
     CAPTURE_DIGEST_FIELD,
+    CAPTURE_SCHEMA_ID,
     GOVERNING_AUTHORITY_DIGEST_FIELD,
     PIT_REGISTRY_DIGEST_FIELD,
     QUALIFICATION_DIGEST_FIELD,
@@ -158,23 +160,40 @@ ATTEMPT_SCHEMA_ID = "theory_paper_v32_public_source_attempt_reservation_v1"
 ATTEMPT_DIGEST_FIELD = "source_attempt_reservation_digest"
 AXIS_EVIDENCE_SCHEMA_ID = "theory_paper_v32_axis_source_evidence_v1"
 AXIS_EVIDENCE_DIGEST_FIELD = "axis_source_evidence_digest"
+AXIS_EVIDENCE_SCHEMA_VERSION = "1.0.0"
 AXIS_SOURCE_ASSESSMENT_SCHEMA_ID = (
     "theory_paper_v32_axis_source_assessment_v1"
 )
 AXIS_SOURCE_ASSESSMENT_DIGEST_FIELD = "axis_source_assessment_digest"
+AXIS_SOURCE_ASSESSMENT_SCHEMA_VERSION = "1.0.0"
 PIT_DATUM_SCHEMA_ID = "theory_paper_v32_minimal_pit_datum_v1"
 PIT_DATUM_DIGEST_FIELD = "pit_datum_digest"
+PIT_DATUM_SCHEMA_VERSION = "1.1.0"
 ANALYSIS_BUNDLE_SCHEMA_ID = (
     "theory_paper_v32_public_market_analysis_bundle_v1"
 )
 ANALYSIS_BUNDLE_DIGEST_FIELD = "public_market_analysis_bundle_digest"
+ANALYSIS_BUNDLE_SCHEMA_VERSION = "1.1.0"
 INFORMATION_EVENT_SCHEMA_ID = "theory_paper_v32_public_source_event_v1"
 INFORMATION_EVENT_DIGEST_FIELD = "public_source_event_digest"
+INFORMATION_EVENT_SCHEMA_VERSION = "1.0.0"
 TRANSPORT_FAILURE_SCHEMA_ID = (
     "theory_paper_v32_public_source_transport_failure_v1"
 )
 TRANSPORT_FAILURE_DIGEST_FIELD = "public_source_transport_failure_digest"
 TRANSPORT_FAILURE_SCHEMA_VERSION = "1.2.0"
+VALIDATION_FAILURE_SCHEMA_ID = (
+    "theory_paper_v32_public_source_validation_failure_v1"
+)
+VALIDATION_FAILURE_DIGEST_FIELD = "public_source_validation_failure_digest"
+VALIDATION_FAILURE_SCHEMA_VERSION = "1.2.0"
+_FAILURE_TIME_ACTIVE_CLOCK = "ACTIVE_CLOCK_OBSERVATION"
+_FAILURE_TIME_ATTEMPT_FALLBACK = (
+    "ATTEMPT_STARTED_AT_LAST_KNOWN_UNCERTAIN"
+)
+_FAILURE_TIME_CAPTURE_FALLBACK = (
+    "CAPTURE_RESPONSE_RECEIVED_AT_LAST_KNOWN_UNCERTAIN"
+)
 COMPONENT_CAPTURE_SCHEMA_ID = (
     "theory_paper_v32_public_component_capture_v1"
 )
@@ -222,6 +241,8 @@ MAX_RAW_BUNDLE_BYTES = 10 * 1024 * 1024
 MAX_PUBLIC_COMPONENT_CAPTURE_BYTES = (2 * 1024 * 1024) + 1
 MAX_SOURCE_AGE_SECONDS = 900
 MAX_CLOSED_BAR_AGE_SECONDS = 1800
+MAX_REALTIME_COMPONENT_STALENESS_MILLISECONDS = 120_000
+MAX_FUNDING_COMPONENT_STALENESS_MILLISECONDS = 900_000
 _REASON_CODE = re.compile(r"^[A-Z][A-Z0-9_:\-.]{0,159}$")
 
 _COMPONENT_ORDER = (
@@ -268,6 +289,255 @@ _TIMEFRAME_COMPONENT = {
     "4H": "CLOSED_CANDLES_4H",
     "1D": "CLOSED_CANDLES_1D",
 }
+_BOOK_TOP5_IMBALANCE_REPLAY_DEPENDENCY = (
+    "VERIFICATION:DURABLE_RAW_REPLAY_REQUIRED_FOR_BOOK_TOP5_IMBALANCE"
+)
+
+# Exact semantic roles for every non-bar datum.  The tuple is:
+# metric_kind, materialized status, unit, source component, derivation,
+# value kind, permits effective_at.  Optional public sources may replace the
+# materialized status with UNKNOWN, but may not change the datum identity.
+_FIXED_DATUM_CONTRACTS: Mapping[
+    str, tuple[str, str, str, str, str, str, bool]
+] = {
+    "book-best-ask": (
+        "BOOK_BEST_ASK",
+        "OBSERVED",
+        "USDT_PER_BTC",
+        "ORDER_BOOK",
+        "DIRECT_PUBLIC_FIELD",
+        "POSITIVE_DECIMAL",
+        False,
+    ),
+    "book-best-bid": (
+        "BOOK_BEST_BID",
+        "OBSERVED",
+        "USDT_PER_BTC",
+        "ORDER_BOOK",
+        "DIRECT_PUBLIC_FIELD",
+        "POSITIVE_DECIMAL",
+        False,
+    ),
+    "book-spread-bps": (
+        "BOOK_SPREAD_BPS",
+        "DERIVED",
+        "BASIS_POINTS",
+        "ORDER_BOOK",
+        "DERIVED_FROM_SINGLE_BOOK_SNAPSHOT",
+        "NONNEGATIVE_DECIMAL",
+        False,
+    ),
+    "book-top5-imbalance": (
+        "BOOK_TOP5_IMBALANCE",
+        "DERIVED",
+        "RATIO_NEG1_TO_1",
+        "ORDER_BOOK",
+        "DERIVED_FROM_SINGLE_BOOK_SNAPSHOT",
+        "RATIO_NEG1_TO_1",
+        False,
+    ),
+    "contract-multiplier": (
+        "INSTRUMENT_CTMULT",
+        "OBSERVED",
+        "OKX_CT_MULT",
+        "INSTRUMENT",
+        "DIRECT_PUBLIC_FIELD",
+        "POSITIVE_DECIMAL",
+        False,
+    ),
+    "contract-value": (
+        "INSTRUMENT_CTVAL",
+        "OBSERVED",
+        "BTC_PER_CONTRACT",
+        "INSTRUMENT",
+        "DIRECT_PUBLIC_FIELD",
+        "POSITIVE_DECIMAL",
+        False,
+    ),
+    "funding-rate": (
+        "PUBLIC_FUNDING_RATE",
+        "OBSERVED",
+        "RATE",
+        "FUNDING_RATE",
+        "DIRECT_PUBLIC_FIELD",
+        "FINITE_DECIMAL",
+        True,
+    ),
+    "mark-price": (
+        "PUBLIC_MARK_PRICE",
+        "OBSERVED",
+        "USDT_PER_BTC",
+        "MARK_PRICE",
+        "DIRECT_PUBLIC_FIELD",
+        "POSITIVE_DECIMAL",
+        False,
+    ),
+    "minimum-quantity": (
+        "INSTRUMENT_MINSZ",
+        "OBSERVED",
+        "CONTRACTS",
+        "INSTRUMENT",
+        "DIRECT_PUBLIC_FIELD",
+        "POSITIVE_DECIMAL",
+        False,
+    ),
+    "next-funding-settlement-time-ms": (
+        "PUBLIC_NEXT_FUNDING_SETTLEMENT_SCHEDULE",
+        "OBSERVED",
+        "UNIX_MS",
+        "FUNDING_RATE",
+        "DIRECT_PUBLIC_FIELD",
+        "POSITIVE_INTEGER",
+        True,
+    ),
+    "okx-server-time-ms": (
+        "PROVIDER_SERVER_TIME",
+        "OBSERVED",
+        "UNIX_MS",
+        "SERVER_TIME",
+        "DIRECT_PUBLIC_FIELD",
+        "POSITIVE_INTEGER",
+        False,
+    ),
+    "open-interest-btc": (
+        "PUBLIC_OPEN_INTEREST_LEVEL",
+        "OBSERVED",
+        "BTC",
+        "OPEN_INTEREST",
+        "DIRECT_PUBLIC_FIELD",
+        "NONNEGATIVE_DECIMAL",
+        False,
+    ),
+    "price-tick": (
+        "INSTRUMENT_TICKSZ",
+        "OBSERVED",
+        "USDT_PER_BTC",
+        "INSTRUMENT",
+        "DIRECT_PUBLIC_FIELD",
+        "POSITIVE_DECIMAL",
+        False,
+    ),
+    "quantity-step": (
+        "INSTRUMENT_LOTSZ",
+        "OBSERVED",
+        "CONTRACTS",
+        "INSTRUMENT",
+        "DIRECT_PUBLIC_FIELD",
+        "POSITIVE_DECIMAL",
+        False,
+    ),
+    "recent-trade-count": (
+        "RECENT_TRADE_COUNT",
+        "DERIVED",
+        "COUNT",
+        "RECENT_TRADES",
+        "DERIVED_FROM_PUBLIC_TRADE_SAMPLE",
+        "POSITIVE_INTEGER",
+        False,
+    ),
+    "recent-trade-sample-end-ms": (
+        "RECENT_TRADE_SAMPLE_END_TIME",
+        "DERIVED",
+        "UNIX_MS",
+        "RECENT_TRADES",
+        "DERIVED_FROM_PUBLIC_TRADE_SAMPLE_METADATA",
+        "POSITIVE_INTEGER",
+        False,
+    ),
+    "recent-trade-sample-request-limit": (
+        "RECENT_TRADE_SAMPLE_REQUEST_LIMIT",
+        "DERIVED",
+        "COUNT",
+        "RECENT_TRADES",
+        "DERIVED_FROM_PUBLIC_TRADE_SAMPLE_METADATA",
+        "POSITIVE_INTEGER",
+        False,
+    ),
+    "recent-trade-sample-start-ms": (
+        "RECENT_TRADE_SAMPLE_START_TIME",
+        "DERIVED",
+        "UNIX_MS",
+        "RECENT_TRADES",
+        "DERIVED_FROM_PUBLIC_TRADE_SAMPLE_METADATA",
+        "POSITIVE_INTEGER",
+        False,
+    ),
+    "recent-trade-sample-truncation-status": (
+        "RECENT_TRADE_SAMPLE_TRUNCATION_STATUS",
+        "DERIVED",
+        "ORDINAL_STATUS",
+        "RECENT_TRADES",
+        "DERIVED_FROM_PUBLIC_TRADE_SAMPLE_METADATA",
+        "TRADE_TRUNCATION_STATUS",
+        False,
+    ),
+    "recent-trade-side-imbalance": (
+        "RECENT_TRADE_SIDE_IMBALANCE",
+        "DERIVED",
+        "RATIO_NEG1_TO_1",
+        "RECENT_TRADES",
+        "DERIVED_FROM_PUBLIC_TRADE_SAMPLE",
+        "RATIO_NEG1_TO_1",
+        False,
+    ),
+    "ticker-best-ask": (
+        "TICKER_ASKPX",
+        "OBSERVED",
+        "USDT_PER_BTC",
+        "TICKER",
+        "DIRECT_PUBLIC_FIELD",
+        "POSITIVE_DECIMAL",
+        False,
+    ),
+    "ticker-best-bid": (
+        "TICKER_BIDPX",
+        "OBSERVED",
+        "USDT_PER_BTC",
+        "TICKER",
+        "DIRECT_PUBLIC_FIELD",
+        "POSITIVE_DECIMAL",
+        False,
+    ),
+    "ticker-last": (
+        "TICKER_LAST",
+        "OBSERVED",
+        "USDT_PER_BTC",
+        "TICKER",
+        "DIRECT_PUBLIC_FIELD",
+        "POSITIVE_DECIMAL",
+        False,
+    ),
+    "ticker-volume-24h-btc": (
+        "TICKER_VOLCCY24H",
+        "OBSERVED",
+        "BTC",
+        "TICKER",
+        "DIRECT_PUBLIC_FIELD",
+        "NONNEGATIVE_DECIMAL",
+        False,
+    ),
+    "ticker-volume-24h-contracts": (
+        "TICKER_VOL24H",
+        "OBSERVED",
+        "CONTRACTS",
+        "TICKER",
+        "DIRECT_PUBLIC_FIELD",
+        "NONNEGATIVE_DECIMAL",
+        False,
+    ),
+    **{
+        f"rsi14-{timeframe.lower()}": (
+            "SIMPLE_RSI14_CLOSED_BARS",
+            "DERIVED",
+            "INDEX_0_100",
+            component_id,
+            "DERIVED_SIMPLE_RSI14_NOT_PREDICTION",
+            "INDEX_0_100",
+            False,
+        )
+        for timeframe, component_id in _TIMEFRAME_COMPONENT.items()
+    },
+}
 _RAW_FIELDS = frozenset(
     {
         "schema_id",
@@ -301,6 +571,15 @@ _RAW_BINDING_FIELDS = frozenset(
     {"relative_ref", "semantic_digest", "physical_sha256"}
 )
 _EVIDENCE_BINDING_FIELDS = _RAW_BINDING_FIELDS
+_DOCUMENT_BINDING_FIELDS = frozenset(
+    {
+        "relative_ref",
+        "schema_id",
+        "digest_field",
+        "semantic_digest",
+        "physical_sha256",
+    }
+)
 _REQUEST_BINDING_FIELDS = frozenset(
     {
         "component_id",
@@ -358,6 +637,10 @@ _DATUM_FIELDS = frozenset(
         "value",
         "unit",
         "observed_at",
+        "provider_observed_at",
+        "effective_at",
+        "provider_clock_ahead_milliseconds",
+        "clock_uncertainty_status",
         "available_at",
         "source_component_id",
         "source_event_id",
@@ -487,6 +770,33 @@ _TRANSPORT_FAILURE_FIELDS = frozenset(
         "order_data_accessed",
         "credential_data_accessed",
         TRANSPORT_FAILURE_DIGEST_FIELD,
+    }
+)
+_VALIDATION_FAILURE_FIELDS = frozenset(
+    {
+        "schema_id",
+        "schema_version",
+        "qualification_id",
+        "run_id",
+        "cycle_index",
+        "attempt_reservation_digest",
+        "failure_phase",
+        "failure_code",
+        "failed_at",
+        "failure_time_source",
+        "failure_time_uncertain",
+        "aggregate_raw_binding",
+        "aggregate_capture_binding",
+        "component_evidence_bindings",
+        "attempt_number",
+        "retry_allowed",
+        "source_scope",
+        "external_execution_authority",
+        "executable",
+        "account_data_accessed",
+        "order_data_accessed",
+        "credential_data_accessed",
+        VALIDATION_FAILURE_DIGEST_FIELD,
     }
 )
 _COMPONENT_CAPTURE_FIELDS = frozenset(
@@ -628,6 +938,10 @@ def _raw_ref(qualification_id: str) -> str:
 
 def _transport_failure_ref(qualification_id: str) -> str:
     return f"{_qualification_base(qualification_id)}/transport-failure.json"
+
+
+def _validation_failure_ref(qualification_id: str) -> str:
+    return f"{_qualification_base(qualification_id)}/validation-failure.json"
 
 
 def _transport_failure_raw_ref(qualification_id: str) -> str:
@@ -986,6 +1300,71 @@ def _evidence_binding(
         "semantic_digest": str(value["semantic_digest"]),
         "physical_sha256": str(value["physical_sha256"]),
     }
+
+
+def _document_binding(
+    value: Any,
+    code: str,
+    *,
+    expected_ref: str | None = None,
+    expected_schema_id: str | None = None,
+    expected_digest_field: str | None = None,
+) -> dict[str, str]:
+    if (
+        not isinstance(value, Mapping)
+        or set(value) != _DOCUMENT_BINDING_FIELDS
+        or not isinstance(value.get("relative_ref"), str)
+        or not value["relative_ref"]
+        or (expected_ref is not None and value["relative_ref"] != expected_ref)
+        or not isinstance(value.get("schema_id"), str)
+        or not value["schema_id"]
+        or (
+            expected_schema_id is not None
+            and value["schema_id"] != expected_schema_id
+        )
+        or not isinstance(value.get("digest_field"), str)
+        or not value["digest_field"]
+        or (
+            expected_digest_field is not None
+            and value["digest_field"] != expected_digest_field
+        )
+        or not isinstance(value.get("semantic_digest"), str)
+        or re.fullmatch(r"[0-9a-f]{64}", value["semantic_digest"]) is None
+        or not isinstance(value.get("physical_sha256"), str)
+        or re.fullmatch(r"[0-9a-f]{64}", value["physical_sha256"]) is None
+    ):
+        raise V32PublicSourceCollectorError(code)
+    return {key: str(value[key]) for key in _DOCUMENT_BINDING_FIELDS}
+
+
+def _read_document_binding(
+    *,
+    store: LocalV32CycleSourceAdmissionStore,
+    relative_ref: str,
+    schema_id: str,
+    digest_field: str,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    document = store.read_document(
+        relative_ref=relative_ref,
+        digest_field=digest_field,
+    )
+    if document.get("schema_id") != schema_id:
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_DOCUMENT_BINDING_INVALID"
+        )
+    binding = store.artifact_binding(
+        relative_ref=relative_ref,
+        digest_field=digest_field,
+        expected_semantic_digest=str(document[digest_field]),
+    )
+    if (
+        binding.get("schema_id") != schema_id
+        or binding.get("digest_field") != digest_field
+    ):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_DOCUMENT_BINDING_INVALID"
+        )
+    return document, dict(binding)
 
 
 def _canonical_component_url(path: str, query: Mapping[str, str]) -> str:
@@ -1795,6 +2174,62 @@ def verify_durable_v32_public_source_transport_failure_v1(
     """Verify the receipt and replay its exact raw body binding, if present."""
 
     supplied = verify_v32_public_source_transport_failure_v1(document)
+
+    def verify_receipt_owner_and_attempt() -> None:
+        qualification_id = str(document["qualification_id"])
+        try:
+            sealed_receipt = store.read_document(
+                relative_ref=_transport_failure_ref(qualification_id),
+                digest_field=TRANSPORT_FAILURE_DIGEST_FIELD,
+                expected_semantic_digest=supplied,
+            )
+            attempt = loads_json_strict(
+                store.read_raw(
+                    relative_ref=_attempt_ref(qualification_id)
+                )
+            )
+            attempt_digest = verify_self_digest(
+                attempt, ATTEMPT_DIGEST_FIELD
+            )
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_DURABLE_OWNER_INVALID"
+            ) from exc
+        if sealed_receipt != dict(document):
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_DURABLE_OWNER_INVALID"
+            )
+        if (
+            attempt.get("schema_id") != ATTEMPT_SCHEMA_ID
+            or attempt.get("schema_version") != "1.0.0"
+            or attempt.get("qualification_id") != qualification_id
+            or attempt.get("run_id") != document["run_id"]
+            or attempt.get("cycle_index") != document["cycle_index"]
+            or attempt_digest != document["attempt_reservation_digest"]
+            or attempt.get(ATTEMPT_DIGEST_FIELD)
+            != document["attempt_reservation_digest"]
+            or attempt.get("attempt_number") != 1
+            or attempt.get("retry_allowed") is not False
+            or attempt.get("single_source_collection_transaction") is not True
+            or attempt.get("source_scope") != SOURCE_SCOPE
+            or attempt.get("external_execution_authority")
+            != "NONE_LOCAL_SIMULATION"
+            or attempt.get("executable") is not False
+            or attempt.get("account_data_accessed") is not False
+            or attempt.get("order_data_accessed") is not False
+            or _time(
+                attempt.get("started_at"),
+                "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_ATTEMPT_INVALID",
+            )
+            > _time(
+                document["request_started_at"],
+                "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_ATTEMPT_INVALID",
+            )
+        ):
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_ATTEMPT_INVALID"
+            )
+
     binding = document["failure_raw_binding"]
     if binding is None:
         if document["component_id"] in _COMPONENT_ORDER and store.artifact_exists(
@@ -1806,6 +2241,7 @@ def verify_durable_v32_public_source_transport_failure_v1(
             raise V32PublicSourceCollectorError(
                 "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_CAPTURE_UNEXPECTED"
             )
+        verify_receipt_owner_and_attempt()
         return supplied
     expected_ref = (
         _transport_failure_raw_ref(str(document["qualification_id"]))
@@ -1867,7 +2303,611 @@ def verify_durable_v32_public_source_transport_failure_v1(
             raise V32PublicSourceCollectorError(
                 "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_CAPTURE_MISMATCH"
             )
+    verify_receipt_owner_and_attempt()
     return supplied
+
+
+def build_v32_public_source_validation_failure_v1(
+    *,
+    qualification_id: str,
+    run_id: str,
+    cycle_index: int,
+    attempt_reservation_digest: str,
+    failure_phase: str,
+    failure_code: str,
+    failed_at: str,
+    failure_time_source: str,
+    failure_time_uncertain: bool,
+    aggregate_raw_binding: Mapping[str, str] | None,
+    aggregate_capture_binding: Mapping[str, str] | None,
+    component_evidence_bindings: Mapping[str, Mapping[str, str]],
+) -> dict[str, Any]:
+    """Bind one post-capture local semantic failure to all sealed evidence."""
+
+    raw_binding = (
+        None
+        if aggregate_raw_binding is None
+        else _raw_body_binding(
+            aggregate_raw_binding,
+            "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_INVALID",
+            expected_ref=_raw_ref(qualification_id),
+        )
+    )
+    if failure_phase not in {
+        "PRE_AGGREGATE_RAW_VALIDATION",
+        "PRE_CAPTURE_AGGREGATE_VALIDATION",
+        "POST_CAPTURE_ANALYSIS_VALIDATION",
+        "POST_CAPTURE_FORMALIZATION",
+    }:
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_INVALID"
+        )
+    capture_binding = (
+        None
+        if aggregate_capture_binding is None
+        else _document_binding(
+            aggregate_capture_binding,
+            "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_INVALID",
+            expected_ref=_capture_ref(qualification_id),
+            expected_schema_id=CAPTURE_SCHEMA_ID,
+            expected_digest_field=CAPTURE_DIGEST_FIELD,
+        )
+    )
+    pre_raw = failure_phase == "PRE_AGGREGATE_RAW_VALIDATION"
+    pre_capture = failure_phase == "PRE_CAPTURE_AGGREGATE_VALIDATION"
+    post_capture = failure_phase in {
+        "POST_CAPTURE_ANALYSIS_VALIDATION",
+        "POST_CAPTURE_FORMALIZATION",
+    }
+    if (
+        not isinstance(component_evidence_bindings, Mapping)
+        or (
+            pre_raw
+            and (
+                raw_binding is not None
+                or capture_binding is not None
+                or component_evidence_bindings
+            )
+        )
+        or (
+            pre_capture
+            and (
+                raw_binding is None
+                or capture_binding is not None
+                or component_evidence_bindings
+            )
+        )
+        or (
+            post_capture
+            and (
+                raw_binding is None
+                or capture_binding is None
+                or set(component_evidence_bindings)
+                != set(_COMPONENT_ORDER)
+            )
+        )
+        or (
+            failure_time_source == _FAILURE_TIME_ACTIVE_CLOCK
+            and failure_time_uncertain is not False
+        )
+        or (
+            failure_time_source == _FAILURE_TIME_ATTEMPT_FALLBACK
+            and (
+                failure_time_uncertain is not True
+                or capture_binding is not None
+            )
+        )
+        or (
+            failure_time_source == _FAILURE_TIME_CAPTURE_FALLBACK
+            and (
+                failure_time_uncertain is not True
+                or capture_binding is None
+                or not post_capture
+            )
+        )
+        or failure_time_source
+        not in {
+            _FAILURE_TIME_ACTIVE_CLOCK,
+            _FAILURE_TIME_ATTEMPT_FALLBACK,
+            _FAILURE_TIME_CAPTURE_FALLBACK,
+        }
+    ):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_INVALID"
+        )
+    component_bindings: dict[str, dict[str, str]] = {}
+    for component_id in (
+        _COMPONENT_ORDER if capture_binding is not None else ()
+    ):
+        candidate = component_evidence_bindings[component_id]
+        schema_id = candidate.get("schema_id") if isinstance(candidate, Mapping) else None
+        if schema_id == COMPONENT_CAPTURE_SCHEMA_ID:
+            component_bindings[component_id] = _document_binding(
+                candidate,
+                "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_INVALID",
+                expected_ref=_component_capture_ref(
+                    qualification_id, component_id
+                ),
+                expected_schema_id=COMPONENT_CAPTURE_SCHEMA_ID,
+                expected_digest_field=COMPONENT_CAPTURE_DIGEST_FIELD,
+            )
+        elif schema_id == COMPONENT_NO_RESPONSE_FAILURE_SCHEMA_ID:
+            component_bindings[component_id] = _document_binding(
+                candidate,
+                "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_INVALID",
+                expected_ref=_component_no_response_failure_ref(
+                    qualification_id, component_id
+                ),
+                expected_schema_id=COMPONENT_NO_RESPONSE_FAILURE_SCHEMA_ID,
+                expected_digest_field=(
+                    COMPONENT_NO_RESPONSE_FAILURE_DIGEST_FIELD
+                ),
+            )
+        else:
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_INVALID"
+            )
+    if (
+        not isinstance(qualification_id, str)
+        or not qualification_id
+        or not isinstance(run_id, str)
+        or not run_id
+        or isinstance(cycle_index, bool)
+        or not isinstance(cycle_index, int)
+        or not 1 <= cycle_index <= 16
+        or not isinstance(attempt_reservation_digest, str)
+        or re.fullmatch(r"[0-9a-f]{64}", attempt_reservation_digest) is None
+        or not isinstance(failure_code, str)
+        or _REASON_CODE.fullmatch(failure_code) is None
+    ):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_INVALID"
+        )
+    _time(failed_at, "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_INVALID")
+    return self_digest(
+        {
+            "schema_id": VALIDATION_FAILURE_SCHEMA_ID,
+            "schema_version": VALIDATION_FAILURE_SCHEMA_VERSION,
+            "qualification_id": qualification_id,
+            "run_id": run_id,
+            "cycle_index": cycle_index,
+            "attempt_reservation_digest": attempt_reservation_digest,
+            "failure_phase": failure_phase,
+            "failure_code": failure_code,
+            "failed_at": failed_at,
+            "failure_time_source": failure_time_source,
+            "failure_time_uncertain": failure_time_uncertain,
+            "aggregate_raw_binding": raw_binding,
+            "aggregate_capture_binding": capture_binding,
+            "component_evidence_bindings": component_bindings,
+            "attempt_number": 1,
+            "retry_allowed": False,
+            "source_scope": SOURCE_SCOPE,
+            "external_execution_authority": "NONE_LOCAL_SIMULATION",
+            "executable": False,
+            "account_data_accessed": False,
+            "order_data_accessed": False,
+            "credential_data_accessed": False,
+        },
+        VALIDATION_FAILURE_DIGEST_FIELD,
+    )
+
+
+def verify_v32_public_source_validation_failure_v1(
+    document: Mapping[str, Any],
+) -> str:
+    if not isinstance(document, Mapping) or set(document) != _VALIDATION_FAILURE_FIELDS:
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_INVALID"
+        )
+    try:
+        supplied = verify_self_digest(document, VALIDATION_FAILURE_DIGEST_FIELD)
+        rebuilt = build_v32_public_source_validation_failure_v1(
+            qualification_id=document["qualification_id"],
+            run_id=document["run_id"],
+            cycle_index=document["cycle_index"],
+            attempt_reservation_digest=document["attempt_reservation_digest"],
+            failure_phase=document["failure_phase"],
+            failure_code=document["failure_code"],
+            failed_at=document["failed_at"],
+            failure_time_source=document["failure_time_source"],
+            failure_time_uncertain=document["failure_time_uncertain"],
+            aggregate_raw_binding=document["aggregate_raw_binding"],
+            aggregate_capture_binding=document["aggregate_capture_binding"],
+            component_evidence_bindings=document["component_evidence_bindings"],
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        if isinstance(exc, V32PublicSourceCollectorError):
+            raise
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_INVALID"
+        ) from exc
+    if (
+        dict(document) != rebuilt
+        or supplied != rebuilt[VALIDATION_FAILURE_DIGEST_FIELD]
+    ):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_INVALID"
+        )
+    return supplied
+
+
+def verify_durable_v32_public_source_validation_failure_v1(
+    document: Mapping[str, Any],
+    *,
+    store: LocalV32CycleSourceAdmissionStore,
+) -> str:
+    """Verify the sealed historical failure fact and every physical input."""
+
+    supplied = verify_v32_public_source_validation_failure_v1(document)
+    qualification_id = str(document["qualification_id"])
+    try:
+        sealed_receipt = store.read_document(
+            relative_ref=_validation_failure_ref(qualification_id),
+            digest_field=VALIDATION_FAILURE_DIGEST_FIELD,
+            expected_semantic_digest=supplied,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_REPLAY_INVALID"
+        ) from exc
+    if sealed_receipt != dict(document):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_REPLAY_INVALID"
+        )
+    attempt = loads_json_strict(
+        store.read_raw(relative_ref=_attempt_ref(qualification_id))
+    )
+    verify_self_digest(attempt, ATTEMPT_DIGEST_FIELD)
+    if (
+        attempt.get(ATTEMPT_DIGEST_FIELD)
+        != document["attempt_reservation_digest"]
+        or attempt.get("run_id") != document["run_id"]
+        or attempt.get("cycle_index") != document["cycle_index"]
+        or attempt.get("attempt_number") != 1
+        or attempt.get("retry_allowed") is not False
+    ):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_REPLAY_INVALID"
+        )
+
+    def verify_failure_time(
+        *, fallback_at: Any, fallback_source: str
+    ) -> None:
+        failed = _time(
+            document["failed_at"],
+            "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_REPLAY_INVALID",
+        )
+        fallback = _time(
+            fallback_at,
+            "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_REPLAY_INVALID",
+        )
+        time_source = document["failure_time_source"]
+        uncertain = document["failure_time_uncertain"]
+        if time_source == _FAILURE_TIME_ACTIVE_CLOCK:
+            valid = uncertain is False and failed >= fallback
+        else:
+            valid = (
+                time_source == fallback_source
+                and uncertain is True
+                and failed == fallback
+            )
+        if not valid:
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_REPLAY_INVALID"
+            )
+
+    if document["failure_phase"] == "PRE_AGGREGATE_RAW_VALIDATION":
+        verify_failure_time(
+            fallback_at=attempt.get("started_at"),
+            fallback_source=_FAILURE_TIME_ATTEMPT_FALLBACK,
+        )
+        if (
+            document["aggregate_raw_binding"] is not None
+            or document["aggregate_capture_binding"] is not None
+            or document["component_evidence_bindings"]
+        ):
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_REPLAY_INVALID"
+            )
+        return supplied
+    raw_binding = _raw_body_binding(
+        document["aggregate_raw_binding"],
+        "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_REPLAY_INVALID",
+        expected_ref=_raw_ref(qualification_id),
+    )
+    raw = store.read_raw(
+        relative_ref=raw_binding["relative_ref"],
+        expected_sha256=raw_binding["physical_sha256"],
+    )
+    if document["failure_phase"] == "PRE_CAPTURE_AGGREGATE_VALIDATION":
+        verify_failure_time(
+            fallback_at=attempt.get("started_at"),
+            fallback_source=_FAILURE_TIME_ATTEMPT_FALLBACK,
+        )
+        if (
+            document["aggregate_capture_binding"] is not None
+            or document["component_evidence_bindings"]
+        ):
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_REPLAY_INVALID"
+            )
+        return supplied
+    capture, capture_binding = _read_document_binding(
+        store=store,
+        relative_ref=_capture_ref(qualification_id),
+        schema_id=CAPTURE_SCHEMA_ID,
+        digest_field=CAPTURE_DIGEST_FIELD,
+    )
+    if (
+        capture_binding != document["aggregate_capture_binding"]
+        or capture.get("qualification_id") != qualification_id
+        or capture.get("run_id") != document["run_id"]
+        or capture.get("cycle_index") != document["cycle_index"]
+        or capture.get("raw_response_binding") != raw_binding
+    ):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_REPLAY_INVALID"
+        )
+    verify_failure_time(
+        fallback_at=capture.get("response_received_at"),
+        fallback_source=_FAILURE_TIME_CAPTURE_FALLBACK,
+    )
+    for component_id in _COMPONENT_ORDER:
+        expected_binding = document["component_evidence_bindings"][
+            component_id
+        ]
+        schema_id = expected_binding.get("schema_id")
+        if schema_id == COMPONENT_CAPTURE_SCHEMA_ID:
+            component_document, component_binding = _read_document_binding(
+                store=store,
+                relative_ref=_component_capture_ref(
+                    qualification_id, component_id
+                ),
+                schema_id=COMPONENT_CAPTURE_SCHEMA_ID,
+                digest_field=COMPONENT_CAPTURE_DIGEST_FIELD,
+            )
+            body_binding = _raw_body_binding(
+                component_document.get("body_binding"),
+                "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_REPLAY_INVALID",
+                expected_ref=_component_raw_ref(
+                    qualification_id, component_id
+                ),
+            )
+            body = store.read_raw(
+                relative_ref=body_binding["relative_ref"],
+                expected_sha256=body_binding["physical_sha256"],
+            )
+            if (
+                component_document.get("qualification_id")
+                != qualification_id
+                or component_document.get("component_id") != component_id
+                or component_document.get("attempt_number") != 1
+                or component_document.get("retry_allowed") is not False
+                or component_document.get("body_length_bytes") != len(body)
+                or hashlib.sha256(body).hexdigest()
+                != body_binding["semantic_digest"]
+            ):
+                raise V32PublicSourceCollectorError(
+                    "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_REPLAY_INVALID"
+                )
+        elif schema_id == COMPONENT_NO_RESPONSE_FAILURE_SCHEMA_ID:
+            component_document, component_binding = _read_document_binding(
+                store=store,
+                relative_ref=_component_no_response_failure_ref(
+                    qualification_id, component_id
+                ),
+                schema_id=COMPONENT_NO_RESPONSE_FAILURE_SCHEMA_ID,
+                digest_field=COMPONENT_NO_RESPONSE_FAILURE_DIGEST_FIELD,
+            )
+            if (
+                component_document.get("qualification_id")
+                != qualification_id
+                or component_document.get("component_id") != component_id
+                or component_document.get("attempt_number") != 1
+                or component_document.get("retry_allowed") is not False
+                or component_document.get("response_present") is not False
+                or component_document.get("body_present") is not False
+            ):
+                raise V32PublicSourceCollectorError(
+                    "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_REPLAY_INVALID"
+                )
+        else:
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_REPLAY_INVALID"
+            )
+        if component_binding != expected_binding:
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_REPLAY_INVALID"
+            )
+    return supplied
+
+
+def assess_current_v32_public_source_validation_failure_reproduction_v1(
+    document: Mapping[str, Any],
+    *,
+    store: LocalV32CycleSourceAdmissionStore,
+) -> str:
+    """Compare a sealed failure with current code without rewriting history.
+
+    A later fix can legitimately make a historical implementation failure no
+    longer reproduce.  That result is diagnostic only: the physical receipt,
+    attempt, aggregate response, and component evidence remain the authority
+    for whether the earlier failure was actually sealed.
+    """
+
+    verify_durable_v32_public_source_validation_failure_v1(
+        document, store=store
+    )
+    if document["failure_phase"] != "POST_CAPTURE_ANALYSIS_VALIDATION":
+        return "CURRENT_REPLAY_SCOPE_NOT_MATERIALIZED"
+    try:
+        qualification_id = str(document["qualification_id"])
+        raw_binding = _raw_body_binding(
+            document["aggregate_raw_binding"],
+            "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_REPLAY_INVALID",
+            expected_ref=_raw_ref(qualification_id),
+        )
+        raw = store.read_raw(
+            relative_ref=raw_binding["relative_ref"],
+            expected_sha256=raw_binding["physical_sha256"],
+        )
+        capture, _ = _read_document_binding(
+            store=store,
+            relative_ref=_capture_ref(qualification_id),
+            schema_id=CAPTURE_SCHEMA_ID,
+            digest_field=CAPTURE_DIGEST_FIELD,
+        )
+        components, _ = _component_rows(raw)
+        component_raw_bindings: dict[
+            str, Mapping[str, str] | None
+        ] = {}
+        for component_id in _COMPONENT_ORDER:
+            component_raw_bindings[component_id] = (
+                _verify_component_capture_against_aggregate_row(
+                    store=store,
+                    qualification_id=qualification_id,
+                    component=components[component_id],
+                    transaction_started_at=capture["request_started_at"],
+                    transaction_received_at=capture["response_received_at"],
+                )
+            )
+        derived = _derive_bundle(
+            raw=raw,
+            available_at=str(capture["response_received_at"]),
+            aggregate_raw_binding=raw_binding,
+            component_raw_bindings=component_raw_bindings,
+        )
+        analysis_bundle = build_v32_public_market_analysis_bundle(
+            qualification_id=qualification_id,
+            run_id=str(document["run_id"]),
+            cycle_index=int(document["cycle_index"]),
+            capture_digest=str(capture[CAPTURE_DIGEST_FIELD]),
+            aggregate_raw_binding=raw_binding,
+            component_raw_bindings=component_raw_bindings,
+            derived=derived,
+        )
+        verify_v32_public_market_analysis_bundle(analysis_bundle)
+    except (KeyError, TypeError, ValueError) as caught:
+        exc = (
+            caught
+            if isinstance(caught, V32PublicSourceCollectorError)
+            else V32PublicSourceCollectorError(
+                "V32_PUBLIC_SOURCE_ANALYSIS_BUILD_OR_VERIFY_FAILED"
+            )
+        )
+        if exc.failure_code == document["failure_code"]:
+            return "REPRODUCED_EXACT_FAILURE"
+        return "DIFFERENT_FAILURE_UNDER_CURRENT_CODE"
+    except Exception:
+        return "CURRENT_CODE_REPLAY_UNAVAILABLE"
+    return "NO_LONGER_REPRODUCES_AFTER_CODE_CHANGE"
+
+
+def recover_durable_v32_public_source_failure_v1(
+    *,
+    store: LocalV32CycleSourceAdmissionStore,
+    qualification_id: str,
+    active_authority: Mapping[str, Any],
+    expected_run_id: str | None = None,
+    expected_cycle_index: int | None = None,
+) -> dict[str, Any]:
+    """Recover the sole sealed aggregate source failure without I/O retry."""
+
+    authority_projection_digest = verify_v32_active_authority_projection(
+        active_authority
+    )
+    governing_authority_digest = str(
+        active_authority[GOVERNING_AUTHORITY_DIGEST_FIELD]
+    )
+    experiment_contract_digest = str(
+        active_authority["experiment_contract_digest"]
+    )
+    attempt = loads_json_strict(
+        store.read_raw(relative_ref=_attempt_ref(qualification_id))
+    )
+    verify_self_digest(attempt, ATTEMPT_DIGEST_FIELD)
+    if (
+        attempt.get("qualification_id") != qualification_id
+        or attempt.get(ACTIVE_AUTHORITY_PROJECTION_DIGEST_FIELD)
+        != authority_projection_digest
+        or attempt.get(GOVERNING_AUTHORITY_DIGEST_FIELD)
+        != governing_authority_digest
+        or attempt.get("experiment_contract_digest")
+        != experiment_contract_digest
+        or attempt.get("run_id")
+        != active_authority.get("authorized_run_id")
+        or (
+            expected_run_id is not None
+            and attempt.get("run_id") != expected_run_id
+        )
+        or (
+            expected_cycle_index is not None
+            and attempt.get("cycle_index") != expected_cycle_index
+        )
+    ):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_DURABLE_FAILURE_AUTHORITY_INVALID"
+        )
+
+    candidates = (
+        (
+            _validation_failure_ref(qualification_id),
+            VALIDATION_FAILURE_SCHEMA_ID,
+            VALIDATION_FAILURE_DIGEST_FIELD,
+            verify_durable_v32_public_source_validation_failure_v1,
+        ),
+        (
+            _transport_failure_ref(qualification_id),
+            TRANSPORT_FAILURE_SCHEMA_ID,
+            TRANSPORT_FAILURE_DIGEST_FIELD,
+            verify_durable_v32_public_source_transport_failure_v1,
+        ),
+    )
+    present = [
+        candidate
+        for candidate in candidates
+        if store.artifact_exists(relative_ref=candidate[0])
+    ]
+    if len(present) != 1:
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_DURABLE_FAILURE_SET_INVALID"
+        )
+    relative_ref, schema_id, digest_field, verifier = present[0]
+    document, binding = _read_document_binding(
+        store=store,
+        relative_ref=relative_ref,
+        schema_id=schema_id,
+        digest_field=digest_field,
+    )
+    if schema_id == VALIDATION_FAILURE_SCHEMA_ID:
+        reproduction_status = (
+            assess_current_v32_public_source_validation_failure_reproduction_v1(
+                document, store=store
+            )
+        )
+    else:
+        verifier(document, store=store)
+        reproduction_status = "NOT_APPLICABLE_TRANSPORT_FAILURE"
+    if (
+        document.get("qualification_id") != qualification_id
+        or (
+            expected_run_id is not None
+            and document.get("run_id") != expected_run_id
+        )
+        or (
+            expected_cycle_index is not None
+            and document.get("cycle_index") != expected_cycle_index
+        )
+    ):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_DURABLE_FAILURE_IDENTITY_INVALID"
+        )
+    return {
+        "failure": document,
+        "failure_evidence_binding": binding,
+        "current_reproduction_status": reproduction_status,
+    }
 
 
 def _component_rows(raw: bytes) -> tuple[dict[str, dict[str, Any]], str]:
@@ -2232,7 +3272,7 @@ def _axis_source_assessment(
     return self_digest(
         {
             "schema_id": AXIS_SOURCE_ASSESSMENT_SCHEMA_ID,
-            "schema_version": "1.0.0",
+            "schema_version": AXIS_SOURCE_ASSESSMENT_SCHEMA_VERSION,
             "axis_id": axis_id,
             "source_kind": source_kind,
             "evidence_role": evidence_role,
@@ -2265,7 +3305,7 @@ def _axis_row(
     return self_digest(
         {
             "schema_id": AXIS_EVIDENCE_SCHEMA_ID,
-            "schema_version": "1.0.0",
+            "schema_version": AXIS_EVIDENCE_SCHEMA_VERSION,
             "axis_id": axis_id,
             "status": status,
             "admission_status": admission_status,
@@ -2291,7 +3331,7 @@ def _axis_row(
 def _build_axis_rows(
     *,
     component_statuses: Mapping[str, str],
-    observed_at: str,
+    component_observed_at: Mapping[str, str],
     available_at: str,
     raw_sha256: str,
 ) -> tuple[list[dict[str, Any]], str]:
@@ -2331,7 +3371,22 @@ def _build_axis_rows(
         if axis_admitted:
             status = "OBSERVED"
             admission_status = "ADMITTED"
-            axis_observed_at = observed_at
+            if any(
+                component_id not in component_observed_at
+                for component_id in source_components
+            ):
+                raise V32PublicSourceCollectorError(
+                    "V32_PUBLIC_SOURCE_AXIS_COMPONENT_TIME_MISSING"
+                )
+            axis_observed_at = _time_text(
+                max(
+                    _time(
+                        component_observed_at[component_id],
+                        "V32_PUBLIC_SOURCE_AXIS_COMPONENT_TIME_INVALID",
+                    )
+                    for component_id in source_components
+                )
+            )
             claim_ceiling = "ADMITTED_SOURCE_COVERAGE_NOT_DIRECTIONAL_STATE"
             reason_code = None
         else:
@@ -2408,6 +3463,180 @@ def _build_axis_rows(
     return rows, registry_digest
 
 
+_BAR_DATUM_ID = re.compile(
+    r"^bar-(15m|1h|4h|1d)-([1-9][0-9]*)-"
+    r"(open|high|low|close|volume|range-pct|return-pct)$"
+)
+
+
+def _datum_contract(
+    datum_id: Any,
+) -> tuple[str, str, str, str, str, str, bool]:
+    if not isinstance(datum_id, str):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_DATUM_CONTRACT_INVALID"
+        )
+    fixed = _FIXED_DATUM_CONTRACTS.get(datum_id)
+    if fixed is not None:
+        return fixed
+    matched = _BAR_DATUM_ID.fullmatch(datum_id)
+    if matched is None:
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_DATUM_CONTRACT_INVALID"
+        )
+    timeframe, _, suffix = matched.groups()
+    component_id = _TIMEFRAME_COMPONENT[timeframe.upper()]
+    if suffix in {"open", "high", "low", "close"}:
+        return (
+            f"CLOSED_BAR_{suffix.upper()}",
+            "OBSERVED",
+            "USDT_PER_BTC",
+            component_id,
+            "DIRECT_PUBLIC_FIELD",
+            "POSITIVE_DECIMAL",
+            False,
+        )
+    if suffix == "volume":
+        return (
+            "CLOSED_BAR_VOLUME",
+            "OBSERVED",
+            "CONTRACTS",
+            component_id,
+            "DIRECT_PUBLIC_FIELD",
+            "NONNEGATIVE_DECIMAL",
+            False,
+        )
+    if suffix == "range-pct":
+        return (
+            "CLOSED_BAR_RANGE_PCT",
+            "DERIVED",
+            "PERCENT",
+            component_id,
+            "DERIVED_FROM_SAME_CLOSED_BAR",
+            "NONNEGATIVE_DECIMAL",
+            False,
+        )
+    return (
+        "CLOSED_BAR_RETURN_PCT",
+        "DERIVED",
+        "PERCENT",
+        component_id,
+        "DERIVED_FROM_TWO_CLOSED_BARS",
+        "FINITE_DECIMAL",
+        False,
+    )
+
+
+def _validate_datum_semantic_contract(
+    *,
+    datum_id: Any,
+    metric_kind: Any,
+    status: Any,
+    value: Any,
+    unit: Any,
+    source_component_id: Any,
+    source_event_id: Any,
+    derivation: Any,
+    effective_at: Any,
+    dependency_group_ids: Any,
+) -> None:
+    (
+        expected_metric,
+        materialized_status,
+        expected_unit,
+        expected_component,
+        expected_derivation,
+        value_kind,
+        permits_effective_at,
+    ) = _datum_contract(datum_id)
+    invalid = (
+        metric_kind != expected_metric
+        or source_component_id != expected_component
+        or source_event_id
+        != f"okx-public-request:{expected_component.lower()}"
+        or not isinstance(dependency_group_ids, Sequence)
+        or isinstance(dependency_group_ids, (str, bytes))
+        or "VENUE:OKX" not in dependency_group_ids
+        or f"REQUEST:{expected_component}" not in dependency_group_ids
+    )
+    if status == "UNKNOWN":
+        invalid = invalid or (
+            expected_component not in _OPTIONAL_COMPONENTS
+            or value is not None
+            or unit is not None
+            or derivation != "NOT_DERIVED_SOURCE_UNKNOWN"
+            or effective_at is not None
+            or f"UNIT_HINT:{expected_unit}" not in dependency_group_ids
+        )
+    else:
+        invalid = invalid or (
+            status != materialized_status
+            or unit != expected_unit
+            or derivation != expected_derivation
+            or isinstance(effective_at, str) != permits_effective_at
+            or not isinstance(value, str)
+            or not value
+        )
+    if invalid:
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_DATUM_CONTRACT_INVALID"
+        )
+    if status == "UNKNOWN":
+        return
+    try:
+        if value_kind == "POSITIVE_INTEGER":
+            normalized = str(
+                _milliseconds(
+                    value, "V32_PUBLIC_SOURCE_DATUM_CONTRACT_INVALID"
+                )
+            )
+        elif value_kind == "TRADE_TRUNCATION_STATUS":
+            if value not in {
+                "POSSIBLY_TRUNCATED_AT_REQUEST_LIMIT",
+                "NOT_REQUEST_LIMIT_SATURATED",
+            }:
+                raise V32PublicSourceCollectorError(
+                    "V32_PUBLIC_SOURCE_DATUM_CONTRACT_INVALID"
+                )
+            normalized = value
+        else:
+            normalized = _decimal(
+                value,
+                "V32_PUBLIC_SOURCE_DATUM_CONTRACT_INVALID",
+                positive=value_kind == "POSITIVE_DECIMAL",
+                nonnegative=value_kind == "NONNEGATIVE_DECIMAL",
+            )
+            parsed = Decimal(normalized)
+            if (
+                value_kind == "RATIO_NEG1_TO_1"
+                and not Decimal("-1") <= parsed <= Decimal("1")
+            ) or (
+                value_kind == "INDEX_0_100"
+                and not Decimal("0") <= parsed <= Decimal("100")
+            ):
+                raise V32PublicSourceCollectorError(
+                    "V32_PUBLIC_SOURCE_DATUM_CONTRACT_INVALID"
+                )
+        if normalized != value:
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_SOURCE_DATUM_CONTRACT_INVALID"
+            )
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        if isinstance(exc, V32PublicSourceCollectorError):
+            raise
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_DATUM_CONTRACT_INVALID"
+        ) from exc
+    if (
+        datum_id == "book-top5-imbalance"
+        and _BOOK_TOP5_IMBALANCE_REPLAY_DEPENDENCY
+        not in dependency_group_ids
+    ):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_DATUM_CONTRACT_INVALID"
+        )
+
+
 def _datum(
     *,
     datum_id: str,
@@ -2423,13 +3652,105 @@ def _datum(
     dependency_group_ids: Sequence[str],
     reason_code: str | None,
     derivation: str,
+    provider_observed_at: str | None,
+    provider_clock_reference_at: str | None,
+    effective_at: str | None = None,
 ) -> dict[str, Any]:
+    _validate_datum_semantic_contract(
+        datum_id=datum_id,
+        metric_kind=metric_kind,
+        status=status,
+        value=value,
+        unit=unit,
+        source_component_id=source_component_id,
+        source_event_id=source_event_id,
+        derivation=derivation,
+        effective_at=effective_at,
+        dependency_group_ids=dependency_group_ids,
+    )
+    available = _time(available_at, "V32_PUBLIC_SOURCE_DATUM_INVALID")
+    observed = (
+        None
+        if observed_at is None
+        else _time(observed_at, "V32_PUBLIC_SOURCE_DATUM_INVALID")
+    )
+    provider = (
+        None
+        if provider_observed_at is None
+        else _time(
+            provider_observed_at, "V32_PUBLIC_SOURCE_DATUM_INVALID"
+        )
+    )
+    clock_reference = (
+        None
+        if provider_clock_reference_at is None
+        else _time(
+            provider_clock_reference_at,
+            "V32_PUBLIC_SOURCE_DATUM_INVALID",
+        )
+    )
+    if effective_at is not None:
+        _time(effective_at, "V32_PUBLIC_SOURCE_DATUM_INVALID")
+    provider_ahead_ms: int | None
+    clock_status: str
+    if status == "UNKNOWN":
+        provider_ahead_ms = None
+        clock_status = "UNKNOWN"
+    elif provider is None:
+        provider_ahead_ms = None
+        clock_status = "LOCAL_CAPTURE_NO_PROVIDER_CLOCK"
+    else:
+        if clock_reference is None:
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_SOURCE_DATUM_INVALID"
+            )
+        ahead = provider - clock_reference
+        ahead_microseconds = max(0, ahead // timedelta(microseconds=1))
+        provider_ahead_ms = (ahead_microseconds + 999) // 1000
+        clock_status = (
+            "WITHIN_BOUND_PROVIDER_AHEAD_NORMALIZED_TO_SOURCE_CLOCK"
+            if provider_ahead_ms > 0
+            else "PROVIDER_NOT_AHEAD"
+        )
     if (
         status not in {"OBSERVED", "DERIVED", "UNKNOWN"}
         or (status == "UNKNOWN") != (value is None)
         or (status == "UNKNOWN") != (unit is None)
         or (status == "UNKNOWN") != (reason_code is not None)
         or (status == "UNKNOWN") != (observed_at is None)
+        or (
+            status == "UNKNOWN"
+            and (
+                provider_observed_at is not None
+                or provider_clock_reference_at is not None
+                or effective_at is not None
+            )
+        )
+        or (
+            status != "UNKNOWN"
+            and (
+                observed is None
+                or observed > available
+                or (
+                    provider is None
+                    and (
+                        clock_reference is not None
+                        or observed != available
+                    )
+                )
+                or (
+                    provider is not None
+                    and (
+                        clock_reference is None
+                        or clock_reference > available
+                        or provider_ahead_ms is None
+                        or provider_ahead_ms
+                        > MAX_PROVIDER_CLOCK_AHEAD_MILLISECONDS
+                        or observed != min(provider, clock_reference)
+                    )
+                )
+            )
+        )
     ):
         raise V32PublicSourceCollectorError(
             "V32_PUBLIC_SOURCE_DATUM_INVALID"
@@ -2437,7 +3758,7 @@ def _datum(
     return self_digest(
         {
             "schema_id": PIT_DATUM_SCHEMA_ID,
-            "schema_version": "1.0.0",
+            "schema_version": PIT_DATUM_SCHEMA_VERSION,
             "datum_id": datum_id,
             "instrument_id": OKX_INSTRUMENT_ID,
             "metric_kind": metric_kind,
@@ -2445,6 +3766,10 @@ def _datum(
             "value": value,
             "unit": unit,
             "observed_at": observed_at,
+            "provider_observed_at": provider_observed_at,
+            "effective_at": effective_at,
+            "provider_clock_ahead_milliseconds": provider_ahead_ms,
+            "clock_uncertainty_status": clock_status,
             "available_at": available_at,
             "source_component_id": source_component_id,
             "source_event_id": source_event_id,
@@ -2470,7 +3795,7 @@ def _event(
     return self_digest(
         {
             "schema_id": INFORMATION_EVENT_SCHEMA_ID,
-            "schema_version": "1.0.0",
+            "schema_version": INFORMATION_EVENT_SCHEMA_VERSION,
             "event_id": f"okx-public-request:{component_id.lower()}",
             "venue": "OKX",
             "instrument_id": OKX_INSTRUMENT_ID,
@@ -2525,15 +3850,32 @@ def _parse_candles(
         raise V32PublicSourceCollectorError(
             "V32_PUBLIC_SOURCE_CLOSED_BAR_INVALID"
         )
+    query_limit = component.get("query", {}).get("limit")
+    if (
+        not isinstance(query_limit, str)
+        or not query_limit.isdigit()
+        or int(query_limit) <= 0
+        or len(root["data"]) > int(query_limit)
+    ):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_SOURCE_CLOSED_BAR_INVALID"
+        )
     interval = _TIMEFRAME_INTERVAL_MS[timeframe]
     output: list[tuple[int, str, str, str, str, str]] = []
     for row in root["data"]:
         if (
             not isinstance(row, list)
             or len(row) < 9
-            or row[8] != "1"
             or any(not isinstance(value, str) for value in row[:9])
         ):
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_SOURCE_CLOSED_BAR_INVALID"
+            )
+        if row[8] not in {"0", "1"}:
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_SOURCE_CLOSED_BAR_INVALID"
+            )
+        if row[8] == "0":
             continue
         opened = _milliseconds(row[0], "V32_PUBLIC_SOURCE_CLOSED_BAR_INVALID")
         opened_price = _decimal(
@@ -2566,6 +3908,12 @@ def _parse_candles(
     if (
         len(output) < 20
         or len({row[0] for row in output}) != len(output)
+        or any(
+            current[0] - previous[0] != interval
+            for previous, current in zip(output, output[1:])
+        )
+        or output[-1][0] + interval
+        != (server_time_ms // interval) * interval
     ):
         raise V32PublicSourceCollectorError(
             "V32_PUBLIC_SOURCE_CLOSED_BAR_COVERAGE_INVALID"
@@ -2626,14 +3974,40 @@ def _derive_bundle(
     event_by_component = {row["component_id"]: row for row in events}
     datums: list[dict[str, Any]] = []
 
-    def component_received_ms(component_id: str) -> int:
-        return int(
-            _time(
-                components[component_id]["response_received_at"],
-                "V32_PUBLIC_SOURCE_COMPONENT_TIME_INVALID",
-            ).timestamp()
-            * 1000
+    def provider_time_fields(
+        *,
+        component_id: str,
+        provider_ms: int,
+        stale_after_ms: int | None,
+    ) -> tuple[str, str, datetime]:
+        received = _time(
+            components[component_id]["response_received_at"],
+            "V32_PUBLIC_SOURCE_COMPONENT_TIME_INVALID",
         )
+        provider = datetime.fromtimestamp(provider_ms / 1000, tz=UTC)
+        ahead = provider - received
+        ahead_microseconds = max(0, ahead // timedelta(microseconds=1))
+        ahead_ms = (ahead_microseconds + 999) // 1000
+        if ahead_ms > MAX_PROVIDER_CLOCK_AHEAD_MILLISECONDS:
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_SOURCE_PROVIDER_TIME_TRAVEL"
+            )
+        normalized = min(provider, received)
+        if (
+            stale_after_ms is not None
+            and outer_available - normalized
+            > timedelta(milliseconds=stale_after_ms)
+        ):
+            raise V32PublicSourceCollectorError(
+                f"V32_PUBLIC_SOURCE_COMPONENT_STALE:{component_id}"
+            )
+        provider_text = _time_text(provider)
+        normalized_text = (
+            components[component_id]["response_received_at"]
+            if provider > received
+            else provider_text
+        )
+        return normalized_text, provider_text, normalized
 
     def observed_datum(
         *,
@@ -2645,8 +4019,25 @@ def _derive_bundle(
         component_id: str,
         dependencies: Sequence[str] = (),
         derivation: str = "DIRECT_PUBLIC_FIELD",
+        provider_observed_at: str | None = None,
+        effective_at: str | None = None,
+        local_capture_clock: bool = False,
     ) -> None:
         event = event_by_component[component_id]
+        provider_time = (
+            None
+            if local_capture_clock
+            else (
+                observed_at
+                if provider_observed_at is None
+                else provider_observed_at
+            )
+        )
+        datum_available_at = (
+            event["available_at"]
+            if derivation == "DIRECT_PUBLIC_FIELD"
+            else available_at
+        )
         datums.append(
             _datum(
                 datum_id=datum_id,
@@ -2655,7 +4046,7 @@ def _derive_bundle(
                 value=value,
                 unit=unit,
                 observed_at=observed_at,
-                available_at=event["available_at"],
+                available_at=datum_available_at,
                 source_component_id=component_id,
                 source_event_id=event["event_id"],
                 raw_binding=component_raw_bindings[component_id],
@@ -2666,6 +4057,11 @@ def _derive_bundle(
                 ],
                 reason_code=None,
                 derivation=derivation,
+                provider_observed_at=provider_time,
+                provider_clock_reference_at=(
+                    None if provider_time is None else event["available_at"]
+                ),
+                effective_at=effective_at,
             )
         )
 
@@ -2692,6 +4088,9 @@ def _derive_bundle(
                 ],
                 reason_code=str(components[component_id]["error_code"]),
                 derivation="NOT_DERIVED_SOURCE_UNKNOWN",
+                provider_observed_at=None,
+                provider_clock_reference_at=None,
+                effective_at=None,
             )
         )
 
@@ -2706,18 +4105,20 @@ def _derive_bundle(
     server_time_ms = _milliseconds(
         server_rows[0].get("ts"), "V32_PUBLIC_SOURCE_SERVER_TIME_INVALID"
     )
-    if server_time_ms > component_received_ms("SERVER_TIME"):
-        raise V32PublicSourceCollectorError(
-            "V32_PUBLIC_SOURCE_PROVIDER_TIME_TRAVEL"
-        )
+    server_observed_at, server_provider_at, _ = provider_time_fields(
+        component_id="SERVER_TIME",
+        provider_ms=server_time_ms,
+        stale_after_ms=MAX_REALTIME_COMPONENT_STALENESS_MILLISECONDS,
+    )
     _require_queries(components, server_time_ms=server_time_ms)
-    server_time = _time_text(datetime.fromtimestamp(server_time_ms / 1000, tz=UTC))
+    server_time = server_provider_at
     observed_datum(
         datum_id="okx-server-time-ms",
         metric_kind="PROVIDER_SERVER_TIME",
         value=str(server_time_ms),
         unit="UNIX_MS",
-        observed_at=server_time,
+        observed_at=server_observed_at,
+        provider_observed_at=server_provider_at,
         component_id="SERVER_TIME",
     )
 
@@ -2752,8 +4153,10 @@ def _derive_bundle(
                 positive=True,
             ),
             unit=unit,
-            observed_at=server_time,
+            observed_at=str(components["INSTRUMENT"]["response_received_at"]),
             component_id="INSTRUMENT",
+            local_capture_clock=True,
+            dependencies=["CLOCK:LOCAL_CAPTURE_NO_PROVIDER_SNAPSHOT_TIME"],
         )
 
     ticker_rows = _okx_rows(
@@ -2766,11 +4169,11 @@ def _derive_bundle(
     ticker_time_ms = _milliseconds(
         ticker.get("ts"), "V32_PUBLIC_SOURCE_TICKER_INVALID"
     )
-    if ticker_time_ms > component_received_ms("TICKER"):
-        raise V32PublicSourceCollectorError(
-            "V32_PUBLIC_SOURCE_PROVIDER_TIME_TRAVEL"
-        )
-    ticker_time = _time_text(datetime.fromtimestamp(ticker_time_ms / 1000, tz=UTC))
+    ticker_time, ticker_provider_time, _ = provider_time_fields(
+        component_id="TICKER",
+        provider_ms=ticker_time_ms,
+        stale_after_ms=MAX_REALTIME_COMPONENT_STALENESS_MILLISECONDS,
+    )
     for field, datum_id, unit, positive in (
         ("last", "ticker-last", "USDT_PER_BTC", True),
         ("bidPx", "ticker-best-bid", "USDT_PER_BTC", True),
@@ -2789,6 +4192,7 @@ def _derive_bundle(
             ),
             unit=unit,
             observed_at=ticker_time,
+            provider_observed_at=ticker_provider_time,
             component_id="TICKER",
         )
 
@@ -2806,22 +4210,25 @@ def _derive_bundle(
     mark_time_ms = _milliseconds(
         mark_rows[0].get("ts"), "V32_PUBLIC_SOURCE_MARK_PRICE_INVALID"
     )
-    if mark_time_ms > component_received_ms("MARK_PRICE"):
-        raise V32PublicSourceCollectorError(
-            "V32_PUBLIC_SOURCE_PROVIDER_TIME_TRAVEL"
-        )
-    mark_time = _time_text(datetime.fromtimestamp(mark_time_ms / 1000, tz=UTC))
+    mark_time, mark_provider_time, _ = provider_time_fields(
+        component_id="MARK_PRICE",
+        provider_ms=mark_time_ms,
+        stale_after_ms=MAX_REALTIME_COMPONENT_STALENESS_MILLISECONDS,
+    )
     observed_datum(
         datum_id="mark-price",
         metric_kind="PUBLIC_MARK_PRICE",
         value=mark_price,
         unit="USDT_PER_BTC",
         observed_at=mark_time,
+        provider_observed_at=mark_provider_time,
         component_id="MARK_PRICE",
     )
 
     bar_series: dict[str, list[dict[str, Any]]] = {}
     latest_close_ms: dict[str, int] = {}
+    latest_close_observed_at: dict[str, str] = {}
+    latest_close_provider_at: dict[str, str] = {}
     for timeframe, component_id in _TIMEFRAME_COMPONENT.items():
         bars = _parse_candles(
             component=components[component_id],
@@ -2829,17 +4236,14 @@ def _derive_bundle(
             server_time_ms=server_time_ms,
         )
         interval = _TIMEFRAME_INTERVAL_MS[timeframe]
-        if any(
-            opened + interval > component_received_ms(component_id)
-            for opened, *_ in bars
-        ):
-            raise V32PublicSourceCollectorError(
-                "V32_PUBLIC_SOURCE_PROVIDER_TIME_TRAVEL"
-            )
         series: list[dict[str, Any]] = []
         for index, (opened, open_value, high, low, close, volume) in enumerate(bars):
             close_ms = opened + interval
-            observed_at = _time_text(datetime.fromtimestamp(close_ms / 1000, tz=UTC))
+            observed_at, provider_observed_at, _ = provider_time_fields(
+                component_id=component_id,
+                provider_ms=close_ms,
+                stale_after_ms=None,
+            )
             bar_dependency = f"BAR:{timeframe}:{opened}"
             for metric, value, unit in (
                 ("OPEN", open_value, "USDT_PER_BTC"),
@@ -2854,6 +4258,7 @@ def _derive_bundle(
                     value=value,
                     unit=unit,
                     observed_at=observed_at,
+                    provider_observed_at=provider_observed_at,
                     component_id=component_id,
                     dependencies=[f"TIMEFRAME:{timeframe}", bar_dependency],
                 )
@@ -2866,6 +4271,7 @@ def _derive_bundle(
                 value=canonical_decimal(range_pct),
                 unit="PERCENT",
                 observed_at=observed_at,
+                provider_observed_at=provider_observed_at,
                 component_id=component_id,
                 dependencies=[f"TIMEFRAME:{timeframe}", bar_dependency],
                 derivation="DERIVED_FROM_SAME_CLOSED_BAR",
@@ -2881,6 +4287,7 @@ def _derive_bundle(
                     value=canonical_decimal(return_pct),
                     unit="PERCENT",
                     observed_at=observed_at,
+                    provider_observed_at=provider_observed_at,
                     component_id=component_id,
                     dependencies=[
                         f"TIMEFRAME:{timeframe}",
@@ -2901,75 +4308,163 @@ def _derive_bundle(
                     "confirmed_closed": True,
                 }
             )
+            if index == len(bars) - 1:
+                latest_close_observed_at[timeframe] = observed_at
+                latest_close_provider_at[timeframe] = provider_observed_at
         latest_close_ms[timeframe] = series[-1]["close_time_ms"]
         observed_datum(
             datum_id=f"rsi14-{timeframe.lower()}",
             metric_kind="SIMPLE_RSI14_CLOSED_BARS",
             value=_simple_rsi14([row["close"] for row in series]),
             unit="INDEX_0_100",
-            observed_at=_time_text(
-                datetime.fromtimestamp(series[-1]["close_time_ms"] / 1000, tz=UTC)
-            ),
+            observed_at=latest_close_observed_at[timeframe],
+            provider_observed_at=latest_close_provider_at[timeframe],
             component_id=component_id,
             dependencies=[f"TIMEFRAME:{timeframe}", "WINDOW:CLOSED_BARS_15"],
             derivation="DERIVED_SIMPLE_RSI14_NOT_PREDICTION",
         )
         bar_series[timeframe] = series
 
-    optional_specs = {
-        "OPEN_INTEREST": (
-            "open-interest-btc",
-            "PUBLIC_OPEN_INTEREST_LEVEL",
-            "BTC",
-        ),
-        "FUNDING_RATE": (
-            "funding-rate",
-            "PUBLIC_FUNDING_RATE",
-            "RATE",
-        ),
-    }
-    optional_times: list[int] = []
-    for component_id, (datum_id, metric_kind, unit) in optional_specs.items():
-        component = components[component_id]
-        if component["status"] == "UNKNOWN":
+    open_interest_component = components["OPEN_INTEREST"]
+    if open_interest_component["status"] == "UNKNOWN":
+        unknown_datum(
+            datum_id="open-interest-btc",
+            metric_kind="PUBLIC_OPEN_INTEREST_LEVEL",
+            unit_hint="BTC",
+            component_id="OPEN_INTEREST",
+        )
+    else:
+        open_interest_rows = _okx_rows(
+            str(open_interest_component["body_utf8"]),
+            "V32_PUBLIC_SOURCE_OPEN_INTEREST_INVALID",
+        )
+        if (
+            len(open_interest_rows) != 1
+            or open_interest_rows[0].get("instId") != OKX_INSTRUMENT_ID
+        ):
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_SOURCE_OPEN_INTEREST_INVALID"
+            )
+        open_interest_value = _decimal(
+            open_interest_rows[0].get("oiCcy"),
+            "V32_PUBLIC_SOURCE_OPEN_INTEREST_INVALID",
+            nonnegative=True,
+        )
+        open_interest_ms = _milliseconds(
+            open_interest_rows[0].get("ts"),
+            "V32_PUBLIC_SOURCE_OPEN_INTEREST_INVALID",
+        )
+        (
+            open_interest_time,
+            open_interest_provider_time,
+            _,
+        ) = provider_time_fields(
+            component_id="OPEN_INTEREST",
+            provider_ms=open_interest_ms,
+            stale_after_ms=MAX_REALTIME_COMPONENT_STALENESS_MILLISECONDS,
+        )
+        observed_datum(
+            datum_id="open-interest-btc",
+            metric_kind="PUBLIC_OPEN_INTEREST_LEVEL",
+            value=open_interest_value,
+            unit="BTC",
+            observed_at=open_interest_time,
+            provider_observed_at=open_interest_provider_time,
+            component_id="OPEN_INTEREST",
+        )
+
+    funding_component = components["FUNDING_RATE"]
+    if funding_component["status"] == "UNKNOWN":
+        for datum_id, metric_kind, unit_hint in (
+            ("funding-rate", "PUBLIC_FUNDING_RATE", "RATE"),
+            (
+                "next-funding-settlement-time-ms",
+                "PUBLIC_NEXT_FUNDING_SETTLEMENT_SCHEDULE",
+                "UNIX_MS",
+            ),
+        ):
             unknown_datum(
                 datum_id=datum_id,
                 metric_kind=metric_kind,
-                unit_hint=unit,
-                component_id=component_id,
+                unit_hint=unit_hint,
+                component_id="FUNDING_RATE",
             )
-            continue
-        rows = _okx_rows(
-            str(component["body_utf8"]),
-            f"V32_PUBLIC_SOURCE_{component_id}_INVALID",
+    else:
+        funding_rows = _okx_rows(
+            str(funding_component["body_utf8"]),
+            "V32_PUBLIC_SOURCE_FUNDING_RATE_INVALID",
         )
-        if len(rows) != 1 or rows[0].get("instId") != OKX_INSTRUMENT_ID:
+        if (
+            len(funding_rows) != 1
+            or funding_rows[0].get("instId") != OKX_INSTRUMENT_ID
+        ):
             raise V32PublicSourceCollectorError(
-                f"V32_PUBLIC_SOURCE_{component_id}_INVALID"
+                "V32_PUBLIC_SOURCE_FUNDING_RATE_INVALID"
             )
-        field = "oiCcy" if component_id == "OPEN_INTEREST" else "fundingRate"
-        timestamp_field = "ts" if component_id == "OPEN_INTEREST" else "fundingTime"
-        value = _decimal(
-            rows[0].get(field),
-            f"V32_PUBLIC_SOURCE_{component_id}_INVALID",
-            nonnegative=component_id == "OPEN_INTEREST",
+        funding_row = funding_rows[0]
+        funding_value = _decimal(
+            funding_row.get("fundingRate"),
+            "V32_PUBLIC_SOURCE_FUNDING_RATE_INVALID",
         )
-        observed_ms = _milliseconds(
-            rows[0].get(timestamp_field),
-            f"V32_PUBLIC_SOURCE_{component_id}_INVALID",
+        funding_observed_ms = _milliseconds(
+            funding_row.get("ts"),
+            "V32_PUBLIC_SOURCE_FUNDING_RATE_INVALID",
         )
-        if observed_ms > component_received_ms(component_id):
+        funding_effective_ms = _milliseconds(
+            funding_row.get("fundingTime"),
+            "V32_PUBLIC_SOURCE_FUNDING_RATE_INVALID",
+        )
+        next_funding_effective_ms = _milliseconds(
+            funding_row.get("nextFundingTime"),
+            "V32_PUBLIC_SOURCE_FUNDING_RATE_INVALID",
+        )
+        if not (
+            funding_observed_ms
+            <= funding_effective_ms
+            < next_funding_effective_ms
+        ):
             raise V32PublicSourceCollectorError(
-                "V32_PUBLIC_SOURCE_PROVIDER_TIME_TRAVEL"
+                "V32_PUBLIC_SOURCE_FUNDING_RATE_INVALID"
             )
-        optional_times.append(observed_ms)
+        (
+            funding_observed_at,
+            funding_provider_observed_at,
+            _,
+        ) = provider_time_fields(
+            component_id="FUNDING_RATE",
+            provider_ms=funding_observed_ms,
+            stale_after_ms=MAX_FUNDING_COMPONENT_STALENESS_MILLISECONDS,
+        )
+        funding_effective_at = _time_text(
+            datetime.fromtimestamp(funding_effective_ms / 1000, tz=UTC)
+        )
+        next_funding_effective_at = _time_text(
+            datetime.fromtimestamp(next_funding_effective_ms / 1000, tz=UTC)
+        )
         observed_datum(
-            datum_id=datum_id,
-            metric_kind=metric_kind,
-            value=value,
-            unit=unit,
-            observed_at=_time_text(datetime.fromtimestamp(observed_ms / 1000, tz=UTC)),
-            component_id=component_id,
+            datum_id="funding-rate",
+            metric_kind="PUBLIC_FUNDING_RATE",
+            value=funding_value,
+            unit="RATE",
+            observed_at=funding_observed_at,
+            provider_observed_at=funding_provider_observed_at,
+            effective_at=funding_effective_at,
+            component_id="FUNDING_RATE",
+            dependencies=[
+                "SEMANTICS:CURRENT_PERIOD_INDICATIVE_NOT_REALIZED_SETTLEMENT",
+                "TIME_ROLE:FUNDING_TIME_IS_EFFECTIVE_NOT_OBSERVED",
+            ],
+        )
+        observed_datum(
+            datum_id="next-funding-settlement-time-ms",
+            metric_kind="PUBLIC_NEXT_FUNDING_SETTLEMENT_SCHEDULE",
+            value=str(next_funding_effective_ms),
+            unit="UNIX_MS",
+            observed_at=funding_observed_at,
+            provider_observed_at=funding_provider_observed_at,
+            effective_at=next_funding_effective_at,
+            component_id="FUNDING_RATE",
+            dependencies=["TIME_ROLE:FUTURE_SCHEDULE_NOT_OBSERVATION_TIME"],
         )
 
     book_component = components["ORDER_BOOK"]
@@ -2994,31 +4489,52 @@ def _derive_bundle(
             raise V32PublicSourceCollectorError("V32_PUBLIC_SOURCE_ORDER_BOOK_INVALID")
         book = book_rows[0]
         bids, asks = book.get("bids"), book.get("asks")
-        if not isinstance(bids, list) or not isinstance(asks, list) or not bids or not asks:
+        if (
+            not isinstance(bids, list)
+            or not isinstance(asks, list)
+            or not 5 <= len(bids) <= 50
+            or not 5 <= len(asks) <= 50
+            or any(
+                not isinstance(row, list) or len(row) < 2
+                for row in [*bids, *asks]
+            )
+        ):
             raise V32PublicSourceCollectorError("V32_PUBLIC_SOURCE_ORDER_BOOK_INVALID")
         try:
-            bid_rows = [
+            all_bid_rows = [
                 (
                     _decimal(row[0], "V32_PUBLIC_SOURCE_ORDER_BOOK_INVALID", positive=True),
                     _decimal(row[1], "V32_PUBLIC_SOURCE_ORDER_BOOK_INVALID", nonnegative=True),
                 )
-                for row in bids[:5]
+                for row in bids
             ]
-            ask_rows = [
+            all_ask_rows = [
                 (
                     _decimal(row[0], "V32_PUBLIC_SOURCE_ORDER_BOOK_INVALID", positive=True),
                     _decimal(row[1], "V32_PUBLIC_SOURCE_ORDER_BOOK_INVALID", nonnegative=True),
                 )
-                for row in asks[:5]
+                for row in asks
             ]
         except (IndexError, TypeError) as exc:
             raise V32PublicSourceCollectorError("V32_PUBLIC_SOURCE_ORDER_BOOK_INVALID") from exc
-        book_time_ms = _milliseconds(book.get("ts"), "V32_PUBLIC_SOURCE_ORDER_BOOK_INVALID")
-        if book_time_ms > component_received_ms("ORDER_BOOK"):
+        if any(
+            Decimal(previous[0]) <= Decimal(current[0])
+            for previous, current in zip(all_bid_rows, all_bid_rows[1:])
+        ) or any(
+            Decimal(previous[0]) >= Decimal(current[0])
+            for previous, current in zip(all_ask_rows, all_ask_rows[1:])
+        ):
             raise V32PublicSourceCollectorError(
-                "V32_PUBLIC_SOURCE_PROVIDER_TIME_TRAVEL"
+                "V32_PUBLIC_SOURCE_ORDER_BOOK_INVALID"
             )
-        optional_times.append(book_time_ms)
+        bid_rows = all_bid_rows[:5]
+        ask_rows = all_ask_rows[:5]
+        book_time_ms = _milliseconds(book.get("ts"), "V32_PUBLIC_SOURCE_ORDER_BOOK_INVALID")
+        book_time, book_provider_time, _ = provider_time_fields(
+            component_id="ORDER_BOOK",
+            provider_ms=book_time_ms,
+            stale_after_ms=MAX_REALTIME_COMPONENT_STALENESS_MILLISECONDS,
+        )
         bid = Decimal(bid_rows[0][0])
         ask = Decimal(ask_rows[0][0])
         if ask <= bid:
@@ -3042,7 +4558,6 @@ def _derive_bundle(
                 "RATIO_NEG1_TO_1",
             ),
         )
-        book_time = _time_text(datetime.fromtimestamp(book_time_ms / 1000, tz=UTC))
         for datum_id, metric_kind, value, unit in values:
             observed_datum(
                 datum_id=datum_id,
@@ -3050,7 +4565,13 @@ def _derive_bundle(
                 value=value,
                 unit=unit,
                 observed_at=book_time,
+                provider_observed_at=book_provider_time,
                 component_id="ORDER_BOOK",
+                dependencies=(
+                    [_BOOK_TOP5_IMBALANCE_REPLAY_DEPENDENCY]
+                    if datum_id == "book-top5-imbalance"
+                    else []
+                ),
                 derivation=(
                     "DIRECT_PUBLIC_FIELD"
                     if datum_id in {"book-best-bid", "book-best-ask"}
@@ -3063,6 +4584,26 @@ def _derive_bundle(
         for datum_id, metric_kind, unit in (
             ("recent-trade-count", "RECENT_TRADE_COUNT", "COUNT"),
             ("recent-trade-side-imbalance", "RECENT_TRADE_SIDE_IMBALANCE", "RATIO_NEG1_TO_1"),
+            (
+                "recent-trade-sample-start-ms",
+                "RECENT_TRADE_SAMPLE_START_TIME",
+                "UNIX_MS",
+            ),
+            (
+                "recent-trade-sample-end-ms",
+                "RECENT_TRADE_SAMPLE_END_TIME",
+                "UNIX_MS",
+            ),
+            (
+                "recent-trade-sample-request-limit",
+                "RECENT_TRADE_SAMPLE_REQUEST_LIMIT",
+                "COUNT",
+            ),
+            (
+                "recent-trade-sample-truncation-status",
+                "RECENT_TRADE_SAMPLE_TRUNCATION_STATUS",
+                "ORDINAL_STATUS",
+            ),
         ):
             unknown_datum(
                 datum_id=datum_id,
@@ -3074,14 +4615,28 @@ def _derive_bundle(
         trade_rows = _okx_rows(
             str(trades_component["body_utf8"]), "V32_PUBLIC_SOURCE_RECENT_TRADES_INVALID"
         )
-        if not trade_rows:
+        if not trade_rows or len(trade_rows) > 100:
             raise V32PublicSourceCollectorError("V32_PUBLIC_SOURCE_RECENT_TRADES_INVALID")
         buy = Decimal("0")
         sell = Decimal("0")
         trade_times: list[int] = []
+        trade_ids: set[str] = set()
         for row in trade_rows:
-            if row.get("instId") != OKX_INSTRUMENT_ID or row.get("side") not in {"buy", "sell"}:
+            trade_id = row.get("tradeId")
+            if (
+                row.get("instId") != OKX_INSTRUMENT_ID
+                or row.get("side") not in {"buy", "sell"}
+                or not isinstance(trade_id, str)
+                or not trade_id
+                or trade_id in trade_ids
+            ):
                 raise V32PublicSourceCollectorError("V32_PUBLIC_SOURCE_RECENT_TRADES_INVALID")
+            trade_ids.add(trade_id)
+            _decimal(
+                row.get("px"),
+                "V32_PUBLIC_SOURCE_RECENT_TRADES_INVALID",
+                positive=True,
+            )
             size = Decimal(
                 _decimal(row.get("sz"), "V32_PUBLIC_SOURCE_RECENT_TRADES_INVALID", nonnegative=True)
             )
@@ -3090,12 +4645,13 @@ def _derive_bundle(
                 buy += size
             else:
                 sell += size
-        if max(trade_times) > component_received_ms("RECENT_TRADES"):
-            raise V32PublicSourceCollectorError(
-                "V32_PUBLIC_SOURCE_PROVIDER_TIME_TRAVEL"
-            )
-        optional_times.extend(trade_times)
-        trade_time = _time_text(datetime.fromtimestamp(max(trade_times) / 1000, tz=UTC))
+        latest_trade_ms = max(trade_times)
+        earliest_trade_ms = min(trade_times)
+        trade_time, trade_provider_time, _ = provider_time_fields(
+            component_id="RECENT_TRADES",
+            provider_ms=latest_trade_ms,
+            stale_after_ms=MAX_REALTIME_COMPONENT_STALENESS_MILLISECONDS,
+        )
         total = buy + sell
         for datum_id, metric_kind, value, unit, derivation in (
             ("recent-trade-count", "RECENT_TRADE_COUNT", str(len(trade_rows)), "COUNT", "DERIVED_FROM_PUBLIC_TRADE_SAMPLE"),
@@ -3113,33 +4669,94 @@ def _derive_bundle(
                 value=value,
                 unit=unit,
                 observed_at=trade_time,
+                provider_observed_at=trade_provider_time,
                 component_id="RECENT_TRADES",
                 derivation=derivation,
             )
+        for datum_id, metric_kind, value, unit in (
+            (
+                "recent-trade-sample-start-ms",
+                "RECENT_TRADE_SAMPLE_START_TIME",
+                str(earliest_trade_ms),
+                "UNIX_MS",
+            ),
+            (
+                "recent-trade-sample-end-ms",
+                "RECENT_TRADE_SAMPLE_END_TIME",
+                str(latest_trade_ms),
+                "UNIX_MS",
+            ),
+            (
+                "recent-trade-sample-request-limit",
+                "RECENT_TRADE_SAMPLE_REQUEST_LIMIT",
+                "100",
+                "COUNT",
+            ),
+            (
+                "recent-trade-sample-truncation-status",
+                "RECENT_TRADE_SAMPLE_TRUNCATION_STATUS",
+                (
+                    "POSSIBLY_TRUNCATED_AT_REQUEST_LIMIT"
+                    if len(trade_rows) == 100
+                    else "NOT_REQUEST_LIMIT_SATURATED"
+                ),
+                "ORDINAL_STATUS",
+            ),
+        ):
+            observed_datum(
+                datum_id=datum_id,
+                metric_kind=metric_kind,
+                value=value,
+                unit=unit,
+                observed_at=trade_time,
+                provider_observed_at=trade_provider_time,
+                component_id="RECENT_TRADES",
+                dependencies=[
+                    "SAMPLE:FIXED_COUNT_NOT_FIXED_TIME_WINDOW",
+                    "REQUEST_LIMIT:100",
+                ],
+                derivation="DERIVED_FROM_PUBLIC_TRADE_SAMPLE_METADATA",
+            )
 
-    provider_times = [
-        server_time_ms,
-        ticker_time_ms,
-        mark_time_ms,
-        *latest_close_ms.values(),
-        *optional_times,
+    market_observed_times = [
+        _time(row["observed_at"], "V32_PUBLIC_SOURCE_AS_OF_INVALID")
+        for row in datums
+        if row["status"] in {"OBSERVED", "DERIVED"}
+        and row["source_component_id"]
+        not in {"SERVER_TIME", "INSTRUMENT"}
     ]
-    if any(value > int(outer_available.timestamp() * 1000) for value in provider_times):
+    if not market_observed_times:
         raise V32PublicSourceCollectorError(
-            "V32_PUBLIC_SOURCE_PROVIDER_TIME_TRAVEL"
+            "V32_PUBLIC_SOURCE_AS_OF_INVALID"
         )
-    as_of_ms = max(provider_times)
-    as_of = _time_text(datetime.fromtimestamp(as_of_ms / 1000, tz=UTC))
+    as_of = _time_text(max(market_observed_times))
     closed_bar_as_of = _time_text(
         datetime.fromtimestamp(latest_close_ms["15M"] / 1000, tz=UTC)
     )
+
+    component_observed_at = {
+        "TICKER": ticker_time,
+        "MARK_PRICE": mark_time,
+        **{
+            component_id: latest_close_observed_at[timeframe]
+            for timeframe, component_id in _TIMEFRAME_COMPONENT.items()
+        },
+    }
+    if open_interest_component["status"] == "OBSERVED":
+        component_observed_at["OPEN_INTEREST"] = open_interest_time
+    if funding_component["status"] == "OBSERVED":
+        component_observed_at["FUNDING_RATE"] = funding_observed_at
+    if book_component["status"] == "OBSERVED":
+        component_observed_at["ORDER_BOOK"] = book_time
+    if trades_component["status"] == "OBSERVED":
+        component_observed_at["RECENT_TRADES"] = trade_time
 
     axis_rows, axis_source_registry_digest = _build_axis_rows(
         component_statuses={
             component_id: row["status"]
             for component_id, row in components.items()
         },
-        observed_at=as_of,
+        component_observed_at=component_observed_at,
         available_at=available_at,
         raw_sha256=raw_sha,
     )
@@ -3213,7 +4830,7 @@ def build_v32_public_market_analysis_bundle(
     return self_digest(
         {
             "schema_id": ANALYSIS_BUNDLE_SCHEMA_ID,
-            "schema_version": "1.0.0",
+            "schema_version": ANALYSIS_BUNDLE_SCHEMA_VERSION,
             "qualification_id": qualification_id,
             "run_id": run_id,
             "cycle_index": cycle_index,
@@ -3276,7 +4893,7 @@ def verify_v32_public_market_analysis_bundle(document: Mapping[str, Any]) -> str
         not isinstance(document, Mapping)
         or set(document) != _ANALYSIS_BUNDLE_FIELDS
         or document.get("schema_id") != ANALYSIS_BUNDLE_SCHEMA_ID
-        or document.get("schema_version") != "1.0.0"
+        or document.get("schema_version") != ANALYSIS_BUNDLE_SCHEMA_VERSION
         or document.get("point_in_time") is not True
         or document.get("missing_is_zero") is not False
         or document.get("single_source_collection_transaction") is not True
@@ -3411,6 +5028,8 @@ def verify_v32_public_market_analysis_bundle(document: Mapping[str, Any]) -> str
             not isinstance(row, Mapping)
             or set(row) != _EVENT_FIELDS
             or row.get("schema_id") != INFORMATION_EVENT_SCHEMA_ID
+            or row.get("schema_version")
+            != INFORMATION_EVENT_SCHEMA_VERSION
             or row.get("component_id") not in request_by_component
             or row.get("attempt_number") != 1
             or row.get("retry_allowed") is not False
@@ -3443,10 +5062,15 @@ def verify_v32_public_market_analysis_bundle(document: Mapping[str, Any]) -> str
             not isinstance(row, Mapping)
             or set(row) != _DATUM_FIELDS
             or row.get("schema_id") != PIT_DATUM_SCHEMA_ID
+            or row.get("schema_version") != PIT_DATUM_SCHEMA_VERSION
             or row.get("point_in_time") is not True
             or row.get("missing_is_zero") is not False
             or row.get("source_component_id") not in request_by_component
             or row.get("source_event_id") not in event_by_id
+            or event_by_id.get(row.get("source_event_id"), {}).get(
+                "component_id"
+            )
+            != row.get("source_component_id")
             or not isinstance(row.get("dependency_group_ids"), list)
             or row["dependency_group_ids"]
             != sorted(set(row["dependency_group_ids"]))
@@ -3460,6 +5084,37 @@ def verify_v32_public_market_analysis_bundle(document: Mapping[str, Any]) -> str
                 "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_INVALID"
             )
         verify_self_digest(row, PIT_DATUM_DIGEST_FIELD)
+        try:
+            rebuilt_datum = _datum(
+                datum_id=row["datum_id"],
+                metric_kind=row["metric_kind"],
+                status=row["status"],
+                value=row["value"],
+                unit=row["unit"],
+                observed_at=row["observed_at"],
+                available_at=row["available_at"],
+                source_component_id=row["source_component_id"],
+                source_event_id=row["source_event_id"],
+                raw_binding=row["raw_binding"],
+                dependency_group_ids=row["dependency_group_ids"],
+                reason_code=row["reason_code"],
+                derivation=row["derivation"],
+                provider_observed_at=row["provider_observed_at"],
+                provider_clock_reference_at=(
+                    None
+                    if row["provider_observed_at"] is None
+                    else event_by_id[row["source_event_id"]]["available_at"]
+                ),
+                effective_at=row["effective_at"],
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_INVALID"
+            ) from exc
+        if dict(row) != rebuilt_datum:
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_INVALID"
+            )
         request = request_by_component[row["source_component_id"]]
         if row.get("status") == "UNKNOWN":
             if (
@@ -3482,6 +5137,28 @@ def verify_v32_public_market_analysis_bundle(document: Mapping[str, Any]) -> str
                 or row.get("reason_code") is not None
                 or row.get("raw_binding") != request["raw_binding"]
                 or request["status"] != "OBSERVED"
+                or (
+                    row.get("status") == "DERIVED"
+                    and row.get("available_at") != document["available_at"]
+                )
+                or (
+                    row.get("source_component_id") == "INSTRUMENT"
+                    and row.get("provider_observed_at") is not None
+                )
+                or (
+                    row.get("source_component_id") != "INSTRUMENT"
+                    and not isinstance(
+                        row.get("provider_observed_at"), str
+                    )
+                )
+                or (
+                    row.get("datum_id")
+                    in {
+                        "funding-rate",
+                        "next-funding-settlement-time-ms",
+                    }
+                )
+                != isinstance(row.get("effective_at"), str)
             ):
                 raise V32PublicSourceCollectorError(
                     "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_INVALID"
@@ -3494,12 +5171,230 @@ def verify_v32_public_market_analysis_bundle(document: Mapping[str, Any]) -> str
             raise V32PublicSourceCollectorError(
                 "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_INVALID"
             )
+    datum_by_id = {str(row["datum_id"]): row for row in datums}
+    if not set(_FIXED_DATUM_CONTRACTS).issubset(datum_by_id):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_DATUM_SET_INVALID"
+        )
+    book_ids = (
+        "book-best-bid",
+        "book-best-ask",
+        "book-spread-bps",
+        "book-top5-imbalance",
+    )
+    book_datums = [datum_by_id[datum_id] for datum_id in book_ids]
+    book_request = request_by_component["ORDER_BOOK"]
+    if (
+        book_request["status"] == "UNKNOWN"
+        and any(row["status"] != "UNKNOWN" for row in book_datums)
+    ) or (
+        book_request["status"] == "OBSERVED"
+        and [row["status"] for row in book_datums]
+        != ["OBSERVED", "OBSERVED", "DERIVED", "DERIVED"]
+    ):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_BOOK_INVALID"
+        )
+    if book_request["status"] == "OBSERVED":
+        try:
+            bid = Decimal(datum_by_id["book-best-bid"]["value"])
+            ask = Decimal(datum_by_id["book-best-ask"]["value"])
+            spread = Decimal(datum_by_id["book-spread-bps"]["value"])
+            imbalance = Decimal(
+                datum_by_id["book-top5-imbalance"]["value"]
+            )
+            expected_spread = canonical_decimal(
+                (ask - bid)
+                / ((ask + bid) / Decimal("2"))
+                * Decimal("10000")
+            )
+        except (KeyError, TypeError, InvalidOperation, ZeroDivisionError) as exc:
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_BOOK_INVALID"
+            ) from exc
+        common_fields = (
+            "observed_at",
+            "provider_observed_at",
+            "provider_clock_ahead_milliseconds",
+            "clock_uncertainty_status",
+            "source_component_id",
+            "source_event_id",
+            "raw_binding",
+        )
+        book_reference = datum_by_id["book-best-bid"]
+        if (
+            book_request.get("query", {}).get("sz") != "50"
+            or bid <= 0
+            or ask <= bid
+            or spread < 0
+            or datum_by_id["book-spread-bps"]["value"]
+            != expected_spread
+            or not Decimal("-1") <= imbalance <= Decimal("1")
+            or any(
+                row[field] != book_reference[field]
+                for row in book_datums
+                for field in common_fields
+            )
+            or _BOOK_TOP5_IMBALANCE_REPLAY_DEPENDENCY
+            not in datum_by_id["book-top5-imbalance"][
+                "dependency_group_ids"
+            ]
+        ):
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_BOOK_INVALID"
+            )
+    market_observations = [
+        _time(
+            row["observed_at"],
+            "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_INVALID",
+        )
+        for row in datums
+        if row["status"] in {"OBSERVED", "DERIVED"}
+        and row["source_component_id"]
+        not in {"SERVER_TIME", "INSTRUMENT"}
+    ]
+    if (
+        not market_observations
+        or document["as_of"] != _time_text(max(market_observations))
+    ):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_AS_OF_RECONSTRUCTION_MISMATCH"
+        )
+    funding = datum_by_id.get("funding-rate")
+    next_funding = datum_by_id.get("next-funding-settlement-time-ms")
+    if funding is None or next_funding is None or (
+        funding["status"] == "UNKNOWN"
+    ) != (next_funding["status"] == "UNKNOWN"):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_FUNDING_TIME_INVALID"
+        )
+    if funding["status"] != "UNKNOWN":
+        try:
+            funding_provider = _time(
+                funding["provider_observed_at"],
+                "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_FUNDING_TIME_INVALID",
+            )
+            funding_effective = _time(
+                funding["effective_at"],
+                "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_FUNDING_TIME_INVALID",
+            )
+            next_effective = _time(
+                next_funding["effective_at"],
+                "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_FUNDING_TIME_INVALID",
+            )
+            next_value_ms = _milliseconds(
+                next_funding["value"],
+                "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_FUNDING_TIME_INVALID",
+            )
+            next_value_time = datetime.fromtimestamp(
+                next_value_ms / 1000, tz=UTC
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            if isinstance(exc, V32PublicSourceCollectorError):
+                raise
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_FUNDING_TIME_INVALID"
+            ) from exc
+        if (
+            not funding_provider <= funding_effective < next_effective
+            or next_effective != next_value_time
+            or funding["observed_at"] != next_funding["observed_at"]
+            or funding["provider_observed_at"]
+            != next_funding["provider_observed_at"]
+        ):
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_FUNDING_TIME_INVALID"
+            )
+    trade_ids = (
+        "recent-trade-count",
+        "recent-trade-side-imbalance",
+        "recent-trade-sample-start-ms",
+        "recent-trade-sample-end-ms",
+        "recent-trade-sample-request-limit",
+        "recent-trade-sample-truncation-status",
+    )
+    trade_datums = [datum_by_id.get(datum_id) for datum_id in trade_ids]
+    trades_request = request_by_component["RECENT_TRADES"]
+    if any(row is None for row in trade_datums) or (
+        trades_request["status"] == "OBSERVED"
+        and any(
+            row.get("status") not in {"OBSERVED", "DERIVED"}
+            for row in trade_datums
+        )
+    ) or (
+        trades_request["status"] == "UNKNOWN"
+        and any(row.get("status") != "UNKNOWN" for row in trade_datums)
+    ):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_TRADE_SAMPLE_INVALID"
+        )
+    if trades_request["status"] == "OBSERVED":
+        try:
+            count = int(datum_by_id["recent-trade-count"]["value"])
+            start_ms = int(
+                datum_by_id["recent-trade-sample-start-ms"]["value"]
+            )
+            end_ms = int(
+                datum_by_id["recent-trade-sample-end-ms"]["value"]
+            )
+            limit = int(
+                datum_by_id["recent-trade-sample-request-limit"]["value"]
+            )
+            imbalance = Decimal(
+                datum_by_id["recent-trade-side-imbalance"]["value"]
+            )
+            provider_end = _time(
+                datum_by_id["recent-trade-count"]["provider_observed_at"],
+                "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_TRADE_SAMPLE_INVALID",
+            )
+        except (KeyError, TypeError, ValueError, InvalidOperation) as exc:
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_TRADE_SAMPLE_INVALID"
+            ) from exc
+        expected_truncation = (
+            "POSSIBLY_TRUNCATED_AT_REQUEST_LIMIT"
+            if count == limit
+            else "NOT_REQUEST_LIMIT_SATURATED"
+        )
+        if (
+            str(count) != datum_by_id["recent-trade-count"]["value"]
+            or str(start_ms)
+            != datum_by_id["recent-trade-sample-start-ms"]["value"]
+            or str(end_ms)
+            != datum_by_id["recent-trade-sample-end-ms"]["value"]
+            or str(limit)
+            != datum_by_id["recent-trade-sample-request-limit"]["value"]
+            or trades_request.get("query", {}).get("limit") != "100"
+            or limit != 100
+            or not 1 <= count <= limit
+            or not 0 <= start_ms <= end_ms
+            or not Decimal("-1") <= imbalance <= Decimal("1")
+            or datum_by_id["recent-trade-sample-truncation-status"][
+                "value"
+            ]
+            != expected_truncation
+            or any(
+                row["observed_at"]
+                != datum_by_id["recent-trade-count"]["observed_at"]
+                or row["provider_observed_at"]
+                != datum_by_id["recent-trade-count"][
+                    "provider_observed_at"
+                ]
+                for row in trade_datums
+            )
+            or provider_end
+            != datetime.fromtimestamp(end_ms / 1000, tz=UTC)
+        ):
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_TRADE_SAMPLE_INVALID"
+            )
     for row in axes:
         assessments = row.get("source_assessments") if isinstance(row, Mapping) else None
         if (
             not isinstance(row, Mapping)
             or set(row) != _AXIS_FIELDS
             or row.get("schema_id") != AXIS_EVIDENCE_SCHEMA_ID
+            or row.get("schema_version") != AXIS_EVIDENCE_SCHEMA_VERSION
             or row.get("directional_state_computed") is not False
             or row.get("missing_is_zero") is not False
             or row.get("other_retained") != (row.get("axis_id") == "OTHER")
@@ -3550,7 +5445,8 @@ def verify_v32_public_market_analysis_bundle(document: Mapping[str, Any]) -> str
                     or set(assessment) != _AXIS_SOURCE_ASSESSMENT_FIELDS
                     or assessment.get("schema_id")
                     != AXIS_SOURCE_ASSESSMENT_SCHEMA_ID
-                    or assessment.get("schema_version") != "1.0.0"
+                    or assessment.get("schema_version")
+                    != AXIS_SOURCE_ASSESSMENT_SCHEMA_VERSION
                     or assessment.get("axis_id") != row.get("axis_id")
                     or assessment.get("evidence_role")
                     not in {"DIRECT", "PROXY", "DERIVED", "UNKNOWN"}
@@ -3571,12 +5467,29 @@ def verify_v32_public_market_analysis_bundle(document: Mapping[str, Any]) -> str
             raise V32PublicSourceCollectorError(
                 "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_INVALID"
             ) from exc
+    reconstructed_component_observed_at: dict[str, str] = {}
+    for row in datums:
+        if row["status"] not in {"OBSERVED", "DERIVED"}:
+            continue
+        component_id = str(row["source_component_id"])
+        observed = _time(
+            row["observed_at"],
+            "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_INVALID",
+        )
+        previous = reconstructed_component_observed_at.get(component_id)
+        if previous is None or observed > _time(
+            previous,
+            "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_INVALID",
+        ):
+            reconstructed_component_observed_at[component_id] = _time_text(
+                observed
+            )
     expected_axes, rebuilt_axis_registry_digest = _build_axis_rows(
         component_statuses={
             component_id: row["status"]
             for component_id, row in request_by_component.items()
         },
-        observed_at=document["as_of"],
+        component_observed_at=reconstructed_component_observed_at,
         available_at=document["available_at"],
         raw_sha256=document["aggregate_raw_binding"]["semantic_digest"],
     )
@@ -3592,23 +5505,170 @@ def verify_v32_public_market_analysis_bundle(document: Mapping[str, Any]) -> str
         raise V32PublicSourceCollectorError(
             "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_INVALID"
         )
+    server_time_datum = datum_by_id.get("okx-server-time-ms")
+    if (
+        server_time_datum is None
+        or server_time_datum.get("status") != "OBSERVED"
+    ):
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_INVALID"
+        )
+    server_time_ms = _milliseconds(
+        server_time_datum["value"],
+        "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_INVALID",
+    )
+    expected_datum_ids = set(_FIXED_DATUM_CONTRACTS)
     for timeframe, rows in series.items():
         interval = _TIMEFRAME_INTERVAL_MS[timeframe]
+        component_id = _TIMEFRAME_COMPONENT[timeframe]
+        series_limit = request_by_component[component_id].get(
+            "query", {}
+        ).get("limit")
+        if (
+            not isinstance(series_limit, str)
+            or not series_limit.isdigit()
+            or int(series_limit) <= 0
+        ):
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_INVALID"
+            )
         if (
             not isinstance(rows, list)
             or len(rows) < 20
+            or len(rows) > int(series_limit)
             or any(
                 not isinstance(row, Mapping)
                 or set(row) != _BAR_FIELDS
                 or row.get("confirmed_closed") is not True
                 or row.get("close_time_ms") - row.get("open_time_ms")
                 != interval
+                or row.get("open_time_ms") % interval != 0
                 for row in rows
             )
+            or any(
+                current["open_time_ms"] - previous["open_time_ms"]
+                != interval
+                for previous, current in zip(rows, rows[1:])
+            )
+            or rows[-1]["close_time_ms"]
+            != (server_time_ms // interval) * interval
         ):
             raise V32PublicSourceCollectorError(
                 "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_INVALID"
             )
+        try:
+            for bar in rows:
+                opened_price = Decimal(bar["open"])
+                high = Decimal(bar["high"])
+                low = Decimal(bar["low"])
+                close = Decimal(bar["close"])
+                volume = Decimal(bar["volume_contracts"])
+                if (
+                    min(opened_price, high, low, close) <= 0
+                    or volume < 0
+                    or high < low
+                    or high < max(opened_price, close)
+                    or low > min(opened_price, close)
+                ):
+                    raise V32PublicSourceCollectorError(
+                        "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_BAR_RECONSTRUCTION_MISMATCH"
+                    )
+        except (KeyError, TypeError, InvalidOperation) as exc:
+            if isinstance(exc, V32PublicSourceCollectorError):
+                raise
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_BAR_RECONSTRUCTION_MISMATCH"
+            ) from exc
+        component_received = _time(
+            request_by_component[component_id]["response_received_at"],
+            "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_INVALID",
+        )
+        for index, bar in enumerate(rows):
+            opened = int(bar["open_time_ms"])
+            expected_datum_ids.update(
+                f"bar-{timeframe.lower()}-{opened}-{suffix}"
+                for suffix in (
+                    "open",
+                    "high",
+                    "low",
+                    "close",
+                    "volume",
+                    "range-pct",
+                )
+            )
+            if index > 0:
+                expected_datum_ids.add(
+                    f"bar-{timeframe.lower()}-{opened}-return-pct"
+                )
+            provider_close = datetime.fromtimestamp(
+                int(bar["close_time_ms"]) / 1000, tz=UTC
+            )
+            expected_observed_at = _time_text(
+                min(provider_close, component_received)
+            )
+            for suffix, field in (
+                ("open", "open"),
+                ("high", "high"),
+                ("low", "low"),
+                ("close", "close"),
+                ("volume", "volume_contracts"),
+            ):
+                datum = datum_by_id.get(
+                    f"bar-{timeframe.lower()}-{opened}-{suffix}"
+                )
+                if (
+                    datum is None
+                    or datum.get("value") != bar[field]
+                    or datum.get("source_component_id") != component_id
+                    or datum.get("provider_observed_at")
+                    != _time_text(provider_close)
+                    or datum.get("observed_at") != expected_observed_at
+                ):
+                    raise V32PublicSourceCollectorError(
+                        "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_BAR_RECONSTRUCTION_MISMATCH"
+                    )
+            range_datum = datum_by_id.get(
+                f"bar-{timeframe.lower()}-{opened}-range-pct"
+            )
+            expected_range = canonical_decimal(
+                (Decimal(bar["high"]) - Decimal(bar["low"]))
+                / Decimal(bar["close"])
+                * Decimal("100")
+            )
+            if range_datum is None or range_datum.get("value") != expected_range:
+                raise V32PublicSourceCollectorError(
+                    "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_BAR_RECONSTRUCTION_MISMATCH"
+                )
+            if index > 0:
+                return_datum = datum_by_id.get(
+                    f"bar-{timeframe.lower()}-{opened}-return-pct"
+                )
+                expected_return = canonical_decimal(
+                    (
+                        Decimal(bar["close"])
+                        / Decimal(rows[index - 1]["close"])
+                        - Decimal("1")
+                    )
+                    * Decimal("100")
+                )
+                if (
+                    return_datum is None
+                    or return_datum.get("value") != expected_return
+                ):
+                    raise V32PublicSourceCollectorError(
+                        "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_BAR_RECONSTRUCTION_MISMATCH"
+                    )
+        rsi = datum_by_id.get(f"rsi14-{timeframe.lower()}")
+        if rsi is None or rsi.get("value") != _simple_rsi14(
+            [str(row["close"]) for row in rows]
+        ):
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_BAR_RECONSTRUCTION_MISMATCH"
+            )
+    if set(datum_by_id) != expected_datum_ids:
+        raise V32PublicSourceCollectorError(
+            "V32_PUBLIC_MARKET_ANALYSIS_BUNDLE_DATUM_SET_INVALID"
+        )
     expected_members = sorted(
         [
             *[row[PIT_DATUM_DIGEST_FIELD] for row in datums],
@@ -3770,6 +5830,120 @@ class V32RawFirstOkxPublicBundleCollector:
         _time(value, "V32_PUBLIC_SOURCE_CLOCK_INVALID")
         return value
 
+    def _validation_failure_time(
+        self,
+        *,
+        attempt: Mapping[str, Any],
+        capture_binding: Mapping[str, str] | None,
+    ) -> tuple[str, str, bool]:
+        if capture_binding is None:
+            fallback_at = str(attempt["started_at"])
+            fallback_source = _FAILURE_TIME_ATTEMPT_FALLBACK
+        else:
+            capture = self._store.read_document(
+                relative_ref=str(capture_binding["relative_ref"]),
+                digest_field=CAPTURE_DIGEST_FIELD,
+                expected_semantic_digest=str(
+                    capture_binding["semantic_digest"]
+                ),
+                expected_physical_sha256=str(
+                    capture_binding["physical_sha256"]
+                ),
+            )
+            verify_v32_public_source_capture(capture)
+            fallback_at = str(capture["response_received_at"])
+            fallback_source = _FAILURE_TIME_CAPTURE_FALLBACK
+        fallback = _time(
+            fallback_at, "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_TIME_INVALID"
+        )
+        try:
+            active_at = self._clock_time()
+        except V32PublicSourceCollectorError:
+            return fallback_at, fallback_source, True
+        if _time(
+            active_at, "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_TIME_INVALID"
+        ) < fallback:
+            return fallback_at, fallback_source, True
+        return active_at, _FAILURE_TIME_ACTIVE_CLOCK, False
+
+    def _seal_local_validation_failure(
+        self,
+        *,
+        qualification_id: str,
+        run_id: str,
+        cycle_index: int,
+        attempt: Mapping[str, Any],
+        failure_phase: str,
+        failure_code: str,
+        raw_binding: Mapping[str, str] | None,
+        capture_binding: Mapping[str, str] | None,
+    ) -> Mapping[str, str]:
+        component_evidence_bindings: dict[str, Mapping[str, str]] = {}
+        if capture_binding is not None:
+            if raw_binding is None:
+                raise V32PublicSourceCollectorError(
+                    "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_WRITE_FAILED"
+                )
+            raw = self._store.read_raw(
+                relative_ref=str(raw_binding["relative_ref"]),
+                expected_sha256=str(raw_binding["physical_sha256"]),
+            )
+            components, _ = _component_rows(raw)
+            for component_id in _COMPONENT_ORDER:
+                component = components[component_id]
+                if component["raw_binding"] is None:
+                    relative_ref = _component_no_response_failure_ref(
+                        qualification_id, component_id
+                    )
+                    schema_id = COMPONENT_NO_RESPONSE_FAILURE_SCHEMA_ID
+                    digest_field = (
+                        COMPONENT_NO_RESPONSE_FAILURE_DIGEST_FIELD
+                    )
+                else:
+                    relative_ref = _component_capture_ref(
+                        qualification_id, component_id
+                    )
+                    schema_id = COMPONENT_CAPTURE_SCHEMA_ID
+                    digest_field = COMPONENT_CAPTURE_DIGEST_FIELD
+                _, evidence_binding = _read_document_binding(
+                    store=self._store,
+                    relative_ref=relative_ref,
+                    schema_id=schema_id,
+                    digest_field=digest_field,
+                )
+                component_evidence_bindings[component_id] = evidence_binding
+        failed_at, failure_time_source, failure_time_uncertain = (
+            self._validation_failure_time(
+                attempt=attempt,
+                capture_binding=capture_binding,
+            )
+        )
+        failure = build_v32_public_source_validation_failure_v1(
+            qualification_id=qualification_id,
+            run_id=run_id,
+            cycle_index=cycle_index,
+            attempt_reservation_digest=str(
+                attempt[ATTEMPT_DIGEST_FIELD]
+            ),
+            failure_phase=failure_phase,
+            failure_code=failure_code,
+            failed_at=failed_at,
+            failure_time_source=failure_time_source,
+            failure_time_uncertain=failure_time_uncertain,
+            aggregate_raw_binding=raw_binding,
+            aggregate_capture_binding=capture_binding,
+            component_evidence_bindings=component_evidence_bindings,
+        )
+        binding = self._store.write_document(
+            relative_ref=_validation_failure_ref(qualification_id),
+            document=failure,
+            digest_field=VALIDATION_FAILURE_DIGEST_FIELD,
+        )
+        verify_durable_v32_public_source_validation_failure_v1(
+            failure, store=self._store
+        )
+        return binding
+
     def collect_and_qualify(
         self,
         *,
@@ -3780,6 +5954,9 @@ class V32RawFirstOkxPublicBundleCollector:
     ) -> V32PublicSourceQualification:
         """Reserve, fetch once, seal raw, then derive the formal bundle."""
 
+        attempt: Mapping[str, Any] | None = None
+        raw_binding: Mapping[str, str] | None = None
+        capture_binding: Mapping[str, str] | None = None
         try:
             authority_projection_digest = verify_v32_active_authority_projection(
                 active_authority
@@ -4051,22 +6228,127 @@ class V32RawFirstOkxPublicBundleCollector:
                 document=capture,
                 digest_field=CAPTURE_DIGEST_FIELD,
             )
-            derived = _derive_bundle(
-                raw=raw,
-                available_at=response_received_at,
-                aggregate_raw_binding=raw_binding,
-                component_raw_bindings=component_raw_bindings,
-            )
-            analysis_bundle = build_v32_public_market_analysis_bundle(
-                qualification_id=qualification_id,
-                run_id=run_id,
-                cycle_index=cycle_index,
-                capture_digest=capture[CAPTURE_DIGEST_FIELD],
-                aggregate_raw_binding=raw_binding,
-                component_raw_bindings=component_raw_bindings,
-                derived=derived,
-            )
-            verify_v32_public_market_analysis_bundle(analysis_bundle)
+            try:
+                derived = _derive_bundle(
+                    raw=raw,
+                    available_at=response_received_at,
+                    aggregate_raw_binding=raw_binding,
+                    component_raw_bindings=component_raw_bindings,
+                )
+                analysis_bundle = build_v32_public_market_analysis_bundle(
+                    qualification_id=qualification_id,
+                    run_id=run_id,
+                    cycle_index=cycle_index,
+                    capture_digest=capture[CAPTURE_DIGEST_FIELD],
+                    aggregate_raw_binding=raw_binding,
+                    component_raw_bindings=component_raw_bindings,
+                    derived=derived,
+                )
+                verify_v32_public_market_analysis_bundle(analysis_bundle)
+            except (KeyError, TypeError, ValueError) as caught:
+                exc = (
+                    caught
+                    if isinstance(caught, V32PublicSourceCollectorError)
+                    else V32PublicSourceCollectorError(
+                        "V32_PUBLIC_SOURCE_ANALYSIS_BUILD_OR_VERIFY_FAILED"
+                    )
+                )
+                try:
+                    (
+                        failed_at,
+                        failure_time_source,
+                        failure_time_uncertain,
+                    ) = self._validation_failure_time(
+                        attempt=attempt,
+                        capture_binding=capture_binding,
+                    )
+                    component_evidence_bindings = {}
+                    for component_id in _COMPONENT_ORDER:
+                        component = components[component_id]
+                        if component["raw_binding"] is None:
+                            relative_ref = (
+                                _component_no_response_failure_ref(
+                                    qualification_id, component_id
+                                )
+                            )
+                            schema_id = (
+                                COMPONENT_NO_RESPONSE_FAILURE_SCHEMA_ID
+                            )
+                            digest_field = (
+                                COMPONENT_NO_RESPONSE_FAILURE_DIGEST_FIELD
+                            )
+                        else:
+                            relative_ref = _component_capture_ref(
+                                qualification_id, component_id
+                            )
+                            schema_id = COMPONENT_CAPTURE_SCHEMA_ID
+                            digest_field = COMPONENT_CAPTURE_DIGEST_FIELD
+                        _, component_evidence_binding = (
+                            _read_document_binding(
+                                store=self._store,
+                                relative_ref=relative_ref,
+                                schema_id=schema_id,
+                                digest_field=digest_field,
+                            )
+                        )
+                        component_evidence_bindings[component_id] = (
+                            component_evidence_binding
+                        )
+                    validation_failure = (
+                        build_v32_public_source_validation_failure_v1(
+                            qualification_id=qualification_id,
+                            run_id=run_id,
+                            cycle_index=cycle_index,
+                            attempt_reservation_digest=attempt[
+                                ATTEMPT_DIGEST_FIELD
+                            ],
+                            failure_phase=(
+                                "POST_CAPTURE_ANALYSIS_VALIDATION"
+                            ),
+                            failure_code=exc.failure_code,
+                            failed_at=failed_at,
+                            failure_time_source=failure_time_source,
+                            failure_time_uncertain=(
+                                failure_time_uncertain
+                            ),
+                            aggregate_raw_binding=raw_binding,
+                            aggregate_capture_binding=capture_binding,
+                            component_evidence_bindings=(
+                                component_evidence_bindings
+                            ),
+                        )
+                    )
+                    validation_failure_binding = self._store.write_document(
+                        relative_ref=_validation_failure_ref(
+                            qualification_id
+                        ),
+                        document=validation_failure,
+                        digest_field=VALIDATION_FAILURE_DIGEST_FIELD,
+                    )
+                    if (
+                        assess_current_v32_public_source_validation_failure_reproduction_v1(
+                            validation_failure,
+                            store=self._store,
+                        )
+                        != "REPRODUCED_EXACT_FAILURE"
+                    ):
+                        raise V32PublicSourceCollectorError(
+                            "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_WRITE_FAILED"
+                        )
+                except (OSError, TypeError, ValueError):
+                    raise V32PublicSourceCollectorError(
+                        "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_WRITE_FAILED",
+                        failure_evidence_binding=capture_binding,
+                    ) from None
+                raise V32PublicSourceCollectorError(
+                    exc.failure_code,
+                    failure_context={
+                        "failure_phase": (
+                            "POST_CAPTURE_LOCAL_SEMANTIC_VALIDATION"
+                        )
+                    },
+                    failure_evidence_binding=validation_failure_binding,
+                ) from None
             analysis_bundle_binding = self._store.write_document(
                 relative_ref=_analysis_bundle_ref(qualification_id),
                 document=analysis_bundle,
@@ -4181,12 +6463,80 @@ class V32RawFirstOkxPublicBundleCollector:
                 axis_source_evidence=tuple(derived["axis_source_evidence"]),
                 open_interest_datum=derived["open_interest_datum"],
             )
-        except V32PublicSourceCollectorError:
-            raise
-        except (KeyError, TypeError, ValueError) as exc:
+        except V32PublicSourceCollectorError as exc:
+            if (
+                (
+                    exc.failure_evidence_binding is not None
+                    and exc.failure_evidence_binding.get("schema_id")
+                    != CAPTURE_SCHEMA_ID
+                )
+                or attempt is None
+            ):
+                raise
+            failure_phase = (
+                "PRE_AGGREGATE_RAW_VALIDATION"
+                if raw_binding is None
+                else (
+                    "PRE_CAPTURE_AGGREGATE_VALIDATION"
+                    if capture_binding is None
+                    else "POST_CAPTURE_FORMALIZATION"
+                )
+            )
+            try:
+                terminal_binding = self._seal_local_validation_failure(
+                    qualification_id=qualification_id,
+                    run_id=run_id,
+                    cycle_index=cycle_index,
+                    attempt=attempt,
+                    failure_phase=failure_phase,
+                    failure_code=exc.failure_code,
+                    raw_binding=raw_binding,
+                    capture_binding=capture_binding,
+                )
+            except (OSError, TypeError, ValueError):
+                raise V32PublicSourceCollectorError(
+                    "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_WRITE_FAILED"
+                ) from None
             raise V32PublicSourceCollectorError(
+                exc.failure_code,
+                failure_context={"failure_phase": failure_phase},
+                failure_evidence_binding=terminal_binding,
+            ) from None
+        except (KeyError, TypeError, ValueError) as caught:
+            exc = V32PublicSourceCollectorError(
                 "V32_PUBLIC_SOURCE_QUALIFICATION_FAILED"
-            ) from exc
+            )
+            if attempt is None:
+                raise exc from caught
+            failure_phase = (
+                "PRE_AGGREGATE_RAW_VALIDATION"
+                if raw_binding is None
+                else (
+                    "PRE_CAPTURE_AGGREGATE_VALIDATION"
+                    if capture_binding is None
+                    else "POST_CAPTURE_FORMALIZATION"
+                )
+            )
+            try:
+                terminal_binding = self._seal_local_validation_failure(
+                    qualification_id=qualification_id,
+                    run_id=run_id,
+                    cycle_index=cycle_index,
+                    attempt=attempt,
+                    failure_phase=failure_phase,
+                    failure_code=exc.failure_code,
+                    raw_binding=raw_binding,
+                    capture_binding=capture_binding,
+                )
+            except (OSError, TypeError, ValueError):
+                raise V32PublicSourceCollectorError(
+                    "V32_PUBLIC_SOURCE_VALIDATION_FAILURE_WRITE_FAILED"
+                ) from None
+            raise V32PublicSourceCollectorError(
+                exc.failure_code,
+                failure_context={"failure_phase": failure_phase},
+                failure_evidence_binding=terminal_binding,
+            ) from None
 
 
 def verify_durable_v32_public_source_qualification(
@@ -4401,6 +6751,7 @@ def verify_durable_v32_public_source_qualification(
 __all__ = [
     "ANALYSIS_BUNDLE_DIGEST_FIELD",
     "ANALYSIS_BUNDLE_SCHEMA_ID",
+    "ANALYSIS_BUNDLE_SCHEMA_VERSION",
     "AXIS_EVIDENCE_DIGEST_FIELD",
     "ATTEMPT_DIGEST_FIELD",
     "COMPONENT_CAPTURE_DIGEST_FIELD",
@@ -4412,25 +6763,34 @@ __all__ = [
     "MAX_PUBLIC_COMPONENT_CAPTURE_BYTES",
     "OKX_INSTRUMENT_ID",
     "PIT_DATUM_DIGEST_FIELD",
+    "PIT_DATUM_SCHEMA_VERSION",
     "RAW_BUNDLE_SCHEMA_ID",
     "TRANSPORT_FAILURE_DIGEST_FIELD",
     "TRANSPORT_FAILURE_SCHEMA_ID",
     "TRANSPORT_FAILURE_SCHEMA_VERSION",
+    "VALIDATION_FAILURE_DIGEST_FIELD",
+    "VALIDATION_FAILURE_SCHEMA_ID",
+    "VALIDATION_FAILURE_SCHEMA_VERSION",
     "V32PublicComponentRawSink",
     "V32PublicComponentRawSinkError",
     "V32PublicMarketBundleTransport",
     "V32PublicSourceCollectorError",
     "V32PublicSourceQualification",
     "V32RawFirstOkxPublicBundleCollector",
+    "assess_current_v32_public_source_validation_failure_reproduction_v1",
     "build_v32_public_market_analysis_bundle",
     "build_v32_public_component_capture_v1",
     "build_v32_public_component_no_response_failure_v1",
     "build_v32_public_source_transport_failure_v1",
+    "build_v32_public_source_validation_failure_v1",
+    "recover_durable_v32_public_source_failure_v1",
     "verify_durable_v32_public_source_transport_failure_v1",
     "verify_durable_v32_public_component_no_response_failure_v1",
     "verify_durable_v32_public_source_qualification",
+    "verify_durable_v32_public_source_validation_failure_v1",
     "verify_v32_public_market_analysis_bundle",
     "verify_v32_public_component_capture_v1",
     "verify_v32_public_component_no_response_failure_v1",
     "verify_v32_public_source_transport_failure_v1",
+    "verify_v32_public_source_validation_failure_v1",
 ]

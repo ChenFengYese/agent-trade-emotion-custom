@@ -58,6 +58,7 @@ from ..v32_public_source_collector import (
     V32PublicMarketBundleTransport,
     V32PublicSourceCollectorError,
     V32RawFirstOkxPublicBundleCollector,
+    recover_durable_v32_public_source_failure_v1,
 )
 from ..v32_tick_supervisor_store import LocalV32TickSupervisorStore
 from .v32_qualification_monitor_probe_store import (
@@ -74,6 +75,10 @@ from .v32_actual_capability_replay import (
 
 class V32ActualCapabilityAttemptAdapterError(ValueError):
     """One durable adapter could not safely advance the current attempt."""
+
+    def __init__(self, failure_code: str) -> None:
+        super().__init__(failure_code)
+        self.failure_code = failure_code
 
 
 _HEX_64 = re.compile(r"^[0-9a-f]{64}$")
@@ -147,6 +152,32 @@ def _project_directory(project_root: Path, relative_ref: str) -> Path:
                 "V32_ACTUAL_ATTEMPT_PATH_INVALID"
             )
     target.mkdir(parents=True, exist_ok=True)
+    try:
+        target.resolve(strict=True).relative_to(root)
+    except (OSError, ValueError) as exc:
+        raise V32ActualCapabilityAttemptAdapterError(
+            "V32_ACTUAL_ATTEMPT_PATH_INVALID"
+        ) from exc
+    return target
+
+
+def _existing_project_directory(project_root: Path, relative_ref: str) -> Path:
+    """Resolve a pre-existing evidence root without creating replay state."""
+
+    root = Path(project_root).resolve(strict=True)
+    target = root
+    for part in PurePosixPath(
+        _relative(relative_ref, "V32_ACTUAL_ATTEMPT_PATH_INVALID")
+    ).parts:
+        target = target / part
+        if target.is_symlink():
+            raise V32ActualCapabilityAttemptAdapterError(
+                "V32_ACTUAL_ATTEMPT_PATH_INVALID"
+            )
+    if not target.is_dir():
+        raise V32ActualCapabilityAttemptAdapterError(
+            "V32_ACTUAL_ATTEMPT_EVIDENCE_ROOT_MISSING"
+        )
     try:
         target.resolve(strict=True).relative_to(root)
     except (OSError, ValueError) as exc:
@@ -268,6 +299,66 @@ class V32PublicSourceQualificationAttemptPort:
         _time(value, "V32_ACTUAL_PUBLIC_PORT_CLOCK_INVALID")
         return value
 
+    def _project_failure_binding(
+        self, binding: Mapping[str, Any]
+    ) -> dict[str, str]:
+        if (
+            not isinstance(binding, Mapping)
+            or set(binding)
+            != {
+                "relative_ref",
+                "schema_id",
+                "digest_field",
+                "semantic_digest",
+                "physical_sha256",
+            }
+        ):
+            raise V32ActualCapabilityAttemptAdapterError(
+                "V32_ACTUAL_PUBLIC_PORT_FAILURE_BINDING_INVALID"
+            )
+        return {
+            "path": f"{self.source_store_root}/{_relative(binding['relative_ref'], 'V32_ACTUAL_PUBLIC_PORT_FAILURE_BINDING_INVALID')}",
+            "schema_id": str(binding["schema_id"]),
+            "digest_field": str(binding["digest_field"]),
+            "semantic_digest": _digest(
+                binding["semantic_digest"],
+                "V32_ACTUAL_PUBLIC_PORT_FAILURE_BINDING_INVALID",
+            ),
+            "physical_sha256": _digest(
+                binding["physical_sha256"],
+                "V32_ACTUAL_PUBLIC_PORT_FAILURE_BINDING_INVALID",
+            ),
+        }
+
+    def _recover_failure(self) -> dict[str, Any]:
+        source_store = LocalV32CycleSourceAdmissionStore(
+            _existing_project_directory(
+                self.project_root, self.source_store_root
+            )
+        )
+        return recover_durable_v32_public_source_failure_v1(
+            store=source_store,
+            qualification_id=self.source_qualification_id,
+            active_authority=self.active_authority_projection,
+            expected_run_id=str(
+                self.active_authority_projection["authorized_run_id"]
+            ),
+            expected_cycle_index=1,
+        )
+
+    def verify_failure_evidence_binding(
+        self, binding_value: Mapping[str, Any]
+    ) -> Mapping[str, Any]:
+        recovered = self._recover_failure()
+        expected = self._project_failure_binding(
+            recovered["failure_evidence_binding"]
+        )
+        if dict(binding_value) != expected:
+            raise V32ActualCapabilityAttemptAdapterError(
+                "V32_ACTUAL_PUBLIC_PORT_FAILURE_BINDING_MISMATCH"
+            )
+        return expected
+
     def advance_once(
         self,
         *,
@@ -342,23 +433,46 @@ class V32PublicSourceQualificationAttemptPort:
             except V32PublicSourceCollectorError as exc:
                 binding = exc.failure_evidence_binding
                 if binding is not None:
-                    exc.failure_evidence_binding = {
-                        "path": (
-                            f"{self.source_store_root}/"
-                            f"{binding['relative_ref']}"
-                        ),
-                        "schema_id": binding["schema_id"],
-                        "digest_field": binding["digest_field"],
-                        "semantic_digest": binding["semantic_digest"],
-                        "physical_sha256": binding["physical_sha256"],
-                    }
+                    project_binding = self._project_failure_binding(binding)
+                    exc.failure_evidence_binding = (
+                        self.verify_failure_evidence_binding(project_binding)
+                    )
                 raise exc from None
         if not source_store.artifact_exists(
             relative_ref=qualification_relative_ref
         ):
-            raise V32ActualCapabilityAttemptAdapterError(
-                "V32_ACTUAL_PUBLIC_PORT_PARTIAL_ATTEMPT_FAILED_CLOSED"
+            try:
+                recovered_failure = self._recover_failure()
+                project_binding = self._project_failure_binding(
+                    recovered_failure["failure_evidence_binding"]
+                )
+                project_binding = dict(
+                    self.verify_failure_evidence_binding(project_binding)
+                )
+            except (OSError, TypeError, ValueError):
+                raise V32ActualCapabilityAttemptAdapterError(
+                    "V32_ACTUAL_PUBLIC_PORT_PARTIAL_ATTEMPT_FAILED_CLOSED"
+                ) from None
+            failure_document = recovered_failure["failure"]
+            if isinstance(failure_document.get("failure_code"), str):
+                recovered_failure_code = failure_document["failure_code"]
+            else:
+                failure_codes = failure_document.get("failure_codes")
+                if (
+                    not isinstance(failure_codes, list)
+                    or not failure_codes
+                    or not isinstance(failure_codes[-1], str)
+                ):
+                    raise V32ActualCapabilityAttemptAdapterError(
+                        "V32_ACTUAL_PUBLIC_PORT_RECOVERED_FAILURE_CODE_INVALID"
+                    )
+                recovered_failure_code = failure_codes[-1]
+            recovered_error = V32ActualCapabilityAttemptAdapterError(
+                "V32_ACTUAL_PUBLIC_PORT_RECOVERED_FAILED_CLOSED:"
+                f"{recovered_failure_code}"
             )
+            recovered_error.failure_evidence_binding = project_binding
+            raise recovered_error
         qualification = source_store.read_document(
             relative_ref=qualification_relative_ref,
             digest_field=QUALIFICATION_DIGEST_FIELD,
@@ -448,6 +562,14 @@ class V32CurrentCodexQualificationAttemptPort:
             mailbox_store_root, "V32_ACTUAL_CODEX_PORT_ROOT_INVALID"
         )
         self.clock = clock
+
+    def verify_failure_evidence_binding(
+        self, binding_value: Mapping[str, Any]
+    ) -> Mapping[str, Any]:
+        del binding_value
+        raise V32ActualCapabilityAttemptAdapterError(
+            "V32_ACTUAL_CODEX_FAILURE_EVIDENCE_UNSUPPORTED"
+        )
 
     def advance_once(
         self,
@@ -576,6 +698,14 @@ class V32OutcomeMonitorQualificationAttemptPort:
 
     def _now(self) -> str:
         raise AssertionError("qualification probe clock is owned by its store")
+
+    def verify_failure_evidence_binding(
+        self, binding_value: Mapping[str, Any]
+    ) -> Mapping[str, Any]:
+        del binding_value
+        raise V32ActualCapabilityAttemptAdapterError(
+            "V32_ACTUAL_OUTCOME_FAILURE_EVIDENCE_UNSUPPORTED"
+        )
 
     def advance_once(
         self,

@@ -17,10 +17,12 @@ from datetime import UTC, datetime
 from typing import Any, Mapping, Sequence
 
 from ..domain.association_model import build_association_revision
-from ..domain.contracts.canonical import self_digest, verify_self_digest
+from ..domain.contracts.canonical import (
+    canonical_digest,
+    self_digest,
+    verify_self_digest,
+)
 from ..domain.market_knowledge_graph import (
-    apply_graph_delta,
-    build_graph_delta,
     build_graph_node_revision,
     create_market_knowledge_graph,
     verify_market_knowledge_graph,
@@ -30,6 +32,7 @@ from ..domain.v31_sentiment_native_projection_v2 import (
     build_v31_native_sentiment_source_registry,
     verify_v31_native_sentiment_source_registry,
 )
+from .v32_incremental_market_graph import build_and_apply_v32_graph_delta
 from .v32_public_source_collector import (
     ANALYSIS_BUNDLE_DIGEST_FIELD,
     ANALYSIS_BUNDLE_SCHEMA_ID,
@@ -84,6 +87,7 @@ EVIDENCE_DEPENDENCY_CLOSURE_SCHEMA_ID = (
 EVIDENCE_DEPENDENCY_CLOSURE_DIGEST_FIELD = (
     "evidence_dependency_closure_digest"
 )
+PROJECTION_CLOSURE_DIGEST_FIELD = "projection_evidence_dependency_closure_digest"
 
 SOURCE_SCOPE = "PUBLIC_NON_ACCOUNT_ONLY"
 EXTERNAL_EXECUTION_AUTHORITY = "NONE_LOCAL_SIMULATION"
@@ -109,6 +113,8 @@ _PROJECTION_FIELDS = frozenset(
         "axis_node_ids",
         "provenance_association_ids",
         "dependency_group_ids",
+        "evidence_dependency_closure",
+        PROJECTION_CLOSURE_DIGEST_FIELD,
         "native_axis_ids",
         "proxy_axis_ids",
         "derived_axis_ids",
@@ -246,21 +252,13 @@ def _axis_coverage_sets(
     return sorted(native), sorted(proxy), sorted(derived), sorted(unknown)
 
 
-def _build_evidence_dependency_closure(
-    graph: Mapping[str, Any],
+def _evidence_dependency_closure_from_heads(
+    *,
+    latest_nodes: Mapping[str, Mapping[str, Any]],
+    latest_associations: Mapping[str, Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
-    latest_nodes = {
-        row["node_id"]: row
-        for row in graph["node_history"]
-        if row["node_digest"]
-        == graph["latest_node_digests"].get(row["node_id"])
-    }
-    latest_associations = {
-        row["association_id"]: row
-        for row in graph["association_history"]
-        if row["association_digest"]
-        == graph["latest_association_digests"].get(row["association_id"])
-    }
+    """Close evidence over one already-selected set of current graph heads."""
+
     grouped: dict[str, dict[str, set[str]]] = {}
     node_to_digest: dict[str, str] = {}
     for node_id, node in latest_nodes.items():
@@ -321,6 +319,360 @@ def _build_evidence_dependency_closure(
             "V32_GRAPH_EVIDENCE_DEPENDENCY_CLOSURE_INVALID"
         )
     return rows
+
+
+def _build_evidence_dependency_closure(
+    graph: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Build the initial closure by scanning the complete revision-one graph."""
+
+    latest_nodes = {
+        row["node_id"]: row
+        for row in graph["node_history"]
+        if row["node_digest"]
+        == graph["latest_node_digests"].get(row["node_id"])
+    }
+    latest_associations = {
+        row["association_id"]: row
+        for row in graph["association_history"]
+        if row["association_digest"]
+        == graph["latest_association_digests"].get(row["association_id"])
+    }
+    return _evidence_dependency_closure_from_heads(
+        latest_nodes=latest_nodes,
+        latest_associations=latest_associations,
+    )
+
+
+def _verify_evidence_dependency_closure_rows(
+    rows: Any,
+) -> str:
+    """Verify one complete, canonically ordered closure snapshot."""
+
+    if not isinstance(rows, list) or not rows:
+        raise V32PublicMarketGraphProjectionError(
+            "V32_GRAPH_EVIDENCE_DEPENDENCY_CLOSURE_INVALID"
+        )
+    evidence_digests: list[str] = []
+    try:
+        for row in rows:
+            if (
+                not isinstance(row, Mapping)
+                or set(row) != _EVIDENCE_DEPENDENCY_CLOSURE_FIELDS
+                or row.get("schema_id")
+                != EVIDENCE_DEPENDENCY_CLOSURE_SCHEMA_ID
+                or row.get("schema_version") != SCHEMA_VERSION
+                or not isinstance(row.get("evidence_digest"), str)
+                or len(row["evidence_digest"]) != 64
+                or any(
+                    character not in "0123456789abcdef"
+                    for character in row["evidence_digest"]
+                )
+            ):
+                raise V32PublicMarketGraphProjectionError(
+                    "V32_GRAPH_EVIDENCE_DEPENDENCY_CLOSURE_INVALID"
+                )
+            for field, allow_empty in (
+                ("evidence_refs", False),
+                ("node_ids", False),
+                ("association_ids", True),
+                ("dependency_group_ids", False),
+            ):
+                values = row.get(field)
+                if (
+                    not isinstance(values, list)
+                    or (not allow_empty and not values)
+                    or values != sorted(set(values))
+                    or any(
+                        not isinstance(value, str) or not value for value in values
+                    )
+                ):
+                    raise V32PublicMarketGraphProjectionError(
+                        "V32_GRAPH_EVIDENCE_DEPENDENCY_CLOSURE_INVALID"
+                    )
+            verify_self_digest(row, EVIDENCE_DEPENDENCY_CLOSURE_DIGEST_FIELD)
+            evidence_digests.append(row["evidence_digest"])
+    except (KeyError, TypeError, ValueError) as exc:
+        if isinstance(exc, V32PublicMarketGraphProjectionError):
+            raise
+        raise V32PublicMarketGraphProjectionError(
+            "V32_GRAPH_EVIDENCE_DEPENDENCY_CLOSURE_INVALID"
+        ) from exc
+    if evidence_digests != sorted(set(evidence_digests)):
+        raise V32PublicMarketGraphProjectionError(
+            "V32_GRAPH_EVIDENCE_DEPENDENCY_CLOSURE_INVALID"
+        )
+    return canonical_digest(rows)
+
+
+def _validated_delta_heads(
+    *,
+    graph: Mapping[str, Any],
+    graph_delta: Mapping[str, Any],
+) -> tuple[dict[str, Mapping[str, Any]], dict[str, Mapping[str, Any]]]:
+    """Validate and return the heads explicitly revised by one graph delta."""
+
+    node_rows = graph_delta.get("node_revisions")
+    association_rows = graph_delta.get("association_revisions")
+    if not isinstance(node_rows, list) or not isinstance(association_rows, list):
+        raise V32PublicMarketGraphProjectionError(
+            "V32_GRAPH_INCREMENTAL_CLOSURE_DELTA_INVALID"
+        )
+    latest_nodes = {row.get("node_id"): row for row in node_rows}
+    latest_associations = {
+        row.get("association_id"): row for row in association_rows
+    }
+    if (
+        len(latest_nodes) != len(node_rows)
+        or len(latest_associations) != len(association_rows)
+        or any(
+            graph["latest_node_digests"].get(node_id) != row.get("node_digest")
+            for node_id, row in latest_nodes.items()
+        )
+        or any(
+            graph["latest_association_digests"].get(association_id)
+            != row.get("association_digest")
+            for association_id, row in latest_associations.items()
+        )
+    ):
+        raise V32PublicMarketGraphProjectionError(
+            "V32_GRAPH_INCREMENTAL_CLOSURE_DELTA_INVALID"
+        )
+    return latest_nodes, latest_associations
+
+
+def _build_delta_evidence_dependency_closure(
+    *,
+    graph: Mapping[str, Any],
+    graph_delta: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Build a closure when one bounded delta contains every current head."""
+
+    latest_nodes, latest_associations = _validated_delta_heads(
+        graph=graph, graph_delta=graph_delta
+    )
+    if (
+        set(latest_nodes) != set(graph.get("latest_node_digests", ()))
+        or set(latest_associations)
+        != set(graph.get("latest_association_digests", ()))
+        or any(
+            association.get("source_node_id") not in latest_nodes
+            or association.get("target_node_id") not in latest_nodes
+            for association in latest_associations.values()
+        )
+    ):
+        raise V32PublicMarketGraphProjectionError(
+            "V32_GRAPH_INCREMENTAL_CLOSURE_DELTA_HEAD_COVERAGE_INVALID"
+        )
+    return _evidence_dependency_closure_from_heads(
+        latest_nodes=latest_nodes,
+        latest_associations=latest_associations,
+    )
+
+
+def _latest_graph_rows_for_ids(
+    *,
+    graph: Mapping[str, Any],
+    history_field: str,
+    id_field: str,
+    digest_field: str,
+    head_field: str,
+    required_ids: set[str],
+) -> dict[str, Mapping[str, Any]]:
+    """Read only the latest rows needed by one affected closure subgraph."""
+
+    if not required_ids:
+        return {}
+    heads = graph.get(head_field)
+    history = graph.get(history_field)
+    if not isinstance(heads, Mapping) or not isinstance(history, list):
+        raise V32PublicMarketGraphProjectionError(
+            "V32_GRAPH_INCREMENTAL_CLOSURE_HISTORY_INVALID"
+        )
+    missing = set(required_ids)
+    result: dict[str, Mapping[str, Any]] = {}
+    for row in reversed(history):
+        identity = row.get(id_field)
+        if (
+            identity in missing
+            and row.get(digest_field) == heads.get(identity)
+        ):
+            result[str(identity)] = row
+            missing.remove(str(identity))
+            if not missing:
+                break
+    if missing:
+        raise V32PublicMarketGraphProjectionError(
+            "V32_GRAPH_INCREMENTAL_CLOSURE_HEAD_MISSING"
+        )
+    return result
+
+
+def _verify_projection_evidence_dependency_closure(
+    projection: Mapping[str, Any],
+) -> str:
+    """Verify a projection closure without rescanning cumulative graph history."""
+
+    supplied = projection.get(PROJECTION_CLOSURE_DIGEST_FIELD)
+    rows = projection.get("evidence_dependency_closure")
+    verified = _verify_evidence_dependency_closure_rows(rows)
+    if not isinstance(supplied, str) or supplied != verified:
+        raise V32PublicMarketGraphProjectionError(
+            "V32_GRAPH_PROJECTION_CLOSURE_DIGEST_INVALID"
+        )
+    graph = projection["knowledge_graph"]
+    expected = _build_evidence_dependency_closure(graph)
+    if rows != expected:
+        raise V32PublicMarketGraphProjectionError(
+            "V32_GRAPH_PROJECTION_CLOSURE_RECONSTRUCTION_MISMATCH"
+        )
+    closure_members = sorted(
+        {
+            dependency
+            for row in rows
+            for dependency in row["dependency_group_ids"]
+        }
+    )
+    if closure_members != projection.get("dependency_group_ids"):
+        raise V32PublicMarketGraphProjectionError(
+            "V32_GRAPH_PROJECTION_CLOSURE_INCOMPLETE"
+        )
+    return verified
+
+
+def _build_incremental_evidence_dependency_closure(
+    *,
+    previous_projection: Mapping[str, Any],
+    graph: Mapping[str, Any],
+    graph_delta: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Reuse the verified predecessor snapshot and replace affected evidence.
+
+    Unaffected evidence rows are retained byte-for-byte.  Changed nodes and
+    associations expand to their complete incident subgraph, and only missing
+    current heads for that subgraph are located in history.  The function never
+    rebuilds closure rows for the whole accumulated graph.
+    """
+
+    previous_rows = [
+        dict(row) for row in previous_projection["evidence_dependency_closure"]
+    ]
+    previous_by_digest = {row["evidence_digest"]: row for row in previous_rows}
+    previous_digest_by_node = {
+        node_id: row["evidence_digest"]
+        for row in previous_rows
+        for node_id in row["node_ids"]
+    }
+    previous_digests_by_association: dict[str, set[str]] = {}
+    for row in previous_rows:
+        for association_id in row["association_ids"]:
+            previous_digests_by_association.setdefault(
+                association_id, set()
+            ).add(row["evidence_digest"])
+
+    delta_nodes, delta_associations = _validated_delta_heads(
+        graph=graph, graph_delta=graph_delta
+    )
+    affected_digests = {
+        previous_digest_by_node[node_id]
+        for node_id in delta_nodes
+        if node_id in previous_digest_by_node
+    }
+    affected_digests.update(
+        node["payload_digest"]
+        for node in delta_nodes.values()
+        if node["payload_digest"] in previous_by_digest
+    )
+    for association_id in delta_associations:
+        affected_digests.update(
+            previous_digests_by_association.get(association_id, set())
+        )
+
+    affected_node_ids = set(delta_nodes)
+    affected_association_ids = set(delta_associations)
+    current_associations: dict[str, Mapping[str, Any]] = dict(
+        delta_associations
+    )
+    while True:
+        before = (
+            len(affected_digests),
+            len(affected_node_ids),
+            len(affected_association_ids),
+        )
+        for evidence_digest in tuple(affected_digests):
+            previous_row = previous_by_digest.get(evidence_digest)
+            if previous_row is None:
+                continue
+            affected_node_ids.update(previous_row["node_ids"])
+            affected_association_ids.update(previous_row["association_ids"])
+        missing_association_ids = (
+            affected_association_ids - set(current_associations)
+        )
+        current_associations.update(
+            _latest_graph_rows_for_ids(
+                graph=graph,
+                history_field="association_history",
+                id_field="association_id",
+                digest_field="association_digest",
+                head_field="latest_association_digests",
+                required_ids=missing_association_ids,
+            )
+        )
+        for association in current_associations.values():
+            for node_id in (
+                association["source_node_id"],
+                association["target_node_id"],
+            ):
+                affected_node_ids.add(node_id)
+                previous_digest = previous_digest_by_node.get(node_id)
+                if previous_digest is not None:
+                    affected_digests.add(previous_digest)
+        after = (
+            len(affected_digests),
+            len(affected_node_ids),
+            len(affected_association_ids),
+        )
+        if after == before:
+            break
+
+    current_nodes: dict[str, Mapping[str, Any]] = dict(delta_nodes)
+    current_nodes.update(
+        _latest_graph_rows_for_ids(
+            graph=graph,
+            history_field="node_history",
+            id_field="node_id",
+            digest_field="node_digest",
+            head_field="latest_node_digests",
+            required_ids=affected_node_ids - set(current_nodes),
+        )
+    )
+    reused = [
+        row
+        for row in previous_rows
+        if row["evidence_digest"] not in affected_digests
+    ]
+    recomputed = _evidence_dependency_closure_from_heads(
+        latest_nodes=current_nodes,
+        latest_associations=current_associations,
+    )
+    result = sorted(
+        [*reused, *recomputed], key=lambda row: row["evidence_digest"]
+    )
+    _verify_evidence_dependency_closure_rows(result)
+    if (
+        {node_id for row in result for node_id in row["node_ids"]}
+        != set(graph["latest_node_digests"])
+        or {
+            association_id
+            for row in result
+            for association_id in row["association_ids"]
+        }
+        != set(graph["latest_association_digests"])
+    ):
+        raise V32PublicMarketGraphProjectionError(
+            "V32_GRAPH_INCREMENTAL_CLOSURE_COVERAGE_INVALID"
+        )
+    return result
 
 
 def _node(
@@ -471,6 +823,7 @@ def _projection_parts(
 ) -> tuple[
     dict[str, Any],
     dict[str, Any],
+    list[dict[str, Any]],
     list[str],
     list[str],
     list[str],
@@ -529,6 +882,7 @@ def _projection_parts(
             verify_market_knowledge_graph(
                 graph, decision_at=previous_projection["available_at"]
             )
+            _verify_projection_evidence_dependency_closure(previous_projection)
         except (KeyError, TypeError, ValueError) as exc:
             raise V32PublicMarketGraphProjectionError(
                 "V32_GRAPH_PREVIOUS_PROJECTION_INVALID"
@@ -783,14 +1137,14 @@ def _projection_parts(
                     ),
                 )
             )
-    all_dependencies = sorted(
+    delta_dependencies = sorted(
         {
             dependency
             for item in [*nodes, *associations]
             for dependency in item["dependency_group_ids"]
         }
     )
-    delta = build_graph_delta(
+    delta, projected = build_and_apply_v32_graph_delta(
         {
             "schema_version": "V3_1_GRAPH_DELTA",
             "delta_id": f"v32-public-market-cycle-{cycle_index:04d}",
@@ -802,22 +1156,31 @@ def _projection_parts(
             "available_at": available_at,
             "node_revisions": nodes,
             "association_revisions": associations,
-            "dependency_group_ids": all_dependencies,
+            "dependency_group_ids": delta_dependencies,
             "reason": "PUBLIC_MARKET_ANALYSIS_BUNDLE_TYPED_PROJECTION",
         },
         decision_at=available_at,
         prior_graph=graph,
     )
-    projected = apply_graph_delta(graph, delta, decision_at=available_at)
-    verify_market_knowledge_graph(projected, decision_at=available_at)
+    evidence_dependency_closure = (
+        _build_evidence_dependency_closure(projected)
+        if previous_projection is None
+        else _build_incremental_evidence_dependency_closure(
+            previous_projection=previous_projection,
+            graph=projected,
+            graph_delta=delta,
+        )
+    )
+    cumulative_dependencies = sorted(projected["dependency_index"])
     return (
         projected,
         delta,
+        evidence_dependency_closure,
         sorted(event_ids),
         sorted(datum_ids),
         sorted(axis_ids),
         sorted(row["association_id"] for row in associations),
-        all_dependencies,
+        cumulative_dependencies,
     )
 
 
@@ -829,6 +1192,7 @@ def build_v32_public_market_graph_projection_v1(
     (
         graph,
         delta,
+        evidence_dependency_closure,
         event_ids,
         datum_ids,
         axis_ids,
@@ -864,6 +1228,10 @@ def build_v32_public_market_graph_projection_v1(
             "axis_node_ids": axis_ids,
             "provenance_association_ids": association_ids,
             "dependency_group_ids": dependencies,
+            "evidence_dependency_closure": evidence_dependency_closure,
+            PROJECTION_CLOSURE_DIGEST_FIELD: canonical_digest(
+                evidence_dependency_closure
+            ),
             "native_axis_ids": native_axes,
             "proxy_axis_ids": proxy_axes,
             "derived_axis_ids": derived_axes,
@@ -893,6 +1261,9 @@ def verify_v32_public_market_graph_projection_v1(
         raise V32PublicMarketGraphProjectionError("V32_GRAPH_PROJECTION_SCHEMA_INVALID")
     try:
         supplied = verify_self_digest(document, GRAPH_PROJECTION_DIGEST_FIELD)
+        closure_digest = _verify_projection_evidence_dependency_closure(
+            document
+        )
         rebuilt = build_v32_public_market_graph_projection_v1(
             analysis_bundle, previous_projection=previous_projection
         )
@@ -902,7 +1273,11 @@ def verify_v32_public_market_graph_projection_v1(
         raise V32PublicMarketGraphProjectionError(
             "V32_GRAPH_PROJECTION_INVALID"
         ) from exc
-    if dict(document) != rebuilt or supplied != rebuilt[GRAPH_PROJECTION_DIGEST_FIELD]:
+    if (
+        closure_digest != document[PROJECTION_CLOSURE_DIGEST_FIELD]
+        or dict(document) != rebuilt
+        or supplied != rebuilt[GRAPH_PROJECTION_DIGEST_FIELD]
+    ):
         raise V32PublicMarketGraphProjectionError(
             "V32_GRAPH_PROJECTION_RECONSTRUCTION_MISMATCH"
         )
@@ -928,9 +1303,19 @@ def build_v32_verified_graph_dependency_registry_v1(
         raise V32PublicMarketGraphProjectionError(
             "V32_GRAPH_REGISTRY_FUTURE_PROJECTION_FORBIDDEN"
         )
-    evidence_dependency_closure = _build_evidence_dependency_closure(
-        graph_projection["knowledge_graph"]
+    projection_closure_digest = _verify_projection_evidence_dependency_closure(
+        graph_projection
     )
+    evidence_dependency_closure = [
+        dict(row) for row in graph_projection["evidence_dependency_closure"]
+    ]
+    if (
+        projection_closure_digest
+        != graph_projection[PROJECTION_CLOSURE_DIGEST_FIELD]
+    ):
+        raise V32PublicMarketGraphProjectionError(
+            "V32_GRAPH_REGISTRY_PROJECTION_CLOSURE_BINDING_INVALID"
+        )
     closure_members = sorted(
         {
             dependency
@@ -979,61 +1364,13 @@ def verify_v32_verified_graph_dependency_registry_v1(
     if (
         document.get("evidence_dependency_policy")
         != _EVIDENCE_DEPENDENCY_POLICY
-        or not isinstance(closure, list)
-        or not closure
-        or any(
-            not isinstance(row, Mapping)
-            or not isinstance(row.get("evidence_digest"), str)
-            for row in closure
-        )
-        or [row.get("evidence_digest") for row in closure]
-        != sorted(
-            {row.get("evidence_digest") for row in closure}
-        )
     ):
         raise V32PublicMarketGraphProjectionError(
             "V32_GRAPH_REGISTRY_EVIDENCE_CLOSURE_INVALID"
         )
     try:
-        for row in closure:
-            if (
-                not isinstance(row, Mapping)
-                or set(row) != _EVIDENCE_DEPENDENCY_CLOSURE_FIELDS
-                or row.get("schema_id")
-                != EVIDENCE_DEPENDENCY_CLOSURE_SCHEMA_ID
-                or row.get("schema_version") != SCHEMA_VERSION
-                or not isinstance(row.get("evidence_digest"), str)
-                or len(row["evidence_digest"]) != 64
-                or any(
-                    character not in "0123456789abcdef"
-                    for character in row["evidence_digest"]
-                )
-            ):
-                raise V32PublicMarketGraphProjectionError(
-                    "V32_GRAPH_REGISTRY_EVIDENCE_CLOSURE_INVALID"
-                )
-            for field, allow_empty in (
-                ("evidence_refs", False),
-                ("node_ids", False),
-                ("association_ids", True),
-                ("dependency_group_ids", False),
-            ):
-                values = row.get(field)
-                if (
-                    not isinstance(values, list)
-                    or (not allow_empty and not values)
-                    or values != sorted(set(values))
-                    or any(not isinstance(value, str) or not value for value in values)
-                ):
-                    raise V32PublicMarketGraphProjectionError(
-                        "V32_GRAPH_REGISTRY_EVIDENCE_CLOSURE_INVALID"
-                    )
-            verify_self_digest(
-                row, EVIDENCE_DEPENDENCY_CLOSURE_DIGEST_FIELD
-            )
-    except (KeyError, TypeError, ValueError) as exc:
-        if isinstance(exc, V32PublicMarketGraphProjectionError):
-            raise
+        _verify_evidence_dependency_closure_rows(closure)
+    except (KeyError, TypeError, ValueError, V32PublicMarketGraphProjectionError) as exc:
         raise V32PublicMarketGraphProjectionError(
             "V32_GRAPH_REGISTRY_EVIDENCE_CLOSURE_INVALID"
         ) from exc
@@ -1063,6 +1400,7 @@ __all__ = [
     "GRAPH_PROJECTION_SCHEMA_ID",
     "GRAPH_REGISTRY_DIGEST_FIELD",
     "GRAPH_REGISTRY_SCHEMA_ID",
+    "PROJECTION_CLOSURE_DIGEST_FIELD",
     "V32PublicMarketGraphProjectionError",
     "build_v32_public_market_graph_projection_v1",
     "build_v32_verified_graph_dependency_registry_v1",

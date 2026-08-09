@@ -15,6 +15,7 @@ from typing import Any, Mapping
 
 from ..contracts.canonical import self_digest, verify_self_digest
 from .v32_qualification_identity import (
+    FAILED_V32_FUNDING_TIME_QUALIFICATION_RUN_ID,
     FAILED_V32_OPENAPI_ROUTE_QUALIFICATION_RUN_ID,
     FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID,
     TOMBSTONED_V32_RUN_IDS,
@@ -164,6 +165,17 @@ FAILED_OPENAPI_ROUTE_SUBJECT_DIGESTS = {
     "Q7": "6b48c69a27934500132b60d46cdcc703ccbdba81c52f0442d61025aee87f6531",
     "Q8": "d28b834294ec10bf9d459904e56840f8e1b7b4980e3f48fe29a2b334252f5eda",
 }
+FAILED_FUNDING_TIME_SUBJECT_DIGESTS = {
+    "Q0": "be0a88f38fc351b6c15c43ebab91e4af666bbaef804d49d043d337d72ae0c359",
+    "Q1": "befff6eb68b1ed28af66d249f57465f1d63d18574230802444aa7a209deae00d",
+    "Q2": "e94702b1722b5c7650b51543c4eb357c4cc9c41c7552ef54b4a7049daa236370",
+    "Q3": "da4d933fca02055d3fa5628be65884e08b05b5bca2eeb02f9423d145a8070eb3",
+    "Q4": "58a486b69d48fb409001853b73dfcf2393c3d03ec87e18f59500271f2f698cda",
+    "Q5": "0c4ab60a056ee9a07b0a7625315a8600302f8529c0f1633d5a9d2ec3c86dd82a",
+    "Q6": "f5c1dff05fc10a207e478c6b7b9d58b82f2e5ddf127e4cf26638f5020109208f",
+    "Q7": "bf16a6185ed81e4622ccae3b047fc6e3c66d974b77ab79dc8fe72f88191f1087",
+    "Q8": "2bdf85b371c30c3f50e4265463d9f7ecda61f29edbf2a37cb25e424ca021ee30",
+}
 _FAILED_SUBJECT_DIGESTS_BY_QUALIFICATION_RUN_ID = {
     # The first failed qualification used the earlier pre-network closure.
     # The second reached its sole public request and is frozen separately.
@@ -175,6 +187,9 @@ _FAILED_SUBJECT_DIGESTS_BY_QUALIFICATION_RUN_ID = {
     ),
     FAILED_V32_OPENAPI_ROUTE_QUALIFICATION_RUN_ID: (
         FAILED_OPENAPI_ROUTE_SUBJECT_DIGESTS
+    ),
+    FAILED_V32_FUNDING_TIME_QUALIFICATION_RUN_ID: (
+        FAILED_FUNDING_TIME_SUBJECT_DIGESTS
     ),
 }
 

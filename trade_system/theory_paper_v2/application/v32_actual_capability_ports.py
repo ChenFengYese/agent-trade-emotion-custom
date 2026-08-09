@@ -112,6 +112,10 @@ class V32DurableQualificationAttemptPort(Protocol):
         resume_requested_at: str | None,
     ) -> Mapping[str, Any]: ...
 
+    def verify_failure_evidence_binding(
+        self, binding_value: Mapping[str, Any]
+    ) -> Mapping[str, Any]: ...
+
 
 __all__ = [
     "V32ActualCapabilityAttemptPort",

@@ -44,6 +44,7 @@ REQUIRED_REACHABLE_V32_PATHS = frozenset(
         "trade_system/theory_paper_v2/domain/governance/v32_qualification_identity.py",
         "trade_system/theory_paper_v2/infrastructure/v32_analysis_material_adapter.py",
         "trade_system/theory_paper_v2/infrastructure/v32_authorized_revision_store.py",
+        "trade_system/theory_paper_v2/infrastructure/v32_incremental_market_graph.py",
         "trade_system/theory_paper_v2/infrastructure/v32_local_audit_lane.py",
         "trade_system/theory_paper_v2/infrastructure/v32_public_market_graph_projection.py",
         "trade_system/theory_paper_v2/infrastructure/v32_public_https_route.py",
@@ -219,6 +220,9 @@ class V32ProductionRootClosureTests(unittest.TestCase):
             # the minimum trace and proves the full AST closure is still bound.
             trace_paths=PRODUCTION_ROOT_PATHS,
         )
+        self.assertEqual(42, len(PRODUCTION_ROOT_PATHS))
+        self.assertEqual(190, len(closure))
+        self.assertEqual(190, len(bindings))
         self.assertEqual(closure, tuple(bindings))
         self.assertTrue(REQUIRED_REACHABLE_V32_PATHS.issubset(closure))
         self.assertTrue(

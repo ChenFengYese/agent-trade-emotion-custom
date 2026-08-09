@@ -190,6 +190,42 @@ def _binding(value: Any, code: str) -> dict[str, str]:
     }
 
 
+def _replay_failure_evidence_binding(
+    *,
+    attempt_port: V32DurableQualificationAttemptPort,
+    binding_value: Mapping[str, Any],
+) -> dict[str, str]:
+    supplied = _binding(
+        binding_value,
+        "V32_ACTUAL_CONTROLLER_FAILURE_EVIDENCE_INVALID",
+    )
+    verifier = getattr(
+        attempt_port, "verify_failure_evidence_binding", None
+    )
+    if not callable(verifier):
+        raise V32ActualCapabilityQualificationControllerError(
+            "V32_ACTUAL_CONTROLLER_FAILURE_EVIDENCE_REPLAYER_MISSING"
+        )
+    try:
+        replayed = _binding(
+            verifier(supplied),
+            "V32_ACTUAL_CONTROLLER_FAILURE_EVIDENCE_INVALID",
+        )
+    except (OSError, TypeError, ValueError) as exc:
+        if isinstance(
+            exc, V32ActualCapabilityQualificationControllerError
+        ):
+            raise
+        raise V32ActualCapabilityQualificationControllerError(
+            "V32_ACTUAL_CONTROLLER_FAILURE_EVIDENCE_REPLAY_FAILED"
+        ) from exc
+    if replayed != supplied:
+        raise V32ActualCapabilityQualificationControllerError(
+            "V32_ACTUAL_CONTROLLER_FAILURE_EVIDENCE_REPLAY_MISMATCH"
+        )
+    return replayed
+
+
 def _empty_capability_state() -> dict[str, Any]:
     return {
         "status": "READY",
@@ -732,6 +768,27 @@ def advance_v32_actual_capability_qualification_controller_once(
             "V32_ACTUAL_CONTROLLER_IDENTITY_DRIFT"
         )
     if checkpoint["status"] == "FAILED_CLOSED":
+        failure_binding = checkpoint.get("failure_evidence_binding")
+        if failure_binding is not None:
+            prefix = "ATTEMPT_FAILED_CLOSED:"
+            boundary = str(checkpoint.get("last_boundary_kind"))
+            if not boundary.startswith(prefix):
+                raise V32ActualCapabilityQualificationControllerError(
+                    "V32_ACTUAL_CONTROLLER_FAILURE_EVIDENCE_OWNER_INVALID"
+                )
+            failed_capability = boundary[len(prefix) :]
+            if failed_capability not in attempt_ports:
+                raise V32ActualCapabilityQualificationControllerError(
+                    "V32_ACTUAL_CONTROLLER_FAILURE_EVIDENCE_OWNER_INVALID"
+                )
+            replayed = _replay_failure_evidence_binding(
+                attempt_port=attempt_ports[failed_capability],
+                binding_value=failure_binding,
+            )
+            if replayed != failure_binding:
+                raise V32ActualCapabilityQualificationControllerError(
+                    "V32_ACTUAL_CONTROLLER_FAILURE_EVIDENCE_REPLAY_MISMATCH"
+                )
         return {"runtime_status": "FAILED_CLOSED", "boundary_kind": "NO_ADVANCE_TERMINAL", "checkpoint": checkpoint}
     if checkpoint["status"] == "COMPLETE":
         return {"runtime_status": "COMPLETE", "boundary_kind": "NO_ADVANCE_TERMINAL", "checkpoint": checkpoint}
@@ -909,13 +966,18 @@ def advance_v32_actual_capability_qualification_controller_once(
             exc, "failure_evidence_binding", None
         )
         durable_failure_binding = None
+        failure_chain = _stable_exception_failure_chain(exc)
         if supplied_failure_binding is not None:
             try:
-                durable_failure_binding = _binding(
-                    supplied_failure_binding,
-                    "V32_ACTUAL_CONTROLLER_FAILURE_EVIDENCE_INVALID",
+                durable_failure_binding = _replay_failure_evidence_binding(
+                    attempt_port=attempt_ports[capability],
+                    binding_value=supplied_failure_binding,
                 )
-            except V32ActualCapabilityQualificationControllerError:
+            except V32ActualCapabilityQualificationControllerError as replay_exc:
+                failure_chain = (
+                    f"{failure_chain}:"
+                    f"{_stable_exception_failure_chain(replay_exc)}"
+                )
                 durable_failure_binding = None
         failed = _next_checkpoint(
             checkpoint,
@@ -925,7 +987,7 @@ def advance_v32_actual_capability_qualification_controller_once(
             failure_evidence_binding=durable_failure_binding,
             failure_code=(
                 f"ATTEMPT_FAILED:{capability}:"
-                f"{_stable_exception_failure_chain(exc)}"
+                f"{failure_chain}"
             ),
         )
         controller_store.append(failed)

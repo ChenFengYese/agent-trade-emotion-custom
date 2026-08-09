@@ -18,6 +18,7 @@ from trade_system.theory_paper_v2.application import (
 )
 from trade_system.theory_paper_v2.application.v32_actual_capability_qualification_controller import (
     LocalV32ActualCapabilityQualificationControllerStore,
+    V32ActualCapabilityQualificationControllerError,
     advance_v32_actual_capability_qualification_controller_once,
     build_v32_actual_capability_controller_genesis_v1,
 )
@@ -28,6 +29,9 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import canonical_di
 from trade_system.theory_paper_v2.domain.v32_actual_capability_attempt_progress import (
     V32ActualCapabilityAttemptProgressError,
     verify_v32_actual_capability_attempt_progress_v1,
+)
+from trade_system.theory_paper_v2.domain.v32_cycle_source_admission import (
+    build_v32_active_authority_projection,
 )
 from trade_system.theory_paper_v2.domain.governance.v32_authorization import (
     AUTHORITY_DIGEST_FIELD,
@@ -63,6 +67,10 @@ from trade_system.theory_paper_v2.infrastructure.v32_outcome_tick_store import (
 )
 from trade_system.theory_paper_v2.infrastructure.v32_okx_public_outcome_adapter import (
     OKX_V32_MARK_PRICE_URL,
+)
+from trade_system.theory_paper_v2.infrastructure.v32_public_source_collector import (
+    TRANSPORT_FAILURE_SCHEMA_ID,
+    V32PublicSourceCollectorError,
 )
 from trade_system.theory_paper_v2.infrastructure.v32_tick_supervisor_store import (
     LocalV32TickSupervisorStore,
@@ -165,6 +173,9 @@ class TypedFailingPort:
             "physical_sha256": "b" * 64,
         }
         raise top from cause
+
+    def verify_failure_evidence_binding(self, binding_value):
+        return dict(binding_value)
 
 
 class CapturePort:
@@ -758,6 +769,397 @@ class V32ActualCapabilityQualificationControllerTests(unittest.TestCase):
         self.assertEqual("COMPLETE", second["status"])
         self.assertEqual(1, transport.calls)
         self.assertFalse(second["state_changed"])
+
+    def test_public_semantic_failure_binding_replays_through_terminal_controller(self):
+        base = datetime(2026, 8, 7, 0, 14, tzinfo=UTC)
+        with patch.object(source_fixture, "BASE", base), patch.object(
+            source_fixture,
+            "SERVER_MS",
+            int((base + timedelta(seconds=3)).timestamp() * 1000),
+        ):
+            bundle = source_fixture.raw_bundle()
+            mark = next(
+                row
+                for row in bundle["components"]
+                if row["component_id"] == "MARK_PRICE"
+            )
+            mark["body_utf8"] = source_fixture.okx_body(
+                [
+                    {
+                        "instId": "BTC-USDT-SWAP",
+                        "markPx": "60000",
+                        "ts": str(
+                            int(
+                                (base + timedelta(seconds=9)).timestamp()
+                                * 1000
+                            )
+                        ),
+                    }
+                ]
+            )
+            transport = source_fixture.BundleTransport(bundle)
+            public = V32PublicSourceQualificationAttemptPort(
+                project_root=self.project,
+                evidence_store=self.evidence,
+                source_store_root="runtime/controller-failed-source",
+                run_store_root="runtime/controller-failed-run",
+                source_qualification_id="v32-controller-failed-source",
+                active_authority_projection=self.packet["support_documents"][
+                    "active_authority_projection"
+                ],
+                transport=transport,
+                clock=SequenceClock(
+                    [
+                        iso(base + timedelta(seconds=1)),
+                        iso(base + timedelta(seconds=2)),
+                        iso(base + timedelta(seconds=4)),
+                        iso(base + timedelta(seconds=5)),
+                    ]
+                ),
+            )
+            controller = LocalV32ActualCapabilityQualificationControllerStore(
+                self.project, "public-semantic-failure-controller"
+            )
+            ports = {
+                "PUBLIC_SOURCE": public,
+                "CURRENT_CODEX": PendingPort(),
+                "OUTCOME_MONITOR": PendingPort(),
+            }
+            controller_clock = SequenceClock(
+                [
+                    iso(base + timedelta(microseconds=100_000)),
+                    iso(base + timedelta(microseconds=200_000)),
+                    iso(base + timedelta(seconds=6)),
+                ]
+            )
+            initialized = self._advance_controller(
+                controller=controller,
+                ports=ports,
+                clock=controller_clock,
+                controller_id="public-semantic-failure-controller",
+                qualification_id="public-semantic-failure-qualification",
+            )
+            self.assertEqual("CONTROLLER_INITIALIZED", initialized["boundary_kind"])
+            self._advance_controller(
+                controller=controller,
+                ports=ports,
+                clock=controller_clock,
+                controller_id="public-semantic-failure-controller",
+                qualification_id="public-semantic-failure-qualification",
+            )
+            failed = self._advance_controller(
+                controller=controller,
+                ports=ports,
+                clock=controller_clock,
+                controller_id="public-semantic-failure-controller",
+                qualification_id="public-semantic-failure-qualification",
+            )
+            terminal = self._advance_controller(
+                controller=controller,
+                ports=ports,
+                clock=controller_clock,
+                controller_id="public-semantic-failure-controller",
+                qualification_id="public-semantic-failure-qualification",
+            )
+        binding = failed["checkpoint"]["failure_evidence_binding"]
+        self.assertIsNotNone(binding)
+        self.assertEqual(
+            "theory_paper_v32_public_source_validation_failure_v1",
+            binding["schema_id"],
+        )
+        self.assertTrue((self.project / binding["path"]).is_file())
+        self.assertEqual("FAILED_CLOSED", failed["runtime_status"])
+        self.assertEqual("NO_ADVANCE_TERMINAL", terminal["boundary_kind"])
+        self.assertEqual(1, transport.calls)
+
+        before = controller.load()
+        capture_path = (
+            self.project
+            / "runtime/controller-failed-source/qualifications/"
+            "v32-controller-failed-source/capture.json"
+        )
+        capture_path.write_bytes(b" " + capture_path.read_bytes())
+        with self.assertRaises(
+            V32ActualCapabilityQualificationControllerError
+        ):
+            self._advance_controller(
+                controller=controller,
+                ports=ports,
+                clock=controller_clock,
+                controller_id="public-semantic-failure-controller",
+                qualification_id="public-semantic-failure-qualification",
+            )
+        self.assertEqual(before, controller.load())
+        self.assertEqual(1, transport.calls)
+
+    def test_partial_public_attempt_recovers_failure_without_second_transport(self):
+        base = datetime(2026, 8, 7, 0, 14, tzinfo=UTC)
+        reserved = self.reserve("PUBLIC_SOURCE", iso(base - timedelta(seconds=1)))
+        with patch.object(source_fixture, "BASE", base), patch.object(
+            source_fixture,
+            "SERVER_MS",
+            int((base + timedelta(seconds=3)).timestamp() * 1000),
+        ):
+            bundle = source_fixture.raw_bundle()
+            mark = next(
+                row
+                for row in bundle["components"]
+                if row["component_id"] == "MARK_PRICE"
+            )
+            mark["body_utf8"] = source_fixture.okx_body(
+                [
+                    {
+                        "instId": "BTC-USDT-SWAP",
+                        "markPx": "60000",
+                        "ts": str(
+                            int(
+                                (base + timedelta(seconds=9)).timestamp()
+                                * 1000
+                            )
+                        ),
+                    }
+                ]
+            )
+            transport = source_fixture.BundleTransport(bundle)
+            kwargs = {
+                "project_root": self.project,
+                "evidence_store": self.evidence,
+                "source_store_root": "runtime/partial-failed-source",
+                "run_store_root": "runtime/partial-failed-run",
+                "source_qualification_id": "v32-partial-failed-source",
+                "active_authority_projection": self.packet[
+                    "support_documents"
+                ]["active_authority_projection"],
+                "transport": transport,
+            }
+            first = V32PublicSourceQualificationAttemptPort(
+                **kwargs,
+                clock=SequenceClock(
+                    [
+                        iso(base + timedelta(seconds=1)),
+                        iso(base + timedelta(seconds=2)),
+                        iso(base + timedelta(seconds=4)),
+                        iso(base + timedelta(seconds=5)),
+                    ]
+                ),
+            )
+            with self.assertRaises(V32PublicSourceCollectorError):
+                first.advance_once(
+                    qualification_authority=self.authority,
+                    reservation=reserved["reservation"],
+                    reservation_binding=reserved["reservation_binding"],
+                    resume_token=None,
+                    resume_requested_at=None,
+                )
+            second = V32PublicSourceQualificationAttemptPort(
+                **kwargs,
+                clock=lambda: (_ for _ in ()).throw(
+                    AssertionError("recovery must not read wall clock")
+                ),
+            )
+            with self.assertRaisesRegex(
+                V32ActualCapabilityAttemptAdapterError,
+                "RECOVERED_FAILED_CLOSED",
+            ) as recovered:
+                second.advance_once(
+                    qualification_authority=self.authority,
+                    reservation=reserved["reservation"],
+                    reservation_binding=reserved["reservation_binding"],
+                    resume_token=None,
+                    resume_requested_at=None,
+                )
+        self.assertIsNotNone(
+            recovered.exception.failure_evidence_binding
+        )
+        self.assertEqual(1, transport.calls)
+
+    def test_partial_transport_failure_reaches_controller_and_rejects_authority_swap(self):
+        base = datetime(2026, 8, 7, 0, 14, tzinfo=UTC)
+        projection = self.packet["support_documents"][
+            "active_authority_projection"
+        ]
+        source_root = "runtime/partial-transport-failed-source"
+        run_root = "runtime/partial-transport-failed-run"
+        source_qualification_id = "v32-partial-transport-failed-source"
+        transport = source_fixture.TypedBodyFailureTransport()
+        common = {
+            "project_root": self.project,
+            "evidence_store": self.evidence,
+            "source_store_root": source_root,
+            "run_store_root": run_root,
+            "source_qualification_id": source_qualification_id,
+            "active_authority_projection": projection,
+            "transport": transport,
+        }
+        public = V32PublicSourceQualificationAttemptPort(
+            **common,
+            clock=SequenceClock(
+                [
+                    iso(base + timedelta(seconds=1)),
+                    iso(base + timedelta(seconds=2)),
+                    iso(base + timedelta(seconds=4)),
+                    iso(base + timedelta(seconds=5)),
+                    iso(base + timedelta(seconds=6)),
+                ]
+            ),
+        )
+        controller = LocalV32ActualCapabilityQualificationControllerStore(
+            self.project, "partial-transport-failure-controller"
+        )
+        ports = {
+            "PUBLIC_SOURCE": public,
+            "CURRENT_CODEX": PendingPort(),
+            "OUTCOME_MONITOR": PendingPort(),
+        }
+        controller_clock = SequenceClock(
+            [
+                iso(base + timedelta(microseconds=100_000)),
+                iso(base + timedelta(microseconds=200_000)),
+                iso(base + timedelta(seconds=6)),
+            ]
+        )
+        with patch.object(source_fixture, "BASE", base):
+            self._advance_controller(
+                controller=controller,
+                ports=ports,
+                clock=controller_clock,
+                controller_id="partial-transport-failure-controller",
+                qualification_id="partial-transport-failure-qualification",
+            )
+            self._advance_controller(
+                controller=controller,
+                ports=ports,
+                clock=controller_clock,
+                controller_id="partial-transport-failure-controller",
+                qualification_id="partial-transport-failure-qualification",
+            )
+            reservation = self.evidence.load_attempt_reservation(
+                "PUBLIC_SOURCE"
+            )
+            self.assertIsNotNone(reservation)
+            with self.assertRaises(V32PublicSourceCollectorError):
+                public.advance_once(
+                    qualification_authority=self.authority,
+                    reservation=reservation["reservation"],
+                    reservation_binding=reservation["reservation_binding"],
+                    resume_token=None,
+                    resume_requested_at=None,
+                )
+
+            recovered_public = V32PublicSourceQualificationAttemptPort(
+                **common,
+                clock=lambda: (_ for _ in ()).throw(
+                    AssertionError("recovery must not read wall clock")
+                ),
+            )
+            ports["PUBLIC_SOURCE"] = recovered_public
+            failed = self._advance_controller(
+                controller=controller,
+                ports=ports,
+                clock=controller_clock,
+                controller_id="partial-transport-failure-controller",
+                qualification_id="partial-transport-failure-qualification",
+            )
+
+        binding = failed["checkpoint"]["failure_evidence_binding"]
+        self.assertIsNotNone(binding)
+        self.assertEqual(TRANSPORT_FAILURE_SCHEMA_ID, binding["schema_id"])
+        self.assertIn(
+            "V32_ACTUAL_PUBLIC_PORT_RECOVERED_FAILED_CLOSED",
+            failed["checkpoint"]["failure_code"],
+        )
+        self.assertNotIn(
+            "UNCLASSIFIED_STRUCTURAL_FAILURE",
+            failed["checkpoint"]["failure_code"],
+        )
+        self.assertEqual(1, transport.calls)
+
+        swapped_governing_binding = dict(
+            projection["governing_authority_binding"]
+        )
+        swapped_governing_binding.update(
+            {"semantic_digest": "f" * 64, "physical_sha256": "f" * 64}
+        )
+        swapped_projection = build_v32_active_authority_projection(
+            run_id=projection["authorized_run_id"],
+            recorded_at=projection["recorded_at"],
+            experiment_contract_digest=projection[
+                "experiment_contract_digest"
+            ],
+            governing_authority_binding=swapped_governing_binding,
+        )
+        swapped_public = V32PublicSourceQualificationAttemptPort(
+            **{**common, "active_authority_projection": swapped_projection},
+            clock=lambda: (_ for _ in ()).throw(
+                AssertionError("terminal replay must not read wall clock")
+            ),
+        )
+        before = controller.load()
+        ports["PUBLIC_SOURCE"] = swapped_public
+        with self.assertRaises(
+            V32ActualCapabilityQualificationControllerError
+        ):
+            self._advance_controller(
+                controller=controller,
+                ports=ports,
+                clock=controller_clock,
+                controller_id="partial-transport-failure-controller",
+                qualification_id="partial-transport-failure-qualification",
+            )
+        self.assertEqual(before, controller.load())
+        self.assertEqual(1, transport.calls)
+
+        ports["PUBLIC_SOURCE"] = recovered_public
+        terminal = self._advance_controller(
+            controller=controller,
+            ports=ports,
+            clock=controller_clock,
+            controller_id="partial-transport-failure-controller",
+            qualification_id="partial-transport-failure-qualification",
+        )
+        self.assertEqual("NO_ADVANCE_TERMINAL", terminal["boundary_kind"])
+        self.assertEqual(1, transport.calls)
+
+    def test_missing_public_failure_evidence_does_not_create_directories(self):
+        source_root = self.project / "runtime/missing-public-failure-source"
+        source_root.mkdir(parents=True)
+        missing_qualification_root = (
+            source_root / "qualifications/v32-missing-public-failure"
+        )
+        public = V32PublicSourceQualificationAttemptPort(
+            project_root=self.project,
+            evidence_store=self.evidence,
+            source_store_root="runtime/missing-public-failure-source",
+            run_store_root="runtime/missing-public-failure-run",
+            source_qualification_id="v32-missing-public-failure",
+            active_authority_projection=self.packet["support_documents"][
+                "active_authority_projection"
+            ],
+            transport=source_fixture.BundleTransport(
+                source_fixture.raw_bundle()
+            ),
+            clock=lambda: (_ for _ in ()).throw(
+                AssertionError("failure replay must not read wall clock")
+            ),
+        )
+        self.assertFalse(missing_qualification_root.exists())
+        with self.assertRaises(ValueError):
+            public.verify_failure_evidence_binding(
+                {
+                    "path": (
+                        "runtime/missing-public-failure-source/"
+                        "qualifications/v32-missing-public-failure/"
+                        "validation-failure.json"
+                    ),
+                    "schema_id": (
+                        "theory_paper_v32_public_source_validation_failure_v1"
+                    ),
+                    "digest_field": "public_source_validation_failure_digest",
+                    "semantic_digest": "a" * 64,
+                    "physical_sha256": "b" * 64,
+                }
+            )
+        self.assertFalse(missing_qualification_root.exists())
 
     def test_current_codex_attempt_expiry_fails_before_mailbox_mutation(self):
         reserved = self.reserve("CURRENT_CODEX", "2026-08-07T00:15:00Z")

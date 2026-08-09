@@ -1,6 +1,6 @@
 # V3.2 用户建议审查与裁决
 
-状态：`THIRD_REVIEW_RESOLVED / IMPLEMENTED_IN_V3_2_1_CANDIDATE / PREQUALIFICATION`
+状态：`THIRD_REVIEW_RESOLVED / SEMANTICS_INCORPORATED_IN_V3_2_3_CANDIDATE / RUNTIME_STATUS_SEE_IMPLEMENTATION_LOG`
 
 日期：2026-08-07
 
@@ -324,7 +324,7 @@ price_impact_tier              这些行为在当前流动性下推动价格的�
 
 “新 tranche、新证据、新预算、不改写旧退出”只能防止历史洗白，不能限制同一失效簇在震荡中反复消耗风险。`ReentryObligation` 也容易被误读为必须再次入场。
 
-修正增加耐久 `ReentryBudgetState`：每个 instrument 只有一套全局防磨损账本，绑定滚动 UTC 窗口、方向、尝试数、连续失败数、累计参考风险、硬上限和 `cooldown_until`。当前 pilot 固定绝对 `24h` 窗口、最多两次被选中的同方向正风险恢复、累计 reference risk 不超过 `1`；`REENTER/OPEN_PROBE/REVERSE` 共享同一本账，cluster、regime、hypothesis ID 或动作名变化都不能重开预算。耗尽后在原窗口终点前禁止 RESET；到期后也仍须实质不同的新证据簇、可验证 regime transition 和新 tranche 三门。`Obligation` 只表示必须继续观察并给出未来处置，不表示必须开仓。
+修正增加耐久 `ReentryBudgetState`：每个 instrument 只有一套全局防磨损账本，绑定滚动 UTC 窗口、尝试数、连续失败数、累计参考风险、硬上限和 `cooldown_until`。当前 pilot 固定绝对 `24h` 窗口、最多两次 ledger 激活后的正风险再参与、累计 reference risk 不超过 `1`。ledger `INACTIVE` 时首次 `OPEN_PROBE` 不计；一旦激活，任一方向最终选中、合格且风险为正的 `REENTER/OPEN_PROBE/REVERSE` 都消耗同一本账。同向恢复规范化为 `REENTER`；真实反向可以保留 `REVERSE/OPEN_PROBE` 语义，但不得免费。方向、cluster、regime、hypothesis ID 或动作名变化都不能重开预算。耗尽后在原窗口终点前禁止 RESET；到期后也仍须实质不同的新证据簇、可验证 regime transition 和新 tranche 三门。`Obligation` 只表示必须继续观察并给出未来处置，不表示必须开仓。
 
 当前 pilot 没有订单或真实止损成交，因此只检验该状态机和 shadow 条件，不伪造真实磨损、费用或 PnL。
 
@@ -348,7 +348,7 @@ price_impact_tier              这些行为在当前流动性下推动价格的�
 | 删除依赖闭包 | 拒绝直接删除 | 静态预计算、增量受影响子图、不可变前缀缓存，最终全量重放 |
 | 0–100 改三档 | 采纳并加强 | 三档 enum、证据门槛、跨周期滞回、仅能限制风险 |
 | 增加混沌标签 | 采纳 | typed regime；无方向状态当前风险为零，突破仅为条件 shadow |
-| 连续止损两次停止 reentry | 采纳并加强 | 每 instrument 全局 24h 账本；同方向动作别名共享次数/累计风险；冷却与三门 reset |
+| 连续止损两次停止 reentry | 采纳并加强 | 每 instrument 全局 24h 账本；ledger 激活后全方向 `OPEN_PROBE/REVERSE/REENTER` 共享次数/累计风险；冷却与三门 reset |
 | API 异常立即市价全平 | 修正后仅用于未来 | 独立应急执行舱、预置保护、对账、幂等 fallback；永不保证成交 |
 
 本节不证明这些修订能够盈利。它们修复的是风险分配的伪精确、混沌误分类、重复磨损、关键路径超时和执行责任空洞；市场预测增量、成本后收益、概率校准及跨 regime 泛化仍为 `UNKNOWN_NOT_EVALUATED`。

@@ -235,6 +235,7 @@ _OBJECTIVE_REFERENCE_TRANCHE_FIELDS = (
 )
 _PIT_DATUM_SCHEMA_ID = "theory_paper_v32_minimal_pit_datum_v1"
 _PIT_DATUM_DIGEST_FIELD = "pit_datum_digest"
+_PIT_DATUM_SCHEMA_VERSION = "1.1.0"
 
 
 def _text(value: Any, code: str) -> str:
@@ -458,7 +459,7 @@ def _derive_objective_reference_risk_inputs(
             return None
         if (
             row.get("schema_id") != _PIT_DATUM_SCHEMA_ID
-            or row.get("schema_version") != SCHEMA_VERSION
+            or row.get("schema_version") != _PIT_DATUM_SCHEMA_VERSION
             or row.get("instrument_id") != instrument_id
             or row.get("metric_kind") != metric_kind
             or row.get("status") != "OBSERVED"
