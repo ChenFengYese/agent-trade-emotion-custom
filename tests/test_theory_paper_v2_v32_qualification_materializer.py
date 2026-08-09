@@ -18,6 +18,9 @@ from tests import test_theory_paper_v2_v32_public_source_collector as source_fix
 from tests.test_theory_paper_v2_v32_actual_capability_qualification import (
     SequenceClock,
 )
+from tests.v32_postcommit_regression_support import (
+    write_valid_postcommit_regression_support,
+)
 from trade_system.theory_paper_v2.application.v32_agent_semantic_compiler import (
     build_v32_proposal_semantic_output_v1,
     build_v32_selection_semantic_output_v1,
@@ -1428,6 +1431,7 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
             (project / ".gitignore").write_text(
                 ".runtime/v32/qualification/\n"
                 ".runtime/v32/qualifications/\n"
+                ".runtime/v32/prequalification-regression/\n"
                 "config/theory_paper_v32.current_research_authority.v1.json\n",
                 encoding="utf-8",
             )
@@ -1449,8 +1453,13 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
             legacy_raw.write_bytes(b"frozen-old-runtime\x00\x01")
             legacy_root = project / LEGACY_FAILED_RUNTIME_ROOT
             legacy_before = tree_fingerprint(legacy_root)
-            target_run = "v32-production-api-target"
-            qualification_run = "v32-production-api-qualification"
+            target_run = "v32-target-btcusdt-20260807t000000z"
+            qualification_run = "v32-qualification-btcusdt-20260807t000000z"
+            write_valid_postcommit_regression_support(
+                project,
+                target_run_id=target_run,
+                qualification_run_id=qualification_run,
+            )
             runtime_paths = qualification_composition._runtime_paths(
                 qualification_run
             )

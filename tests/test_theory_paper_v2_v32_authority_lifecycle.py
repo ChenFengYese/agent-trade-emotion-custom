@@ -47,12 +47,18 @@ from trade_system.theory_paper_v2.infrastructure.authority.v32_current_research 
 from trade_system.theory_paper_v2.infrastructure.authority import (
     v32_secure_write_once_store as secure_store,
 )
+from trade_system.theory_paper_v2.presentation import (
+    v32_qualification_composition as qualification_composition,
+)
 from trade_system.theory_paper_v2.infrastructure.authority.v32_secure_write_once_store import (
     secure_write_once_json,
 )
+from tests.v32_postcommit_regression_support import (
+    write_valid_postcommit_regression_support,
+)
 
 
-TARGET_RUN = "v32-target-btcusdt-20260807t001200z"
+TARGET_RUN = "v32-target-btcusdt-20260807t000600z"
 QUALIFICATION_RUN = "v32-qualification-btcusdt-20260807t000600z"
 RUNTIME_ROOT = f".runtime/v32/qualifications/{QUALIFICATION_RUN}"
 THEORY_PATH = "CURRENT_RESEARCH_THEORY_v3_2_DYNAMIC_AGGRESSIVE.md"
@@ -142,6 +148,41 @@ class V32AuthorityLifecycleTests(unittest.TestCase):
         git(self.root, "commit", "-m", "committed v32 lifecycle input")
 
     def phase_a(self):
+        aggregate = (
+            self.root
+            / ".runtime/v32/prequalification-regression"
+            / QUALIFICATION_RUN
+            / "aggregate.json"
+        )
+        if not aggregate.exists():
+            status = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(self.root),
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=all",
+                    "--ignored=no",
+                ],
+                check=True,
+                capture_output=True,
+            ).stdout
+            rows = [row for row in status.split(b"\0") if row]
+            allowed = {
+                "THEORY_AND_EXPERIMENT_EVOLUTION_AUDIT_2026-08-05_副本.md"
+            }
+            if all(
+                row[:2] == b"??"
+                and row[3:].decode("utf-8") in allowed
+                for row in rows
+            ):
+                write_valid_postcommit_regression_support(
+                    self.root,
+                    target_run_id=TARGET_RUN,
+                    qualification_run_id=QUALIFICATION_RUN,
+                )
         return prepare_v32_qualification_authority(
             project_root=self.root,
             runtime_root_relative_ref=RUNTIME_ROOT,
@@ -826,6 +867,100 @@ class V32AuthorityLifecycleTests(unittest.TestCase):
                 "--porcelain",
             ),
         )
+
+    def test_qualification_wake_replays_postcommit_before_any_runtime_port(self):
+        with patch(
+            f"{LOADER_MODULE}.load_v31_active_authorization_chain",
+            return_value=self.legacy_chain,
+        ), patch(
+            f"{LOADER_MODULE}.load_v311_legacy_failure_evidence_v2",
+            return_value=self.legacy_failure,
+        ):
+            self.phase_a()
+        aggregate = load_json_strict(
+            self.root
+            / RUNTIME_ROOT
+            / "support/postcommit-regression/aggregate.json"
+        )
+        receipt = self.root / next(
+            iter(aggregate["execution_receipt_bindings"].values())
+        )["path"]
+        receipt.write_bytes(receipt.read_bytes() + b" ")
+        before = {
+            path.relative_to(self.root).as_posix(): path.read_bytes()
+            for path in (self.root / RUNTIME_ROOT).rglob("*")
+            if path.is_file()
+        }
+        with patch.object(
+            qualification_composition, "PROJECT_ROOT", self.root
+        ), patch(
+            f"{LOADER_MODULE}.load_v31_active_authorization_chain",
+            return_value=self.legacy_chain,
+        ), patch(
+            f"{LOADER_MODULE}.load_v311_legacy_failure_evidence_v2",
+            return_value=self.legacy_failure,
+        ), patch.object(
+            qualification_composition, "V32OkxPublicBundleTransport"
+        ) as transport:
+            with self.assertRaisesRegex(
+                qualification_composition.V32QualificationCompositionError,
+                "POSTCOMMIT_REPLAY_FAILED",
+            ):
+                qualification_composition.advance_v32_qualification_once_v1(
+                    target_run_id=TARGET_RUN,
+                    qualification_run_id=QUALIFICATION_RUN,
+                )
+        self.assertEqual(0, transport.call_count)
+        after = {
+            path.relative_to(self.root).as_posix(): path.read_bytes()
+            for path in (self.root / RUNTIME_ROOT).rglob("*")
+            if path.is_file()
+        }
+        self.assertEqual(before, after)
+
+    def test_target_finalize_replays_postcommit_before_any_retirement_or_target_write(self):
+        with patch(
+            f"{LOADER_MODULE}.load_v31_active_authorization_chain",
+            return_value=self.legacy_chain,
+        ), patch(
+            f"{LOADER_MODULE}.load_v311_legacy_failure_evidence_v2",
+            return_value=self.legacy_failure,
+        ):
+            phase_a = self.phase_a()
+            _, qualification_binding = self.actual_qualification(phase_a)
+            aggregate = load_json_strict(
+                self.root
+                / RUNTIME_ROOT
+                / "support/postcommit-regression/aggregate.json"
+            )
+            receipt = self.root / next(
+                iter(aggregate["execution_receipt_bindings"].values())
+            )["path"]
+            receipt.write_bytes(receipt.read_bytes() + b" ")
+            before = {
+                path.relative_to(self.root).as_posix(): path.read_bytes()
+                for path in (self.root / RUNTIME_ROOT).rglob("*")
+                if path.is_file()
+            }
+            with self.assertRaisesRegex(
+                V32AuthorityLifecycleComposerError,
+                "BINDING_INVALID|POSTCOMMIT_REGRESSION_REPLAY_INVALID",
+            ):
+                self.phase_b(phase_a, qualification_binding)
+        after = {
+            path.relative_to(self.root).as_posix(): path.read_bytes()
+            for path in (self.root / RUNTIME_ROOT).rglob("*")
+            if path.is_file()
+        }
+        self.assertEqual(before, after)
+        self.assertFalse(
+            (self.root / RUNTIME_ROOT / "target/finalization-intent.json").exists()
+        )
+        self.assertFalse(
+            (self.root / RUNTIME_ROOT / "qualification/retirement.json").exists()
+        )
+        self.assertFalse((self.root / RUNTIME_ROOT / "target/gates").exists())
+        self.assertFalse((self.root / V32_CURRENT_RESEARCH_AUTHORITY_PATH).exists())
 
     def test_real_repository_legacy_chain_and_failure_replay_without_patch(self):
         project = Path(__file__).resolve().parents[1]

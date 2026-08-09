@@ -13,7 +13,11 @@ import hashlib
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Protocol
 
-from ...domain.contracts.canonical import load_json_strict, verify_self_digest
+from ...domain.contracts.canonical import (
+    canonical_bytes,
+    load_json_strict,
+    verify_self_digest,
+)
 from ...domain.governance.v31_authorization import V31AuthorizationError
 from ...domain.governance.v32_authorization import (
     ACTUAL_CAPABILITY_RECEIPT_SPECS,
@@ -67,6 +71,9 @@ from ...domain.governance.v32_preflight_gate_subject import (
     GATE_ANCHOR_ROLES as PREFLIGHT_GATE_ANCHOR_ROLES,
     SCHEMA_ID as PREFLIGHT_SUBJECT_SCHEMA_ID,
     verify_v32_typed_preflight_gate_subject_v1,
+)
+from ...domain.governance.v32_workspace_freeze import (
+    SCHEMA_VERSION_POSTCOMMIT as WORKSPACE_POSTCOMMIT_SCHEMA_VERSION,
 )
 from ...domain.governance.v32_qualification_identity import (
     TOMBSTONED_V32_RUN_IDS,
@@ -623,7 +630,13 @@ def replay_v32_actual_capability_qualification_receipt(
         str, V32ActualCapabilityFullReplayVerifier
     ],
 ) -> dict[str, Any]:
-    """Fully replay one post-authority qualification before retirement."""
+    """Fully replay one post-authority qualification before retirement.
+
+    Phase-B evidence is not opened until the complete Phase-A authorization
+    base has been replayed.  The authority binding is used only to locate the
+    immutable per-qualification namespace after the legacy predecessor has
+    already passed; it cannot replace or weaken that base replay.
+    """
 
     project = _project_root(project_root)
     qualification = _qualification_from_exact_binding_path(
@@ -634,17 +647,12 @@ def replay_v32_actual_capability_qualification_receipt(
     runtime_root = build_v32_qualification_runtime_paths_v1(qualification)[
         "root"
     ]
-    try:
-        assert_v32_qualification_runtime_namespace_v1(
-            project_root=project,
-            qualification_run_id=qualification,
-            require_root=True,
-        )
-    except V32QualificationRuntimeNamespaceError as exc:
-        raise V32CurrentResearchAuthorityError(
-            "V32_QUALIFICATION_RUNTIME_NAMESPACE_INVALID"
-        ) from exc
-    authority, authority_binding = _load_bound_document(
+
+    # Preserve the hard predecessor-first boundary even though the target id
+    # needed by the full Phase-A loader lives inside this bound authority.
+    # No Phase-B receipt or evidence path is touched before the base succeeds.
+    replay_v32_legacy_predecessor(project)
+    located_authority, located_binding = _load_bound_document(
         project,
         qualification_authority_binding,
         schema_id=AUTHORITY_SCHEMA_ID,
@@ -655,11 +663,17 @@ def replay_v32_actual_capability_qualification_receipt(
             runtime_root, "qualification/authority.json"
         ),
     )
-    _assert_exact_runtime_namespace(
+    base = load_v32_qualification_phase_a_authority(
         project,
-        target_run_id=authority.get("target_run_id"),
-        qualification_run_id=qualification,
+        expected_target_run_id=str(located_authority.get("target_run_id")),
+        expected_qualification_run_id=qualification,
     )
+    authority = base["qualification_authority"]
+    authority_binding = base["qualification_authority_binding"]
+    if located_binding != authority_binding:
+        raise V32CurrentResearchAuthorityError(
+            "V32_QUALIFICATION_AUTHORITY_BINDING_INVALID"
+        )
     receipt, receipt_binding = _load_bound_document(
         project,
         qualification_receipt_binding,
@@ -885,12 +899,23 @@ def _load_support_documents(
         "twelve_axis_source_registry_digest",
         verify_v31_native_sentiment_source_registry,
     )
-    load(
+    workspace = load(
         "workspace_freeze_receipt_digest",
         lambda document: verify_live_v32_workspace_freeze_v1(
             project_root=project, receipt=document
         ),
     )
+
+    if (
+        workspace.get("schema_version") != WORKSPACE_POSTCOMMIT_SCHEMA_VERSION
+        or workspace.get("postcommit_regression_target_run_id")
+        != contract.get("run_id")
+        or workspace.get("postcommit_regression_qualification_run_id")
+        != manifest.get("qualification_run_id")
+    ):
+        raise V32CurrentResearchAuthorityError(
+            "V32_POSTCOMMIT_WORKSPACE_SUPPORT_REQUIRED"
+        )
 
     target_run_id = contract.get("run_id")
     for key in (
@@ -1172,6 +1197,315 @@ def _same_common_bindings(
         and document.get("experiment_contract_binding") == contract_binding
         and document.get("runtime_manifest_binding") == manifest_binding
     )
+
+
+def load_v32_qualification_phase_a_authority(
+    project_root: Path,
+    *,
+    expected_target_run_id: str,
+    expected_qualification_run_id: str,
+) -> dict[str, Any]:
+    """Replay the immutable qualification authority before any runtime port.
+
+    This is the sole Phase-A admission loader for qualification wakeups.  It
+    deliberately returns the verified internal documents needed by the
+    composition root rather than the five-document target projection exposed
+    after Phase B.
+    """
+
+    project = _project_root(project_root)
+    try:
+        target, qualification = validate_v32_active_qualification_identity_v1(
+            target_run_id=expected_target_run_id,
+            qualification_run_id=expected_qualification_run_id,
+        )
+    except V32QualificationIdentityError as exc:
+        raise V32CurrentResearchAuthorityError(
+            "V32_QUALIFICATION_IDENTITY_INVALID"
+        ) from exc
+
+    # Nothing in the V3.2 namespace is opened before the complete historical
+    # authority and permanent-failure lineage has passed.
+    legacy = replay_v32_legacy_predecessor(project)
+    legacy_authority_binding = legacy["predecessor_authority_binding"]
+    runtime_paths = _assert_exact_runtime_namespace(
+        project,
+        target_run_id=target,
+        qualification_run_id=qualification,
+    )
+    runtime_root = runtime_paths["root"]
+
+    authority_ref = _runtime_ref(
+        runtime_root, "qualification/authority.json"
+    )
+    authority_path = _contained_file(
+        project,
+        authority_ref,
+        "V32_QUALIFICATION_AUTHORITY_FILE_INVALID",
+    )
+    authority = _strict_document(
+        authority_path, "V32_QUALIFICATION_AUTHORITY_JSON_INVALID"
+    )
+    try:
+        verify_v32_authority_v1(authority)
+        canonical_authority = canonical_bytes(authority) + b"\n"
+    except (TypeError, ValueError) as exc:
+        raise V32CurrentResearchAuthorityError(
+            "V32_QUALIFICATION_AUTHORITY_INVALID"
+        ) from exc
+    if authority_path.read_bytes() != canonical_authority:
+        raise V32CurrentResearchAuthorityError(
+            "V32_QUALIFICATION_AUTHORITY_BYTES_INVALID"
+        )
+    authority_binding = _file_binding(
+        project,
+        relative_ref=authority_ref,
+        document=authority,
+        digest_field=AUTHORITY_DIGEST_FIELD,
+    )
+    if (
+        authority.get("profile") != QUALIFICATION_PROFILE
+        or authority.get("run_id") != qualification
+        or authority.get("target_run_id") != target
+    ):
+        raise V32CurrentResearchAuthorityError(
+            "V32_QUALIFICATION_AUTHORITY_PROFILE_OR_RUN_INVALID"
+        )
+
+    approval, approval_binding = _load_bound_document(
+        project,
+        authority.get("theory_approval_binding"),
+        schema_id=THEORY_APPROVAL_SCHEMA_ID,
+        digest_field=THEORY_APPROVAL_DIGEST_FIELD,
+        verifier=verify_v32_theory_approval_receipt_v1,
+        code="V32_THEORY_APPROVAL_BINDING_INVALID",
+        expected_path=_runtime_ref(runtime_root, "theory-approval.json"),
+    )
+    contract, contract_binding = _load_bound_document(
+        project,
+        authority.get("experiment_contract_binding"),
+        schema_id=EXPERIMENT_CONTRACT_SCHEMA_ID,
+        digest_field=EXPERIMENT_CONTRACT_DIGEST_FIELD,
+        verifier=verify_v32_experiment_contract_v1,
+        code="V32_EXPERIMENT_CONTRACT_BINDING_INVALID",
+        expected_path=_runtime_ref(runtime_root, "experiment-contract.json"),
+    )
+    manifest, manifest_binding = _load_bound_document(
+        project,
+        authority.get("runtime_manifest_binding"),
+        schema_id=RUNTIME_MANIFEST_SCHEMA_ID,
+        digest_field=RUNTIME_MANIFEST_DIGEST_FIELD,
+        verifier=verify_v32_runtime_manifest_v1,
+        code="V32_RUNTIME_MANIFEST_BINDING_INVALID",
+        expected_path=_runtime_ref(runtime_root, "runtime-manifest.json"),
+    )
+    theory_semantic_document, theory_semantic_binding = _load_bound_document(
+        project,
+        manifest.get("theory_semantic_document_binding"),
+        schema_id=THEORY_SEMANTIC_DOCUMENT_SCHEMA_ID,
+        digest_field=THEORY_SEMANTIC_DOCUMENT_DIGEST_FIELD,
+        verifier=verify_v32_theory_semantic_document_v1,
+        code="V32_THEORY_SEMANTIC_DOCUMENT_BINDING_INVALID",
+        expected_path=_runtime_ref(
+            runtime_root, "theory-semantic-document.json"
+        ),
+    )
+    phase, phase_binding = _load_bound_document(
+        project,
+        authority.get("phase_a_receipt_binding"),
+        schema_id=PHASE_A_SCHEMA_ID,
+        digest_field=PHASE_A_DIGEST_FIELD,
+        verifier=verify_v32_phase_a_qualification_receipt_v1,
+        code="V32_QUALIFICATION_PHASE_BINDING_INVALID",
+        expected_path=_runtime_ref(
+            runtime_root, "qualification/phase-a.json"
+        ),
+    )
+    authorization, authorization_binding = _load_bound_document(
+        project,
+        authority.get("authorization_receipt_binding"),
+        schema_id=AUTHORIZATION_RECEIPT_SCHEMA_ID,
+        digest_field=AUTHORIZATION_RECEIPT_DIGEST_FIELD,
+        verifier=verify_v32_authorization_receipt_v1,
+        code="V32_QUALIFICATION_AUTHORIZATION_BINDING_INVALID",
+        expected_path=_runtime_ref(
+            runtime_root, "qualification/authorization.json"
+        ),
+    )
+
+    try:
+        verify_v31_runtime_closure_bindings_v2(
+            project_root=project,
+            production_root_paths=manifest["production_root_paths"],
+            trace_paths=manifest["fresh_trace_paths"],
+            frozen_bindings=manifest["implementation_bindings"],
+        )
+    except (KeyError, TypeError, ValueError, V31RuntimeClosureError) as exc:
+        raise V32CurrentResearchAuthorityError(
+            "V32_RUNTIME_CLOSURE_PHYSICAL_REPLAY_INVALID"
+        ) from exc
+    _verify_theory_bytes(
+        project,
+        approval,
+        contract,
+        theory_semantic_document,
+        theory_semantic_binding,
+    )
+    support_documents = _load_support_documents(
+        project,
+        manifest=manifest,
+        contract=contract,
+        runtime_root=runtime_root,
+    )
+
+    approval_digest = approval[THEORY_APPROVAL_DIGEST_FIELD]
+    contract_digest = contract[EXPERIMENT_CONTRACT_DIGEST_FIELD]
+    manifest_digest = manifest[RUNTIME_MANIFEST_DIGEST_FIELD]
+    if (
+        contract.get("run_id") != target
+        or manifest.get("target_run_id") != target
+        or manifest.get("qualification_run_id") != qualification
+        or manifest.get("theory_approval_binding") != approval_binding
+        or manifest.get("experiment_contract_binding") != contract_binding
+        or authority.get("predecessor_authority_binding")
+        != legacy_authority_binding
+        or not _same_common_bindings(
+            authority,
+            approval_binding=approval_binding,
+            contract_binding=contract_binding,
+            manifest_binding=manifest_binding,
+        )
+        or authority.get("phase_a_receipt_binding") != phase_binding
+        or authority.get("authorization_receipt_binding")
+        != authorization_binding
+        or authority.get("qualification_retirement_binding") is not None
+    ):
+        raise V32CurrentResearchAuthorityError(
+            "V32_QUALIFICATION_AUTHORITY_CHAIN_DISCONNECTED"
+        )
+    if (
+        phase.get("profile") != QUALIFICATION_PHASE_PROFILE
+        or phase.get("run_id") != qualification
+        or phase.get("target_run_id") != target
+        or phase.get("theory_approval_digest") != approval_digest
+        or phase.get("experiment_contract_digest") != contract_digest
+        or phase.get("runtime_manifest_digest") != manifest_digest
+        or tuple(phase.get("q0_q8_evidence_bindings", {}))
+        != Q0_Q8_GATE_IDS
+        or phase.get("predecessor_retirement_digest") is not None
+    ):
+        raise V32CurrentResearchAuthorityError(
+            "V32_QUALIFICATION_PHASE_CHAIN_DISCONNECTED"
+        )
+    if (
+        authorization.get("profile") != QUALIFICATION_PROFILE
+        or authorization.get("run_id") != qualification
+        or authorization.get("target_run_id") != target
+        or not _same_common_bindings(
+            authorization,
+            approval_binding=approval_binding,
+            contract_binding=contract_binding,
+            manifest_binding=manifest_binding,
+        )
+        or authorization.get("phase_a_receipt_binding") != phase_binding
+        or authorization.get("qualification_retirement_binding") is not None
+    ):
+        raise V32CurrentResearchAuthorityError(
+            "V32_QUALIFICATION_AUTHORIZATION_CHAIN_DISCONNECTED"
+        )
+
+    manifest_created = _moment(
+        manifest.get("created_at"), "V32_CHRONOLOGY_INVALID"
+    )
+    common_preflight_anchors = {
+        "theory_approval": approval_binding,
+        "experiment_contract": contract_binding,
+        "runtime_manifest": manifest_binding,
+        "clock_policy": manifest["support_document_bindings"][
+            "clock_policy_digest"
+        ],
+        "outcome_adapter_contract": manifest["support_document_bindings"][
+            "outcome_adapter_contract_digest"
+        ],
+        "predecessor_authority": legacy_authority_binding,
+    }
+    gates = _load_phase_gate_evidence(
+        project,
+        phase,
+        must_postdate=manifest_created,
+        code="V32_QUALIFICATION_GATE_EVIDENCE_INVALID",
+        manifest=manifest,
+        expected_preflight_anchors=common_preflight_anchors,
+        runtime_root=runtime_root,
+        directory="qualification",
+    )
+
+    workspace_observed = _moment(
+        support_documents["workspace_freeze_receipt_digest"].get(
+            "observed_at"
+        ),
+        "V32_CHRONOLOGY_INVALID",
+    )
+    contract_frozen = _moment(
+        contract.get("frozen_at"), "V32_CHRONOLOGY_INVALID"
+    )
+    runtime_frozen = _moment(
+        manifest.get("runtime_frozen_at"), "V32_CHRONOLOGY_INVALID"
+    )
+    approved = _moment(
+        approval.get("approved_at"), "V32_CHRONOLOGY_INVALID"
+    )
+    phase_evaluated = _moment(
+        phase.get("evaluated_at"), "V32_CHRONOLOGY_INVALID"
+    )
+    authorization_issued = _moment(
+        authorization.get("issued_at"), "V32_CHRONOLOGY_INVALID"
+    )
+    authority_recorded = _moment(
+        authority.get("recorded_at"), "V32_CHRONOLOGY_INVALID"
+    )
+    if not (
+        workspace_observed
+        <= contract_frozen
+        <= runtime_frozen
+        <= approved
+        <= manifest_created
+        < phase_evaluated
+        <= authorization_issued
+        <= authority_recorded
+    ):
+        raise V32CurrentResearchAuthorityError("V32_CHRONOLOGY_INVALID")
+
+    # Close a possible replacement/symlink race after every bound file and
+    # transitive implementation path has been reopened.
+    _assert_exact_runtime_namespace(
+        project,
+        target_run_id=target,
+        qualification_run_id=qualification,
+    )
+    return {
+        "legacy_predecessor": legacy,
+        "runtime_paths": runtime_paths,
+        "runtime_root_relative_ref": runtime_root,
+        "theory_approval": approval,
+        "theory_approval_binding": approval_binding,
+        "experiment_contract": contract,
+        "experiment_contract_binding": contract_binding,
+        "runtime_manifest": manifest,
+        "runtime_manifest_binding": manifest_binding,
+        "theory_semantic_document": theory_semantic_document,
+        "theory_semantic_document_binding": theory_semantic_binding,
+        "support_documents": support_documents,
+        "qualification_phase": phase,
+        "qualification_phase_binding": phase_binding,
+        "qualification_gates": gates,
+        "qualification_authorization": authorization,
+        "qualification_authorization_binding": authorization_binding,
+        "qualification_authority": authority,
+        "qualification_authority_binding": authority_binding,
+        "full_replay_verified": True,
+        "replay_network_calls": 0,
+    }
 
 
 def load_v32_current_research_authority(
@@ -1650,6 +1984,7 @@ __all__ = [
     "V32_CURRENT_RESEARCH_AUTHORITY_PATH",
     "V32CurrentResearchAuthorityError",
     "load_v32_current_research_authority",
+    "load_v32_qualification_phase_a_authority",
     "replay_v32_actual_capability_qualification_receipt",
     "replay_v32_legacy_predecessor",
 ]

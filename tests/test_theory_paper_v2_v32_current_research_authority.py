@@ -50,6 +50,10 @@ from trade_system.theory_paper_v2.application.v32_authorized_revision_orchestrat
 from trade_system.theory_paper_v2.domain.governance.v32_workspace_freeze import (
     DIGEST_FIELD as WORKSPACE_DIGEST_FIELD,
     build_v32_workspace_freeze_receipt_v1,
+    build_v32_workspace_freeze_receipt_v1_1,
+)
+from trade_system.theory_paper_v2.domain.governance.v32_postcommit_regression import (
+    qualification_support_paths_v1,
 )
 from trade_system.theory_paper_v2.domain.governance.v32_preflight_gate_subject import (
     DIGEST_FIELD as PREFLIGHT_SUBJECT_DIGEST_FIELD,
@@ -130,14 +134,21 @@ from trade_system.theory_paper_v2.infrastructure.authority.v32_current_research 
     V32_CURRENT_RESEARCH_AUTHORITY_PATH,
     V32CurrentResearchAuthorityError,
     load_v32_current_research_authority,
+    load_v32_qualification_phase_a_authority,
     replay_v32_actual_capability_qualification_receipt,
 )
 from trade_system.theory_paper_v2.infrastructure.authority import (
     v32_current_research as loader_implementation,
 )
+from trade_system.theory_paper_v2.presentation import (
+    v32_qualification_composition as qualification_composition,
+)
+from tests.v32_postcommit_regression_support import (
+    write_valid_postcommit_regression_support,
+)
 
 
-TARGET_RUN = "v32-target-btcusdt-20260807t001200z"
+TARGET_RUN = "v32-target-btcusdt-20260807t000600z"
 QUALIFICATION_RUN = "v32-qualification-btcusdt-20260807t000600z"
 AUTHORITY_ROOT = f".runtime/v32/qualifications/{QUALIFICATION_RUN}"
 LOADER_MODULE = (
@@ -373,6 +384,7 @@ def build_fixture(
     runtime_mode: str = "VALID",
     contract_mismatch_key: str | None = None,
     semantic_drift_key: str | None = None,
+    legacy_workspace: bool = False,
 ) -> dict:
     theory_ref = "CURRENT_RESEARCH_THEORY_v3_2_DYNAMIC_AGGRESSIVE.md"
     theory_bytes = "# V3.2\n\npublic-only non-executable theory\n".encode()
@@ -474,19 +486,53 @@ def build_fixture(
     frozen_commit = git(root, "rev-parse", "HEAD")
     frozen_tree = git(root, "show", "-s", "--format=%T", "HEAD")
     relevant_paths = git(root, "ls-files").splitlines()
-    workspace = build_v32_workspace_freeze_receipt_v1(
-        receipt_id="v32-workspace-freeze-fixture",
-        observed_at="2026-08-06T23:59:00Z",
-        branch="codex/test",
-        frozen_commit_sha=frozen_commit,
-        frozen_tree_sha=frozen_tree,
-        relevant_paths=relevant_paths,
-        relevant_path_sha256={
+    postcommit = write_valid_postcommit_regression_support(
+        root,
+        target_run_id=TARGET_RUN,
+        qualification_run_id=QUALIFICATION_RUN,
+    )
+    postcommit_paths = qualification_support_paths_v1(QUALIFICATION_RUN)
+    write_document(
+        root,
+        postcommit_paths["reservation"],
+        postcommit["reservation"],
+    )
+    for suite_id, receipt in postcommit["receipts"].items():
+        write_document(
+            root,
+            postcommit_paths[f"receipt:{suite_id}"],
+            receipt,
+        )
+    postcommit_aggregate_binding = write_document(
+        root,
+        postcommit_paths["aggregate"],
+        postcommit["aggregate"],
+    )
+    workspace_kwargs = {
+        "receipt_id": "v32-workspace-freeze-fixture",
+        "observed_at": "2026-08-06T23:59:00Z",
+        "branch": "codex/test",
+        "frozen_commit_sha": frozen_commit,
+        "frozen_tree_sha": frozen_tree,
+        "relevant_paths": relevant_paths,
+        "relevant_path_sha256": {
             path: hashlib.sha256((root / path).read_bytes()).hexdigest()
             for path in relevant_paths
         },
-        allowed_untracked_user_artifacts=[],
-        ignored_runtime_roots=[".runtime"],
+        "allowed_untracked_user_artifacts": [],
+        "ignored_runtime_roots": [".runtime"],
+    }
+    workspace = (
+        build_v32_workspace_freeze_receipt_v1(**workspace_kwargs)
+        if legacy_workspace
+        else build_v32_workspace_freeze_receipt_v1_1(
+            **workspace_kwargs,
+            postcommit_regression_aggregate_binding=(
+                postcommit_aggregate_binding
+            ),
+            postcommit_regression_target_run_id=TARGET_RUN,
+            postcommit_regression_qualification_run_id=QUALIFICATION_RUN,
+        )
     )
     workspace_binding = write_document(
         root, f"{AUTHORITY_ROOT}/support/workspace-freeze.json", workspace
@@ -1010,6 +1056,20 @@ class V32CurrentResearchAuthorityTests(unittest.TestCase):
                 ),
             )
 
+    def load_phase_a(self) -> dict:
+        with patch(
+            f"{LOADER_MODULE}.load_v31_active_authorization_chain",
+            return_value=self.fixture["legacy_chain"],
+        ), patch(
+            f"{LOADER_MODULE}.load_v311_legacy_failure_evidence_v2",
+            return_value=self.fixture["legacy_failure"],
+        ):
+            return load_v32_qualification_phase_a_authority(
+                self.root,
+                expected_target_run_id=TARGET_RUN,
+                expected_qualification_run_id=QUALIFICATION_RUN,
+            )
+
     def fresh_fixture(self) -> tuple[Path, dict]:
         root = Path(tempfile.mkdtemp(dir=self.temp.name))
         return root, build_fixture(root)
@@ -1032,6 +1092,209 @@ class V32CurrentResearchAuthorityTests(unittest.TestCase):
         self.assertNotIn("qualification_receipt", projected)
         self.assertNotIn("q0_q8_evidence_bindings", projected)
         self.assertEqual(before, after)
+
+    def test_phase_a_loader_replays_complete_read_only_qualification_base(self) -> None:
+        before = {
+            path.relative_to(self.root).as_posix(): path.read_bytes()
+            for path in self.root.rglob("*")
+            if path.is_file()
+        }
+        replay = self.load_phase_a()
+        after = {
+            path.relative_to(self.root).as_posix(): path.read_bytes()
+            for path in self.root.rglob("*")
+            if path.is_file()
+        }
+        self.assertTrue(replay["full_replay_verified"])
+        self.assertEqual(0, replay["replay_network_calls"])
+        self.assertEqual(QUALIFICATION_RUN, replay["qualification_authority"]["run_id"])
+        self.assertEqual(Q0_Q8_GATE_IDS, tuple(replay["qualification_gates"]))
+        self.assertEqual(set(SUPPORT_BINDING_KEYS), set(replay["support_documents"]))
+        self.assertEqual(before, after)
+
+    def test_qualification_tamper_matrix_fails_before_any_runtime_side_effect(self) -> None:
+        manifest = self.fixture["manifest"]
+        transitive_non_entry = next(
+            path
+            for path in manifest["implementation_bindings"]
+            if path not in manifest["production_root_paths"]
+        )
+        cases = {
+            "theory_approval": self.fixture["approval_binding"]["path"],
+            "qualification_phase": self.fixture[
+                "qualification_phase_binding"
+            ]["path"],
+            "qualification_authorization": self.fixture[
+                "qualification_authorization_binding"
+            ]["path"],
+            "q0_gate": self.fixture["qualification_gate_bindings"]["Q0"][
+                "path"
+            ],
+            "q0_subject": self.fixture[
+                "qualification_gate_subject_bindings"
+            ]["Q0"]["path"],
+            "non_workspace_support": self.fixture[
+                "support_document_bindings"
+            ]["association_preregistration_digest"]["path"],
+            "revision_component": self.fixture["revision_component_bindings"][
+                "context_compaction_policy"
+            ]["relative_ref"],
+            "transitive_non_entry_implementation": transitive_non_entry,
+        }
+        side_effect_names = (
+            "build_v32_system_clock_v1",
+            "LocalV32ActualCapabilityEvidenceStore",
+            "LocalV32ActualCapabilityQualificationControllerStore",
+            "LocalV32QualificationMaterializer",
+            "LocalV32CurrentRootAgentMailbox",
+            "LocalV32QualificationMonitorProbeStore",
+            "V32OkxPublicBundleTransport",
+            "V32OkxPublicMarkCaptureAdapter",
+            "advance_v32_actual_capability_qualification_controller_once",
+        )
+        runtime_root = self.root / AUTHORITY_ROOT
+
+        for label, relative_ref in cases.items():
+            with self.subTest(label=label):
+                path = self.root / relative_ref
+                original = path.read_bytes()
+                path.write_bytes(original + b" ")
+                before = {
+                    item.relative_to(runtime_root).as_posix(): item.read_bytes()
+                    for item in runtime_root.rglob("*")
+                    if item.is_file()
+                }
+                try:
+                    with ExitStack() as stack:
+                        stack.enter_context(
+                            patch.object(
+                                qualification_composition,
+                                "PROJECT_ROOT",
+                                self.root,
+                            )
+                        )
+                        stack.enter_context(
+                            patch(
+                                f"{LOADER_MODULE}.load_v31_active_authorization_chain",
+                                return_value=self.fixture["legacy_chain"],
+                            )
+                        )
+                        stack.enter_context(
+                            patch(
+                                f"{LOADER_MODULE}.load_v311_legacy_failure_evidence_v2",
+                                return_value=self.fixture["legacy_failure"],
+                            )
+                        )
+                        side_effects = {
+                            name: stack.enter_context(
+                                patch.object(qualification_composition, name)
+                            )
+                            for name in side_effect_names
+                        }
+                        with self.assertRaisesRegex(
+                            qualification_composition.V32QualificationCompositionError,
+                            "V32_QUALIFICATION_PHASE_A_FULL_REPLAY_FAILED",
+                        ):
+                            qualification_composition.advance_v32_qualification_once_v1(
+                                target_run_id=TARGET_RUN,
+                                qualification_run_id=QUALIFICATION_RUN,
+                            )
+                        self.assertTrue(
+                            all(mock.call_count == 0 for mock in side_effects.values())
+                        )
+                    after = {
+                        item.relative_to(runtime_root).as_posix(): item.read_bytes()
+                        for item in runtime_root.rglob("*")
+                        if item.is_file()
+                    }
+                    self.assertEqual(before, after)
+                finally:
+                    path.write_bytes(original)
+
+    def test_all_qualification_operations_gate_ports_and_writes_on_full_loader(self) -> None:
+        operations = {
+            "advance": lambda: qualification_composition.advance_v32_qualification_once_v1(
+                target_run_id=TARGET_RUN,
+                qualification_run_id=QUALIFICATION_RUN,
+            ),
+            "claim": lambda: qualification_composition.read_and_claim_v32_qualification_agent_request_v1(
+                target_run_id=TARGET_RUN,
+                qualification_run_id=QUALIFICATION_RUN,
+            ),
+            "submit": lambda: qualification_composition.submit_v32_qualification_agent_delivery_v1(
+                target_run_id=TARGET_RUN,
+                qualification_run_id=QUALIFICATION_RUN,
+                stage="PROPOSAL",
+                expected_request_digest="not-opened",
+                payload_utf8="not-written",
+            ),
+            "finalize": lambda: qualification_composition.finalize_v32_target_authority_from_completed_qualification_v1(
+                target_run_id=TARGET_RUN,
+                qualification_run_id=QUALIFICATION_RUN,
+            ),
+        }
+        side_effect_names = (
+            "build_v32_system_clock_v1",
+            "LocalV32ActualCapabilityEvidenceStore",
+            "LocalV32ActualCapabilityQualificationControllerStore",
+            "LocalV32CurrentRootAgentMailbox",
+            "V32OkxPublicBundleTransport",
+            "load_v32_target_finalization_phase_times_if_started",
+            "finalize_v32_target_authority",
+        )
+        for label, operation in operations.items():
+            with self.subTest(label=label), ExitStack() as stack:
+                stack.enter_context(
+                    patch.object(
+                        qualification_composition,
+                        "load_v32_qualification_phase_a_authority",
+                        side_effect=V32CurrentResearchAuthorityError(
+                            "V32_PHASE_A_FIXTURE_REJECTED"
+                        ),
+                    )
+                )
+                side_effects = {
+                    name: stack.enter_context(
+                        patch.object(qualification_composition, name)
+                    )
+                    for name in side_effect_names
+                }
+                with self.assertRaisesRegex(
+                    qualification_composition.V32QualificationCompositionError,
+                    "V32_QUALIFICATION_PHASE_A_FULL_REPLAY_FAILED",
+                ):
+                    operation()
+                self.assertTrue(
+                    all(mock.call_count == 0 for mock in side_effects.values())
+                )
+
+    def test_phase_b_does_not_open_actual_receipt_before_phase_a_base(self) -> None:
+        approval_path = self.root / self.fixture["approval_binding"]["path"]
+        approval_path.write_bytes(approval_path.read_bytes() + b" ")
+        with patch(
+            f"{LOADER_MODULE}.load_v31_active_authorization_chain",
+            return_value=self.fixture["legacy_chain"],
+        ), patch(
+            f"{LOADER_MODULE}.load_v311_legacy_failure_evidence_v2",
+            return_value=self.fixture["legacy_failure"],
+        ), patch.object(
+            loader_implementation, "_load_actual_capability_receipts"
+        ) as actual_receipts:
+            with self.assertRaisesRegex(
+                V32CurrentResearchAuthorityError,
+                "V32_THEORY_APPROVAL_BINDING_INVALID",
+            ):
+                replay_v32_actual_capability_qualification_receipt(
+                    self.root,
+                    qualification_authority_binding=self.fixture[
+                        "qualification_authority_binding"
+                    ],
+                    qualification_receipt_binding=self.fixture[
+                        "qualification_receipt_binding"
+                    ],
+                    capability_verifiers=fixture_capability_verifiers(),
+                )
+        actual_receipts.assert_not_called()
 
     def test_preflight_is_not_actual_capability_and_target_binds_actual_receipts(self) -> None:
         for capability, gate_id in CAPABILITY_GATE_MAP.items():
@@ -1272,7 +1535,13 @@ class V32CurrentResearchAuthorityTests(unittest.TestCase):
             qualification_receipt,
             QUALIFICATION_RECEIPT_DIGEST_FIELD,
         )
-        with self.assertRaisesRegex(
+        with patch(
+            f"{LOADER_MODULE}.load_v31_active_authorization_chain",
+            return_value=fixture["legacy_chain"],
+        ), patch(
+            f"{LOADER_MODULE}.load_v311_legacy_failure_evidence_v2",
+            return_value=fixture["legacy_failure"],
+        ), self.assertRaisesRegex(
             V32CurrentResearchAuthorityError,
             "CAPABILITY_EVIDENCE_ROOT_INVALID:PUBLIC_SOURCE",
         ):
@@ -1371,6 +1640,19 @@ class V32CurrentResearchAuthorityTests(unittest.TestCase):
                     self.root, expected_run_id=TARGET_RUN
                 )
         strict.assert_not_called()
+        with patch(
+            f"{LOADER_MODULE}.load_v31_active_authorization_chain",
+            side_effect=ValueError("legacy drift"),
+        ), patch(f"{LOADER_MODULE}._strict_document") as phase_a_strict:
+            with self.assertRaisesRegex(
+                V32CurrentResearchAuthorityError, "LEGACY_FULL_LOADER_FAILED"
+            ):
+                load_v32_qualification_phase_a_authority(
+                    self.root,
+                    expected_target_run_id=TARGET_RUN,
+                    expected_qualification_run_id=QUALIFICATION_RUN,
+                )
+        phase_a_strict.assert_not_called()
 
     def test_runtime_exact_path_set_and_physical_sha_are_enforced(self) -> None:
         for mode in ("MISSING", "EXTRA"):
@@ -1847,6 +2129,34 @@ class V32CurrentResearchAuthorityTests(unittest.TestCase):
         (self.root / ".gitignore").write_text(
             "config/\n.runtime/\n# drift\n", encoding="utf-8"
         )
+        with self.assertRaisesRegex(
+            V32CurrentResearchAuthorityError,
+            "SUPPORT_DOCUMENT_INVALID:workspace_freeze_receipt_digest",
+        ):
+            self.load()
+
+    def test_new_authority_rejects_legacy_workspace_schema(self) -> None:
+        root = Path(tempfile.mkdtemp(dir=self.temp.name))
+        fixture = build_fixture(root, legacy_workspace=True)
+        with self.assertRaisesRegex(
+            V32CurrentResearchAuthorityError,
+            "POSTCOMMIT_WORKSPACE_SUPPORT_REQUIRED",
+        ):
+            self.load(root, fixture)
+
+    def test_loader_reopens_both_postcommit_execution_receipts(self) -> None:
+        workspace = self.fixture["support_documents"][
+            "workspace_freeze_receipt_digest"
+        ]
+        aggregate_path = self.root / workspace[
+            "postcommit_regression_aggregate_binding"
+        ]["path"]
+        aggregate = load_json_strict(aggregate_path)
+        receipt_binding = next(
+            iter(aggregate["execution_receipt_bindings"].values())
+        )
+        receipt_path = self.root / receipt_binding["path"]
+        receipt_path.write_bytes(receipt_path.read_bytes() + b" ")
         with self.assertRaisesRegex(
             V32CurrentResearchAuthorityError,
             "SUPPORT_DOCUMENT_INVALID:workspace_freeze_receipt_digest",

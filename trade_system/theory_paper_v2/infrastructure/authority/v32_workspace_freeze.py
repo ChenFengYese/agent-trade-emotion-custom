@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 import hashlib
 from pathlib import Path
 import subprocess
 from typing import Any, Mapping
 
 from ...domain.governance.v32_workspace_freeze import (
+    SCHEMA_VERSION_POSTCOMMIT,
     V32WorkspaceFreezeError,
     verify_v32_workspace_freeze_receipt_v1,
+)
+from ...domain.governance.v32_postcommit_regression import (
+    FIXED_ENVIRONMENT,
+    FIXED_GIT_EXECUTABLE,
+)
+from .v32_postcommit_regression import (
+    V32PostCommitRegressionInfrastructureError,
+    replay_v32_postcommit_regression_aggregate_support_v1,
 )
 
 
@@ -20,9 +30,10 @@ class V32WorkspaceFreezeInfrastructureError(ValueError):
 def _git(root: Path, *args: str, binary: bool = False) -> str | bytes:
     try:
         result = subprocess.run(
-            ["git", "-C", str(root), *args],
+            [FIXED_GIT_EXECUTABLE, "-C", str(root), *args],
             check=True,
             capture_output=True,
+            env=dict(FIXED_ENVIRONMENT),
         )
     except (OSError, subprocess.CalledProcessError) as exc:
         raise V32WorkspaceFreezeInfrastructureError(
@@ -63,7 +74,7 @@ def verify_live_v32_workspace_freeze_v1(
     try:
         subprocess.run(
             [
-                "git",
+                FIXED_GIT_EXECUTABLE,
                 "-C",
                 str(root),
                 "merge-base",
@@ -73,6 +84,7 @@ def verify_live_v32_workspace_freeze_v1(
             ],
             check=True,
             capture_output=True,
+            env=dict(FIXED_ENVIRONMENT),
         )
     except (OSError, subprocess.CalledProcessError) as exc:
         raise V32WorkspaceFreezeInfrastructureError(
@@ -142,14 +154,52 @@ def verify_live_v32_workspace_freeze_v1(
         probe = f"{relative}/.v32-ignore-probe"
         try:
             subprocess.run(
-                ["git", "-C", str(root), "check-ignore", "-q", probe],
+                [FIXED_GIT_EXECUTABLE, "-C", str(root), "check-ignore", "-q", probe],
                 check=True,
                 capture_output=True,
+                env=dict(FIXED_ENVIRONMENT),
             )
         except (OSError, subprocess.CalledProcessError) as exc:
             raise V32WorkspaceFreezeInfrastructureError(
                 "V32_WORKSPACE_RUNTIME_ROOT_NOT_IGNORED"
             ) from exc
+    if receipt.get("schema_version") == SCHEMA_VERSION_POSTCOMMIT:
+        try:
+            replay = replay_v32_postcommit_regression_aggregate_support_v1(
+                project_root=root,
+                aggregate_binding=receipt[
+                    "postcommit_regression_aggregate_binding"
+                ],
+                expected_target_run_id=receipt[
+                    "postcommit_regression_target_run_id"
+                ],
+                expected_qualification_run_id=receipt[
+                    "postcommit_regression_qualification_run_id"
+                ],
+            )
+        except (KeyError, V32PostCommitRegressionInfrastructureError) as exc:
+            raise V32WorkspaceFreezeInfrastructureError(
+                "V32_WORKSPACE_POSTCOMMIT_REGRESSION_REPLAY_FAILED"
+            ) from exc
+        if replay.get("full_physical_replay_verified") is not True:
+            raise V32WorkspaceFreezeInfrastructureError(
+                "V32_WORKSPACE_POSTCOMMIT_REGRESSION_REPLAY_FAILED"
+            )
+        try:
+            completed = datetime.fromisoformat(
+                replay["aggregate"]["completed_at"].replace("Z", "+00:00")
+            ).astimezone(UTC)
+            observed = datetime.fromisoformat(
+                receipt["observed_at"].replace("Z", "+00:00")
+            ).astimezone(UTC)
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise V32WorkspaceFreezeInfrastructureError(
+                "V32_WORKSPACE_POSTCOMMIT_REGRESSION_TIME_INVALID"
+            ) from exc
+        if completed > observed:
+            raise V32WorkspaceFreezeInfrastructureError(
+                "V32_WORKSPACE_POSTCOMMIT_REGRESSION_TIME_INVALID"
+            )
     return receipt_digest
 
 

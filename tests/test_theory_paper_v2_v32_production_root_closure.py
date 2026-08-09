@@ -221,8 +221,8 @@ class V32ProductionRootClosureTests(unittest.TestCase):
             trace_paths=PRODUCTION_ROOT_PATHS,
         )
         self.assertEqual(42, len(PRODUCTION_ROOT_PATHS))
-        self.assertEqual(190, len(closure))
-        self.assertEqual(190, len(bindings))
+        self.assertEqual(192, len(closure))
+        self.assertEqual(192, len(bindings))
         self.assertEqual(closure, tuple(bindings))
         self.assertTrue(REQUIRED_REACHABLE_V32_PATHS.issubset(closure))
         self.assertTrue(

@@ -79,7 +79,13 @@ from ...domain.governance.v32_preflight_gate_subject import (
 )
 from ...domain.governance.v32_workspace_freeze import (
     DIGEST_FIELD as WORKSPACE_DIGEST_FIELD,
-    build_v32_workspace_freeze_receipt_v1,
+    SCHEMA_ID as WORKSPACE_SCHEMA_ID,
+    SCHEMA_VERSION_POSTCOMMIT as WORKSPACE_POSTCOMMIT_SCHEMA_VERSION,
+    build_v32_workspace_freeze_receipt_v1_1,
+)
+from ...domain.governance.v32_postcommit_regression import (
+    FIXED_ENVIRONMENT,
+    FIXED_GIT_EXECUTABLE,
 )
 from ...domain.v31_sentiment_native_projection_v2 import (
     build_v31_native_sentiment_source_registry,
@@ -145,11 +151,16 @@ from .v32_secure_write_once_store import (
 from .v32_current_research import (
     V32ActualCapabilityFullReplayVerifier,
     V32_CURRENT_RESEARCH_AUTHORITY_PATH,
+    V32CurrentResearchAuthorityError,
     load_v32_current_research_authority,
     replay_v32_actual_capability_qualification_receipt,
     replay_v32_legacy_predecessor,
 )
 from .v32_workspace_freeze import verify_live_v32_workspace_freeze_v1
+from .v32_postcommit_regression import (
+    V32PostCommitRegressionInfrastructureError,
+    load_v32_postcommit_regression_prequalification_support_v1,
+)
 
 
 # One pre-existing user-owned duplicate is intentionally outside the research
@@ -354,9 +365,10 @@ def _verify_target_finalization_intent_v1(
 def _git(root: Path, *args: str, binary: bool = False) -> str | bytes:
     try:
         result = subprocess.run(
-            ["git", "-C", str(root), *args],
+            [FIXED_GIT_EXECUTABLE, "-C", str(root), *args],
             check=True,
             capture_output=True,
+            env=dict(FIXED_ENVIRONMENT),
         )
     except (OSError, subprocess.CalledProcessError) as exc:
         raise V32AuthorityLifecycleComposerError(
@@ -367,9 +379,10 @@ def _git(root: Path, *args: str, binary: bool = False) -> str | bytes:
 
 def _is_ignored(root: Path, relative_ref: str) -> bool:
     result = subprocess.run(
-        ["git", "-C", str(root), "check-ignore", "-q", "--no-index", relative_ref],
+        [FIXED_GIT_EXECUTABLE, "-C", str(root), "check-ignore", "-q", "--no-index", relative_ref],
         check=False,
         capture_output=True,
+        env=dict(FIXED_ENVIRONMENT),
     )
     if result.returncode not in {0, 1}:
         raise V32AuthorityLifecycleComposerError(
@@ -517,14 +530,21 @@ def _persist_batch(
 
 
 def _workspace_receipt(
-    root: Path, *, runtime_root: str, observed_at: str, receipt_id: str
+    root: Path,
+    *,
+    runtime_root: str,
+    observed_at: str,
+    receipt_id: str,
+    postcommit_regression_aggregate_binding: Mapping[str, str],
+    target_run_id: str,
+    qualification_run_id: str,
 ) -> dict[str, Any]:
     commit = str(_git(root, "rev-parse", "HEAD"))
     tree = str(_git(root, "show", "-s", "--format=%T", "HEAD"))
     branch = str(_git(root, "branch", "--show-current"))
     rows = str(_git(root, "ls-files")).splitlines()
     paths = sorted(row for row in rows if row)
-    return build_v32_workspace_freeze_receipt_v1(
+    return build_v32_workspace_freeze_receipt_v1_1(
         receipt_id=receipt_id,
         observed_at=observed_at,
         branch=branch,
@@ -537,6 +557,11 @@ def _workspace_receipt(
         },
         allowed_untracked_user_artifacts=_allowed_untracked_user_artifacts(root),
         ignored_runtime_roots=[runtime_root],
+        postcommit_regression_aggregate_binding=(
+            postcommit_regression_aggregate_binding
+        ),
+        postcommit_regression_target_run_id=target_run_id,
+        postcommit_regression_qualification_run_id=qualification_run_id,
     )
 
 
@@ -744,11 +769,35 @@ def prepare_v32_qualification_authority(
         )
 
     frozen_at = times["support_frozen_at"]
+    try:
+        postcommit_regression = (
+            load_v32_postcommit_regression_prequalification_support_v1(
+                project_root=root,
+                target_run_id=target,
+                qualification_run_id=qualification,
+            )
+        )
+    except V32PostCommitRegressionInfrastructureError as exc:
+        raise V32AuthorityLifecycleComposerError(
+            "V32_LIFECYCLE_POSTCOMMIT_REGRESSION_REQUIRED"
+        ) from exc
+    if _moment(
+        postcommit_regression["aggregate"]["completed_at"],
+        "V32_LIFECYCLE_POSTCOMMIT_REGRESSION_TIME_INVALID",
+    ) > chronology[0]:
+        raise V32AuthorityLifecycleComposerError(
+            "V32_LIFECYCLE_POSTCOMMIT_REGRESSION_TIME_INVALID"
+        )
     workspace = _workspace_receipt(
         root,
         runtime_root=runtime_root,
         observed_at=times["workspace_observed_at"],
         receipt_id=f"{target}:workspace-freeze",
+        postcommit_regression_aggregate_binding=postcommit_regression[
+            "aggregate_binding"
+        ],
+        target_run_id=target,
+        qualification_run_id=qualification,
     )
     association = build_v32_association_preregistration(
         run_scope_id=target, frozen_at=frozen_at
@@ -1026,6 +1075,7 @@ def prepare_v32_qualification_authority(
     )
 
     artifacts: list[tuple[str, Mapping[str, Any], str]] = []
+    artifacts.extend(postcommit_regression["support_artifacts"])
     artifacts.extend(
         (
             _join(runtime_root, suffix),
@@ -1088,6 +1138,7 @@ def prepare_v32_qualification_authority(
             role: document for role, (_, document, _) in support_specs.items()
         },
         "support_document_bindings": support_bindings,
+        "postcommit_regression_support": postcommit_regression,
         "theory_approval": approval,
         "theory_approval_binding": approval_binding,
         "experiment_contract": contract,
@@ -1281,12 +1332,18 @@ def finalize_v32_target_authority(
         )
 
         capability_verifiers = build_v32_actual_capability_full_replay_registry()
-    replay = replay_v32_actual_capability_qualification_receipt(
-        root,
-        qualification_authority_binding=qualification_authority_binding,
-        qualification_receipt_binding=qualification_receipt_binding,
-        capability_verifiers=capability_verifiers,
-    )
+    try:
+        replay = replay_v32_actual_capability_qualification_receipt(
+            root,
+            qualification_authority_binding=qualification_authority_binding,
+            qualification_receipt_binding=qualification_receipt_binding,
+            capability_verifiers=capability_verifiers,
+        )
+    except V32CurrentResearchAuthorityError as exc:
+        code = "V32_LIFECYCLE_QUALIFICATION_REPLAY_INVALID"
+        if "POSTCOMMIT" in str(exc) or "workspace_freeze" in str(exc):
+            code = "V32_LIFECYCLE_POSTCOMMIT_REGRESSION_REPLAY_INVALID"
+        raise V32AuthorityLifecycleComposerError(code) from exc
     qualification_authority = replay["qualification_authority"]
     qualification_receipt = replay["qualification_receipt"]
     qualification_authority_binding = replay[
@@ -1355,6 +1412,31 @@ def finalize_v32_target_authority(
         )
     ):
         raise V32AuthorityLifecycleComposerError("V32_LIFECYCLE_CHAIN_INVALID")
+
+    workspace_binding = manifest.get("support_document_bindings", {}).get(
+        "workspace_freeze_receipt_digest"
+    )
+    workspace, recovered_workspace_binding = _load_bound(
+        root,
+        workspace_binding,
+        schema_id=WORKSPACE_SCHEMA_ID,
+        digest_field=WORKSPACE_DIGEST_FIELD,
+        verifier=lambda document: verify_live_v32_workspace_freeze_v1(
+            project_root=root, receipt=document
+        ),
+    )
+    if (
+        recovered_workspace_binding.get("path")
+        != _join(runtime_root, "support/workspace-freeze.json")
+        or workspace.get("schema_version")
+        != WORKSPACE_POSTCOMMIT_SCHEMA_VERSION
+        or workspace.get("postcommit_regression_target_run_id") != target
+        or workspace.get("postcommit_regression_qualification_run_id")
+        != qualification
+    ):
+        raise V32AuthorityLifecycleComposerError(
+            "V32_LIFECYCLE_POSTCOMMIT_REGRESSION_REPLAY_INVALID"
+        )
 
     retirement = build_v32_qualification_retirement_receipt_v1(
         retirement_id=f"{qualification}:retirement",

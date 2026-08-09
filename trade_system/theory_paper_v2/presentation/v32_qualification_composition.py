@@ -16,12 +16,6 @@ from ..application.v32_actual_capability_qualification_controller import (
     replay_v32_actual_capability_qualification_controller_v1,
     stable_v32_materialization_failure_codes_v1,
 )
-from ..domain.governance.v32_authorization import (
-    AUTHORITY_DIGEST_FIELD,
-    AUTHORITY_SCHEMA_ID,
-    QUALIFICATION_PROFILE,
-    verify_v32_authority_v1,
-)
 from ..domain.governance.v32_experiment_contract import DIGEST_FIELD as CONTRACT_DIGEST_FIELD
 from ..domain.governance.v32_qualification_identity import (
     V32QualificationIdentityError,
@@ -40,6 +34,10 @@ from ..infrastructure.authority.v32_actual_capability_attempt_ports import (
 )
 from ..infrastructure.authority.v32_actual_capability_replay import (
     LocalV32ActualCapabilityEvidenceStore,
+)
+from ..infrastructure.authority.v32_current_research import (
+    V32CurrentResearchAuthorityError,
+    load_v32_qualification_phase_a_authority,
 )
 from ..infrastructure.authority.v32_authority_lifecycle import (
     PRODUCTION_ROOT_PATHS,
@@ -60,6 +58,10 @@ from ..infrastructure.authority.v32_qualification_materializer import (
 from ..infrastructure.authority.v32_qualification_monitor_probe_store import (
     LocalV32QualificationMonitorProbeStore,
 )
+from ..infrastructure.authority.v32_postcommit_regression import (
+    V32PostCommitRegressionInfrastructureError,
+    run_v32_postcommit_regressions_once_v1,
+)
 from ..infrastructure.v32_current_root_agent_mailbox import (
     LocalV32CurrentRootAgentMailbox,
 )
@@ -72,8 +74,6 @@ from ..infrastructure.v32_public_https_route import (
     V32_PUBLIC_HTTPS_ROUTE_POLICY_ID,
 )
 from ..infrastructure.v32_runtime_clock import build_v32_system_clock_v1
-from ..domain.contracts.canonical import canonical_bytes, load_json_strict
-import hashlib
 
 
 class V32QualificationCompositionError(ValueError):
@@ -138,25 +138,6 @@ def _assert_namespace(qualification_run_id: str) -> dict[str, str]:
         raise V32QualificationCompositionError(str(exc)) from exc
 
 
-def _authority_path(qualification_run_id: str) -> Path:
-    paths = _runtime_paths(qualification_run_id)
-    return PROJECT_ROOT / paths["root"] / "qualification/authority.json"
-
-
-def _binding(path: Path, document: Mapping[str, Any], digest_field: str) -> dict[str, str]:
-    relative = path.relative_to(PROJECT_ROOT).as_posix()
-    payload = path.read_bytes()
-    if payload != canonical_bytes(document) + b"\n":
-        raise V32QualificationCompositionError("V32_QUALIFICATION_BYTES_INVALID")
-    return {
-        "path": relative,
-        "schema_id": str(document["schema_id"]),
-        "digest_field": digest_field,
-        "semantic_digest": str(document[digest_field]),
-        "physical_sha256": hashlib.sha256(payload).hexdigest(),
-    }
-
-
 def _project_store_binding(
     *, store_root: str, binding: Mapping[str, Any] | None
 ) -> dict[str, str] | None:
@@ -195,20 +176,25 @@ def _load_authority(
     *, target_run_id: str, qualification_run_id: str
 ) -> tuple[dict[str, Any], dict[str, str], dict[str, Any], dict[str, str]]:
     target, qualification = _ids(target_run_id, qualification_run_id)
-    paths = _assert_namespace(qualification)
-    path = _authority_path(qualification)
-    authority = load_json_strict(path)
-    verify_v32_authority_v1(authority)
-    if (
-        authority.get("run_id") != qualification
-        or authority.get("target_run_id") != target
-        or authority.get("profile") != QUALIFICATION_PROFILE
-    ):
-        raise V32QualificationCompositionError("V32_QUALIFICATION_AUTHORITY_DRIFT")
-    authority_binding = _binding(path, authority, AUTHORITY_DIGEST_FIELD)
-    contract_path = PROJECT_ROOT / paths["root"] / "experiment-contract.json"
-    contract = load_json_strict(contract_path)
-    return authority, authority_binding, contract, paths
+    try:
+        replay = load_v32_qualification_phase_a_authority(
+            PROJECT_ROOT,
+            expected_target_run_id=target,
+            expected_qualification_run_id=qualification,
+        )
+    except V32CurrentResearchAuthorityError as exc:
+        reason = str(exc)
+        if "POSTCOMMIT" in reason or "workspace_freeze" in reason:
+            reason = f"V32_QUALIFICATION_POSTCOMMIT_REPLAY_FAILED:{reason}"
+        raise V32QualificationCompositionError(
+            f"V32_QUALIFICATION_PHASE_A_FULL_REPLAY_FAILED:{reason}"
+        ) from exc
+    return (
+        dict(replay["qualification_authority"]),
+        dict(replay["qualification_authority_binding"]),
+        dict(replay["experiment_contract"]),
+        dict(replay["runtime_paths"]),
+    )
 
 
 def _replay_controller_before_agent_v1(
@@ -341,6 +327,28 @@ def prepare_v32_qualification_from_committed_workspace_v1(
     )
     _assert_namespace(qualification)
     return prepared
+
+
+def run_v32_postcommit_regressions_for_qualification_once_v1(
+    *, target_run_id: str, qualification_run_id: str
+) -> Mapping[str, Any]:
+    """Reserve and run the two fixed post-commit suites exactly once.
+
+    The public composition surface accepts only the exact target and
+    qualification identities.  Project root, Python, argv, patterns, timeout,
+    environment behavior, system clock, output capture, and write-once store
+    are all selected behind this boundary.
+    """
+
+    target, qualification = _ids(target_run_id, qualification_run_id)
+    try:
+        return run_v32_postcommit_regressions_once_v1(
+            project_root=PROJECT_ROOT,
+            target_run_id=target,
+            qualification_run_id=qualification,
+        )
+    except V32PostCommitRegressionInfrastructureError as exc:
+        raise V32QualificationCompositionError(str(exc)) from exc
 
 
 def advance_v32_qualification_once_v1(
@@ -797,5 +805,6 @@ __all__ = [
     "finalize_v32_target_authority_from_completed_qualification_v1",
     "prepare_v32_qualification_from_committed_workspace_v1",
     "read_and_claim_v32_qualification_agent_request_v1",
+    "run_v32_postcommit_regressions_for_qualification_once_v1",
     "submit_v32_qualification_agent_delivery_v1",
 ]

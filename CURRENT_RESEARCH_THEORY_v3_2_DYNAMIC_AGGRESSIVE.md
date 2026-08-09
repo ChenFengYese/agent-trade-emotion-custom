@@ -2,13 +2,15 @@
 
 版本：`3.2.4-candidate`
 
-状态：`FIFTH_QUALIFICATION_CAPACITY_FAILURE_FROZEN / 3.2.4_BOUNDED_AGENT_VIEW_AND_MATERIALIZATION_FAILURE_ATOMICITY_CANDIDATE / NO_TARGET_AUTHORITY / NO_TARGET_RUN / NO_OUTCOME`
+状态：`FIFTH_QUALIFICATION_CAPACITY_FAILURE_FROZEN / 3.2.4_COMMITTED_AT_975e7a8 / POSTCOMMIT_REGRESSION_FIX_PRECOMMIT_VERIFIED / AWAITING_EXPLICIT_COMMIT_AND_FORMAL_RECEIPTS / NO_SIXTH_QUALIFICATION / NO_TARGET_AUTHORITY / NO_TARGET_RUN / NO_OUTCOME`
 
 日期：2026-08-07（2026-08-09 第五资格后修订）
 
 继承：`CORE_TRADING_THEORY_v2_1.md`、`CURRENT_RESEARCH_THEORY_v3_1_DRAFT_FOR_REVIEW.md` 与 V3.1.1 的 raw-first、Supervisor、十二轴、关联预注册和资格修复。
 
-候选 V3.2 计划权限边界：`PUBLIC_NON_ACCOUNT_ONLY / LOCAL / NONE_LOCAL_SIMULATION / executable=false`。2026-08-08 修订取消 0–100 主观分值的风险映射，增加显式混沌状态、耐久全方向重入预算、增量依赖投影和 future-only 执行逃生舱边界；这些语义已进入本地实验合同、28 组件正式接纳、runtime closure 和 full loader。前四份失败资格继续永久封存。提交 `093b4e79d43ef523e0926aa1e8495ba13feb4145` 修正资金费四时钟后，第五资格 `v32-qualification-btcusdt-20260809t074253z` 的唯一 PUBLIC_SOURCE aggregate attempt 取得固定 `12/12` 份 OKX public HTTP 200；但真实的 `414` 根闭合 bar 与 `55` 条可引用证据使旧 Agent 市场图视图达到约 `352 KiB`，超过错误估算的 `256 KiB` 上限。材料化在 Agent view、mailbox 和 CURRENT_CODEX claim 之前停止；无 Agent delivery、monitor、target authority/genesis/cycle 或 outcome。旧 composition 又没有把该异常变成 controller 终态，因此第五 qualification/target exact pair 必须永久 tombstone，不得重试、推进、删除、改写或用修复后代码重签。当前 `3.2.4-candidate` 只修正有界决策视图与材料化失败原子性；新的提交、同字节回归和 successor 资格完成前，本地 PASS 仍不等于实际 Codex 或 monitor 已资格化。
+候选 V3.2 计划权限边界：`PUBLIC_NON_ACCOUNT_ONLY / LOCAL / NONE_LOCAL_SIMULATION / executable=false`。2026-08-08 修订取消 0–100 主观分值的风险映射，增加显式混沌状态、耐久全方向重入预算、增量依赖投影和 future-only 执行逃生舱边界；这些语义已进入本地实验合同、28 组件正式接纳、runtime closure 和 full loader。前四份失败资格继续永久封存。提交 `093b4e79d43ef523e0926aa1e8495ba13feb4145` 修正资金费四时钟后，第五资格 `v32-qualification-btcusdt-20260809t074253z` 的唯一 PUBLIC_SOURCE aggregate attempt 取得固定 `12/12` 份 OKX public HTTP 200；但真实的 `414` 根闭合 bar 与 `55` 条可引用证据使旧 Agent 市场图视图达到约 `352 KiB`，超过错误估算的 `256 KiB` 上限。材料化在 Agent view、mailbox 和 CURRENT_CODEX claim 之前停止；无 Agent delivery、monitor、target authority/genesis/cycle 或 outcome。旧 composition 又没有把该异常变成 controller 终态，因此第五 qualification/target exact pair 必须永久 tombstone，不得重试、推进、删除、改写或用修复后代码重签。有界视图与材料化失败原子性已提交为 `975e7a873e9f801594385e2feb00453586f270c3`，手工 exact post-commit V3.2 `657/657` 和全 Theory Paper `1411/1411` 通过。但它们当时没有 write-once 执行收据，不能被 authority 机器重放。因此当前先封闭 post-commit 收据、WorkspaceFreeze v1.1 与 qualification 每次 wake 的完整 Phase-A 物理重放；新的显式提交、受约束执行收据和 successor 资格完成前，本地 PASS 仍不等于实际 Codex 或 monitor 已资格化。
+
+post-commit 收据只属于**受信任本地控制器的可重放审计证据**。它没有外部签名、远端 CI 身份或硬件根，不能对抗拥有项目与运行目录写权限的恶意本地操作者，也不得称为 independent、third-party、provider 或 hardware attestation。该证据上限必须进入机器合同；若未来需要对抗恶意本地 owner，必须另行引入外部 CI/OIDC、远端日志签名或硬件根并重新授权。
 
 明确不授权：paper/live、真实账户、订单发送、凭据、资金、真实组合写回。本文的仓位、限价、止损和执行讨论在当前阶段均为条件行为规划；只有未来独立权限和执行合同才能转为订单。
 
@@ -768,7 +770,7 @@ authority 只能在明确提交边界后生成。资格工作树必须绑定 bra
 2. proposal/selection compaction manifest、shard set、required-root plan、replay receipt，ObjectiveUnknown/SubjectiveAssessment/DataGap/ManualAdmission registries，EnvironmentConformanceReceipt 与 RecoveryTraceRegistry 必须进入正式 cycle acceptance closure，零项也显式登记；
 3. `CycleAuditNarrative`、人工操作说明渲染、环境说明报告和 `SupervisorAlert` 只能是派生非授权视图。
 
-截至当前工作树，这些对象已经进入本地 production composition、28 组件 acceptance、实验合同、authority builder/runtime closure 与 full loader；actual-capability 路径也已按 Domain 纯合同、Application Protocol、Infrastructure 固定实现完成分层，并在 `COMPLETE` 前物理重开 evidence binding。前四份资格永久 `FAILED_CLOSED`；第五份在 Agent 调用前因容量故障停止且旧 controller 没有形成机器终态，但其原树与 exact identity 同样永久冻结。没有 target authority、target run 或 outcome。当前 `3.2.4-candidate` 已完成文档一致化、独立 `P0=0/P1=0` 复核、提交前 V3.2 `657/657` 与全 Theory Paper `1411/1411` 回归；仍须显式提交和 exact post-commit replay，不能仅凭未提交工作树启动 successor 资格。
+截至当前工作树，这些对象已经进入本地 production composition、28 组件 acceptance、实验合同、authority builder/runtime closure 与 full loader；actual-capability 路径也已按 Domain 纯合同、Application Protocol、Infrastructure 固定实现完成分层，并在 `COMPLETE` 前物理重开 evidence binding。前四份资格永久 `FAILED_CLOSED`；第五份在 Agent 调用前因容量故障停止且旧 controller 没有形成机器终态，但其原树与 exact identity 同样永久冻结。没有 target authority、target run 或 outcome。容量/材料化修复已提交为 `975e7a8`，对应两套 exact 回归手工通过；但独立复核后将“测试输出未进入 authority 证据链”重新打开为 P1。当前候选修复使每个全量 suite 在新 qualification ID 下只允许一次预留与执行，绑定固定 Python/Git/环境/命令、exact commit/tree、时间、计数、有界完整输出及工作树前后状态，再由 aggregate→WorkspaceFreeze v1.1→manifest→qualification/target authority 物理绑定。资格期间每一次 public source、Agent、monitor 或 finalization 边界之前，都必须重放 approval、theory bytes、contract、manifest、Q0–Q8、support、runtime closure 与 post-commit 原件。该候选尚须独立复核、完整回归、显式提交和新 ID 的真实收据生成；不能用聊天记录或本轮手工 PASS 启动 successor。
 
 ### 18.11 Agent 前材料化失败必须是单尝试终态
 

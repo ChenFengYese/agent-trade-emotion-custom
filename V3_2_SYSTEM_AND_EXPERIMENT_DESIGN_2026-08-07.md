@@ -1,6 +1,6 @@
 # V3.2 动态进攻系统与实验设计
 
-状态：`FIFTH_QUALIFICATION_CAPACITY_FAILURE_FROZEN / V3_2_4_BOUNDED_AGENT_VIEW_AND_MATERIALIZATION_FAILURE_ATOMICITY_CANDIDATE / NO_TARGET_AUTHORITY / NO_TARGET_RUN / NO_OUTCOME`
+状态：`FIFTH_QUALIFICATION_CAPACITY_FAILURE_FROZEN / V3_2_4_COMMITTED_AT_975e7a8 / POSTCOMMIT_REGRESSION_AUTHORITY_EVIDENCE_FIX_CANDIDATE / NO_SIXTH_QUALIFICATION / NO_TARGET_AUTHORITY / NO_TARGET_RUN / NO_OUTCOME`
 
 日期：2026-08-07（2026-08-09 第五资格后修订）
 
@@ -22,7 +22,7 @@
 2. flat 三动作实验改为完整动态行为规划，并原生记录 hypothesis→risk tranche→reentry；
 3. “每个 1H outcome 完成后才能下一轮”改为 15 分钟 AnalysisClock 与独立 OutcomeClock，未到期结果不阻塞新轮。
 
-2026-08-08 的授权修订增加治理和运行收敛合同：容量走可逆 typed compaction；客观 UNKNOWN 与有依据主观评估并存；人工公开证据只进未来 revision；环境 profile、派生审计、只读监督、same-run recovery 白名单和 exact Git commit 进入正式授权链。同时删除 0–100 主观风险映射，增加 typed 混沌 regime、全 instrument/全方向耐久 reentry 预算、依赖投影缓存和 future-only 执行逃生舱边界。前四份资格继续按各自唯一 PUBLIC_SOURCE attempt 永久封存。资金费四时钟修复提交为 `093b4e79d43ef523e0926aa1e8495ba13feb4145`；其后的第五资格 `v32-qualification-btcusdt-20260809t074253z` 首次取得真实 `12/12` OKX public HTTP 200，却在 CURRENT_CODEX 材料化时暴露旧容量估算错误：真实 `414` bars 与 `55` citable evidence 使 Agent view 约 `352 KiB > 256 KiB`。失败发生在 Agent view、mailbox、CURRENT_CODEX claim、monitor 和 target 之前；旧特殊分支又未写 controller failure terminal。第五 qualification/target exact pair 及原 `96` 文件树永久冻结。当前 `3.2.4-candidate` 以 bounded proof projection 保留全部 Agent 决策语义，并把任何 materializer exception 纳入单尝试 failure-atomic controller 边界；新提交和同字节重放前不能创建 successor。旧本地 PASS 不能替代实际 Codex 或 monitor 能力。
+2026-08-08 的授权修订增加治理和运行收敛合同：容量走可逆 typed compaction；客观 UNKNOWN 与有依据主观评估并存；人工公开证据只进未来 revision；环境 profile、派生审计、只读监督、same-run recovery 白名单和 exact Git commit 进入正式授权链。同时删除 0–100 主观风险映射，增加 typed 混沌 regime、全 instrument/全方向耐久 reentry 预算、依赖投影缓存和 future-only 执行逃生舱边界。前四份资格继续按各自唯一 PUBLIC_SOURCE attempt 永久封存。资金费四时钟修复提交为 `093b4e79d43ef523e0926aa1e8495ba13feb4145`；其后的第五资格 `v32-qualification-btcusdt-20260809t074253z` 首次取得真实 `12/12` OKX public HTTP 200，却在 CURRENT_CODEX 材料化时暴露旧容量估算错误：真实 `414` bars 与 `55` citable evidence 使 Agent view 约 `352 KiB > 256 KiB`。失败发生在 Agent view、mailbox、CURRENT_CODEX claim、monitor 和 target 之前；旧特殊分支又未写 controller failure terminal。第五 qualification/target exact pair 及原 `96` 文件树永久冻结。该容量与终态修复已提交为 `975e7a873e9f801594385e2feb00453586f270c3`，两套 exact post-commit 回归手工通过；随后复核发现测试结果没有形成 authority 可物理重放的执行收据。因此当前修复是资格冷路径的治理门：两个固定全量 suite 一次执行、有界日志、进程组清理、write-once receipt/aggregate、WorkspaceFreeze v1.1，以及每次 qualification wake 之前的完整 Phase-A 物理重放。它不进入 15 分钟 target analysis 热路径。新修复完成独立复核、显式提交与新 ID 收据之前，不能创建第六资格。
 
 因此不能把 V3.1.1 的 `8 accepted + 8 outcome` authority 换个理论文件继续使用。V3.2 必须有新 schema、runtime closure、qualification、authority 和目标 run；旧失败 run 和 V3.1.1 未启动设计保留，不回写。
 
@@ -62,6 +62,7 @@
 | 监督 Agent 变成第二 controller/Strategy Agent | 直接读取 formal store、市场或未到期 outcome 会扩大能力并污染 run | 最小只读 projection、独立 alert store；无市场/Agent/formal-write/future-outcome capability；controller 只执行冻结恢复白名单 |
 | 本地化降低标准 | 为迁就 Codex/网络/OS 调小候选、horizon、样本或 freshness | 冻结 EnvironmentCapabilityProfile；缺 REQUIRED 能力资格失败；适配仅经 port/adapter，新版本重新 qualification |
 | dirty 工作树生成 authority | runtime 字节不属于 HEAD，提交/测试/授权证据不指向同一物理版本 | WorkspaceFreezeReceipt 绑定 branch/commit/tree/closure/status/敏感检查/post-commit tests；优先 clean qualification worktree |
+| post-commit PASS 只留在终端/文档 | authority 能绑定测试源码，却没有受约束控制器实际运行固定全量回归的可重放本地记录 | qualification ID 预留一次尝试；固定 Python/Git/环境/argv；两份执行收据与 aggregate 全部 write-once；WorkspaceFreeze v1.1 和完整授权链每次 wake 物理重放 |
 
 ---
 
@@ -253,6 +254,12 @@ Compiler 和 action evaluator 必须硬编码以下零贡献：`objective_value_
 `EnvironmentCapabilityProfile` 冻结 OS/arch、Python、Codex delivery 与实测容量、UTC/monotonic clock、文件系统 atomic/CAS、公开网络/TLS/DNS/代理、automation、存储、tool inventory 和 adapter 版本，并区分 REQUIRED/OPTIONAL/UNKNOWN。每个 cycle 的 `EnvironmentConformanceReceipt` 绑定 active profile；稳定能力漂移则停止并重新 qualification，瞬时来源不可用则保存 coverage failure。
 
 `WorkspaceFreezeReceipt` 至少绑定：branch、commit SHA、tree SHA、runtime closure digest、`git status --porcelain` 摘要、staged/unmerged/untracked 状态、symlink/realpath 边界、敏感信息检查、允许保留但在 closure 外的精确用户路径，以及 post-commit 测试收据。只按清单 staging，禁止 `git add .`。authority 与 qualification 必须从 exact commit 的 clean worktree，或可证明只剩 closure 外用户文件的等价边界生成。
+
+post-commit 收据使用独立 ignored/write-once namespace，避免把测试结果写回同一 commit 形成自引用。正式入口不接受 caller 提供的 argv、environment、clock、output、store、pattern、timeout 或 retry；它在第一个 suite 前预留 `attempt=1/retry=false`，固定 `/opt/homebrew/bin/python3.12 -I -m unittest discover -s tests -t .`，分别执行 V3.2 与全 Theory Paper pattern。每份 receipt 绑定 exact branch/commit/tree、Python realpath/物理摘要/版本、固定环境、命令、开始/结束、结果计数、runner outcome、stdout/stderr 有界字节/摘要/完整性和测试前后 worktree 摘要。超时、输出超限、跳过、工作树漂移、中断、后台进程泄漏或任一非完整收据都永久消耗该 qualification ID，不得重试。
+
+这条证据链的信任根是当前受信任的本地控制器和本地文件边界，不是不可伪造证明。拥有项目/运行目录写权限和本地代码执行权的操作者能够重算无密钥 self-digest；因此 aggregate 的机器合同必须把 claim ceiling 固定为 `TRUSTED_LOCAL_CONTROLLER_POSTCOMMIT_AUDIT_ONLY`，不得声称 independent/third-party/provider/hardware attestation。若未来需要对抗恶意本地 owner，必须另行引入外部 CI/OIDC、远端日志签名或硬件根并重新授权，不属于本 public/local/non-executable pilot。
+
+WorkspaceFreeze v1.1 不只存 aggregate 摘要，而是通过 aggregate 物理重开 reservation 和两份 execution receipt，并要求 `aggregate.completed_at <= workspace.observed_at`。qualification 的 `advance/Agent claim/Agent submit/finalize` 在任何 transport、materializer、mailbox、probe 或写入前，必须重放 legacy predecessor、approval/theory bytes、contract、manifest、qualification phase/authorization、Q0–Q8 gates/subjects、所有 support、完整 runtime closure 和 post-commit 原件。任一个物理字节漂移都必须在副作用前失败。
 
 ### 4.5 sealed-boundary 派生审计与只读监督
 
@@ -510,7 +517,7 @@ Presentation:
 
 以上是职责映射，不替代冻结清单。最终 authority 必须以 production entrypoint 的机械 AST/local-import closure 和物理摘要为准；任何手写文件表都不能单独证明 production composition、formal acceptance 或 full loader 已接线。
 
-当前分层修订后的机械结果为 `42` 个 production roots、`190` 个本地可达路径；V3.2-only 增量市场图模块、共享公开 HTTPS route、Application capability ports 与 Domain attempt-progress verifier 均在 production closure 内，frozen binding key set 与这 `190` 条路径精确一致。第一版 commit `d5478d...` 的 `32/186` 只保留为历史提交快照；当前 `42/190` 仍须以新的 exact commit 的 WorkspaceFreezeReceipt 和 post-commit replay 固定。旧 V3.1 的 `74` 个冻结路径与字节不作修改。
+当前分层修订后的机械结果为 `42` 个 production roots、`192` 个本地可达路径；新增 post-commit Domain/Infrastructure 模块、V3.2-only 增量市场图模块、共享公开 HTTPS route、Application capability ports 与 Domain attempt-progress verifier 均在 production closure 内，frozen binding key set 与这 `192` 条路径精确一致。第一版 commit `d5478d...` 的 `32/186` 和提交 `975e7a8` 的 `42/190` 只保留为历史提交快照；当前 `42/192` 仍须以新的 exact commit 的 WorkspaceFreezeReceipt 和 post-commit replay 固定。旧 V3.1 的 `74` 个冻结路径与字节不作修改。
 
 ---
 
@@ -530,7 +537,7 @@ Presentation:
 10. EnvironmentCapabilityProfile 漂移、低容量、clock/TLS/storage 能力缺失只能资格失败或 UNKNOWN，不能降低理论/评价；
 11. Supervisor 无法访问未到期 outcome、market/Agent/formal writer；自然语言 alert 不能直接触发动作，非白名单恢复拒绝；
 12. 各 typed boundary 后 narrative 分片/index 可确定性重建；acceptance narrative 不存在 acceptance 自引用；
-13. WorkspaceFreezeReceipt 绑定 exact commit/tree/clean closure，post-commit 全回归收据与同一 commit 一致；
+13. WorkspaceFreezeReceipt v1.1 绑定 exact commit/tree/clean closure 与两份 write-once post-commit 全回归收据；每次 qualification wake 在副作用前完整重放 Phase-A/Q0–Q8/support/runtime closure/post-commit 原件；该绑定仅证明受信任本地控制器审计链的一致性，不冒充独立或抗恶意本地写入 attestation；
 14. qualification retirement 同时绑定 research/outcome/audit checkpoints 并禁止 automation/进一步 cycle。
 15. capability adapter 返回 `COMPLETE` 后，controller 必须经固定 EvidenceStore 与 owning verifier 物理重开 binding，重验 schema、digest field、语义摘要、物理 SHA-256、规范字节、完整 root 内容及 capability 专属规范路径；畸形、缺失或字段完整但物理身份不成立的 binding 必须在一次 attempt 后永久 `FAILED_CLOSED`，不得推进下一 capability或再次调用 adapter。
 16. bundle、qualification probe 与 target outcome 必须由同一冻结的无凭据公开 HTTPS route policy 构造；含 proxy userinfo、运行时 bypass、redirect、非法 host/path/header 或 route drift 时在请求前结构性失败。真实 timeout/DNS/TLS/connection/provider 失败必须保留精确物理叶节点；qualification source 依次封存 attempt、已有 body（若有）、typed failure receipt、terminal controller，不得 fallback/retry。失败 qualification 第二次 wake 为零 network，successor 使用新 commit、新 ID 和独立 root，旧根字节不变。
@@ -698,12 +705,13 @@ final code + docs + revision contracts
 - 三档支持、typed 混沌、每 instrument 全局 24h reentry ledger、增量性能和 future-only 逃生合同：已进入 Domain、Agent compiler、continuity、formal acceptance 与聚焦回归；
 - 可逆 context delivery、UNKNOWN/DataGap/manual evidence、environment profile、typed-boundary 后 audit、read-only supervision、revision stores、workspace freeze：已进入 production composition、28 组件 acceptance、authority builder/runtime closure 与 full loader；
 - actual-capability 分层和 durable-binding 两次独立 P1：已修复并独立复核；Application 的 22 个 V3.2 根、48 个递归可达本地模块没有 Infrastructure/Presentation 反向依赖；
-- production closure：当前修订为 42 roots / 190 local reachable paths，且 frozen bindings 同为 190；第一版提交的 32/186 保留为历史，旧 V3.1 74 路径保持不变；
+- production closure：当前修订为 42 roots / 192 local reachable paths，且 frozen bindings 同为 192；第一版提交的 32/186 与 `975e7a8` 的 42/190 保留为历史，旧 V3.1 74 路径保持不变；
 - 第一版 exact commit=`d5478d9463961a65d7167642c0c67e6c275f6ebf`；post-commit V3.2=`502/502 PASS / 984.937s`，Theory Paper V2=`1187/1187 PASS / 1256.535s`；
 - 前四份资格=`v32-qualification-btcusdt-20260808t150343z / v32-qualification-btcusdt-20260808t220933z / v32-qualification-btcusdt-20260809t010844z / v32-qualification-btcusdt-20260809t030358z`，均为各自 `PUBLIC_SOURCE / attempt=1 / FAILED_CLOSED`；第五份 `v32-qualification-btcusdt-20260809t074253z` 的 PUBLIC_SOURCE 已完成，但在 Agent view 落盘前容量失败且旧 controller 留下 nonterminal bug state。五棵历史树全部不可重试、推进、改写或删除；qualification completion receipt=0，target authority/genesis=0，正式 outcome 未读取；
-- 进行中：`3.2.4-candidate` 已形成 bounded Agent view、owning closure replay、materialization failure receipt/controller terminal 与第五 exact-pair tombstone；独立终审为 `P0=0/P1=0`，提交前 V3.2 `657/657` 与全 Theory Paper `1411/1411` 通过；仍须完成显式提交和 exact post-commit replay；
+- 容量/材料化修复：已提交为 `975e7a873e9f801594385e2feb00453586f270c3`，exact post-commit V3.2 `657/657` 与全 Theory Paper `1411/1411` 手工通过；但这两次旧输出没有 authority-bound execution receipt，不得用于第六资格；
+- 已完成但尚未提交：write-once post-commit reservation/两份 execution receipt/aggregate、WorkspaceFreeze v1.1、每 wake 完整 qualification Phase-A replay、fail-before-side-effect 反例与本地信任上限。独立终审为 `P0=0 / P1=0`；提交前 V3.2 `681/681 PASS / 1303.271s`、全 Theory Paper `1435/1435 PASS / 1591.557s`。当前只允许显式提交，再以全新 exact-pair 运行一次不可重试的正式收据生成；
 - V3.2 target authority/target run：未开始；
 - 正式 outcome：未读取；
 - 交易权限：零。
 
-因此，早期“一份失败资格、等待第二次 commit”的状态已经被五次资格历史 superseded。当前仍未达到 successor 资格验收：第五资格证明真实公开来源可以完成，也证明旧 Agent view 容量模型与 materializer 失败边界不合格。在当前 3.2.4 字节完成一致化、验证、显式 commit 和 exact-commit replay 前，不得生成新的 successor qualification authority。任何“文档已完成”、旧测试 PASS、12/12 HTTP 200 或局部 builder 存在都不得改写为实验完成；后续若发现新故障，必须重新阻断。
+因此，早期“一份失败资格、等待第二次 commit”的状态已经被五次资格历史 superseded。当前仍未达到 successor 资格验收：第五资格证明真实公开来源可以完成，也证明旧 Agent view 容量模型与 materializer 失败边界不合格；`975e7a8` 已修正这两项，随后揭示的 post-commit authority-evidence P1 现已在未提交候选中关闭并通过独立终审。只有显式提交且由新 exact-pair 固定 runner 产生两份真实本地控制器收据后，才可生成 successor qualification authority。任何“文档已完成”、提交前测试 PASS、12/12 HTTP 200 或局部 builder 存在都不得改写为实验完成；后续若发现新故障，必须重新阻断。
