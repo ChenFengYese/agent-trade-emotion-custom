@@ -32,7 +32,15 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import (
 from trade_system.theory_paper_v2.domain.governance.v32_authorization import (
     AUTHORITY_DIGEST_FIELD,
 )
+from trade_system.theory_paper_v2.domain.governance.v311_fresh_process_trace_v2 import (
+    build_v311_fresh_process_trace_receipt_v2,
+)
+from trade_system.theory_paper_v2.domain.governance.v32_preflight_gate_subject import (
+    PRODUCTION_ROOT_PATHS,
+)
 from trade_system.theory_paper_v2.domain.governance.v32_qualification_identity import (
+    FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID,
+    FAILED_V32_CONTEXT_CAPACITY_TARGET_RUN_ID,
     FAILED_V32_FUNDING_TIME_QUALIFICATION_RUN_ID,
     FAILED_V32_FUNDING_TIME_TARGET_RUN_ID,
     FAILED_V32_MATERIALIZATION_QUALIFICATION_RUN_ID,
@@ -57,7 +65,12 @@ from trade_system.theory_paper_v2.domain.v32_agent_market_graph_view import (
     seal_v32_agent_market_graph_view_v1,
 )
 from trade_system.theory_paper_v2.domain.v32_current_root_agent_mailbox import (
+    CHECKPOINT_DIGEST_FIELD as MAILBOX_CHECKPOINT_DIGEST_FIELD,
+    CURRENT_CODEX_PRESENTATION_DIGEST_FIELD,
+    MAX_CURRENT_CODEX_PRESENTATION_CANONICAL_BYTES,
     REQUEST_DIGEST_FIELD,
+    build_v32_current_codex_presentation_envelope_v1,
+    verify_v32_current_codex_presentation_envelope_v1,
 )
 from trade_system.theory_paper_v2.domain.v32_context_compaction import (
     V32ContextCompactionError,
@@ -69,6 +82,13 @@ from trade_system.theory_paper_v2.infrastructure.authority.v32_actual_capability
     V32ActualCapabilityAttemptAdapterError,
     V32CurrentCodexQualificationAttemptPort,
     V32PublicSourceQualificationAttemptPort,
+)
+from trade_system.theory_paper_v2.infrastructure.authority.v32_qualification_runtime_namespace import (
+    V32QualificationRuntimeNamespaceError,
+    create_v32_qualification_runtime_namespace_v1,
+)
+from trade_system.theory_paper_v2.infrastructure.authority import (
+    v32_qualification_runtime_namespace as namespace_module,
 )
 from trade_system.theory_paper_v2.infrastructure.authority.v32_actual_capability_replay import (
     LocalV32ActualCapabilityEvidenceStore,
@@ -83,6 +103,7 @@ from trade_system.theory_paper_v2.infrastructure.authority.v32_qualification_mon
 )
 from trade_system.theory_paper_v2.infrastructure.v32_current_root_agent_mailbox import (
     LocalV32CurrentRootAgentMailbox,
+    V32CurrentRootAgentMailboxStoreError,
 )
 from trade_system.theory_paper_v2.infrastructure.v32_okx_public_outcome_adapter import (
     OKX_V32_MARK_PRICE_URL,
@@ -100,6 +121,30 @@ from trade_system.theory_paper_v2.presentation import (
 
 def iso(value: datetime) -> str:
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def fresh_process_trace_fixture() -> dict:
+    return build_v311_fresh_process_trace_receipt_v2(
+        trace_id="v32-qualification-materializer-fixture-trace",
+        started_at="2026-08-06T23:58:00Z",
+        completed_at="2026-08-06T23:58:01Z",
+        parent_pid=300,
+        worker_pid=301,
+        invocation_nonce="fixture-nonce",
+        echoed_nonce="fixture-nonce",
+        python_executable="/opt/homebrew/bin/python3.12",
+        python_version="3.12-fixture",
+        production_root_paths=PRODUCTION_ROOT_PATHS,
+        imported_root_modules=tuple(
+            sorted(
+                f"trace_root_{index}"
+                for index, _ in enumerate(PRODUCTION_ROOT_PATHS)
+            )
+        ),
+        observed_project_python_paths=PRODUCTION_ROOT_PATHS,
+        stderr_sha256=hashlib.sha256(b"").hexdigest(),
+        stderr_empty=True,
+    )
 
 
 class StepClock:
@@ -241,6 +286,7 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                 "qualification_run_id",
                 "stage",
                 "expected_request_digest",
+                "expected_current_codex_presentation_digest",
                 "payload_utf8",
             ),
             qualification_composition.finalize_v32_target_authority_from_completed_qualification_v1: (
@@ -346,6 +392,18 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                 FAILED_V32_MATERIALIZATION_QUALIFICATION_RUN_ID,
                 "v32-new-qualification",
             ),
+            (
+                FAILED_V32_CONTEXT_CAPACITY_TARGET_RUN_ID,
+                "v32-new-qualification",
+            ),
+            (
+                "v32-new-target",
+                FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID,
+            ),
+            (
+                FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID,
+                "v32-new-qualification",
+            ),
         ):
             with self.subTest(
                 target=target, qualification=qualification
@@ -382,6 +440,7 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                     qualification_run_id=FAILED_V32_MATERIALIZATION_QUALIFICATION_RUN_ID,
                     stage="PROPOSAL",
                     expected_request_digest="a" * 64,
+                    expected_current_codex_presentation_digest="b" * 64,
                     payload_utf8="{}",
                 ),
                 lambda: qualification_composition.finalize_v32_target_authority_from_completed_qualification_v1(
@@ -421,6 +480,140 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                             expected_run_id=FAILED_V32_MATERIALIZATION_TARGET_RUN_ID,
                         )
             self.assertEqual(before, tree_fingerprint(moved))
+
+    def test_sixth_failed_identity_is_tombstoned_before_runtime_or_authority_access(self):
+        with patch.object(
+            qualification_composition,
+            "_runtime_paths",
+            side_effect=AssertionError("tombstone must precede runtime access"),
+        ):
+            calls = (
+                lambda: qualification_composition.prepare_v32_qualification_from_committed_workspace_v1(
+                    target_run_id=FAILED_V32_CONTEXT_CAPACITY_TARGET_RUN_ID,
+                    qualification_run_id=FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID,
+                ),
+                lambda: qualification_composition.advance_v32_qualification_once_v1(
+                    target_run_id=FAILED_V32_CONTEXT_CAPACITY_TARGET_RUN_ID,
+                    qualification_run_id=FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID,
+                ),
+                lambda: qualification_composition.read_and_claim_v32_qualification_agent_request_v1(
+                    target_run_id=FAILED_V32_CONTEXT_CAPACITY_TARGET_RUN_ID,
+                    qualification_run_id=FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID,
+                ),
+                lambda: qualification_composition.submit_v32_qualification_agent_delivery_v1(
+                    target_run_id=FAILED_V32_CONTEXT_CAPACITY_TARGET_RUN_ID,
+                    qualification_run_id=FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID,
+                    stage="PROPOSAL",
+                    expected_request_digest="a" * 64,
+                    expected_current_codex_presentation_digest="b" * 64,
+                    payload_utf8="{}",
+                ),
+                lambda: qualification_composition.finalize_v32_target_authority_from_completed_qualification_v1(
+                    target_run_id=FAILED_V32_CONTEXT_CAPACITY_TARGET_RUN_ID,
+                    qualification_run_id=FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID,
+                ),
+            )
+            for call in calls:
+                with self.subTest(call=call), self.assertRaisesRegex(
+                    qualification_composition.V32QualificationCompositionError,
+                    "RUN_ID_TOMBSTONED",
+                ):
+                    call()
+        with patch.object(
+            target_run_composition,
+            "load_v32_current_research_authority",
+            side_effect=AssertionError("tombstone must precede authority access"),
+        ):
+            for call in (
+                target_run_composition.replay_v32_target_run_from_current_authority_v1,
+                target_run_composition.seal_v32_cycle_zero_qualification_audit_v1,
+                target_run_composition.initialize_v32_target_run_from_current_authority_v1,
+            ):
+                with self.subTest(target_call=call), self.assertRaisesRegex(
+                    target_run_composition.V32TargetRunCompositionError,
+                    "RUN_ID_TOMBSTONED",
+                ):
+                    call(
+                        project_root=Path("/definitely-not-accessed"),
+                        expected_run_id=FAILED_V32_CONTEXT_CAPACITY_TARGET_RUN_ID,
+                    )
+
+    def test_runtime_namespace_write_boundary_rejects_tombstone_before_mkdir(self):
+        with TemporaryDirectory() as folder:
+            project = Path(folder)
+            with patch("os.mkdir") as mkdir, self.assertRaisesRegex(
+                V32QualificationRuntimeNamespaceError,
+                "V32_QUALIFICATION_RUN_ID_TOMBSTONED",
+            ):
+                create_v32_qualification_runtime_namespace_v1(
+                    project_root=project,
+                    qualification_run_id=(
+                        FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID
+                    ),
+                )
+            mkdir.assert_not_called()
+            self.assertFalse((project / ".runtime").exists())
+
+    def test_runtime_namespace_repairs_parent_fsync_failure_on_retry(self):
+        qualification = "v32-qualification-btcusdt-20260810t000000z"
+        with TemporaryDirectory() as folder:
+            project = Path(folder)
+            real_fsync = namespace_module.os.fsync
+            failed = False
+
+            def fail_first_parent_sync(descriptor):
+                nonlocal failed
+                if not failed:
+                    failed = True
+                    raise OSError("injected namespace parent fsync failure")
+                real_fsync(descriptor)
+
+            with patch.object(
+                namespace_module.os,
+                "fsync",
+                side_effect=fail_first_parent_sync,
+            ), self.assertRaisesRegex(
+                V32QualificationRuntimeNamespaceError,
+                "V32_QUALIFICATION_NAMESPACE_CREATE_FAILED",
+            ):
+                create_v32_qualification_runtime_namespace_v1(
+                    project_root=project,
+                    qualification_run_id=qualification,
+                )
+
+            paths = create_v32_qualification_runtime_namespace_v1(
+                project_root=project,
+                qualification_run_id=qualification,
+            )
+            self.assertTrue((project / paths["root"]).is_dir())
+
+    def test_runtime_namespace_rejects_lexical_root_swap_after_creation(self):
+        qualification = "v32-qualification-btcusdt-20260810t000100z"
+        with TemporaryDirectory() as folder:
+            project = Path(folder)
+            real_verify = namespace_module._reopen_verify_and_sync_components
+
+            def swap_then_verify(project_root, *, parts, identities):
+                runtime_root = project_root.joinpath(*parts)
+                moved = runtime_root.with_name(f"{runtime_root.name}-moved")
+                runtime_root.rename(moved)
+                runtime_root.mkdir()
+                return real_verify(
+                    project_root, parts=parts, identities=identities
+                )
+
+            with patch.object(
+                namespace_module,
+                "_reopen_verify_and_sync_components",
+                side_effect=swap_then_verify,
+            ), self.assertRaisesRegex(
+                V32QualificationRuntimeNamespaceError,
+                "V32_QUALIFICATION_NAMESPACE_IDENTITY_CHANGED",
+            ):
+                create_v32_qualification_runtime_namespace_v1(
+                    project_root=project,
+                    qualification_run_id=qualification,
+                )
 
     def test_finalize_reentry_reuses_sealed_phase_times_without_new_clock(self):
         target = "v32-target-reentry"
@@ -896,6 +1089,7 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                     qualification_run_id=authority["run_id"],
                     stage="PROPOSAL",
                     expected_request_digest="a" * 64,
+                    expected_current_codex_presentation_digest="b" * 64,
                     payload_utf8="{}",
                 )
         self.assertEqual(2, replay.call_count)
@@ -1010,10 +1204,539 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                     qualification_run_id=authority["run_id"],
                 )
 
+    def test_qualification_claim_recovers_orphan_before_single_cas(self):
+        packet = semantic_fixture.lifecycle_fixture._proposal_packet(
+            profile=V32_QUALIFICATION_CONTEXT_PROFILE
+        )
+        authority = packet["authority_document"]
+        authority_binding = {
+            "path": packet["authority_binding"]["relative_ref"],
+            **{
+                key: packet["authority_binding"][key]
+                for key in (
+                    "schema_id",
+                    "digest_field",
+                    "semantic_digest",
+                    "physical_sha256",
+                )
+            },
+        }
+        reservation_binding = {"semantic_digest": "a" * 64}
+        reservation = {"reserved_at": "2026-08-07T00:00:00Z"}
+        controller = {
+            "capability_states": {
+                "CURRENT_CODEX": {
+                    "reservation_binding": reservation_binding
+                }
+            }
+        }
+        evidence = Mock()
+        evidence.load_attempt_reservation.return_value = {
+            "reservation": reservation,
+            "reservation_binding": reservation_binding,
+        }
+        checkpoint = {
+            MAILBOX_CHECKPOINT_DIGEST_FIELD: "b" * 64,
+        }
+        request = {"request": "first"}
+        orphan_claim = {
+            "claimed_at": "2026-08-07T00:01:00Z",
+            "claim": "first-immutable-bytes",
+        }
+        pending = {
+            "stage": "PROPOSAL",
+            "stage_status": "REQUESTED",
+            "next_action": "CURRENT_ROOT_CODEX_CLAIM",
+            "request": request,
+            "claim": orphan_claim,
+        }
+        chain = {
+            "stage_status": "REQUESTED",
+            "checkpoint_digest": checkpoint[
+                MAILBOX_CHECKPOINT_DIGEST_FIELD
+            ],
+            "request": request,
+            "claim": orphan_claim,
+            "canonical_packet_original": {
+                "authority_document": authority
+            },
+            "lossless_context_package": None,
+        }
+        preview_checkpoint = {
+            MAILBOX_CHECKPOINT_DIGEST_FIELD: "c" * 64,
+        }
+        mailbox = Mock()
+        mailbox.load_checkpoint.return_value = checkpoint
+        mailbox.next_pending_request.return_value = pending
+        mailbox.load_stage_chain.return_value = chain
+        mailbox.claim_request.return_value = {
+            "checkpoint": preview_checkpoint,
+            "request": request,
+            "claim": orphan_claim,
+        }
+        events: list[str] = []
+
+        def assert_namespace(run_id: str) -> dict:
+            self.assertEqual(run_id, authority["run_id"])
+            events.append("namespace")
+            return {}
+
+        def claim_request(**kwargs):
+            events.append("claim-cas")
+            return {
+                "checkpoint": preview_checkpoint,
+                "request": request,
+                "claim": orphan_claim,
+            }
+
+        mailbox.claim_request.side_effect = claim_request
+        with patch.object(
+            qualification_composition,
+            "_load_authority",
+            return_value=(
+                authority,
+                authority_binding,
+                {"v32_experiment_contract_digest": "d" * 64},
+                {"mailbox": "runtime/mailbox"},
+            ),
+        ), patch.object(
+            qualification_composition,
+            "_replay_controller_before_agent_v1",
+            return_value=(controller, evidence),
+        ), patch.object(
+            qualification_composition,
+            "LocalV32CurrentRootAgentMailbox",
+            return_value=mailbox,
+        ), patch.object(
+            qualification_composition,
+            "build_v32_system_clock_v1",
+            side_effect=AssertionError(
+                "orphan recovery must not allocate a new claim time"
+            ),
+        ), patch.object(
+            qualification_composition,
+            "verify_v32_current_codex_attempt_time_v1",
+        ) as verify_time, patch.object(
+            qualification_composition,
+            "build_v32_current_root_agent_mailbox_claim_v1",
+        ) as build_claim, patch.object(
+            qualification_composition,
+            "claim_v32_current_root_agent_mailbox_request_v1",
+            return_value=preview_checkpoint,
+        ), patch.object(
+            qualification_composition,
+            "build_v32_current_codex_presentation_envelope_v1",
+            return_value={"presentation": "exact"},
+        ), patch.object(
+            qualification_composition,
+            "_assert_namespace",
+            side_effect=assert_namespace,
+        ):
+            result = qualification_composition.read_and_claim_v32_qualification_agent_request_v1(
+                target_run_id=authority["target_run_id"],
+                qualification_run_id=authority["run_id"],
+            )
+        self.assertEqual(result, {"presentation": "exact"})
+        self.assertEqual(events, ["namespace", "claim-cas"])
+        build_claim.assert_not_called()
+        verify_time.assert_called_once_with(
+            qualification_authority=authority,
+            reservation=reservation,
+            observed_at=orphan_claim["claimed_at"],
+        )
+        mailbox.claim_request.assert_called_once_with(
+            run_id=authority["run_id"],
+            cycle_index=1,
+            stage="PROPOSAL",
+            expected_checkpoint_digest=checkpoint[
+                MAILBOX_CHECKPOINT_DIGEST_FIELD
+            ],
+            claimed_at=orphan_claim["claimed_at"],
+        )
+
+    def test_qualification_delivery_response_loss_replays_first_delivery_bytes(
+        self,
+    ) -> None:
+        packet = semantic_fixture.lifecycle_fixture._proposal_packet(
+            profile=V32_QUALIFICATION_CONTEXT_PROFILE
+        )
+        context, context_binding = semantic_fixture._context(
+            "PROPOSAL",
+            packet,
+            created_at="2026-08-07T00:16:00Z",
+        )
+        authority = packet["authority_document"]
+        run_id = authority["run_id"]
+        reservation_binding = {"semantic_digest": "a" * 64}
+        controller = {
+            "capability_states": {
+                "CURRENT_CODEX": {
+                    "reservation_binding": reservation_binding
+                }
+            }
+        }
+        evidence = Mock()
+        evidence.load_attempt_reservation.return_value = {
+            "reservation": {"reserved_at": "2026-08-07T00:15:00Z"},
+            "reservation_binding": reservation_binding,
+        }
+        with TemporaryDirectory() as folder:
+            project = Path(folder)
+            mailbox = LocalV32CurrentRootAgentMailbox(
+                project / "runtime/mailbox"
+            )
+            initial = mailbox.initialize_checkpoint(
+                mailbox_id=f"mailbox::{run_id}::1",
+                run_id=run_id,
+                cycle_index=1,
+                created_at="2026-08-07T00:16:00Z",
+            )
+            opened = mailbox.enqueue_request(
+                run_id=run_id,
+                cycle_index=1,
+                expected_checkpoint_digest=initial[
+                    MAILBOX_CHECKPOINT_DIGEST_FIELD
+                ],
+                agent_input_context=context,
+                agent_input_context_binding=context_binding,
+                reserved_at="2026-08-07T00:16:05Z",
+            )
+            claimed = mailbox.claim_request(
+                run_id=run_id,
+                cycle_index=1,
+                stage="PROPOSAL",
+                expected_checkpoint_digest=opened["checkpoint"][
+                    MAILBOX_CHECKPOINT_DIGEST_FIELD
+                ],
+                claimed_at="2026-08-07T00:16:10Z",
+            )
+            presentation = build_v32_current_codex_presentation_envelope_v1(
+                mailbox_checkpoint=claimed["checkpoint"],
+                request=claimed["request"],
+                claim=claimed["claim"],
+                lossless_context_package=None,
+                control_context={
+                    "presentation_kind": "QUALIFICATION_AGENT_CLAIM",
+                    "stage": "PROPOSAL",
+                    "stage_status": "CLAIMED",
+                    "next_action": "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY",
+                },
+            )
+            common_patches = (
+                patch.object(qualification_composition, "PROJECT_ROOT", project),
+                patch.object(
+                    qualification_composition,
+                    "_load_authority",
+                    return_value=(
+                        authority,
+                        {"binding": "authority"},
+                        {"contract": "verified"},
+                        {"mailbox": "runtime/mailbox"},
+                    ),
+                ),
+                patch.object(
+                    qualification_composition,
+                    "_replay_controller_before_agent_v1",
+                    return_value=(controller, evidence),
+                ),
+                patch.object(
+                    qualification_composition,
+                    "verify_v32_current_codex_attempt_time_v1",
+                ),
+                patch.object(qualification_composition, "_assert_namespace"),
+            )
+            with common_patches[0], common_patches[1], common_patches[2], common_patches[3], common_patches[4], patch.object(
+                qualification_composition,
+                "build_v32_system_clock_v1",
+                return_value=lambda: "2026-08-07T00:16:20Z",
+            ):
+                first = qualification_composition.submit_v32_qualification_agent_delivery_v1(
+                    target_run_id=authority["target_run_id"],
+                    qualification_run_id=run_id,
+                    stage="PROPOSAL",
+                    expected_request_digest=claimed["request"][
+                        REQUEST_DIGEST_FIELD
+                    ],
+                    expected_current_codex_presentation_digest=presentation[
+                        CURRENT_CODEX_PRESENTATION_DIGEST_FIELD
+                    ],
+                    payload_utf8="first immutable payload",
+                )
+            json_before = tuple(
+                (path.relative_to(project).as_posix(), path.read_bytes())
+                for path in sorted(project.rglob("*.json"))
+            )
+            common_patches = (
+                patch.object(qualification_composition, "PROJECT_ROOT", project),
+                patch.object(
+                    qualification_composition,
+                    "_load_authority",
+                    return_value=(
+                        authority,
+                        {"binding": "authority"},
+                        {"contract": "verified"},
+                        {"mailbox": "runtime/mailbox"},
+                    ),
+                ),
+                patch.object(
+                    qualification_composition,
+                    "_replay_controller_before_agent_v1",
+                    return_value=(controller, evidence),
+                ),
+                patch.object(
+                    qualification_composition,
+                    "verify_v32_current_codex_attempt_time_v1",
+                ),
+                patch.object(qualification_composition, "_assert_namespace"),
+            )
+            with common_patches[0], common_patches[1], common_patches[2], common_patches[3], common_patches[4], patch.object(
+                qualification_composition,
+                "build_v32_system_clock_v1",
+                side_effect=AssertionError(
+                    "DELIVERED replay must reuse the first delivered_at"
+                ),
+            ):
+                replayed = qualification_composition.submit_v32_qualification_agent_delivery_v1(
+                    target_run_id=authority["target_run_id"],
+                    qualification_run_id=run_id,
+                    stage="PROPOSAL",
+                    expected_request_digest=claimed["request"][
+                        REQUEST_DIGEST_FIELD
+                    ],
+                    expected_current_codex_presentation_digest=presentation[
+                        CURRENT_CODEX_PRESENTATION_DIGEST_FIELD
+                    ],
+                    payload_utf8="different retry payload must not overwrite",
+                )
+            json_after = tuple(
+                (path.relative_to(project).as_posix(), path.read_bytes())
+                for path in sorted(project.rglob("*.json"))
+            )
+            self.assertEqual(first, replayed)
+            self.assertEqual(json_before, json_after)
+            self.assertEqual(
+                "2026-08-07T00:16:20Z",
+                replayed["agent_delivery"]["delivered_at"],
+            )
+            self.assertEqual(
+                "first immutable payload",
+                replayed["agent_delivery"]["payload_utf8"],
+            )
+
+    def test_qualification_delivery_recovers_both_partial_tails_without_new_clock(
+        self,
+    ) -> None:
+        for crash_kind in ("DELIVERY_ONLY", "DELIVERY_AND_RECEIPT"):
+            with self.subTest(crash_kind=crash_kind), TemporaryDirectory() as folder:
+                packet = semantic_fixture.lifecycle_fixture._proposal_packet(
+                    profile=V32_QUALIFICATION_CONTEXT_PROFILE
+                )
+                context, context_binding = semantic_fixture._context(
+                    "PROPOSAL",
+                    packet,
+                    created_at="2026-08-07T00:16:00Z",
+                )
+                authority = packet["authority_document"]
+                run_id = authority["run_id"]
+                reservation_binding = {"semantic_digest": "a" * 64}
+                controller = {
+                    "capability_states": {
+                        "CURRENT_CODEX": {
+                            "reservation_binding": reservation_binding
+                        }
+                    }
+                }
+                evidence = Mock()
+                evidence.load_attempt_reservation.return_value = {
+                    "reservation": {"reserved_at": "2026-08-07T00:15:00Z"},
+                    "reservation_binding": reservation_binding,
+                }
+                project = Path(folder)
+                mailbox = LocalV32CurrentRootAgentMailbox(
+                    project / "runtime/mailbox"
+                )
+                initial = mailbox.initialize_checkpoint(
+                    mailbox_id=f"mailbox::{run_id}::1",
+                    run_id=run_id,
+                    cycle_index=1,
+                    created_at="2026-08-07T00:16:00Z",
+                )
+                opened = mailbox.enqueue_request(
+                    run_id=run_id,
+                    cycle_index=1,
+                    expected_checkpoint_digest=initial[
+                        MAILBOX_CHECKPOINT_DIGEST_FIELD
+                    ],
+                    agent_input_context=context,
+                    agent_input_context_binding=context_binding,
+                    reserved_at="2026-08-07T00:16:05Z",
+                )
+                claimed = mailbox.claim_request(
+                    run_id=run_id,
+                    cycle_index=1,
+                    stage="PROPOSAL",
+                    expected_checkpoint_digest=opened["checkpoint"][
+                        MAILBOX_CHECKPOINT_DIGEST_FIELD
+                    ],
+                    claimed_at="2026-08-07T00:16:10Z",
+                )
+                presentation = build_v32_current_codex_presentation_envelope_v1(
+                    mailbox_checkpoint=claimed["checkpoint"],
+                    request=claimed["request"],
+                    claim=claimed["claim"],
+                    lossless_context_package=None,
+                    control_context={
+                        "presentation_kind": "QUALIFICATION_AGENT_CLAIM",
+                        "stage": "PROPOSAL",
+                        "stage_status": "CLAIMED",
+                        "next_action": "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY",
+                    },
+                )
+
+                common_patches = (
+                    patch.object(qualification_composition, "PROJECT_ROOT", project),
+                    patch.object(
+                        qualification_composition,
+                        "_load_authority",
+                        return_value=(
+                            authority,
+                            {"binding": "authority"},
+                            {"contract": "verified"},
+                            {"mailbox": "runtime/mailbox"},
+                        ),
+                    ),
+                    patch.object(
+                        qualification_composition,
+                        "_replay_controller_before_agent_v1",
+                        return_value=(controller, evidence),
+                    ),
+                    patch.object(
+                        qualification_composition,
+                        "verify_v32_current_codex_attempt_time_v1",
+                    ),
+                    patch.object(qualification_composition, "_assert_namespace"),
+                )
+                original_write = LocalV32CurrentRootAgentMailbox._write_document
+
+                def crash_before_receipt(store, **kwargs):
+                    if str(kwargs["relative_ref"]).endswith(
+                        "delivery-receipt.json"
+                    ):
+                        raise V32CurrentRootAgentMailboxStoreError(
+                            "injected-delivery-only-crash"
+                        )
+                    return original_write(store, **kwargs)
+
+                def crash_before_checkpoint_cas(store, **kwargs):
+                    del store, kwargs
+                    raise V32CurrentRootAgentMailboxStoreError(
+                        "injected-delivery-receipt-pre-cas-crash"
+                    )
+
+                crash_patch = (
+                    patch.object(
+                        LocalV32CurrentRootAgentMailbox,
+                        "_write_document",
+                        new=crash_before_receipt,
+                    )
+                    if crash_kind == "DELIVERY_ONLY"
+                    else patch.object(
+                        LocalV32CurrentRootAgentMailbox,
+                        "_commit",
+                        new=crash_before_checkpoint_cas,
+                    )
+                )
+                with (
+                    common_patches[0],
+                    common_patches[1],
+                    common_patches[2],
+                    common_patches[3],
+                    common_patches[4],
+                    patch.object(
+                        qualification_composition,
+                        "build_v32_system_clock_v1",
+                        return_value=lambda: "2026-08-07T00:16:20Z",
+                    ),
+                    crash_patch,
+                    self.assertRaises(V32CurrentRootAgentMailboxStoreError),
+                ):
+                    qualification_composition.submit_v32_qualification_agent_delivery_v1(
+                        target_run_id=authority["target_run_id"],
+                        qualification_run_id=run_id,
+                        stage="PROPOSAL",
+                        expected_request_digest=claimed["request"][
+                            REQUEST_DIGEST_FIELD
+                        ],
+                        expected_current_codex_presentation_digest=presentation[
+                            CURRENT_CODEX_PRESENTATION_DIGEST_FIELD
+                        ],
+                        payload_utf8="first immutable payload",
+                    )
+
+                delivery_path = (
+                    project
+                    / "runtime/mailbox/v32-current-root-agent-mailbox-v1"
+                    / "cycles/0001/proposal/agent-delivery.json"
+                )
+                receipt_path = delivery_path.with_name("delivery-receipt.json")
+                first_delivery_bytes = delivery_path.read_bytes()
+                first_receipt_bytes = (
+                    receipt_path.read_bytes() if receipt_path.is_file() else None
+                )
+                with (
+                    common_patches[0],
+                    common_patches[1],
+                    common_patches[2],
+                    common_patches[3],
+                    common_patches[4],
+                    patch.object(
+                        qualification_composition,
+                        "build_v32_system_clock_v1",
+                        side_effect=AssertionError(
+                            "partial delivery recovery must not allocate a new clock"
+                        ),
+                    ),
+                ):
+                    recovered = qualification_composition.submit_v32_qualification_agent_delivery_v1(
+                        target_run_id=authority["target_run_id"],
+                        qualification_run_id=run_id,
+                        stage="PROPOSAL",
+                        expected_request_digest=claimed["request"][
+                            REQUEST_DIGEST_FIELD
+                        ],
+                        expected_current_codex_presentation_digest=presentation[
+                            CURRENT_CODEX_PRESENTATION_DIGEST_FIELD
+                        ],
+                        payload_utf8="retry payload must not replace first bytes",
+                    )
+                self.assertEqual(first_delivery_bytes, delivery_path.read_bytes())
+                if first_receipt_bytes is not None:
+                    self.assertEqual(first_receipt_bytes, receipt_path.read_bytes())
+                self.assertEqual(
+                    "2026-08-07T00:16:20Z",
+                    recovered["agent_delivery"]["delivered_at"],
+                )
+                self.assertEqual(
+                    "first immutable payload",
+                    recovered["agent_delivery"]["payload_utf8"],
+                )
+                self.assertEqual(
+                    presentation[CURRENT_CODEX_PRESENTATION_DIGEST_FIELD],
+                    recovered["delivery_receipt"][
+                        "current_codex_presentation_digest"
+                    ],
+                )
+
     def test_public_replay_two_external_agent_stages_final_plan_and_dedicated_probe(self):
         with TemporaryDirectory() as folder:
             project = Path(folder)
-            fixture = authority_fixture.build_fixture(project)
+            theory_bytes = (
+                Path(__file__).resolve().parents[1]
+                / "CURRENT_RESEARCH_THEORY_v3_2_DYNAMIC_AGGRESSIVE.md"
+            ).read_bytes()
+            fixture = authority_fixture.build_fixture(
+                project, theory_bytes=theory_bytes
+            )
             authority = fixture["qualification_authority"]
             authority_binding = fixture["qualification_authority_binding"]
             contract = fixture["contract"]
@@ -1117,6 +1840,8 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                 )["stage"],
                 "PROPOSAL",
             )
+            self.assertEqual(0, capture.calls)
+            self.assertIsNone(probe.schedule_binding_v1())
 
             checkpoint = mailbox.load_checkpoint(
                 run_id=authority["run_id"], cycle_index=1
@@ -1132,6 +1857,24 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
             )
             proposal_chain = mailbox.load_stage_chain(
                 run_id=authority["run_id"], cycle_index=1, stage="PROPOSAL"
+            )
+            proposal_presentation = (
+                build_v32_current_codex_presentation_envelope_v1(
+                    mailbox_checkpoint=claim["checkpoint"],
+                    request=claim["request"],
+                    claim=claim["claim"],
+                    lossless_context_package=proposal_chain[
+                        "lossless_context_package"
+                    ],
+                    control_context={
+                        "presentation_kind": "QUALIFICATION_AGENT_CLAIM",
+                        "stage": "PROPOSAL",
+                        "stage_status": "CLAIMED",
+                        "next_action": (
+                            "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY"
+                        ),
+                    },
+                )
             )
             proposal_context = claim["request"]["agent_input_context"]
             proposal_packet = proposal_chain["canonical_packet_original"]
@@ -1219,6 +1962,9 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                 )
             self.assertTrue(market_view["unknown_retained"])
             self.assertTrue(market_view["other_retained"])
+            self.assertGreater(
+                len(canonical_bytes(proposal_packet)), 512 * 1024
+            )
             self.assertLessEqual(
                 len(canonical_bytes(proposal_packet)),
                 MAX_PROPOSAL_CANONICAL_PACKET_BYTES,
@@ -1230,6 +1976,10 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
             lossless = proposal_chain["lossless_context_package"]
             self.assertEqual(proposal_context["context_delivery_mode"], "INLINE")
             self.assertIsNone(lossless)
+            self.assertEqual(
+                proposal_packet["theory_semantic_document"]["markdown_utf8"].encode(),
+                theory_bytes,
+            )
             self.assertEqual(
                 resolve_v32_agent_canonical_packet_v1(proposal_context),
                 proposal_packet,
@@ -1295,6 +2045,12 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                 expected_checkpoint_digest=checkpoint[
                     "current_root_agent_mailbox_checkpoint_digest"
                 ],
+                current_codex_presentation_envelope=proposal_presentation,
+                expected_current_codex_presentation_digest=(
+                    proposal_presentation[
+                        CURRENT_CODEX_PRESENTATION_DIGEST_FIELD
+                    ]
+                ),
                 delivered_at=clock(),
                 payload_utf8=canonical_v32_agent_semantic_json_v1(proposal_output),
             )
@@ -1323,6 +2079,24 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
             )
             selection_chain = mailbox.load_stage_chain(
                 run_id=authority["run_id"], cycle_index=1, stage="SELECTION"
+            )
+            selection_presentation = (
+                build_v32_current_codex_presentation_envelope_v1(
+                    mailbox_checkpoint=claim["checkpoint"],
+                    request=claim["request"],
+                    claim=claim["claim"],
+                    lossless_context_package=selection_chain[
+                        "lossless_context_package"
+                    ],
+                    control_context={
+                        "presentation_kind": "QUALIFICATION_AGENT_CLAIM",
+                        "stage": "SELECTION",
+                        "stage_status": "CLAIMED",
+                        "next_action": (
+                            "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY"
+                        ),
+                    },
+                )
             )
             selection_context = claim["request"]["agent_input_context"]
             selection_packet = selection_chain["canonical_packet_original"]
@@ -1379,6 +2153,12 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                 expected_checkpoint_digest=checkpoint[
                     "current_root_agent_mailbox_checkpoint_digest"
                 ],
+                current_codex_presentation_envelope=selection_presentation,
+                expected_current_codex_presentation_digest=(
+                    selection_presentation[
+                        CURRENT_CODEX_PRESENTATION_DIGEST_FIELD
+                    ]
+                ),
                 delivered_at=clock(),
                 payload_utf8=canonical_v32_agent_semantic_json_v1(selection_output),
             )
@@ -1431,6 +2211,7 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
             (project / ".gitignore").write_text(
                 ".runtime/v32/qualification/\n"
                 ".runtime/v32/qualifications/\n"
+                ".runtime/v32/qualification-phase-a-intents/\n"
                 ".runtime/v32/prequalification-regression/\n"
                 "config/theory_paper_v32.current_research_authority.v1.json\n",
                 encoding="utf-8",
@@ -1474,6 +2255,10 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
             capture = PublicMarkCapture(clock)
             with patch.object(
                 qualification_composition, "PROJECT_ROOT", project
+            ), patch.object(
+                qualification_composition,
+                "collect_v311_fresh_process_trace_v2",
+                return_value=fresh_process_trace_fixture(),
             ), patch.object(
                 qualification_composition,
                 "build_v32_system_clock_v1",
@@ -1574,8 +2359,28 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
 
                 proposal_claim = advance_until_agent("PROPOSAL")
                 proposal_input = proposal_claim["request"]["agent_input_context"]
-                proposal_materials = proposal_claim["input_materials"]
-                proposal_packet = proposal_materials["canonical_packet_original"]
+                proposal_package = proposal_claim["lossless_context_package"]
+                proposal_packet = proposal_input["canonical_packet"]
+                verify_v32_current_codex_presentation_envelope_v1(
+                    proposal_claim
+                )
+                proposal_claim_replay = (
+                    qualification_composition.read_and_claim_v32_qualification_agent_request_v1(
+                        target_run_id=target_run,
+                        qualification_run_id=qualification_run,
+                    )
+                )
+                self.assertEqual(proposal_claim_replay, proposal_claim)
+                self.assertLessEqual(
+                    len(canonical_bytes(proposal_claim)),
+                    MAX_CURRENT_CODEX_PRESENTATION_CANONICAL_BYTES,
+                )
+                self.assertEqual(
+                    canonical_bytes(proposal_claim).count(
+                        canonical_bytes(proposal_packet)
+                    ),
+                    1,
+                )
                 material_store = LocalV32QualificationMaterialStore(
                     project, runtime_paths["material"]
                 )
@@ -1609,9 +2414,7 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                         variants[0]["dynamic_action_plan"]
                     ),
                     sealed_plan_variants=variants,
-                    proposal_lossless_context_package=proposal_materials[
-                        "lossless_context_package"
-                    ],
+                    proposal_lossless_context_package=proposal_package,
                 )
                 qualification_composition.submit_v32_qualification_agent_delivery_v1(
                     target_run_id=target_run,
@@ -1620,24 +2423,34 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                     expected_request_digest=proposal_claim["request"][
                         REQUEST_DIGEST_FIELD
                     ],
+                    expected_current_codex_presentation_digest=(
+                        proposal_claim[
+                            CURRENT_CODEX_PRESENTATION_DIGEST_FIELD
+                        ]
+                    ),
                     payload_utf8=canonical_v32_agent_semantic_json_v1(
                         proposal_output
                     ),
                 )
 
                 selection_claim = advance_until_agent("SELECTION")
-                selection_materials = selection_claim["input_materials"]
+                selection_package = selection_claim[
+                    "lossless_context_package"
+                ]
+                verify_v32_current_codex_presentation_envelope_v1(
+                    selection_claim
+                )
+                self.assertLessEqual(
+                    len(canonical_bytes(selection_claim)),
+                    MAX_CURRENT_CODEX_PRESENTATION_CANONICAL_BYTES,
+                )
                 selection_output = build_v32_selection_semantic_output_v1(
                     selection_input_context=selection_claim["request"][
                         "agent_input_context"
                     ],
                     selected_candidate_id="open-short",
-                    selection_lossless_context_package=selection_materials[
-                        "lossless_context_package"
-                    ],
-                    proposal_lossless_context_package=proposal_materials[
-                        "lossless_context_package"
-                    ],
+                    selection_lossless_context_package=selection_package,
+                    proposal_lossless_context_package=proposal_package,
                 )
                 qualification_composition.submit_v32_qualification_agent_delivery_v1(
                     target_run_id=target_run,
@@ -1646,6 +2459,11 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                     expected_request_digest=selection_claim["request"][
                         REQUEST_DIGEST_FIELD
                     ],
+                    expected_current_codex_presentation_digest=(
+                        selection_claim[
+                            CURRENT_CODEX_PRESENTATION_DIGEST_FIELD
+                        ]
+                    ),
                     payload_utf8=canonical_v32_agent_semantic_json_v1(
                         selection_output
                     ),

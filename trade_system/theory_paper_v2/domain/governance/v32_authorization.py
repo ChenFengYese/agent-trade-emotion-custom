@@ -12,6 +12,11 @@ from pathlib import PurePosixPath
 import re
 from typing import Any, Mapping, Sequence
 
+from .v311_fresh_process_trace_v2 import (
+    FRESH_PROCESS_TRACE_DIGEST_FIELD,
+    FRESH_PROCESS_TRACE_SCHEMA_ID,
+)
+
 from ..contracts.canonical import self_digest, verify_self_digest
 from .v32_experiment_contract import (
     DIGEST_FIELD as EXPERIMENT_CONTRACT_DIGEST_FIELD,
@@ -35,6 +40,12 @@ THEORY_SEMANTIC_DOCUMENT_SCHEMA_ID = (
 )
 THEORY_SEMANTIC_DOCUMENT_DIGEST_FIELD = "theory_semantic_document_digest"
 RUNTIME_MANIFEST_SCHEMA_ID = "theory_paper_v32_runtime_manifest_v1"
+# The schema id is the stable manifest family identifier already embedded in
+# downstream bindings.  The exact shape is selected by schema_version so the
+# sealed 1.0.0 trees remain replayable without widening any downstream v1
+# binding contract.
+RUNTIME_MANIFEST_V2_SCHEMA_ID = RUNTIME_MANIFEST_SCHEMA_ID
+RUNTIME_MANIFEST_V2_SCHEMA_VERSION = "2.0.0"
 RUNTIME_MANIFEST_DIGEST_FIELD = "runtime_manifest_digest"
 PHASE_A_SCHEMA_ID = "theory_paper_v32_phase_a_qualification_receipt_v1"
 PHASE_A_DIGEST_FIELD = "phase_a_qualification_digest"
@@ -181,7 +192,7 @@ _THEORY_APPROVAL_FIELDS = frozenset(
         THEORY_APPROVAL_DIGEST_FIELD,
     }
 )
-_RUNTIME_MANIFEST_FIELDS = frozenset(
+_RUNTIME_MANIFEST_V1_FIELDS = frozenset(
     {
         "schema_id",
         "schema_version",
@@ -205,6 +216,9 @@ _RUNTIME_MANIFEST_FIELDS = frozenset(
         RUNTIME_MANIFEST_DIGEST_FIELD,
     }
 )
+_RUNTIME_MANIFEST_V2_FIELDS = _RUNTIME_MANIFEST_V1_FIELDS | {
+    "fresh_process_trace_binding"
+}
 _PHASE_A_FIELDS = frozenset(
     {
         "schema_id",
@@ -755,6 +769,13 @@ def build_v32_runtime_manifest_v1(
     fresh_trace_paths: Sequence[str],
     implementation_bindings: Mapping[str, str],
 ) -> dict[str, Any]:
+    """Build the immutable legacy v1 manifest contract.
+
+    New qualifications must use v2.  This constructor remains byte-for-byte
+    compatible with the six sealed V3.2 qualification trees so they stay
+    replayable without mutation or synthetic trace evidence.
+    """
+
     target = _text(target_run_id, "V32_MANIFEST_RUN_INVALID")
     qualification = _text(qualification_run_id, "V32_MANIFEST_RUN_INVALID")
     if target == qualification:
@@ -832,7 +853,7 @@ def build_v32_runtime_manifest_v1(
 
 
 def verify_v32_runtime_manifest_v1(document: Mapping[str, Any]) -> str:
-    if not isinstance(document, Mapping) or set(document) != _RUNTIME_MANIFEST_FIELDS:
+    if not isinstance(document, Mapping) or set(document) != _RUNTIME_MANIFEST_V1_FIELDS:
         raise V32AuthorizationError("V32_MANIFEST_INVALID")
     try:
         supplied = verify_self_digest(document, RUNTIME_MANIFEST_DIGEST_FIELD)
@@ -860,6 +881,154 @@ def verify_v32_runtime_manifest_v1(document: Mapping[str, Any]) -> str:
         raise V32AuthorizationError("V32_MANIFEST_INVALID")
     _assert_boundary(document, "V32_MANIFEST_BOUNDARY_INVALID")
     return supplied
+
+
+def build_v32_runtime_manifest_v2(
+    *,
+    manifest_id: str,
+    created_at: str,
+    runtime_frozen_at: str,
+    target_run_id: str,
+    qualification_run_id: str,
+    theory_approval_binding: Mapping[str, Any],
+    experiment_contract_binding: Mapping[str, Any],
+    theory_semantic_document_binding: Mapping[str, Any],
+    support_document_bindings: Mapping[str, Mapping[str, Any]],
+    production_root_paths: Sequence[str],
+    fresh_trace_paths: Sequence[str],
+    fresh_process_trace_binding: Mapping[str, Any],
+    implementation_bindings: Mapping[str, str],
+) -> dict[str, Any]:
+    target = _text(target_run_id, "V32_MANIFEST_RUN_INVALID")
+    qualification = _text(qualification_run_id, "V32_MANIFEST_RUN_INVALID")
+    if target == qualification:
+        raise V32AuthorizationError("V32_MANIFEST_RUN_INVALID")
+    roots = _ordered_paths(production_root_paths, "V32_MANIFEST_ROOTS_INVALID")
+    trace = _ordered_paths(fresh_trace_paths, "V32_MANIFEST_TRACE_INVALID")
+    if not isinstance(implementation_bindings, Mapping):
+        raise V32AuthorizationError("V32_MANIFEST_BINDINGS_INVALID")
+    bindings = {
+        _relative(path, "V32_MANIFEST_BINDINGS_INVALID", python_only=True): str(
+            _digest(digest, "V32_MANIFEST_BINDINGS_INVALID")
+        )
+        for path, digest in implementation_bindings.items()
+    }
+    if (
+        not bindings
+        or tuple(bindings) != tuple(sorted(bindings))
+        or not set(roots).issubset(bindings)
+        or not set(trace).issubset(bindings)
+    ):
+        raise V32AuthorizationError("V32_MANIFEST_BINDINGS_INVALID")
+    return self_digest(
+        {
+            "schema_id": RUNTIME_MANIFEST_V2_SCHEMA_ID,
+            "schema_version": RUNTIME_MANIFEST_V2_SCHEMA_VERSION,
+            "manifest_id": _text(manifest_id, "V32_MANIFEST_ID_INVALID"),
+            "created_at": _time(created_at, "V32_MANIFEST_TIME_INVALID"),
+            "runtime_frozen_at": _time(
+                runtime_frozen_at, "V32_MANIFEST_TIME_INVALID"
+            ),
+            "target_run_id": target,
+            "qualification_run_id": qualification,
+            "theory_approval_binding": _binding(
+                theory_approval_binding,
+                "V32_MANIFEST_APPROVAL_BINDING_INVALID",
+                schema_id=THEORY_APPROVAL_SCHEMA_ID,
+                digest_field=THEORY_APPROVAL_DIGEST_FIELD,
+            ),
+            "experiment_contract_binding": _binding(
+                experiment_contract_binding,
+                "V32_MANIFEST_CONTRACT_BINDING_INVALID",
+                schema_id=EXPERIMENT_CONTRACT_SCHEMA_ID,
+                digest_field=EXPERIMENT_CONTRACT_DIGEST_FIELD,
+            ),
+            "theory_semantic_document_binding": _binding(
+                theory_semantic_document_binding,
+                "V32_MANIFEST_THEORY_DOCUMENT_BINDING_INVALID",
+                schema_id=THEORY_SEMANTIC_DOCUMENT_SCHEMA_ID,
+                digest_field=THEORY_SEMANTIC_DOCUMENT_DIGEST_FIELD,
+            ),
+            "support_document_bindings": _support_document_bindings(
+                support_document_bindings
+            ),
+            "production_root_paths": roots,
+            "fresh_trace_paths": trace,
+            "fresh_process_trace_binding": _binding(
+                fresh_process_trace_binding,
+                "V32_MANIFEST_FRESH_TRACE_BINDING_INVALID",
+                schema_id=FRESH_PROCESS_TRACE_SCHEMA_ID,
+                digest_field=FRESH_PROCESS_TRACE_DIGEST_FIELD,
+            ),
+            "implementation_bindings": bindings,
+            "runtime_path_count": len(bindings),
+            "runtime_closure_policy": (
+                "EXACT_STATIC_AND_OBSERVED_FRESH_PROCESS_UNION_WITH_"
+                "TRACE_RECEIPT_AND_PHYSICAL_SHA256"
+            ),
+            "instrument": {
+                "venue": "OKX",
+                "instrument_id": "BTC-USDT-SWAP",
+                "market_type": "PERPETUAL_SWAP",
+            },
+            "pilot_protocol": {
+                "analysis_cycles": TOTAL_ANALYSIS_CYCLES,
+                "outcome_schedules": TOTAL_OUTCOME_SCHEDULES,
+                "analysis_interval_seconds": 900,
+            },
+            **_boundary(),
+        },
+        RUNTIME_MANIFEST_DIGEST_FIELD,
+    )
+
+
+def verify_v32_runtime_manifest_v2(document: Mapping[str, Any]) -> str:
+    if not isinstance(document, Mapping) or set(document) != _RUNTIME_MANIFEST_V2_FIELDS:
+        raise V32AuthorizationError("V32_MANIFEST_INVALID")
+    try:
+        supplied = verify_self_digest(document, RUNTIME_MANIFEST_DIGEST_FIELD)
+        rebuilt = build_v32_runtime_manifest_v2(
+            manifest_id=document["manifest_id"],
+            created_at=document["created_at"],
+            runtime_frozen_at=document["runtime_frozen_at"],
+            target_run_id=document["target_run_id"],
+            qualification_run_id=document["qualification_run_id"],
+            theory_approval_binding=document["theory_approval_binding"],
+            experiment_contract_binding=document["experiment_contract_binding"],
+            theory_semantic_document_binding=document[
+                "theory_semantic_document_binding"
+            ],
+            support_document_bindings=document["support_document_bindings"],
+            production_root_paths=document["production_root_paths"],
+            fresh_trace_paths=document["fresh_trace_paths"],
+            fresh_process_trace_binding=document[
+                "fresh_process_trace_binding"
+            ],
+            implementation_bindings=document["implementation_bindings"],
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        if isinstance(exc, V32AuthorizationError):
+            raise
+        raise V32AuthorizationError("V32_MANIFEST_INVALID") from exc
+    if dict(document) != rebuilt or supplied != rebuilt[RUNTIME_MANIFEST_DIGEST_FIELD]:
+        raise V32AuthorizationError("V32_MANIFEST_INVALID")
+    _assert_boundary(document, "V32_MANIFEST_BOUNDARY_INVALID")
+    return supplied
+
+
+def verify_v32_runtime_manifest(document: Mapping[str, Any]) -> str:
+    """Strictly dispatch one recognized manifest version without coercion."""
+
+    if not isinstance(document, Mapping):
+        raise V32AuthorizationError("V32_MANIFEST_INVALID")
+    if document.get("schema_id") != RUNTIME_MANIFEST_SCHEMA_ID:
+        raise V32AuthorizationError("V32_MANIFEST_SCHEMA_UNSUPPORTED")
+    schema_version = document.get("schema_version")
+    if schema_version == SCHEMA_VERSION:
+        return verify_v32_runtime_manifest_v1(document)
+    if schema_version == RUNTIME_MANIFEST_V2_SCHEMA_VERSION:
+        return verify_v32_runtime_manifest_v2(document)
+    raise V32AuthorizationError("V32_MANIFEST_VERSION_UNSUPPORTED")
 
 
 def build_v32_phase_a_qualification_receipt_v1(
@@ -1466,6 +1635,8 @@ __all__ = [
     "REQUIRED_APPROVAL_STATEMENT",
     "RUNTIME_MANIFEST_DIGEST_FIELD",
     "RUNTIME_MANIFEST_SCHEMA_ID",
+    "RUNTIME_MANIFEST_V2_SCHEMA_ID",
+    "RUNTIME_MANIFEST_V2_SCHEMA_VERSION",
     "SUPPORT_DOCUMENT_BINDING_SPECS",
     "TARGET_PHASE_PROFILE",
     "TARGET_PROFILE",
@@ -1482,6 +1653,7 @@ __all__ = [
     "build_v32_qualification_gate_evidence_v1",
     "build_v32_qualification_retirement_receipt_v1",
     "build_v32_runtime_manifest_v1",
+    "build_v32_runtime_manifest_v2",
     "build_v32_theory_approval_receipt_v1",
     "verify_v32_authority_v1",
     "verify_v32_actual_capability_receipt_v1",
@@ -1490,6 +1662,8 @@ __all__ = [
     "verify_v32_phase_a_qualification_receipt_v1",
     "verify_v32_qualification_gate_evidence_v1",
     "verify_v32_qualification_retirement_receipt_v1",
+    "verify_v32_runtime_manifest",
     "verify_v32_runtime_manifest_v1",
+    "verify_v32_runtime_manifest_v2",
     "verify_v32_theory_approval_receipt_v1",
 ]

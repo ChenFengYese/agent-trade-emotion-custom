@@ -38,8 +38,14 @@ from ..domain.governance.v32_experiment_contract import (
 from ..domain.v32_agent_lifecycle import PROPOSAL_SUPPORT_SPECS
 from ..domain.v32_current_root_agent_mailbox import (
     CHECKPOINT_DIGEST_FIELD as MAILBOX_CHECKPOINT_DIGEST_FIELD,
+    CURRENT_CODEX_PRESENTATION_DIGEST_FIELD,
+    CURRENT_CODEX_PRESENTATION_SCHEMA_ID,
     REQUEST_DIGEST_FIELD,
     STAGES as AGENT_STAGES,
+    build_v32_current_codex_presentation_envelope_v1,
+    build_v32_current_root_agent_mailbox_claim_v1,
+    claim_v32_current_root_agent_mailbox_request_v1,
+    verify_v32_current_codex_presentation_envelope_v1,
 )
 from ..domain.v32_cycle_source_admission import (
     build_v32_active_authority_projection,
@@ -56,6 +62,7 @@ from ..infrastructure.v32_authorized_revision_store import (
 )
 from ..infrastructure.v32_current_root_agent_mailbox import (
     LocalV32CurrentRootAgentMailbox,
+    V32CurrentRootAgentMailboxStoreError,
 )
 from ..infrastructure.v32_cycle_audit_completion_store import (
     LocalV32CycleAuditCompletionStore,
@@ -401,6 +408,24 @@ def _qualification_id(*, run_id: str, cycle_index: int) -> str:
     return f"v32-source-q-{identity}-{cycle_index:04d}"
 
 
+def _current_codex_presentation_from_routed_wake(
+    result: Mapping[str, Any],
+) -> Mapping[str, Any] | None:
+    """Return the exact bounded Agent envelope without adding a wrapper."""
+
+    candidate: Any = result
+    if result.get("schema_id") != CURRENT_CODEX_PRESENTATION_SCHEMA_ID:
+        candidate = result.get("external_action_request")
+    if (
+        not isinstance(candidate, Mapping)
+        or candidate.get("schema_id")
+        != CURRENT_CODEX_PRESENTATION_SCHEMA_ID
+    ):
+        return None
+    verify_v32_current_codex_presentation_envelope_v1(candidate)
+    return candidate
+
+
 def _load_verified_target_context(
     *,
     project_root: Path,
@@ -733,35 +758,6 @@ def _assert_target_agent_anchor_unchanged(
     return anchor_after
 
 
-def _raise_persisted_agent_quarantine(
-    *, stage: str, boundary_kind: str, cause: BaseException
-) -> None:
-    """Reject success after a persisted CAS without a second transition.
-
-    A deadline-expiry cause has the stronger guarantee: the next guarded wake
-    checks that same expired permit before mailbox handling and durably closes
-    the Supervisor, so the immutable mailbox write is never retried or
-    consumed.  Any other postcheck failure remains explicitly unresolved: the
-    caller may not retry this one-shot API, and the next guarded wake must
-    replay the exact durable state before it either continues that state or
-    fails closed.  This API never invents a durable quarantine marker or
-    performs an extra Supervisor transition.
-    """
-
-    del stage, boundary_kind
-    if (
-        isinstance(cause, V32TargetWakeCompositionError)
-        and str(cause)
-        == "V32_RUNTIME_ACTIVE_ANALYSIS_AGENT_WINDOW_EXPIRED"
-    ):
-        raise V32TargetWakeCompositionError(
-            "V32_TARGET_AGENT_PERSISTED_MAILBOX_QUARANTINED_AFTER_WINDOW"
-        ) from cause
-    raise V32TargetWakeCompositionError(
-        "V32_TARGET_AGENT_PERSISTED_POSTCHECK_UNRESOLVED_REPLAY_REQUIRED"
-    ) from cause
-
-
 def read_and_claim_v32_target_agent_request_v1(
     *,
     project_root: Path,
@@ -786,34 +782,52 @@ def _read_and_claim_v32_target_agent_request_under_guard(
     run_root: Path,
     expected_run_id: str,
 ) -> Mapping[str, Any]:
-    clock = build_v32_system_clock_v1()
-    initial_observed_at = str(clock())
     supervisor_store = LocalV32TickSupervisorStore(run_root)
     outcome_store = LocalV32OutcomeTickStore(run_root)
     dynamic_store = LocalV32DynamicStore(run_root)
-    (
-        supervisor_before,
-        permit_before,
-        predecessor_before,
-        cycle_index,
-        window_before,
-    ) = (
-        _load_active_target_agent_boundary(
-            supervisor_store=supervisor_store,
-            outcome_store=outcome_store,
-            expected_run_id=expected_run_id,
-            observed_at=initial_observed_at,
+    # Read only enough verified Supervisor state to locate the mailbox cycle.
+    # The complete active-window replay happens below at the exact claim time.
+    # This ordering is what makes an immutable claim written before a crashed
+    # checkpoint CAS recoverable without inventing a newer claimed_at value.
+    try:
+        bootstrap_supervisor = supervisor_store.load_checkpoint(
+            run_id=expected_run_id
         )
-    )
+        bootstrap_permit_digest = bootstrap_supervisor.get(
+            "active_permit_digest"
+        )
+        if not isinstance(bootstrap_permit_digest, str):
+            raise V32TargetWakeCompositionError(
+                "V32_TARGET_AGENT_ANALYSIS_PERMIT_REQUIRED"
+            )
+        bootstrap_permit = supervisor_store.load_permit(
+            run_id=expected_run_id,
+            permit_digest=bootstrap_permit_digest,
+        )
+        cycle_index = int(bootstrap_permit["analysis_cycle_index"])
+    except V32TargetWakeCompositionError:
+        raise
+    except (KeyError, TypeError, ValueError) as exc:
+        raise V32TargetWakeCompositionError(
+            "V32_TARGET_AGENT_SUPERVISOR_REPLAY_INVALID"
+        ) from exc
     mailbox = LocalV32CurrentRootAgentMailbox(run_root)
     pending = mailbox.next_pending_request(
         run_id=expected_run_id, cycle_index=cycle_index
     )
-    if (
-        pending is None
-        or pending.get("stage") not in AGENT_STAGES
-        or pending.get("stage_status") != "REQUESTED"
-        or pending.get("next_action") != "CURRENT_ROOT_CODEX_CLAIM"
+    valid_pending = pending is not None and (
+        (
+            pending.get("stage_status") == "REQUESTED"
+            and pending.get("next_action") == "CURRENT_ROOT_CODEX_CLAIM"
+        )
+        or (
+            pending.get("stage_status") == "CLAIMED"
+            and pending.get("next_action")
+            == "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY"
+        )
+    )
+    if not valid_pending or (
+        pending.get("stage") not in AGENT_STAGES
         or pending.get("run_id") != expected_run_id
         or pending.get("cycle_index") != cycle_index
         or not isinstance(pending.get("request"), Mapping)
@@ -829,13 +843,61 @@ def _read_and_claim_v32_target_agent_request_under_guard(
         stage=stage,
     )
     if (
-        chain_before.get("stage_status") != "REQUESTED"
+        chain_before.get("stage_status") != pending.get("stage_status")
         or chain_before.get("request") != request
         or chain_before.get("checkpoint_digest")
         != pending.get("checkpoint_digest")
+        or chain_before.get("claim") != pending.get("claim")
     ):
         raise V32TargetWakeCompositionError(
             "V32_TARGET_AGENT_REQUEST_CHAIN_INVALID"
+        )
+    orphan_claim = chain_before.get("claim")
+    committed_claim_replay = pending["stage_status"] == "CLAIMED"
+    clock: Any | None = None
+    if committed_claim_replay:
+        if not isinstance(orphan_claim, Mapping):
+            raise V32TargetWakeCompositionError(
+                "V32_TARGET_AGENT_CLAIMED_REPLAY_INVALID"
+            )
+        preview_claim = dict(orphan_claim)
+        try:
+            initial_observed_at = str(preview_claim["claimed_at"])
+        except KeyError as exc:
+            raise V32TargetWakeCompositionError(
+                "V32_TARGET_AGENT_CLAIMED_REPLAY_INVALID"
+            ) from exc
+    elif orphan_claim is None:
+        clock = build_v32_system_clock_v1()
+        initial_observed_at = str(clock())
+        preview_claim: Mapping[str, Any] | None = None
+    elif isinstance(orphan_claim, Mapping):
+        preview_claim = dict(orphan_claim)
+        try:
+            initial_observed_at = str(preview_claim["claimed_at"])
+        except KeyError as exc:
+            raise V32TargetWakeCompositionError(
+                "V32_TARGET_AGENT_ORPHAN_CLAIM_INVALID"
+            ) from exc
+    else:
+        raise V32TargetWakeCompositionError(
+            "V32_TARGET_AGENT_ORPHAN_CLAIM_INVALID"
+        )
+    (
+        supervisor_before,
+        permit_before,
+        predecessor_before,
+        active_cycle_index,
+        window_before,
+    ) = _load_active_target_agent_boundary(
+        supervisor_store=supervisor_store,
+        outcome_store=outcome_store,
+        expected_run_id=expected_run_id,
+        observed_at=initial_observed_at,
+    )
+    if active_cycle_index != cycle_index:
+        raise V32TargetWakeCompositionError(
+            "V32_TARGET_AGENT_SUPERVISOR_BOUNDARY_CHANGED"
         )
     anchor_before = _verify_target_agent_request_anchor(
         dynamic_store=dynamic_store,
@@ -853,13 +915,52 @@ def _read_and_claim_v32_target_agent_request_under_guard(
         raise V32TargetWakeCompositionError(
             "V32_TARGET_AGENT_MAILBOX_CHECKPOINT_INVALID"
         )
-    mutation_at = str(clock())
-    # The fresh pre-CAS time is the linearization point: chronology, the
-    # Supervisor window, its schedules, and the Dynamic owning anchor must all
-    # still verify before the immutable mailbox mutation is allowed.
-    _assert_target_agent_clock_not_regressed(
-        earlier_at=initial_observed_at, later_at=mutation_at
+    mailbox_checkpoint = mailbox.load_checkpoint(
+        run_id=expected_run_id, cycle_index=cycle_index
     )
+    if (
+        mailbox_checkpoint.get(MAILBOX_CHECKPOINT_DIGEST_FIELD)
+        != checkpoint_digest
+    ):
+        raise V32TargetWakeCompositionError(
+            "V32_TARGET_AGENT_MAILBOX_CHECKPOINT_INVALID"
+        )
+    claimed_snapshot: Mapping[str, Any] | None = None
+    if committed_claim_replay:
+        try:
+            claimed_snapshot = mailbox.load_claimed_stage_snapshot(
+                run_id=expected_run_id,
+                cycle_index=cycle_index,
+                stage=stage,
+            )
+        except Exception as exc:
+            raise V32TargetWakeCompositionError(
+                "V32_TARGET_AGENT_CLAIMED_REPLAY_INVALID"
+            ) from exc
+        if (
+            claimed_snapshot.get("mailbox_checkpoint")
+            != mailbox_checkpoint
+            or claimed_snapshot.get("request") != request
+            or claimed_snapshot.get("claim") != preview_claim
+            or claimed_snapshot.get("lossless_context_package")
+            != chain_before.get("lossless_context_package")
+        ):
+            raise V32TargetWakeCompositionError(
+                "V32_TARGET_AGENT_CLAIMED_REPLAY_INVALID"
+            )
+    if preview_claim is None:
+        if clock is None:
+            raise V32TargetWakeCompositionError(
+                "V32_TARGET_AGENT_CLOCK_REQUIRED"
+            )
+        mutation_at = str(clock())
+        _assert_target_agent_clock_not_regressed(
+            earlier_at=initial_observed_at, later_at=mutation_at
+        )
+    else:
+        # This is exact-tail completion of the already-published immutable
+        # claim, not a new logical boundary.  Reuse its original timestamp.
+        mutation_at = initial_observed_at
     mutation_window = _assert_target_agent_boundary_unchanged(
         supervisor_store=supervisor_store,
         outcome_store=outcome_store,
@@ -883,84 +984,59 @@ def _read_and_claim_v32_target_agent_request_under_guard(
         active_permit=permit_before,
         window=mutation_window,
     )
-    claimed = mailbox.claim_request(
-        run_id=expected_run_id,
-        cycle_index=cycle_index,
-        stage=stage,
-        expected_checkpoint_digest=checkpoint_digest,
-        claimed_at=mutation_at,
-    )
     try:
-        chain = mailbox.load_stage_chain(
+        if preview_claim is None:
+            preview_claim = build_v32_current_root_agent_mailbox_claim_v1(
+                request=request, claimed_at=mutation_at
+            )
+        preview_checkpoint = (
+            claimed_snapshot["mailbox_checkpoint"]
+            if committed_claim_replay and claimed_snapshot is not None
+            else claim_v32_current_root_agent_mailbox_request_v1(
+                checkpoint=mailbox_checkpoint,
+                request=request,
+                claim=preview_claim,
+            )
+        )
+        presentation = build_v32_current_codex_presentation_envelope_v1(
+            mailbox_checkpoint=preview_checkpoint,
+            request=request,
+            claim=preview_claim,
+            lossless_context_package=chain_before[
+                "lossless_context_package"
+            ],
+            control_context={
+                "presentation_kind": "TARGET_AGENT_CLAIM",
+                "stage": stage,
+                "stage_status": "CLAIMED",
+                "next_action": "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY",
+                "active_analysis_permit_digest": permit_before[
+                    PERMIT_DIGEST_FIELD
+                ],
+                "supervisor_checkpoint_digest": supervisor_before[
+                    SUPERVISOR_CHECKPOINT_DIGEST_FIELD
+                ],
+                "permit_deadline_at": mutation_window["permit_deadline_at"],
+                "agent_boundary_at": mutation_at,
+            },
+        )
+    except Exception as exc:
+        raise V32TargetWakeCompositionError(
+            "V32_TARGET_AGENT_PRESENTATION_PRECHECK_FAILED"
+        ) from exc
+    # Every authority, permit, anchor, chronology and presentation check has
+    # completed before this sole CAS.  The concrete mailbox store owns the
+    # exact transition and orphan-tail recovery.  No fallible external reread
+    # or third clock occurs after a successful mutation.
+    if not committed_claim_replay:
+        mailbox.claim_request(
             run_id=expected_run_id,
             cycle_index=cycle_index,
             stage=stage,
+            expected_checkpoint_digest=checkpoint_digest,
+            claimed_at=mutation_at,
         )
-        if (
-            chain.get("stage_status") != "CLAIMED"
-            or chain.get("request") != request
-            or chain.get("claim") != claimed.get("claim")
-            or chain.get("checkpoint_digest")
-            != claimed.get("checkpoint", {}).get(
-                MAILBOX_CHECKPOINT_DIGEST_FIELD
-            )
-        ):
-            raise V32TargetWakeCompositionError(
-                "V32_TARGET_AGENT_CLAIM_CHAIN_INVALID"
-            )
-        completed_at = str(clock())
-        _assert_target_agent_clock_not_regressed(
-            earlier_at=mutation_at, later_at=completed_at
-        )
-        completed_window = _assert_target_agent_boundary_unchanged(
-            supervisor_store=supervisor_store,
-            outcome_store=outcome_store,
-            expected_run_id=expected_run_id,
-            observed_at=completed_at,
-            checkpoint_before=supervisor_before,
-            permit_before=permit_before,
-            predecessor_before=predecessor_before,
-            cycle_index_before=cycle_index,
-            window_before=window_before,
-        )
-        _assert_target_agent_anchor_unchanged(
-            anchor_before=anchor_before,
-            dynamic_store=dynamic_store,
-            expected_run_id=expected_run_id,
-            cycle_index=cycle_index,
-            stage=stage,
-            request=request,
-            mailbox_chain=chain,
-            predecessor_checkpoint=predecessor_before,
-            active_permit=permit_before,
-            window=completed_window,
-        )
-    except Exception as exc:
-        _raise_persisted_agent_quarantine(
-            stage=stage, boundary_kind="CLAIM", cause=exc
-        )
-    return {
-        **dict(claimed),
-        "input_materials": {
-            "canonical_packet_original": chain["canonical_packet_original"],
-            "lossless_context_package": chain["lossless_context_package"],
-            "ordered_delivery_units": chain[
-                "ordered_agent_input_delivery_units"
-            ],
-        },
-        "active_analysis_permit_digest": permit_before[PERMIT_DIGEST_FIELD],
-        "supervisor_checkpoint_digest": supervisor_before[
-            SUPERVISOR_CHECKPOINT_DIGEST_FIELD
-        ],
-        "permit_deadline_at": window_before["permit_deadline_at"],
-        "agent_boundary_at": mutation_at,
-        "agent_boundary_completed_at": completed_at,
-        "network_request_count": 0,
-        "account_access": False,
-        "order_submission": False,
-        "retry_allowed": False,
-        "executable": False,
-    }
+    return presentation
 
 
 def submit_v32_target_agent_delivery_v1(
@@ -969,6 +1045,7 @@ def submit_v32_target_agent_delivery_v1(
     expected_run_id: str,
     stage: str,
     expected_request_digest: str,
+    expected_current_codex_presentation_digest: str,
     payload_utf8: str,
 ) -> Mapping[str, Any]:
     """Submit one explicit UTF-8 delivery under the unchanged active permit."""
@@ -984,6 +1061,9 @@ def submit_v32_target_agent_delivery_v1(
             expected_run_id=expected_run_id,
             stage=stage,
             expected_request_digest=expected_request_digest,
+            expected_current_codex_presentation_digest=(
+                expected_current_codex_presentation_digest
+            ),
             payload_utf8=payload_utf8,
         )
 
@@ -994,55 +1074,113 @@ def _submit_v32_target_agent_delivery_under_guard(
     expected_run_id: str,
     stage: str,
     expected_request_digest: str,
+    expected_current_codex_presentation_digest: str,
     payload_utf8: str,
 ) -> Mapping[str, Any]:
-    clock = build_v32_system_clock_v1()
-    initial_observed_at = str(clock())
     supervisor_store = LocalV32TickSupervisorStore(run_root)
     outcome_store = LocalV32OutcomeTickStore(run_root)
     dynamic_store = LocalV32DynamicStore(run_root)
-    (
-        supervisor_before,
-        permit_before,
-        predecessor_before,
-        cycle_index,
-        window_before,
-    ) = (
-        _load_active_target_agent_boundary(
-            supervisor_store=supervisor_store,
-            outcome_store=outcome_store,
-            expected_run_id=expected_run_id,
-            observed_at=initial_observed_at,
+    try:
+        bootstrap_supervisor = supervisor_store.load_checkpoint(
+            run_id=expected_run_id
         )
-    )
+        bootstrap_permit_digest = bootstrap_supervisor.get(
+            "active_permit_digest"
+        )
+        if not isinstance(bootstrap_permit_digest, str):
+            raise V32TargetWakeCompositionError(
+                "V32_TARGET_AGENT_ANALYSIS_PERMIT_REQUIRED"
+            )
+        bootstrap_permit = supervisor_store.load_permit(
+            run_id=expected_run_id,
+            permit_digest=bootstrap_permit_digest,
+        )
+        cycle_index = int(bootstrap_permit["analysis_cycle_index"])
+    except V32TargetWakeCompositionError:
+        raise
+    except (KeyError, TypeError, ValueError) as exc:
+        raise V32TargetWakeCompositionError(
+            "V32_TARGET_AGENT_SUPERVISOR_REPLAY_INVALID"
+        ) from exc
     if stage not in AGENT_STAGES:
         raise V32TargetWakeCompositionError(
             "V32_TARGET_AGENT_STAGE_INVALID"
         )
     mailbox = LocalV32CurrentRootAgentMailbox(run_root)
-    pending = mailbox.next_pending_request(
-        run_id=expected_run_id, cycle_index=cycle_index
-    )
+    recovery_chain: Mapping[str, Any] | None = None
+    try:
+        pending = mailbox.next_pending_request(
+            run_id=expected_run_id, cycle_index=cycle_index
+        )
+    except V32CurrentRootAgentMailboxStoreError as exc:
+        if str(exc) not in {
+            "V32_MAILBOX_STORE_DELIVERY_CHAIN_INCOMPLETE",
+            "V32_MAILBOX_STORE_CONSUMPTION_CHAIN_INCOMPLETE",
+        }:
+            raise
+        recovery_chain = mailbox.load_verified_recovery_stage_view(
+            run_id=expected_run_id,
+            cycle_index=cycle_index,
+            stage=stage,
+        )
+        if recovery_chain.get("recovery_tail_kind") not in {
+            "DELIVERY_ONLY",
+            "DELIVERY_RECEIPT_PRE_CAS",
+        }:
+            raise V32TargetWakeCompositionError(
+                "V32_TARGET_AGENT_DELIVERY_RECOVERY_VIEW_INVALID"
+            )
+        pending = {
+            "run_id": expected_run_id,
+            "cycle_index": cycle_index,
+            "stage": stage,
+            "stage_status": recovery_chain["stage_status"],
+            "next_action": "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY",
+            "checkpoint_digest": recovery_chain["checkpoint_digest"],
+            "request": recovery_chain["request"],
+            "claim": recovery_chain["claim"],
+        }
     if (
         pending is None
         or pending.get("run_id") != expected_run_id
         or pending.get("cycle_index") != cycle_index
         or pending.get("stage") != stage
-        or pending.get("stage_status") != "CLAIMED"
-        or pending.get("next_action")
-        != "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY"
+        or (
+            pending.get("stage_status"), pending.get("next_action")
+        )
+        not in {
+            ("CLAIMED", "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY"),
+            ("DELIVERED", "CONTROLLER_CONSUME_DELIVERY"),
+        }
     ):
         raise V32TargetWakeCompositionError(
             "V32_TARGET_AGENT_DELIVERY_NOT_READY"
         )
-    chain = mailbox.load_stage_chain(
+    chain = recovery_chain or mailbox.load_stage_chain(
         run_id=expected_run_id,
         cycle_index=cycle_index,
         stage=stage,
     )
+    if (
+        chain.get("stage_status") == "CLAIMED"
+        and isinstance(chain.get("agent_delivery"), Mapping)
+        and recovery_chain is None
+    ):
+        chain = mailbox.load_verified_recovery_stage_view(
+            run_id=expected_run_id,
+            cycle_index=cycle_index,
+            stage=stage,
+        )
+        if chain.get("recovery_tail_kind") not in {
+            "DELIVERY_ONLY",
+            "DELIVERY_RECEIPT_PRE_CAS",
+        }:
+            raise V32TargetWakeCompositionError(
+                "V32_TARGET_AGENT_DELIVERY_RECOVERY_VIEW_INVALID"
+            )
     request = chain.get("request")
     if (
-        chain.get("stage_status") != "CLAIMED"
+        chain.get("stage_status") != pending.get("stage_status")
         or not isinstance(request, Mapping)
         or request.get(REQUEST_DIGEST_FIELD) != expected_request_digest
         or request != pending.get("request")
@@ -1051,6 +1189,74 @@ def _submit_v32_target_agent_delivery_under_guard(
     ):
         raise V32TargetWakeCompositionError(
             "V32_TARGET_AGENT_REQUEST_DIGEST_OR_CHAIN_DRIFT"
+        )
+    committed_delivery_replay = chain["stage_status"] == "DELIVERED"
+    orphan_delivery_recovery = chain.get("recovery_tail_kind") in {
+        "DELIVERY_ONLY",
+        "DELIVERY_RECEIPT_PRE_CAS",
+    }
+    claimed_snapshot: Mapping[str, Any] | None = None
+    clock: Any | None = None
+    if committed_delivery_replay:
+        try:
+            claimed_snapshot = mailbox.load_claimed_stage_snapshot(
+                run_id=expected_run_id,
+                cycle_index=cycle_index,
+                stage=stage,
+            )
+            initial_observed_at = str(
+                chain["agent_delivery"]["delivered_at"]
+            )
+        except Exception as exc:
+            raise V32TargetWakeCompositionError(
+                "V32_TARGET_AGENT_DELIVERY_REPLAY_INVALID"
+            ) from exc
+        if (
+            claimed_snapshot.get("request") != request
+            or claimed_snapshot.get("claim") != chain.get("claim")
+            or claimed_snapshot.get("lossless_context_package")
+            != chain.get("lossless_context_package")
+            or not isinstance(chain.get("agent_delivery"), Mapping)
+            or not isinstance(chain.get("delivery_receipt"), Mapping)
+        ):
+            raise V32TargetWakeCompositionError(
+                "V32_TARGET_AGENT_DELIVERY_REPLAY_INVALID"
+            )
+    elif orphan_delivery_recovery:
+        try:
+            initial_observed_at = str(
+                chain["agent_delivery"]["delivered_at"]
+            )
+            claimed_snapshot = {
+                "mailbox_checkpoint": chain["mailbox_checkpoint"],
+                "request": chain["request"],
+                "claim": chain["claim"],
+                "lossless_context_package": chain[
+                    "lossless_context_package"
+                ],
+            }
+        except Exception as exc:
+            raise V32TargetWakeCompositionError(
+                "V32_TARGET_AGENT_DELIVERY_RECOVERY_VIEW_INVALID"
+            ) from exc
+    else:
+        clock = build_v32_system_clock_v1()
+        initial_observed_at = str(clock())
+    (
+        supervisor_before,
+        permit_before,
+        predecessor_before,
+        active_cycle_index,
+        window_before,
+    ) = _load_active_target_agent_boundary(
+        supervisor_store=supervisor_store,
+        outcome_store=outcome_store,
+        expected_run_id=expected_run_id,
+        observed_at=initial_observed_at,
+    )
+    if active_cycle_index != cycle_index:
+        raise V32TargetWakeCompositionError(
+            "V32_TARGET_AGENT_SUPERVISOR_BOUNDARY_CHANGED"
         )
     anchor_before = _verify_target_agent_request_anchor(
         dynamic_store=dynamic_store,
@@ -1063,7 +1269,14 @@ def _submit_v32_target_agent_delivery_under_guard(
         active_permit=permit_before,
         window=window_before,
     )
-    mutation_at = str(clock())
+    if committed_delivery_replay or orphan_delivery_recovery:
+        mutation_at = initial_observed_at
+    else:
+        if clock is None:
+            raise V32TargetWakeCompositionError(
+                "V32_TARGET_AGENT_CLOCK_REQUIRED"
+            )
+        mutation_at = str(clock())
     # The fresh pre-CAS time is the linearization point: chronology, the
     # Supervisor window, its schedules, and the Dynamic owning anchor must all
     # still verify before the immutable mailbox mutation is allowed.
@@ -1093,82 +1306,77 @@ def _submit_v32_target_agent_delivery_under_guard(
         active_permit=permit_before,
         window=mutation_window,
     )
-    delivered = mailbox.submit_delivery(
+    current_mailbox_checkpoint = mailbox.load_checkpoint(
+        run_id=expected_run_id, cycle_index=cycle_index
+    )
+    if current_mailbox_checkpoint.get(
+        MAILBOX_CHECKPOINT_DIGEST_FIELD
+    ) != pending.get("checkpoint_digest"):
+        raise V32TargetWakeCompositionError(
+            "V32_TARGET_AGENT_MAILBOX_CHECKPOINT_INVALID"
+        )
+    mailbox_checkpoint = (
+        claimed_snapshot["mailbox_checkpoint"]
+        if committed_delivery_replay and claimed_snapshot is not None
+        else current_mailbox_checkpoint
+    )
+    presentation_chain = claimed_snapshot or chain
+    presentation = build_v32_current_codex_presentation_envelope_v1(
+        mailbox_checkpoint=mailbox_checkpoint,
+        request=presentation_chain["request"],
+        claim=presentation_chain["claim"],
+        lossless_context_package=presentation_chain[
+            "lossless_context_package"
+        ],
+        control_context={
+            "presentation_kind": "TARGET_AGENT_CLAIM",
+            "stage": stage,
+            "stage_status": "CLAIMED",
+            "next_action": "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY",
+            "active_analysis_permit_digest": permit_before[
+                PERMIT_DIGEST_FIELD
+            ],
+            "supervisor_checkpoint_digest": supervisor_before[
+                SUPERVISOR_CHECKPOINT_DIGEST_FIELD
+            ],
+            "permit_deadline_at": mutation_window["permit_deadline_at"],
+            "agent_boundary_at": presentation_chain["claim"]["claimed_at"],
+        },
+    )
+    if presentation.get(
+        CURRENT_CODEX_PRESENTATION_DIGEST_FIELD
+    ) != expected_current_codex_presentation_digest:
+        raise V32TargetWakeCompositionError(
+            "V32_TARGET_AGENT_PRESENTATION_DIGEST_DRIFT"
+        )
+    if (
+        chain.get("delivery_receipt") is not None
+        and chain["delivery_receipt"].get(
+            "current_codex_presentation_digest"
+        )
+        != expected_current_codex_presentation_digest
+    ):
+        raise V32TargetWakeCompositionError(
+            "V32_TARGET_AGENT_PRESENTATION_DIGEST_DRIFT"
+        )
+    # The Supervisor/permit/window/anchor replay above is the complete
+    # pre-CAS decision boundary.  Return the concrete store result directly so
+    # no post-CAS reread, third clock, or non-durable "quarantine" claim can
+    # turn a successful immutable delivery into an API-level failure.
+    return mailbox.submit_delivery(
         run_id=expected_run_id,
         cycle_index=cycle_index,
         stage=stage,
-        expected_checkpoint_digest=str(pending["checkpoint_digest"]),
+        expected_checkpoint_digest=str(
+            mailbox_checkpoint[MAILBOX_CHECKPOINT_DIGEST_FIELD]
+        ),
+        current_codex_presentation_envelope=presentation,
+        expected_current_codex_presentation_digest=(
+            expected_current_codex_presentation_digest
+        ),
         delivered_at=mutation_at,
         payload_utf8=payload_utf8,
     )
-    try:
-        delivered_chain = mailbox.load_stage_chain(
-            run_id=expected_run_id,
-            cycle_index=cycle_index,
-            stage=stage,
-        )
-        if (
-            delivered_chain.get("stage_status") != "DELIVERED"
-            or delivered_chain.get("request") != request
-            or delivered_chain.get("claim") != chain.get("claim")
-            or delivered_chain.get("agent_delivery")
-            != delivered.get("agent_delivery")
-            or delivered_chain.get("delivery_receipt")
-            != delivered.get("delivery_receipt")
-            or delivered_chain.get("checkpoint_digest")
-            != delivered.get("checkpoint", {}).get(
-                MAILBOX_CHECKPOINT_DIGEST_FIELD
-            )
-        ):
-            raise V32TargetWakeCompositionError(
-                "V32_TARGET_AGENT_DELIVERY_CHAIN_INVALID"
-            )
-        completed_at = str(clock())
-        _assert_target_agent_clock_not_regressed(
-            earlier_at=mutation_at, later_at=completed_at
-        )
-        completed_window = _assert_target_agent_boundary_unchanged(
-            supervisor_store=supervisor_store,
-            outcome_store=outcome_store,
-            expected_run_id=expected_run_id,
-            observed_at=completed_at,
-            checkpoint_before=supervisor_before,
-            permit_before=permit_before,
-            predecessor_before=predecessor_before,
-            cycle_index_before=cycle_index,
-            window_before=window_before,
-        )
-        _assert_target_agent_anchor_unchanged(
-            anchor_before=anchor_before,
-            dynamic_store=dynamic_store,
-            expected_run_id=expected_run_id,
-            cycle_index=cycle_index,
-            stage=stage,
-            request=request,
-            mailbox_chain=delivered_chain,
-            predecessor_checkpoint=predecessor_before,
-            active_permit=permit_before,
-            window=completed_window,
-        )
-    except Exception as exc:
-        _raise_persisted_agent_quarantine(
-            stage=stage, boundary_kind="DELIVERY", cause=exc
-        )
-    return {
-        **dict(delivered),
-        "active_analysis_permit_digest": permit_before[PERMIT_DIGEST_FIELD],
-        "supervisor_checkpoint_digest": supervisor_before[
-            SUPERVISOR_CHECKPOINT_DIGEST_FIELD
-        ],
-        "permit_deadline_at": window_before["permit_deadline_at"],
-        "agent_boundary_at": mutation_at,
-        "agent_boundary_completed_at": completed_at,
-        "network_request_count": 0,
-        "account_access": False,
-        "order_submission": False,
-        "retry_allowed": False,
-        "executable": False,
-    }
 
 
 def run_v32_target_wake_v1(
@@ -1281,6 +1489,43 @@ def _run_v32_target_wake_under_guard(
         supervision_evidence_port=supervision_store,
         terminal_seal_port=terminal_store,
     )
+    agent_presentation = _current_codex_presentation_from_routed_wake(result)
+    if agent_presentation is not None:
+        control_context = agent_presentation["control_context"]
+        if (
+            control_context["presentation_kind"]
+            == "PROSPECTIVE_PENDING_AGENT_ACTION"
+            and control_context["stage_status"] == "CLAIMED"
+        ):
+            # The generic Application router can only prove that the mailbox
+            # claim exists; it cannot bind the target permit/window fields that
+            # the public target submit entry verifies.  A lost response after
+            # the claim CAS must therefore replay the target-specific envelope
+            # from the sealed claimed snapshot.  This path is read-only: the
+            # internal claim composition detects CLAIMED and performs no
+            # second Agent attempt, write, or clock allocation.
+            target_presentation = (
+                _read_and_claim_v32_target_agent_request_under_guard(
+                    run_root=run_root,
+                    expected_run_id=expected_run_id,
+                )
+            )
+            if (
+                target_presentation.get("request")
+                != agent_presentation.get("request")
+                or target_presentation.get("claim")
+                != agent_presentation.get("claim")
+                or target_presentation.get("control_context", {}).get("stage")
+                != control_context["stage"]
+            ):
+                raise V32TargetWakeCompositionError(
+                    "V32_TARGET_AGENT_CLAIMED_PRESENTATION_REPLAY_DRIFT"
+                )
+            return target_presentation
+        # The Agent-facing object has already been capacity checked and
+        # self-digested.  Any composition metadata wrapper would invalidate the
+        # final 1 MiB delivery boundary, so transmit these exact bytes only.
+        return agent_presentation
     return {
         **dict(result),
         "target_wake_composition": "V32_SOLE_PRODUCTION_WAKE_V1",

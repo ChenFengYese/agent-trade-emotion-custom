@@ -36,12 +36,15 @@ from trade_system.theory_paper_v2.domain.v32_cycle_source_admission import (
 )
 from trade_system.theory_paper_v2.domain.v32_current_root_agent_mailbox import (
     CHECKPOINT_DIGEST_FIELD as MAILBOX_CHECKPOINT_DIGEST_FIELD,
+    MAX_CURRENT_CODEX_PRESENTATION_CANONICAL_BYTES,
+    verify_v32_current_codex_presentation_envelope_v1,
 )
 from trade_system.theory_paper_v2.infrastructure.authority.v32_current_research import (
     load_v32_current_research_authority,
 )
 from trade_system.theory_paper_v2.infrastructure.v32_analysis_material_adapter import (
     LocalV32AnalysisMaterialAdapter,
+    V32AnalysisMaterialAdapterError,
     read_current_v32_strategy_agent_request_v1,
 )
 
@@ -372,6 +375,64 @@ class V32AnalysisMaterialAdapterTests(unittest.TestCase):
             )
         )
 
+    def test_oversize_inline_fails_before_compaction_or_any_mailbox_write(self):
+        proposal_binding = _binding(
+            "cycles/0001/proposal-packet.json", self.proposal
+        )
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            mailbox = LocalV32CurrentRootAgentMailbox(root)
+            checkpoint = mailbox.initialize_checkpoint(
+                mailbox_id=f"mailbox:{TARGET_RUN}:0001",
+                run_id=TARGET_RUN,
+                cycle_index=1,
+                created_at="2026-08-07T00:15:00Z",
+            )
+            inventory_before = mailbox.json_prefix_inventory_v1(
+                run_id=TARGET_RUN, cycle_index=1
+            )
+            with patch(
+                "trade_system.theory_paper_v2.domain.v32_agent_lifecycle."
+                "MAX_AGENT_INPUT_CONTEXT_CANONICAL_BYTES",
+                1024,
+            ), patch(
+                "trade_system.theory_paper_v2.infrastructure."
+                "v32_analysis_material_adapter."
+                "build_v32_context_compaction_bundle_v1",
+            ) as compact, self.assertRaisesRegex(
+                V32AnalysisMaterialAdapterError,
+                "^CONTEXT_CAPACITY_UNRESOLVED$",
+            ):
+                package = self.adapter.lossless_context_package(
+                    stage="PROPOSAL",
+                    canonical_packet=self.proposal,
+                    canonical_packet_binding=proposal_binding,
+                )
+                mailbox.enqueue_request(  # pragma: no cover - fail-closed guard
+                    run_id=TARGET_RUN,
+                    cycle_index=1,
+                    expected_checkpoint_digest=checkpoint[
+                        MAILBOX_CHECKPOINT_DIGEST_FIELD
+                    ],
+                    agent_input_context={},
+                    agent_input_context_binding={},
+                    reserved_at="2026-08-07T00:15:01Z",
+                    lossless_context_package=package,
+                )
+            compact.assert_not_called()
+            self.assertEqual(
+                checkpoint,
+                mailbox.load_checkpoint(run_id=TARGET_RUN, cycle_index=1),
+            )
+            self.assertEqual(
+                inventory_before,
+                mailbox.json_prefix_inventory_v1(
+                    run_id=TARGET_RUN, cycle_index=1
+                ),
+            )
+            self.assertFalse(any(root.rglob("request.json")))
+            self.assertFalse(any(root.rglob("input-materials")))
+
     def test_mailbox_reader_returns_complete_original_without_claiming(self):
         proposal_binding = _binding(
             "cycles/0001/proposal-packet.json", self.proposal
@@ -409,15 +470,103 @@ class V32AnalysisMaterialAdapterTests(unittest.TestCase):
             after = mailbox.load_checkpoint(
                 run_id=TARGET_RUN, cycle_index=1
             )
-        self.assertEqual(request["stage"], "PROPOSAL")
-        self.assertEqual(request["canonical_packet_original"], self.proposal)
+        self.assertEqual(request["control_context"]["stage"], "PROPOSAL")
+        self.assertEqual(
+            request["request"]["agent_input_context"]["canonical_packet"],
+            self.proposal,
+        )
         self.assertIsNone(request["lossless_context_package"])
-        self.assertTrue(request["read_only"])
+        self.assertTrue(request["control_context"]["read_only"])
+        verify_v32_current_codex_presentation_envelope_v1(request)
+        self.assertLessEqual(
+            len(canonical_bytes(request)),
+            MAX_CURRENT_CODEX_PRESENTATION_CANONICAL_BYTES,
+        )
+        self.assertEqual(
+            canonical_bytes(request).count(canonical_bytes(self.proposal)),
+            1,
+        )
         self.assertEqual(
             after[MAILBOX_CHECKPOINT_DIGEST_FIELD],
             opened["checkpoint"][MAILBOX_CHECKPOINT_DIGEST_FIELD],
         )
         self.assertEqual(after["stage_states"]["PROPOSAL"]["status"], "REQUESTED")
+
+    def test_mailbox_reader_replays_claimed_inline_request_without_mutation(self):
+        proposal_binding = _binding(
+            "cycles/0001/proposal-packet.json", self.proposal
+        )
+        context = build_v32_agent_input_context_v1(
+            agent_stage="PROPOSAL",
+            canonical_packet=self.proposal,
+            canonical_packet_binding=proposal_binding,
+            created_at="2026-08-07T00:15:00Z",
+        )
+        context_binding = _binding(
+            "cycles/0001/proposal-agent-input.json", context
+        )
+        with TemporaryDirectory() as directory:
+            mailbox = LocalV32CurrentRootAgentMailbox(Path(directory))
+            checkpoint = mailbox.initialize_checkpoint(
+                mailbox_id=f"mailbox:{TARGET_RUN}:0001",
+                run_id=TARGET_RUN,
+                cycle_index=1,
+                created_at="2026-08-07T00:15:00Z",
+            )
+            opened = mailbox.enqueue_request(
+                run_id=TARGET_RUN,
+                cycle_index=1,
+                expected_checkpoint_digest=checkpoint[
+                    MAILBOX_CHECKPOINT_DIGEST_FIELD
+                ],
+                agent_input_context=context,
+                agent_input_context_binding=context_binding,
+                reserved_at="2026-08-07T00:15:01Z",
+            )
+            claimed = mailbox.claim_request(
+                run_id=TARGET_RUN,
+                cycle_index=1,
+                stage="PROPOSAL",
+                expected_checkpoint_digest=opened["checkpoint"][
+                    MAILBOX_CHECKPOINT_DIGEST_FIELD
+                ],
+                claimed_at="2026-08-07T00:15:02Z",
+            )
+            presentation = read_current_v32_strategy_agent_request_v1(
+                mailbox=mailbox, run_id=TARGET_RUN, cycle_index=1
+            )
+            after = mailbox.load_checkpoint(
+                run_id=TARGET_RUN, cycle_index=1
+            )
+        verify_v32_current_codex_presentation_envelope_v1(presentation)
+        self.assertEqual(
+            "CLAIMED", presentation["control_context"]["stage_status"]
+        )
+        self.assertIsNotNone(presentation["claim"])
+        self.assertLessEqual(
+            len(canonical_bytes(presentation)),
+            MAX_CURRENT_CODEX_PRESENTATION_CANONICAL_BYTES,
+        )
+        self.assertEqual(
+            claimed["checkpoint"][MAILBOX_CHECKPOINT_DIGEST_FIELD],
+            after[MAILBOX_CHECKPOINT_DIGEST_FIELD],
+        )
+
+    def test_mailbox_reader_normalizes_presentation_builder_failure(self):
+        with patch(
+            "trade_system.theory_paper_v2.infrastructure."
+            "v32_analysis_material_adapter."
+            "_read_current_v32_strategy_agent_request_v1",
+            side_effect=RuntimeError("host-specific"),
+        ), self.assertRaisesRegex(
+            V32AnalysisMaterialAdapterError,
+            "V32_ANALYSIS_MATERIAL_AGENT_PRESENTATION_FAILED",
+        ):
+            read_current_v32_strategy_agent_request_v1(
+                mailbox=object(),  # type: ignore[arg-type]
+                run_id=TARGET_RUN,
+                cycle_index=1,
+            )
 
     def test_objective_gaps_do_not_create_subjective_unknowns_and_schedule_is_fixed(self):
         gaps = build_v32_required_data_gap_escalations_v1(

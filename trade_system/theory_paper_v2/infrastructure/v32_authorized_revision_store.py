@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path, PurePosixPath
 import re
+import stat
 from typing import Any, Mapping, Sequence
 
 from ..application.v32_authorized_revision_orchestration import (
@@ -19,6 +21,11 @@ from ..domain.contracts.canonical import (
     canonical_bytes,
     load_json_strict,
     verify_self_digest,
+)
+from ..v32_durable_json import (
+    confirm_existing_directory,
+    confirm_existing_json,
+    write_once_directory,
     write_once_json,
 )
 from ..domain.v32_authorized_revision_common import verify_boundary
@@ -130,27 +137,103 @@ def _physical(document: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical_bytes(dict(document)) + b"\n").hexdigest()
 
 
+def _absolute_lexical(path: Path) -> Path:
+    """Return an absolute lexical path without resolving user symlinks."""
+
+    try:
+        return Path(os.path.abspath(os.fspath(path)))
+    except (OSError, TypeError, ValueError) as exc:
+        raise V32AuthorizedRevisionStoreError(
+            "V32_REVISION_STORE_ROOT_INVALID"
+        ) from exc
+
+
+def _assert_no_symlink_components(
+    path: Path, *, leaf_must_be_directory: bool
+) -> None:
+    """Reject aliases in the lexical namespace before any path operation.
+
+    macOS exposes system locations such as ``/var`` through a root-owned first
+    component alias.  That privileged platform alias is the sole exception;
+    every user-controlled component, including the configured root and target
+    leaf, must retain its lexical identity.
+    """
+
+    if not path.is_absolute():
+        raise V32AuthorizedRevisionStoreError(
+            "V32_REVISION_STORE_PATH_INVALID"
+        )
+    current = Path(path.anchor)
+    parts = path.parts[1:]
+    for index, part in enumerate(parts):
+        current /= part
+        try:
+            observed = current.lstat()
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise V32AuthorizedRevisionStoreError(
+                "V32_REVISION_STORE_PATH_INVALID"
+            ) from exc
+        if stat.S_ISLNK(observed.st_mode):
+            if index == 0 and observed.st_uid == 0 and len(parts) > 1:
+                continue
+            raise V32AuthorizedRevisionStoreError(
+                "V32_REVISION_STORE_PATH_SYMLINK_FORBIDDEN"
+            )
+        is_leaf = index == len(parts) - 1
+        if (not is_leaf or leaf_must_be_directory) and not stat.S_ISDIR(
+            observed.st_mode
+        ):
+            raise V32AuthorizedRevisionStoreError(
+                "V32_REVISION_STORE_PATH_INVALID"
+            )
+
+
 class LocalV32AuthorizedRevisionStore:
     """A local append-only adapter; it has no network or authority capability."""
 
     def __init__(self, root: Path) -> None:
-        self.root = Path(root).resolve()
+        self.root = _absolute_lexical(Path(root))
+        _assert_no_symlink_components(
+            self.root, leaf_must_be_directory=True
+        )
 
     def _path(self, relative_ref: str) -> Path:
+        if (
+            not isinstance(relative_ref, str)
+            or not relative_ref
+            or relative_ref != relative_ref.strip()
+            or "\\" in relative_ref
+        ):
+            raise V32AuthorizedRevisionStoreError(
+                "V32_REVISION_STORE_PATH_INVALID"
+            )
         lexical = PurePosixPath(relative_ref)
         if (
             lexical.is_absolute()
+            or lexical.as_posix() != relative_ref
             or any(part in {"", ".", ".."} for part in lexical.parts)
-            or not relative_ref.startswith(f"{STORE_ROOT}/")
+            or len(lexical.parts) < 2
+            or lexical.parts[0] != STORE_ROOT
+            or any(
+                _SAFE_SEGMENT.fullmatch(part) is None
+                for part in lexical.parts
+            )
         ):
-            raise V32AuthorizedRevisionStoreError("V32_REVISION_STORE_PATH_INVALID")
-        target = (self.root / relative_ref).resolve()
+            raise V32AuthorizedRevisionStoreError(
+                "V32_REVISION_STORE_PATH_INVALID"
+            )
+        target = self.root.joinpath(*lexical.parts)
         try:
             target.relative_to(self.root)
         except ValueError as exc:
             raise V32AuthorizedRevisionStoreError(
                 "V32_REVISION_STORE_PATH_ESCAPE"
             ) from exc
+        _assert_no_symlink_components(
+            target, leaf_must_be_directory=False
+        )
         return target
 
     def _write(
@@ -175,18 +258,15 @@ class LocalV32AuthorizedRevisionStore:
         target = self._path(relative_ref)
         try:
             write_once_json(target, document)
-            replay = load_json_strict(target)
+            # Re-enter the lexical namespace and ask the anchored write-once
+            # adapter to confirm the exact winner.  This retains readback
+            # semantics without following a leaf alias via Path.read_bytes().
+            target = self._path(relative_ref)
+            confirm_existing_json(target, document)
         except (CanonicalContractError, OSError) as exc:
             raise V32AuthorizedRevisionStoreError(
                 "V32_REVISION_STORE_WRITE_ONCE_FAILED"
             ) from exc
-        if (
-            replay != dict(document)
-            or target.read_bytes() != canonical_bytes(dict(document)) + b"\n"
-        ):
-            raise V32AuthorizedRevisionStoreError(
-                "V32_REVISION_STORE_READBACK_MISMATCH"
-            )
         return {
             "relative_ref": relative_ref,
             "schema_id": schema_id,
@@ -277,36 +357,85 @@ class LocalV32AuthorizedRevisionStore:
         run_id = _segment(directory["run_id"], "V32_REVISION_STORE_RUN_INVALID")
         cycle = directory["cycle_index"]
         boundary = directory["boundary_type"].lower()
+        existing = self._load_audit_bundle_record(
+            run_id=run_id,
+            cycle_index=cycle,
+            boundary_type=str(directory["boundary_type"]),
+        )
+        if existing is not None:
+            if (
+                existing["directory"] != dict(directory)
+                or existing["shards"] != [dict(shard) for shard in shards]
+            ):
+                raise V32AuthorizedRevisionStoreError(
+                    "V32_REVISION_STORE_WRITE_ONCE_FAILED"
+                )
+            return {
+                "directory_binding": existing["directory_binding"],
+                "shard_bindings": existing["shard_bindings"],
+            }
+        base_ref = (
+            f"{STORE_ROOT}/{run_id}/cycles/{cycle:04d}/audit/{boundary}"
+        )
+        files = {"directory.json": canonical_bytes(dict(directory)) + b"\n"}
+        files.update(
+            {
+                f"shard-{index:04d}.json": canonical_bytes(dict(shard)) + b"\n"
+                for index, shard in enumerate(shards)
+            }
+        )
+        base = self._path(base_ref)
+        try:
+            # The complete narrative is one publication boundary.  A crash
+            # before rename exposes no boundary; a crash after rename exposes
+            # the exact complete bundle and is replayed without a new clock.
+            write_once_directory(base, files)
+            base = self._path(base_ref)
+            confirm_existing_directory(base, files)
+        except (CanonicalContractError, OSError) as exc:
+            raise V32AuthorizedRevisionStoreError(
+                "V32_REVISION_STORE_WRITE_ONCE_FAILED"
+            ) from exc
+
+        def binding(
+            *,
+            relative_ref: str,
+            document: Mapping[str, Any],
+            schema_id: str,
+            digest_field: str,
+        ) -> dict[str, str]:
+            return {
+                "relative_ref": relative_ref,
+                "schema_id": schema_id,
+                "digest_field": digest_field,
+                "semantic_digest": str(document[digest_field]),
+                "physical_sha256": _physical(document),
+            }
+
+        directory_binding = binding(
+            relative_ref=f"{base_ref}/directory.json",
+            document=directory,
+            schema_id=DIRECTORY_SCHEMA_ID,
+            digest_field=DIRECTORY_DIGEST_FIELD,
+        )
         shard_bindings = [
-            self._write(
-                relative_ref=(
-                    f"{STORE_ROOT}/{run_id}/cycles/{cycle:04d}/audit/{boundary}/"
-                    f"shards/{index:04d}.json"
-                ),
+            binding(
+                relative_ref=f"{base_ref}/shard-{index:04d}.json",
                 document=shard,
                 schema_id=AUDIT_SHARD_SCHEMA_ID,
                 digest_field=AUDIT_SHARD_DIGEST_FIELD,
             )
             for index, shard in enumerate(shards)
         ]
-        directory_binding = self._write(
-            relative_ref=(
-                f"{STORE_ROOT}/{run_id}/cycles/{cycle:04d}/audit/{boundary}/"
-                f"{directory[DIRECTORY_DIGEST_FIELD]}.json"
-            ),
-            document=directory,
-            schema_id=DIRECTORY_SCHEMA_ID,
-            digest_field=DIRECTORY_DIGEST_FIELD,
-        )
         return {
             "directory_binding": directory_binding,
             "shard_bindings": shard_bindings,
         }
 
-    def load_audit_bundle(
+    def _load_audit_bundle_record(
         self, *, run_id: str, cycle_index: int, boundary_type: str
     ) -> Mapping[str, Any] | None:
-        """Reopen one exact boundary narrative and replay every shard."""
+        """Reopen one exact narrative plus store-owned replay metadata."""
 
         run = _segment(run_id, "V32_REVISION_STORE_RUN_INVALID")
         if (
@@ -331,23 +460,64 @@ class LocalV32AuthorizedRevisionStore:
             raise V32AuthorizedRevisionStoreError(
                 "V32_REVISION_STORE_AUDIT_PATH_INVALID"
             )
-        shard_root = base / "shards"
-        directory_paths = sorted(
-            path for path in base.iterdir() if path.name != "shards"
-        )
+        # Successor bundles use a flat exact directory so every shard and the
+        # directory document appear atomically.  Fully materialized legacy
+        # bundles remain replayable; partial legacy tails remain fail closed.
+        successor_directory = base / "directory.json"
+        if successor_directory.exists():
+            layout = "SUCCESSOR_ATOMIC"
+            directory_paths = [successor_directory]
+            try:
+                directory_preview = load_json_strict(successor_directory)
+                shard_count = directory_preview.get("shard_count")
+            except (OSError, TypeError, ValueError) as exc:
+                raise V32AuthorizedRevisionStoreError(
+                    "V32_REVISION_STORE_AUDIT_LAYOUT_INVALID"
+                ) from exc
+            if (
+                isinstance(shard_count, bool)
+                or not isinstance(shard_count, int)
+                or shard_count < 1
+            ):
+                raise V32AuthorizedRevisionStoreError(
+                    "V32_REVISION_STORE_AUDIT_LAYOUT_INVALID"
+                )
+            shard_paths = [
+                base / f"shard-{index:04d}.json"
+                for index in range(shard_count)
+            ]
+            expected_names = {
+                "directory.json",
+                *(path.name for path in shard_paths),
+            }
+            if set(path.name for path in base.iterdir()) != expected_names:
+                raise V32AuthorizedRevisionStoreError(
+                    "V32_REVISION_STORE_AUDIT_LAYOUT_INVALID"
+                )
+        else:
+            layout = "LEGACY_EXACT"
+            shard_root = base / "shards"
+            directory_paths = sorted(
+                path for path in base.iterdir() if path.name != "shards"
+            )
+            if (
+                len(directory_paths) != 1
+                or not shard_root.is_dir()
+                or shard_root.is_symlink()
+            ):
+                raise V32AuthorizedRevisionStoreError(
+                    "V32_REVISION_STORE_AUDIT_LAYOUT_INVALID"
+                )
+            shard_paths = sorted(shard_root.iterdir(), key=lambda path: path.name)
         if (
             len(directory_paths) != 1
             or not directory_paths[0].is_file()
             or directory_paths[0].is_symlink()
-            or not shard_root.is_dir()
-            or shard_root.is_symlink()
-        ):
-            raise V32AuthorizedRevisionStoreError(
-                "V32_REVISION_STORE_AUDIT_LAYOUT_INVALID"
+            or not shard_paths
+            or any(
+                not path.is_file() or path.is_symlink()
+                for path in shard_paths
             )
-        shard_paths = sorted(shard_root.iterdir(), key=lambda path: path.name)
-        if not shard_paths or any(
-            not path.is_file() or path.is_symlink() for path in shard_paths
         ):
             raise V32AuthorizedRevisionStoreError(
                 "V32_REVISION_STORE_AUDIT_LAYOUT_INVALID"
@@ -365,6 +535,9 @@ class LocalV32AuthorizedRevisionStore:
                 raise V32AuthorizedRevisionStoreError(
                     "V32_REVISION_STORE_AUDIT_NONCANONICAL"
                 )
+            confirm_existing_json(directory_paths[0], directory)
+            for path, document in zip(shard_paths, shards):
+                confirm_existing_json(path, document)
             verify_v32_cycle_audit_narrative_bundle_v1(directory, shards)
         except (CanonicalContractError, OSError, TypeError, ValueError) as exc:
             if isinstance(exc, V32AuthorizedRevisionStoreError):
@@ -377,13 +550,67 @@ class LocalV32AuthorizedRevisionStore:
             or directory.get("cycle_index") != cycle_index
             or directory.get("boundary_type") != boundary_type
             or directory_paths[0].name
-            != f"{directory[DIRECTORY_DIGEST_FIELD]}.json"
+            not in {
+                "directory.json",
+                f"{directory[DIRECTORY_DIGEST_FIELD]}.json",
+            }
             or len(shards) != directory.get("shard_count")
         ):
             raise V32AuthorizedRevisionStoreError(
                 "V32_REVISION_STORE_AUDIT_REPLAY_INVALID"
             )
-        return {"directory": directory, "shards": shards}
+        def binding(
+            *,
+            path: Path,
+            document: Mapping[str, Any],
+            schema_id: str,
+            digest_field: str,
+        ) -> dict[str, str]:
+            return {
+                "relative_ref": path.relative_to(self.root).as_posix(),
+                "schema_id": schema_id,
+                "digest_field": digest_field,
+                "semantic_digest": str(document[digest_field]),
+                "physical_sha256": _physical(document),
+            }
+
+        return {
+            "directory": directory,
+            "shards": shards,
+            "layout": layout,
+            "directory_binding": binding(
+                path=directory_paths[0],
+                document=directory,
+                schema_id=DIRECTORY_SCHEMA_ID,
+                digest_field=DIRECTORY_DIGEST_FIELD,
+            ),
+            "shard_bindings": [
+                binding(
+                    path=path,
+                    document=document,
+                    schema_id=AUDIT_SHARD_SCHEMA_ID,
+                    digest_field=AUDIT_SHARD_DIGEST_FIELD,
+                )
+                for path, document in zip(shard_paths, shards)
+            ],
+        }
+
+    def load_audit_bundle(
+        self, *, run_id: str, cycle_index: int, boundary_type: str
+    ) -> Mapping[str, Any] | None:
+        """Replay the original public bundle without store-owned metadata."""
+
+        record = self._load_audit_bundle_record(
+            run_id=run_id,
+            cycle_index=cycle_index,
+            boundary_type=boundary_type,
+        )
+        if record is None:
+            return None
+        return {
+            "directory": record["directory"],
+            "shards": record["shards"],
+        }
 
 
 __all__ = [

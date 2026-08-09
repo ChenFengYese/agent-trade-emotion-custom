@@ -17,12 +17,9 @@ from __future__ import annotations
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import UTC, datetime
-import fcntl
 import hashlib
-import os
 from pathlib import Path, PurePosixPath
 import re
-import tempfile
 import threading
 from types import MappingProxyType
 from typing import Any, Mapping
@@ -69,6 +66,12 @@ from ..domain.contracts.canonical import (
     load_json_strict,
     self_digest,
     verify_self_digest,
+)
+from ..v32_durable_json import (
+    atomic_replace_json,
+    confirm_existing_json,
+    ensure_directory_tree,
+    exclusive_lock_file,
     write_once_json,
 )
 from ..domain.governance.v32_experiment_contract import (
@@ -100,6 +103,7 @@ from ..domain.v32_agent_lifecycle import (
     THEORY_DOCUMENT_SCHEMA_ID,
     resolve_v32_agent_canonical_packet_v1,
     verify_v32_agent_input_context_v1,
+    verify_v32_two_stage_commit_envelope_v1,
 )
 from ..domain.v32_agent_market_graph_view import (
     DIGEST_FIELD as AGENT_MARKET_VIEW_DIGEST_FIELD,
@@ -400,6 +404,52 @@ _REQUIRED_ACCEPTANCE_ROLES = (
     "outcome_schedule",
 )
 
+# This is the single production order in ``LocalV32AnalysisLane``.  It is
+# intentionally explicit rather than inferred from files on disk: an
+# uncheckpointed file may be adopted only when every predecessor is already
+# bound and no successor is bound.  That makes a process-crash tail
+# distinguishable from an injected or out-of-order artifact.
+_ANALYSIS_LANE_CYCLE_ROLE_ORDER = (
+    "supervisor_checkpoint",
+    "supervisor_permit",
+    "active_authority_projection",
+    "source_capture",
+    "source_snapshot",
+    "source_qualification",
+    "source_full_loader",
+    "cycle_source_admission",
+    "public_market_analysis_bundle",
+    "support_pit_registry",
+    "durable_source_replay",
+    "public_market_graph_projection",
+    "support_graph_registry",
+    "verified_pit_evidence_availability_registry",
+    "agent_market_graph_view",
+    "timeframe_context",
+    "proposal_packet",
+    "proposal_input",
+    "proposal_delivery",
+    "proposal_consumption",
+    "proposal_semantic_output",
+    "proposal_compile_receipt",
+    "dynamic_state",
+    "action_evaluation",
+    "dynamic_state_continuity",
+    "selection_packet",
+    "selection_input",
+    "selection_delivery",
+    "selection_consumption",
+    "selection_semantic_output",
+    "selection_compile_receipt",
+    "action_plan",
+    "action_plan_continuity",
+    "authorized_revision_cycle_registry",
+    "outcome_schedule",
+    "shadow_decision_bundle",
+    "commit_envelope",
+    "analysis_acceptance",
+)
+
 _BINDING_FIELDS = frozenset(
     {
         "role",
@@ -520,25 +570,11 @@ def _file_sha256(path: Path) -> str:
 
 
 def _atomic_json(path: Path, document: Mapping[str, Any]) -> None:
-    payload = canonical_bytes(dict(document)) + b"\n"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    atomic_replace_json(
+        path,
+        document,
+        short_write_error="V32_DYNAMIC_CHECKPOINT_SHORT_WRITE",
     )
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-        parent_descriptor = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(parent_descriptor)
-        finally:
-            os.close(parent_descriptor)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def _binding_digest(binding: Mapping[str, Any]) -> str:
@@ -685,6 +721,22 @@ class _LocalV32AnalysisLaneArtifactWriter:
             recorded_at=recorded_at,
         )
 
+    def recover_next_verified_orphan_artifact(
+        self,
+        *,
+        run_id: str,
+        cycle_index: int,
+        expected_checkpoint_digest: str,
+    ) -> Mapping[str, Any] | None:
+        """Adopt at most one exact process-crash tail without a new clock."""
+
+        return self.__store._recover_next_unbound_artifact_with_lane_capability(
+            capability=self.__capability,
+            run_id=run_id,
+            cycle_index=cycle_index,
+            expected_checkpoint_digest=expected_checkpoint_digest,
+        )
+
 
 class LocalV32DynamicStore:
     """Durable owner for one local V3.2 research checkpoint and its artifacts."""
@@ -693,7 +745,7 @@ class LocalV32DynamicStore:
         supplied = Path(run_root).absolute()
         if supplied.exists() and supplied.is_symlink():
             raise V32DynamicStoreError("V32_DYNAMIC_STORE_ROOT_SYMLINK_FORBIDDEN")
-        supplied.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(supplied)
         if supplied.is_symlink() or not supplied.is_dir():
             raise V32DynamicStoreError("V32_DYNAMIC_STORE_ROOT_INVALID")
         self.run_root = supplied
@@ -791,22 +843,14 @@ class LocalV32DynamicStore:
     @contextmanager
     def _lock(self):
         lock_path = self._safe_path(f"{STORE_ROOT}/.locks/store.lock")
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(lock_path.parent)
         lock_path = self._safe_path(f"{STORE_ROOT}/.locks/store.lock")
         key = str(lock_path)
         with _THREAD_LOCKS_GUARD:
             thread_lock = _THREAD_LOCKS.setdefault(key, threading.RLock())
         with thread_lock:
-            with lock_path.open("a+b") as handle:
-                if lock_path.is_symlink():
-                    raise V32DynamicStoreError(
-                        "V32_DYNAMIC_STORE_SYMLINK_FORBIDDEN"
-                    )
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            with exclusive_lock_file(lock_path):
+                yield
 
     def initialize_checkpoint(
         self,
@@ -834,6 +878,7 @@ class LocalV32DynamicStore:
                     raise V32DynamicStoreError(
                         "V32_DYNAMIC_STORE_INITIALIZATION_CONFLICT"
                     )
+                confirm_existing_json(self.checkpoint_path, checkpoint)
                 return checkpoint
             checkpoint = self_digest(
                 {
@@ -878,7 +923,7 @@ class LocalV32DynamicStore:
                 CHECKPOINT_DIGEST_FIELD,
             )
             self._validate_checkpoint(checkpoint, run_id=run)
-            self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+            ensure_directory_tree(self.checkpoint_path.parent)
             self._safe_path(f"{STORE_ROOT}/checkpoint.json")
             _atomic_json(self.checkpoint_path, checkpoint)
             return checkpoint
@@ -899,6 +944,12 @@ class LocalV32DynamicStore:
                 "V32_DYNAMIC_STORE_CHECKPOINT_INVALID"
             ) from exc
         self._validate_checkpoint(checkpoint, run_id=run_id)
+        try:
+            confirm_existing_json(path, checkpoint)
+        except (OSError, TypeError, ValueError) as exc:
+            raise V32DynamicStoreError(
+                "V32_DYNAMIC_STORE_CHECKPOINT_INVALID"
+            ) from exc
         return checkpoint
 
     def _validate_checkpoint(self, checkpoint: Mapping[str, Any], *, run_id: str) -> None:
@@ -1206,7 +1257,7 @@ class LocalV32DynamicStore:
         digest_field: str,
     ) -> dict[str, Any]:
         path = self._safe_path(relative_ref)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(path.parent)
         path = self._safe_path(relative_ref)
         try:
             write_once_json(path, document)
@@ -1218,6 +1269,12 @@ class LocalV32DynamicStore:
             ) from exc
         if readback != dict(document) or readback.get("schema_id") != schema_id:
             raise V32DynamicStoreError("V32_DYNAMIC_STORE_READBACK_MISMATCH")
+        try:
+            confirm_existing_json(path, document)
+        except (OSError, TypeError, ValueError) as exc:
+            raise V32DynamicStoreError(
+                "V32_DYNAMIC_STORE_WRITE_OR_READBACK_INVALID"
+            ) from exc
         return {
             "role": role,
             "cycle_index": cycle_index,
@@ -1225,7 +1282,9 @@ class LocalV32DynamicStore:
             "schema_id": schema_id,
             "digest_field": digest_field,
             "semantic_digest": semantic,
-            "physical_sha256": _file_sha256(path),
+            "physical_sha256": hashlib.sha256(
+                canonical_bytes(dict(document)) + b"\n"
+            ).hexdigest(),
         }
 
     def _read_binding(self, binding: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -1272,6 +1331,12 @@ class LocalV32DynamicStore:
         cache_key = _binding_digest(binding)
         cached = self._artifact_read_cache.get(cache_key)
         if cached is not None and cached[0] == stat_identity:
+            try:
+                confirm_existing_json(path, cached[1])
+            except (OSError, TypeError, ValueError) as exc:
+                raise V32DynamicStoreError(
+                    "V32_DYNAMIC_STORE_BINDING_FILE_INVALID"
+                ) from exc
             return deepcopy(cached[1])
         try:
             document = load_json_strict(path)
@@ -1293,6 +1358,12 @@ class LocalV32DynamicStore:
         ):
             raise V32DynamicStoreError("V32_DYNAMIC_STORE_BINDING_MISMATCH")
         _validate_non_execution_boundary(document, role=role)
+        try:
+            confirm_existing_json(path, document)
+        except (OSError, TypeError, ValueError) as exc:
+            raise V32DynamicStoreError(
+                "V32_DYNAMIC_STORE_BINDING_FILE_INVALID"
+            ) from exc
         cached_document = deepcopy(dict(document))
         self._artifact_read_cache[cache_key] = (stat_identity, cached_document)
         return deepcopy(cached_document)
@@ -1359,6 +1430,7 @@ class LocalV32DynamicStore:
                 raise V32DynamicStoreError(
                     "V32_DYNAMIC_STORE_WRITE_ONCE_CONFLICT"
                 )
+            confirm_existing_json(self._safe_path(relative_ref), document)
             return current
         if current["status"] in {"TERMINAL", "FAILED"}:
             raise V32DynamicStoreError("V32_DYNAMIC_STORE_TERMINAL_WRITE_FORBIDDEN")
@@ -1435,6 +1507,274 @@ class LocalV32DynamicStore:
         if len(matches) > 1:
             raise V32DynamicStoreError("V32_DYNAMIC_STORE_BINDING_AMBIGUOUS")
         return matches[0] if matches else None
+
+    @staticmethod
+    def _production_cycle_artifact_ref(*, cycle_index: int, role: str) -> str:
+        if role == "analysis_acceptance":
+            return (
+                f"{STORE_ROOT}/cycles/{cycle_index:04d}/final/"
+                "analysis-acceptance.json"
+            )
+        return (
+            f"{STORE_ROOT}/cycles/{cycle_index:04d}/analysis-lane/"
+            f"{role}.json"
+        )
+
+    def _verify_recovered_orphan_dependencies(
+        self,
+        checkpoint: Mapping[str, Any],
+        *,
+        cycle_index: int,
+        role: str,
+        document: Mapping[str, Any],
+    ) -> None:
+        """Replay cross-document contracts for the two critical tail classes."""
+
+        if role in {"proposal_input", "selection_input"}:
+            packet_role = (
+                "proposal_packet" if role == "proposal_input" else "selection_packet"
+            )
+            packet_binding = self._find_binding(
+                checkpoint, cycle_index=cycle_index, role=packet_role
+            )
+            if packet_binding is None:
+                raise V32DynamicStoreError(
+                    "V32_DYNAMIC_STORE_ORPHAN_PREDECESSOR_INVALID"
+                )
+            # The qualified production mailbox is INLINE-only.  A sharded
+            # request has no durable mailbox package before enqueue and cannot
+            # be reconstructed safely from an unbound file alone.
+            if document.get("context_delivery_mode") != "INLINE":
+                raise V32DynamicStoreError(
+                    "V32_DYNAMIC_STORE_ORPHAN_CONTEXT_UNRECOVERABLE"
+                )
+            try:
+                verify_v32_agent_input_context_v1(document)
+                packet = resolve_v32_agent_canonical_packet_v1(document)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise V32DynamicStoreError(
+                    "V32_DYNAMIC_STORE_ORPHAN_CONTEXT_INVALID"
+                ) from exc
+            if packet != self._read_binding(packet_binding):
+                raise V32DynamicStoreError(
+                    "V32_DYNAMIC_STORE_ORPHAN_CONTEXT_INVALID"
+                )
+            return
+
+        if role == "commit_envelope":
+            stage_roles = (
+                "proposal_packet",
+                "proposal_input",
+                "proposal_delivery",
+                "proposal_consumption",
+                "selection_packet",
+                "selection_input",
+                "selection_delivery",
+                "selection_consumption",
+            )
+            bindings: dict[str, Mapping[str, Any]] = {}
+            for stage_role in stage_roles:
+                binding = self._find_binding(
+                    checkpoint, cycle_index=cycle_index, role=stage_role
+                )
+                if binding is None:
+                    raise V32DynamicStoreError(
+                        "V32_DYNAMIC_STORE_ORPHAN_PREDECESSOR_INVALID"
+                    )
+                bindings[stage_role] = binding
+            documents = {
+                stage_role: self._read_binding(binding)
+                for stage_role, binding in bindings.items()
+            }
+            packages = self._acceptance_context_packages(
+                checkpoint,
+                cycle_index=cycle_index,
+                required=bindings,
+                documents=documents,
+            )
+            try:
+                verify_v32_two_stage_commit_envelope_v1(
+                    document,
+                    proposal_input_context=documents["proposal_input"],
+                    proposal_delivery=documents["proposal_delivery"],
+                    proposal_consumption=documents["proposal_consumption"],
+                    selection_input_context=documents["selection_input"],
+                    selection_delivery=documents["selection_delivery"],
+                    selection_consumption=documents["selection_consumption"],
+                    proposal_lossless_context_package=packages[
+                        "proposal_lossless_context_package"
+                    ],
+                    selection_lossless_context_package=packages[
+                        "selection_lossless_context_package"
+                    ],
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                raise V32DynamicStoreError(
+                    "V32_DYNAMIC_STORE_ORPHAN_COMMIT_INVALID"
+                ) from exc
+            prior = checkpoint.get("current_commit_binding")
+            expected_previous = (
+                None if cycle_index == 1 else prior["semantic_digest"]
+                if isinstance(prior, Mapping)
+                else None
+            )
+            if document.get("previous_commit_envelope_digest") != expected_previous:
+                raise V32DynamicStoreError(
+                    "V32_DYNAMIC_STORE_ORPHAN_COMMIT_INVALID"
+                )
+            return
+
+        if role == "analysis_acceptance":
+            required = self._required_acceptance_bindings(
+                checkpoint, cycle_index=cycle_index
+            )
+            digest = self._verify_acceptance(
+                checkpoint,
+                cycle_index=cycle_index,
+                required=required,
+                acceptance=document,
+            )
+            if digest != document.get(ACCEPTANCE_DIGEST_FIELD):
+                raise V32DynamicStoreError(
+                    "V32_DYNAMIC_STORE_ORPHAN_ACCEPTANCE_INVALID"
+                )
+
+    def _recover_next_unbound_artifact_locked(
+        self,
+        *,
+        run_id: str,
+        cycle_index: int,
+        expected_checkpoint_digest: str,
+    ) -> Mapping[str, Any] | None:
+        """Attach one exact durable artifact tail to its predecessor checkpoint."""
+
+        run = _text(run_id, "V32_DYNAMIC_STORE_RUN_ID_INVALID")
+        cycle = _cycle(cycle_index, "V32_DYNAMIC_STORE_CYCLE_INVALID")
+        current = self.load_checkpoint(run_id=run, _already_locked=True)
+        if current[CHECKPOINT_DIGEST_FIELD] != expected_checkpoint_digest:
+            raise V32DynamicStoreError("V32_DYNAMIC_STORE_CAS_CONFLICT")
+        if current["status"] != "OPEN" or current["open_cycle_index"] != cycle:
+            return None
+
+        bound_roles = {
+            str(binding["role"])
+            for binding in current["artifact_bindings"]
+            if binding["cycle_index"] == cycle
+        }
+        orphan_candidates: list[tuple[str, str, Path]] = []
+        for role in _ANALYSIS_LANE_CYCLE_ROLE_ORDER:
+            if role in bound_roles:
+                continue
+            relative_ref = self._production_cycle_artifact_ref(
+                cycle_index=cycle, role=role
+            )
+            path = self._safe_path(relative_ref)
+            if path.is_symlink():
+                raise V32DynamicStoreError(
+                    "V32_DYNAMIC_STORE_ORPHAN_PATH_INVALID"
+                )
+            if path.exists():
+                if not path.is_file():
+                    raise V32DynamicStoreError(
+                        "V32_DYNAMIC_STORE_ORPHAN_PATH_INVALID"
+                    )
+                orphan_candidates.append((role, relative_ref, path))
+        if not orphan_candidates:
+            return None
+        if len(orphan_candidates) != 1:
+            raise V32DynamicStoreError("V32_DYNAMIC_STORE_ORPHAN_AMBIGUOUS")
+
+        role, relative_ref, path = orphan_candidates[0]
+        role_index = _ANALYSIS_LANE_CYCLE_ROLE_ORDER.index(role)
+        if any(
+            predecessor not in bound_roles
+            for predecessor in _ANALYSIS_LANE_CYCLE_ROLE_ORDER[:role_index]
+        ) or any(
+            successor in bound_roles
+            for successor in _ANALYSIS_LANE_CYCLE_ROLE_ORDER[role_index + 1 :]
+        ):
+            raise V32DynamicStoreError(
+                "V32_DYNAMIC_STORE_ORPHAN_PREDECESSOR_INVALID"
+            )
+        try:
+            document = load_json_strict(path)
+            schema_id, digest_field, validated_run = self._validate_artifact_request(
+                run_id=run,
+                cycle_index=cycle,
+                role=role,
+                relative_ref=relative_ref,
+                document=document,
+            )
+            confirm_existing_json(path, document)
+        except (OSError, TypeError, ValueError) as exc:
+            if isinstance(exc, V32DynamicStoreError):
+                raise
+            raise V32DynamicStoreError(
+                "V32_DYNAMIC_STORE_ORPHAN_ARTIFACT_INVALID"
+            ) from exc
+        if validated_run != run:
+            raise V32DynamicStoreError(
+                "V32_DYNAMIC_STORE_ORPHAN_ARTIFACT_INVALID"
+            )
+        self._verify_recovered_orphan_dependencies(
+            current,
+            cycle_index=cycle,
+            role=role,
+            document=document,
+        )
+        # Reuse the standard exact readback/binding constructor.  Because the
+        # bytes already exist, this performs an identical-winner confirmation;
+        # it never overwrites or synthesizes a replacement document.
+        binding = self._write_artifact_file(
+            cycle_index=cycle,
+            role=role,
+            relative_ref=relative_ref,
+            document=document,
+            schema_id=schema_id,
+            digest_field=digest_field,
+        )
+        checkpoint = self._replace_checkpoint(
+            run_id=run,
+            expected_checkpoint_digest=expected_checkpoint_digest,
+            candidate={
+                **current,
+                "artifact_bindings": [*current["artifact_bindings"], binding],
+            },
+            # Recovery has no clock capability.  Preserve the predecessor's
+            # already durable time while recording only the new CAS revision.
+            updated_at=str(current["updated_at"]),
+        )
+        return {
+            "checkpoint": checkpoint,
+            "binding": binding,
+            "document": deepcopy(dict(document)),
+            "recovered_role": role,
+            "agent_invocations": 0,
+            "network_requests": 0,
+            "clock_reads": 0,
+        }
+
+    def _recover_next_unbound_artifact_with_lane_capability(
+        self,
+        *,
+        capability: object,
+        run_id: str,
+        cycle_index: int,
+        expected_checkpoint_digest: str,
+    ) -> Mapping[str, Any] | None:
+        if (
+            capability is not self.__lane_artifact_capability
+            or not self.__lane_artifact_writer_claimed
+        ):
+            raise V32DynamicStoreError(
+                "V32_DYNAMIC_STORE_LANE_WRITE_CAPABILITY_INVALID"
+            )
+        with self._lock():
+            return self._recover_next_unbound_artifact_locked(
+                run_id=run_id,
+                cycle_index=cycle_index,
+                expected_checkpoint_digest=expected_checkpoint_digest,
+            )
 
     def _required_acceptance_bindings(
         self, checkpoint: Mapping[str, Any], *, cycle_index: int

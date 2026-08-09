@@ -40,6 +40,7 @@ from ...domain.governance.v32_authorization import (
     QUALIFICATION_RETIREMENT_SCHEMA_ID,
     RUNTIME_MANIFEST_DIGEST_FIELD,
     RUNTIME_MANIFEST_SCHEMA_ID,
+    RUNTIME_MANIFEST_V2_SCHEMA_VERSION,
     SUPPORT_DOCUMENT_BINDING_SPECS,
     TARGET_PHASE_PROFILE,
     TARGET_PROFILE,
@@ -55,7 +56,7 @@ from ...domain.governance.v32_authorization import (
     verify_v32_phase_a_qualification_receipt_v1,
     verify_v32_qualification_gate_evidence_v1,
     verify_v32_qualification_retirement_receipt_v1,
-    verify_v32_runtime_manifest_v1,
+    verify_v32_runtime_manifest,
     verify_v32_theory_approval_receipt_v1,
 )
 from ...domain.governance.v32_experiment_contract import (
@@ -74,6 +75,11 @@ from ...domain.governance.v32_preflight_gate_subject import (
 )
 from ...domain.governance.v32_workspace_freeze import (
     SCHEMA_VERSION_POSTCOMMIT as WORKSPACE_POSTCOMMIT_SCHEMA_VERSION,
+)
+from ...domain.governance.v311_fresh_process_trace_v2 import (
+    FRESH_PROCESS_TRACE_DIGEST_FIELD,
+    FRESH_PROCESS_TRACE_SCHEMA_ID,
+    verify_v311_fresh_process_trace_receipt_v2,
 )
 from ...domain.governance.v32_qualification_identity import (
     TOMBSTONED_V32_RUN_IDS,
@@ -932,6 +938,60 @@ def _load_support_documents(
     return documents
 
 
+def _load_manifest_fresh_process_trace(
+    project: Path, *, manifest: Mapping[str, Any], runtime_root: str
+) -> dict[str, Any]:
+    """Replay the physical child-process trace bound by the manifest."""
+
+    trace, recovered_binding = _load_bound_document(
+        project,
+        manifest.get("fresh_process_trace_binding"),
+        schema_id=FRESH_PROCESS_TRACE_SCHEMA_ID,
+        digest_field=FRESH_PROCESS_TRACE_DIGEST_FIELD,
+        verifier=verify_v311_fresh_process_trace_receipt_v2,
+        code="V32_FRESH_PROCESS_TRACE_BINDING_INVALID",
+        expected_path=_runtime_ref(
+            runtime_root, "support/fresh-process-trace.json"
+        ),
+    )
+    if (
+        recovered_binding != manifest.get("fresh_process_trace_binding")
+        or trace.get("production_root_paths")
+        != manifest.get("production_root_paths")
+        or trace.get("observed_project_python_paths")
+        != manifest.get("fresh_trace_paths")
+        or trace.get("fresh_process_proven") is not True
+    ):
+        raise V32CurrentResearchAuthorityError(
+            "V32_FRESH_PROCESS_TRACE_BINDING_INVALID"
+        )
+    return trace
+
+
+def _replay_manifest_fresh_process_trace_if_required(
+    project: Path, *, manifest: Mapping[str, Any], runtime_root: str
+) -> dict[str, Any] | None:
+    """Replay the V2 trace while preserving exact sealed V1 compatibility.
+
+    The six historical qualification trees predate the physical trace child
+    document and therefore have no such binding.  Their exact 1.0.0 shape is
+    still verified by the strict manifest router.  Every 2.0.0 manifest must
+    carry and physically replay the trace receipt; no unknown version reaches
+    this point because ``verify_v32_runtime_manifest`` already rejects it.
+    """
+
+    version = manifest.get("schema_version")
+    if version == "1.0.0":
+        return None
+    if version != RUNTIME_MANIFEST_V2_SCHEMA_VERSION:
+        raise V32CurrentResearchAuthorityError(
+            "V32_RUNTIME_MANIFEST_VERSION_UNSUPPORTED"
+        )
+    return _load_manifest_fresh_process_trace(
+        project, manifest=manifest, runtime_root=runtime_root
+    )
+
+
 def _moment(value: Any, code: str) -> datetime:
     if not isinstance(value, str) or not value:
         raise V32CurrentResearchAuthorityError(code)
@@ -1295,7 +1355,7 @@ def load_v32_qualification_phase_a_authority(
         authority.get("runtime_manifest_binding"),
         schema_id=RUNTIME_MANIFEST_SCHEMA_ID,
         digest_field=RUNTIME_MANIFEST_DIGEST_FIELD,
-        verifier=verify_v32_runtime_manifest_v1,
+        verifier=verify_v32_runtime_manifest,
         code="V32_RUNTIME_MANIFEST_BINDING_INVALID",
         expected_path=_runtime_ref(runtime_root, "runtime-manifest.json"),
     )
@@ -1333,6 +1393,9 @@ def load_v32_qualification_phase_a_authority(
         ),
     )
 
+    fresh_process_trace = _replay_manifest_fresh_process_trace_if_required(
+        project, manifest=manifest, runtime_root=runtime_root
+    )
     try:
         verify_v31_runtime_closure_bindings_v2(
             project_root=project,
@@ -1446,6 +1509,14 @@ def load_v32_qualification_phase_a_authority(
         ),
         "V32_CHRONOLOGY_INVALID",
     )
+    fresh_trace_completed = (
+        None
+        if fresh_process_trace is None
+        else _moment(
+            fresh_process_trace.get("completed_at"),
+            "V32_CHRONOLOGY_INVALID",
+        )
+    )
     contract_frozen = _moment(
         contract.get("frozen_at"), "V32_CHRONOLOGY_INVALID"
     )
@@ -1465,7 +1536,8 @@ def load_v32_qualification_phase_a_authority(
         authority.get("recorded_at"), "V32_CHRONOLOGY_INVALID"
     )
     if not (
-        workspace_observed
+        (fresh_trace_completed is None or fresh_trace_completed <= workspace_observed)
+        and workspace_observed
         <= contract_frozen
         <= runtime_frozen
         <= approved
@@ -1595,7 +1667,7 @@ def load_v32_current_research_authority(
         target_authority["runtime_manifest_binding"],
         schema_id=RUNTIME_MANIFEST_SCHEMA_ID,
         digest_field=RUNTIME_MANIFEST_DIGEST_FIELD,
-        verifier=verify_v32_runtime_manifest_v1,
+        verifier=verify_v32_runtime_manifest,
         code="V32_RUNTIME_MANIFEST_BINDING_INVALID",
         expected_path=_runtime_ref(runtime_root, "runtime-manifest.json"),
     )
@@ -1698,6 +1770,9 @@ def load_v32_current_research_authority(
         )
     )
 
+    fresh_process_trace = _replay_manifest_fresh_process_trace_if_required(
+        project, manifest=manifest, runtime_root=runtime_root
+    )
     try:
         verify_v31_runtime_closure_bindings_v2(
             project_root=project,
@@ -1899,6 +1974,14 @@ def load_v32_current_research_authority(
         support_documents["workspace_freeze_receipt_digest"]["observed_at"],
         "V32_CHRONOLOGY_INVALID",
     )
+    fresh_trace_completed = (
+        None
+        if fresh_process_trace is None
+        else _moment(
+            fresh_process_trace.get("completed_at"),
+            "V32_CHRONOLOGY_INVALID",
+        )
+    )
     qualification_authorized = _moment(
         qualification_authorization["issued_at"], "V32_CHRONOLOGY_INVALID"
     )
@@ -1929,7 +2012,8 @@ def load_v32_current_research_authority(
         target_authority["recorded_at"], "V32_CHRONOLOGY_INVALID"
     )
     if not (
-        workspace_observed
+        (fresh_trace_completed is None or fresh_trace_completed <= workspace_observed)
+        and workspace_observed
         <= contract_frozen
         <= runtime_frozen
         <= approved

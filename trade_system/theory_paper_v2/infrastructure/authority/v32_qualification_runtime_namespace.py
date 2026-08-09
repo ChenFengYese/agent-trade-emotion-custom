@@ -14,6 +14,7 @@ import stat
 from typing import Any, Mapping
 
 from ...domain.governance.v32_qualification_identity import (
+    TOMBSTONED_V32_RUN_IDS,
     V32QualificationIdentityError,
     validate_v32_run_id_syntax_v1,
 )
@@ -146,6 +147,41 @@ def _verify_tree(root: Path) -> None:
                 )
 
 
+def _reopen_verify_and_sync_components(
+    project: Path,
+    *,
+    parts: tuple[str, ...],
+    identities: tuple[tuple[int, int], ...],
+) -> None:
+    """Reopen the lexical chain, verify inode identity, and repair every dentry."""
+
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(project, _DIRECTORY_OPEN_FLAGS)
+        for part, expected in zip(parts, identities, strict=True):
+            next_descriptor = os.open(
+                part, _DIRECTORY_OPEN_FLAGS, dir_fd=descriptor
+            )
+            observed = os.fstat(next_descriptor)
+            if (observed.st_dev, observed.st_ino) != expected:
+                os.close(next_descriptor)
+                raise V32QualificationRuntimeNamespaceError(
+                    "V32_QUALIFICATION_NAMESPACE_IDENTITY_CHANGED"
+                )
+            os.fsync(descriptor)
+            os.close(descriptor)
+            descriptor = next_descriptor
+    except V32QualificationRuntimeNamespaceError:
+        raise
+    except OSError as exc:
+        raise V32QualificationRuntimeNamespaceError(
+            "V32_QUALIFICATION_NAMESPACE_COMPONENT_INVALID"
+        ) from exc
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
 def assert_v32_qualification_runtime_namespace_v1(
     *,
     project_root: Path,
@@ -175,21 +211,39 @@ def assert_v32_qualification_runtime_namespace_v1(
 def create_v32_qualification_runtime_namespace_v1(
     *, project_root: Path, qualification_run_id: Any
 ) -> Mapping[str, str]:
-    project = _project_root(project_root)
-    paths = build_v32_qualification_runtime_paths_v1(qualification_run_id)
-    components = _verify_components(project, paths["root"], require_root=False)
-    if _component_state(components[-1]) != "MISSING":
+    try:
+        qualification = validate_v32_run_id_syntax_v1(qualification_run_id)
+    except V32QualificationIdentityError as exc:
+        raise V32QualificationRuntimeNamespaceError(str(exc)) from exc
+    if qualification in TOMBSTONED_V32_RUN_IDS:
         raise V32QualificationRuntimeNamespaceError(
-            "V32_QUALIFICATION_NAMESPACE_ALREADY_EXISTS"
+            "V32_QUALIFICATION_RUN_ID_TOMBSTONED"
         )
+    project = _project_root(project_root)
+    paths = build_v32_qualification_runtime_paths_v1(qualification)
+    components = _verify_components(project, paths["root"], require_root=False)
+    final_state = _component_state(components[-1])
+    recover_empty_root = False
+    if final_state != "MISSING":
+        try:
+            recover_empty_root = not any(components[-1].iterdir())
+        except OSError as exc:
+            raise V32QualificationRuntimeNamespaceError(
+                "V32_QUALIFICATION_NAMESPACE_COMPONENT_INVALID"
+            ) from exc
+        if not recover_empty_root:
+            raise V32QualificationRuntimeNamespaceError(
+                "V32_QUALIFICATION_NAMESPACE_ALREADY_EXISTS"
+            )
     if not _NOFOLLOW or not _DIRECTORY:
         raise V32QualificationRuntimeNamespaceError(
             "V32_QUALIFICATION_NAMESPACE_SECURE_DIRFD_UNAVAILABLE"
         )
     descriptor: int | None = None
+    identities: list[tuple[int, int]] = []
     try:
         descriptor = os.open(project, _DIRECTORY_OPEN_FLAGS)
-        parts = PurePosixPath(paths["root"]).parts
+        parts = tuple(PurePosixPath(paths["root"]).parts)
         for index, part in enumerate(parts):
             created = False
             try:
@@ -199,10 +253,11 @@ def create_v32_qualification_runtime_namespace_v1(
                     dir_fd=descriptor,
                 )
                 if index == len(parts) - 1:
-                    os.close(next_descriptor)
-                    raise V32QualificationRuntimeNamespaceError(
-                        "V32_QUALIFICATION_NAMESPACE_CREATION_RACE"
-                    )
+                    if not recover_empty_root or os.listdir(next_descriptor):
+                        os.close(next_descriptor)
+                        raise V32QualificationRuntimeNamespaceError(
+                            "V32_QUALIFICATION_NAMESPACE_CREATION_RACE"
+                        )
             except FileNotFoundError:
                 try:
                     os.mkdir(part, mode=0o700, dir_fd=descriptor)
@@ -222,6 +277,12 @@ def create_v32_qualification_runtime_namespace_v1(
                 raise V32QualificationRuntimeNamespaceError(
                     "V32_QUALIFICATION_NAMESPACE_COMPONENT_INVALID"
                 )
+            observed = os.fstat(next_descriptor)
+            identities.append((observed.st_dev, observed.st_ino))
+            # This fsync belongs to the still-open parent descriptor and is
+            # required even for an existing winner so a retry repairs a prior
+            # mkdir whose directory-entry sync response was lost.
+            os.fsync(descriptor)
             os.close(descriptor)
             descriptor = next_descriptor
             if created:
@@ -231,6 +292,11 @@ def create_v32_qualification_runtime_namespace_v1(
                     raise V32QualificationRuntimeNamespaceError(
                         "V32_QUALIFICATION_NAMESPACE_COMPONENT_INVALID"
                     )
+        _reopen_verify_and_sync_components(
+            project,
+            parts=parts,
+            identities=tuple(identities),
+        )
     except V32QualificationRuntimeNamespaceError:
         raise
     except OSError as exc:

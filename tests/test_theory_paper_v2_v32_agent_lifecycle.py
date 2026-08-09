@@ -6,6 +6,7 @@ import hashlib
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tests import test_theory_paper_v2_v32_dynamic_action_plan as action_fixture
 from tests import test_theory_paper_v2_v32_timeframe_cache as cache_fixture
@@ -123,6 +124,7 @@ from trade_system.theory_paper_v2.domain.v32_agent_lifecycle import (
     EVALUATION_CONTRACT_DIGEST_FIELD,
     GRAPH_REGISTRY_DIGEST_FIELD,
     GRAPH_REGISTRY_SCHEMA_ID,
+    MAX_AGENT_INPUT_CONTEXT_CANONICAL_BYTES,
     MAX_PROPOSAL_CANONICAL_PACKET_BYTES,
     PIT_REGISTRY_DIGEST_FIELD,
     PIT_REGISTRY_SCHEMA_ID,
@@ -160,6 +162,7 @@ from trade_system.theory_paper_v2.domain.v32_agent_lifecycle import (
     verify_v32_theory_semantic_document_v1,
     verify_v32_two_stage_commit_envelope_v1,
 )
+from trade_system.theory_paper_v2.domain import v32_agent_lifecycle as lifecycle
 from trade_system.theory_paper_v2.domain.v32_dynamic_action_plan import (
     build_v32_dynamic_action_plan_v1,
     legal_v32_dynamic_action_keys_v1,
@@ -1355,6 +1358,44 @@ def _full_lifecycle():
 
 
 class V32AgentLifecycleTests(unittest.TestCase):
+    def test_inline_gate_uses_complete_input_not_a_stage_packet_magic_number(self):
+        packet = _proposal_packet()
+        packet_binding = _embedded(
+            "proposal-packet-capacity",
+            packet,
+            PROPOSAL_PACKET_SCHEMA_ID,
+            PROPOSAL_PACKET_DIGEST_FIELD,
+        )
+        context = build_v32_agent_input_context_v1(
+            agent_stage="PROPOSAL",
+            canonical_packet=packet,
+            canonical_packet_binding=packet_binding,
+            created_at=packet["prepared_at"],
+        )
+        packet_bytes = len(canonical_bytes(packet))
+        context_bytes = len(canonical_bytes(context))
+        self.assertEqual(
+            MAX_PROPOSAL_CANONICAL_PACKET_BYTES,
+            MAX_AGENT_INPUT_CONTEXT_CANONICAL_BYTES,
+        )
+        self.assertLess(packet_bytes, context_bytes)
+        self.assertLessEqual(context_bytes, MAX_AGENT_INPUT_CONTEXT_CANONICAL_BYTES)
+        self.assertEqual("INLINE", context["context_delivery_mode"])
+        # A packet may be below the configured total while the complete input
+        # wrapper is above it.  Only the latter is the admission truth.
+        between = packet_bytes + ((context_bytes - packet_bytes) // 2)
+        with patch.object(
+            lifecycle, "MAX_AGENT_INPUT_CONTEXT_CANONICAL_BYTES", between
+        ), self.assertRaisesRegex(
+            V32AgentLifecycleError, "CONTEXT_CAPACITY_UNRESOLVED"
+        ):
+            build_v32_agent_input_context_v1(
+                agent_stage="PROPOSAL",
+                canonical_packet=packet,
+                canonical_packet_binding=packet_binding,
+                created_at=packet["prepared_at"],
+            )
+
     def test_action_risk_uses_residual_tier_complement_and_rejects_legacy_quality(
         self,
     ) -> None:

@@ -8,11 +8,15 @@ redirect bytes into another qualification or the frozen failed runtime.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import os
 from pathlib import Path, PurePosixPath
 import stat
-from typing import Any, Mapping
+import sys
+import threading
+from typing import Any, Callable, Iterator, Mapping
 import uuid
 
 from ...application.v31_authority_freeze import document_binding
@@ -22,6 +26,7 @@ from ...domain.contracts.canonical import (
     loads_json_strict,
     verify_self_digest,
 )
+from ...v32_durable_json import rename_directory_noreplace_at
 
 
 class V32SecureWriteOnceStoreError(ValueError):
@@ -33,6 +38,48 @@ _DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _DIRECTORY_OPEN_FLAGS = os.O_RDONLY | _DIRECTORY | _NOFOLLOW | _CLOEXEC
 _FILE_READ_FLAGS = os.O_RDONLY | _NOFOLLOW | _CLOEXEC
+_PROCESS_LOCK_REGISTRY_GUARD = threading.Lock()
+_PROCESS_LOCK_REGISTRY: dict[tuple[str, str], threading.RLock] = {}
+
+
+def _process_lock_for(root: Path, relative_ref: str) -> threading.RLock:
+    key = (os.fspath(root), relative_ref)
+    with _PROCESS_LOCK_REGISTRY_GUARD:
+        return _PROCESS_LOCK_REGISTRY.setdefault(key, threading.RLock())
+
+
+def _unlink_at_missing_ok(parent_fd: int, name: str) -> None:
+    try:
+        os.unlink(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        pass
+
+
+def _cleanup_preserving_primary(
+    operations: list[tuple[str, Callable[[], None]]],
+) -> None:
+    primary = sys.exception()
+    first_cleanup_error: BaseException | None = None
+    first_label = ""
+    for label, operation in operations:
+        try:
+            operation()
+        except BaseException as exc:
+            if first_cleanup_error is None:
+                first_cleanup_error = exc
+                first_label = label
+    if first_cleanup_error is None:
+        return
+    if primary is not None:
+        try:
+            primary.add_note(
+                f"V32_SECURE_CLEANUP_FAILURE:{first_label}:"
+                f"{type(first_cleanup_error).__name__}"
+            )
+        except (AttributeError, TypeError):
+            pass
+        return
+    raise first_cleanup_error
 
 
 def _root(value: Path) -> Path:
@@ -98,6 +145,7 @@ def _open_parent(
                     os.mkdir(part, mode=0o700, dir_fd=descriptor)
                 except FileExistsError:
                     pass
+                os.fsync(descriptor)
                 next_descriptor = os.open(
                     part, _DIRECTORY_OPEN_FLAGS, dir_fd=descriptor
                 )
@@ -164,8 +212,65 @@ def secure_ensure_directory(project_root: Path, relative_ref: str) -> None:
         os.close(parent_fd)
 
 
-def secure_open_lock_file(project_root: Path, relative_ref: str) -> int:
-    """Return a regular, no-follow lock-file descriptor to the caller."""
+def _verify_open_lock_identity(
+    root: Path,
+    relative_ref: str,
+    *,
+    anchored_parent_fd: int,
+    anchored_file_fd: int,
+) -> None:
+    reopened_parent_fd, leaf = _open_parent(root, relative_ref, create=False)
+    if reopened_parent_fd is None:
+        raise V32SecureWriteOnceStoreError(
+            "V32_SECURE_STORE_LOCK_IDENTITY_CHANGED"
+        )
+    reopened_file_fd = -1
+    try:
+        anchored_parent = os.fstat(anchored_parent_fd)
+        reopened_parent = os.fstat(reopened_parent_fd)
+        if (anchored_parent.st_dev, anchored_parent.st_ino) != (
+            reopened_parent.st_dev,
+            reopened_parent.st_ino,
+        ):
+            raise V32SecureWriteOnceStoreError(
+                "V32_SECURE_STORE_LOCK_IDENTITY_CHANGED"
+            )
+        reopened_file_fd = os.open(
+            leaf, _FILE_READ_FLAGS, dir_fd=reopened_parent_fd
+        )
+        anchored_file = os.fstat(anchored_file_fd)
+        reopened_file = os.fstat(reopened_file_fd)
+        if not stat.S_ISREG(reopened_file.st_mode) or (
+            anchored_file.st_dev,
+            anchored_file.st_ino,
+        ) != (reopened_file.st_dev, reopened_file.st_ino):
+            raise V32SecureWriteOnceStoreError(
+                "V32_SECURE_STORE_LOCK_IDENTITY_CHANGED"
+            )
+        os.fsync(reopened_parent_fd)
+    except V32SecureWriteOnceStoreError:
+        raise
+    except OSError as exc:
+        raise V32SecureWriteOnceStoreError(
+            "V32_SECURE_STORE_LOCK_IDENTITY_CHANGED"
+        ) from exc
+    finally:
+        operations: list[tuple[str, Callable[[], None]]] = []
+        if reopened_file_fd >= 0:
+            operations.append(
+                ("VERIFY_LOCK_FILE_CLOSE", lambda: os.close(reopened_file_fd))
+            )
+        operations.append(
+            ("VERIFY_LOCK_PARENT_CLOSE", lambda: os.close(reopened_parent_fd))
+        )
+        _cleanup_preserving_primary(operations)
+
+
+@contextmanager
+def _secure_exclusive_lock_file_anchored(
+    project_root: Path, relative_ref: str
+) -> Iterator[None]:
+    """Acquire and post-acquisition verify one anchored qualification lock."""
 
     root = _root(project_root)
     parent_fd, leaf = _open_parent(root, relative_ref, create=True)
@@ -173,6 +278,8 @@ def secure_open_lock_file(project_root: Path, relative_ref: str) -> int:
         raise V32SecureWriteOnceStoreError(
             "V32_SECURE_STORE_PARENT_REQUIRED"
         )
+    descriptor = -1
+    locked = False
     try:
         descriptor = os.open(
             leaf,
@@ -181,11 +288,25 @@ def secure_open_lock_file(project_root: Path, relative_ref: str) -> int:
             dir_fd=parent_fd,
         )
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            os.close(descriptor)
             raise V32SecureWriteOnceStoreError(
                 "V32_SECURE_STORE_FILE_REQUIRED"
             )
-        return descriptor
+        os.fsync(parent_fd)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        locked = True
+        _verify_open_lock_identity(
+            root,
+            relative_ref,
+            anchored_parent_fd=parent_fd,
+            anchored_file_fd=descriptor,
+        )
+        yield
+        _verify_open_lock_identity(
+            root,
+            relative_ref,
+            anchored_parent_fd=parent_fd,
+            anchored_file_fd=descriptor,
+        )
     except V32SecureWriteOnceStoreError:
         raise
     except OSError as exc:
@@ -193,7 +314,28 @@ def secure_open_lock_file(project_root: Path, relative_ref: str) -> int:
             "V32_SECURE_STORE_LOCK_INVALID"
         ) from exc
     finally:
-        os.close(parent_fd)
+        operations: list[tuple[str, Callable[[], None]]] = []
+        if locked:
+            operations.append(
+                ("LOCK_UN", lambda: fcntl.flock(descriptor, fcntl.LOCK_UN))
+            )
+        if descriptor >= 0:
+            operations.append(("LOCK_FD_CLOSE", lambda: os.close(descriptor)))
+        operations.append(("LOCK_PARENT_CLOSE", lambda: os.close(parent_fd)))
+        _cleanup_preserving_primary(operations)
+
+
+@contextmanager
+def secure_exclusive_lock_file(
+    project_root: Path, relative_ref: str
+) -> Iterator[None]:
+    """Serialize threads, then hold one anchored cross-process lock."""
+
+    root = _root(project_root)
+    relative = _relative(relative_ref)
+    with _process_lock_for(root, relative):
+        with _secure_exclusive_lock_file_anchored(root, relative):
+            yield
 
 
 def secure_read_bytes(
@@ -277,6 +419,7 @@ def secure_write_once_json(
                 raise V32SecureWriteOnceStoreError(
                     "V32_SECURE_STORE_WRITE_ONCE_CONFLICT"
                 )
+            os.fsync(parent_fd)
         else:
             temporary = f".{leaf}.{uuid.uuid4().hex}.tmp"
             descriptor: int | None = None
@@ -293,7 +436,9 @@ def secure_write_once_json(
                 )
                 with os.fdopen(descriptor, "wb", closefd=True) as handle:
                     descriptor = None
-                    handle.write(payload)
+                    written = handle.write(payload)
+                    if written != len(payload):
+                        raise OSError("V32_SECURE_STORE_SHORT_WRITE")
                     handle.flush()
                     os.fsync(handle.fileno())
                 try:
@@ -310,16 +455,20 @@ def secure_write_once_json(
                         raise V32SecureWriteOnceStoreError(
                             "V32_SECURE_STORE_WRITE_ONCE_CONFLICT"
                         )
-                os.fsync(parent_fd)
             finally:
+                operations: list[tuple[str, Callable[[], None]]] = []
                 if descriptor is not None:
-                    os.close(descriptor)
-                try:
-                    os.unlink(temporary, dir_fd=parent_fd)
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    pass
+                    operations.append(
+                        ("WRITE_ONCE_TEMP_FD_CLOSE", lambda: os.close(descriptor))
+                    )
+                operations.append(
+                    (
+                        "WRITE_ONCE_TEMP_UNLINK",
+                        lambda: _unlink_at_missing_ok(parent_fd, temporary),
+                    )
+                )
+                _cleanup_preserving_primary(operations)
+            os.fsync(parent_fd)
         readback = _read_at(parent_fd, leaf, missing_ok=False)
     except V32SecureWriteOnceStoreError:
         raise
@@ -328,7 +477,9 @@ def secure_write_once_json(
             "V32_SECURE_STORE_PUBLICATION_FAILED"
         ) from exc
     finally:
-        os.close(parent_fd)
+        _cleanup_preserving_primary(
+            [("WRITE_ONCE_PARENT_CLOSE", lambda: os.close(parent_fd))]
+        )
     if readback != payload:
         raise V32SecureWriteOnceStoreError(
             "V32_SECURE_STORE_READBACK_DRIFT"
@@ -404,7 +555,11 @@ def _ensure_relative_directory(base_fd: int, parts: tuple[str, ...]) -> int:
                     part, _DIRECTORY_OPEN_FLAGS, dir_fd=descriptor
                 )
             except FileNotFoundError:
-                os.mkdir(part, mode=0o700, dir_fd=descriptor)
+                try:
+                    os.mkdir(part, mode=0o700, dir_fd=descriptor)
+                except FileExistsError:
+                    pass
+                os.fsync(descriptor)
                 next_descriptor = os.open(
                     part, _DIRECTORY_OPEN_FLAGS, dir_fd=descriptor
                 )
@@ -427,7 +582,9 @@ def _write_new_payload_at(parent_fd: int, leaf: str, payload: bytes) -> None:
         )
         with os.fdopen(descriptor, "wb", closefd=True) as handle:
             descriptor = None
-            handle.write(payload)
+            written = handle.write(payload)
+            if written != len(payload):
+                raise OSError("V32_SECURE_STORE_BUNDLE_SHORT_WRITE")
             handle.flush()
             os.fsync(handle.fileno())
     except OSError as exc:
@@ -496,11 +653,23 @@ def _verify_bundle(
         )
 
 
-def _remove_directory_tree_at(parent_fd: int, name: str) -> None:
+def _remove_directory_tree_at(
+    parent_fd: int,
+    name: str,
+    *,
+    expected_identity: tuple[int, int] | None = None,
+) -> None:
     try:
         directory_fd = os.open(name, _DIRECTORY_OPEN_FLAGS, dir_fd=parent_fd)
     except FileNotFoundError:
         return
+    opened = os.fstat(directory_fd)
+    opened_identity = (opened.st_dev, opened.st_ino)
+    if expected_identity is not None and opened_identity != expected_identity:
+        os.close(directory_fd)
+        raise V32SecureWriteOnceStoreError(
+            "V32_SECURE_STORE_BUNDLE_STAGE_IDENTITY_CHANGED"
+        )
     try:
         for child in os.listdir(directory_fd):
             mode = os.stat(
@@ -512,10 +681,181 @@ def _remove_directory_tree_at(parent_fd: int, name: str) -> None:
                 os.unlink(child, dir_fd=directory_fd)
     finally:
         os.close(directory_fd)
+    verification_fd = _open_directory_at(parent_fd, name)
+    try:
+        verified = os.fstat(verification_fd)
+        if (verified.st_dev, verified.st_ino) != opened_identity:
+            raise V32SecureWriteOnceStoreError(
+                "V32_SECURE_STORE_BUNDLE_STAGE_IDENTITY_CHANGED"
+            )
+    finally:
+        os.close(verification_fd)
     os.rmdir(name, dir_fd=parent_fd)
 
 
-def secure_publish_json_directory_bundle(
+def _discover_recoverable_bundle_stage(
+    parent_fd: int,
+    *,
+    leaf: str,
+    expected_files: Mapping[str, bytes],
+    expected_directories: set[str],
+) -> tuple[str, tuple[int, int]] | None:
+    """Return one exact recoverable stage or discard one safe stale stage.
+
+    A stage name is controller-owned only when it has the exact UUID-hex shape
+    emitted below.  Multiple candidates, a non-directory candidate, an unsafe
+    object inside the directory, or any identity drift remain fail-closed.  A
+    directory whose complete anchored scan is merely partial or byte-different
+    is safe to remove and rebuild because it has never crossed the final-name
+    publication boundary.
+    """
+
+    prefix = f".{leaf}-stage-"
+    try:
+        candidates = sorted(
+            name for name in os.listdir(parent_fd) if name.startswith(prefix)
+        )
+    except OSError as exc:
+        raise V32SecureWriteOnceStoreError(
+            "V32_SECURE_STORE_BUNDLE_STAGE_UNSAFE"
+        ) from exc
+    if not candidates:
+        return None
+    if len(candidates) != 1:
+        raise V32SecureWriteOnceStoreError(
+            "V32_SECURE_STORE_BUNDLE_STAGE_AMBIGUOUS"
+        )
+    candidate = candidates[0]
+    suffix = candidate[len(prefix) :]
+    if len(suffix) != 32 or any(
+        character not in "0123456789abcdef" for character in suffix
+    ):
+        raise V32SecureWriteOnceStoreError(
+            "V32_SECURE_STORE_BUNDLE_STAGE_UNSAFE"
+        )
+    try:
+        candidate_stat = os.stat(
+            candidate, dir_fd=parent_fd, follow_symlinks=False
+        )
+    except OSError as exc:
+        raise V32SecureWriteOnceStoreError(
+            "V32_SECURE_STORE_BUNDLE_STAGE_UNSAFE"
+        ) from exc
+    if not stat.S_ISDIR(candidate_stat.st_mode):
+        raise V32SecureWriteOnceStoreError(
+            "V32_SECURE_STORE_BUNDLE_STAGE_UNSAFE"
+        )
+    candidate_fd = _open_directory_at(parent_fd, candidate)
+    identity = (candidate_stat.st_dev, candidate_stat.st_ino)
+    exact = False
+    try:
+        opened = os.fstat(candidate_fd)
+        if (opened.st_dev, opened.st_ino) != identity:
+            raise V32SecureWriteOnceStoreError(
+                "V32_SECURE_STORE_BUNDLE_STAGE_IDENTITY_CHANGED"
+            )
+        try:
+            _verify_bundle(
+                candidate_fd,
+                expected_files=expected_files,
+                expected_directories=expected_directories,
+            )
+            os.fsync(candidate_fd)
+            exact = True
+        except V32SecureWriteOnceStoreError as exc:
+            if str(exc) != "V32_SECURE_STORE_BUNDLE_CONFLICT":
+                raise
+    finally:
+        os.close(candidate_fd)
+    if exact:
+        return candidate, identity
+    _remove_directory_tree_at(
+        parent_fd,
+        candidate,
+        expected_identity=identity,
+    )
+    os.fsync(parent_fd)
+    return None
+
+
+def _adopt_recoverable_bundle_stage(
+    parent_fd: int,
+    *,
+    candidate: str,
+    candidate_identity: tuple[int, int],
+    leaf: str,
+    expected_files: Mapping[str, bytes],
+    expected_directories: set[str],
+) -> None:
+    """Publish one already complete stage and prove the same inode won."""
+
+    candidate_fd = _open_directory_at(parent_fd, candidate)
+    try:
+        reopened = os.fstat(candidate_fd)
+        if (reopened.st_dev, reopened.st_ino) != candidate_identity:
+            raise V32SecureWriteOnceStoreError(
+                "V32_SECURE_STORE_BUNDLE_STAGE_IDENTITY_CHANGED"
+            )
+        _verify_bundle(
+            candidate_fd,
+            expected_files=expected_files,
+            expected_directories=expected_directories,
+        )
+        os.fsync(candidate_fd)
+        try:
+            rename_directory_noreplace_at(
+                source_parent_fd=parent_fd,
+                source_name=candidate,
+                destination_parent_fd=parent_fd,
+                destination_name=leaf,
+            )
+        except FileExistsError:
+            # A non-cooperating writer won the final name.  Exclusive rename
+            # guarantees that its directory was not replaced; only an exact
+            # complete winner is replayable.
+            final_fd = _open_directory_at(parent_fd, leaf)
+            try:
+                _verify_bundle(
+                    final_fd,
+                    expected_files=expected_files,
+                    expected_directories=expected_directories,
+                )
+                os.fsync(final_fd)
+            finally:
+                os.close(final_fd)
+            _remove_directory_tree_at(
+                parent_fd,
+                candidate,
+                expected_identity=candidate_identity,
+            )
+            os.fsync(parent_fd)
+            return
+        except CanonicalContractError as exc:
+            raise V32SecureWriteOnceStoreError(
+                "V32_SECURE_STORE_BUNDLE_WRITE_FAILED"
+            ) from exc
+
+        final_fd = _open_directory_at(parent_fd, leaf)
+        try:
+            published = os.fstat(final_fd)
+            if (published.st_dev, published.st_ino) != candidate_identity:
+                raise V32SecureWriteOnceStoreError(
+                    "V32_SECURE_STORE_BUNDLE_STAGE_IDENTITY_CHANGED"
+                )
+            _verify_bundle(
+                final_fd,
+                expected_files=expected_files,
+                expected_directories=expected_directories,
+            )
+            os.fsync(final_fd)
+        finally:
+            os.close(final_fd)
+        os.fsync(parent_fd)
+    finally:
+        os.close(candidate_fd)
+
+
+def _secure_publish_json_directory_bundle_locked(
     project_root: Path,
     *,
     bundle_relative_ref: str,
@@ -602,11 +942,12 @@ def secure_publish_json_directory_bundle(
         row["inside"]: row["payload"] for row in prepared.values()
     }
     try:
-        stale_prefix = f".{leaf}-stage-"
-        if any(name.startswith(stale_prefix) for name in os.listdir(parent_fd)):
-            raise V32SecureWriteOnceStoreError(
-                "V32_SECURE_STORE_BUNDLE_INCOMPLETE_PRIOR_ATTEMPT"
-            )
+        recoverable_stage = _discover_recoverable_bundle_stage(
+            parent_fd,
+            leaf=leaf,
+            expected_files=expected_files,
+            expected_directories=expected_directories,
+        )
         try:
             final_fd = os.open(leaf, _DIRECTORY_OPEN_FLAGS, dir_fd=parent_fd)
         except FileNotFoundError:
@@ -618,8 +959,27 @@ def secure_publish_json_directory_bundle(
                     expected_files=expected_files,
                     expected_directories=expected_directories,
                 )
+                os.fsync(final_fd)
             finally:
                 os.close(final_fd)
+            if recoverable_stage is not None:
+                candidate, candidate_identity = recoverable_stage
+                _remove_directory_tree_at(
+                    parent_fd,
+                    candidate,
+                    expected_identity=candidate_identity,
+                )
+            os.fsync(parent_fd)
+        elif recoverable_stage is not None:
+            candidate, candidate_identity = recoverable_stage
+            _adopt_recoverable_bundle_stage(
+                parent_fd,
+                candidate=candidate,
+                candidate_identity=candidate_identity,
+                leaf=leaf,
+                expected_files=expected_files,
+                expected_directories=expected_directories,
+            )
         else:
             os.mkdir(stage, mode=0o700, dir_fd=parent_fd)
             stage_fd = _open_directory_at(parent_fd, stage)
@@ -644,29 +1004,51 @@ def secure_publish_json_directory_bundle(
                 os.fsync(stage_fd)
             finally:
                 os.close(stage_fd)
+            stage_stat = os.stat(stage, dir_fd=parent_fd, follow_symlinks=False)
+            stage_identity = (stage_stat.st_dev, stage_stat.st_ino)
             try:
-                os.rename(
-                    stage,
-                    leaf,
-                    src_dir_fd=parent_fd,
-                    dst_dir_fd=parent_fd,
+                rename_directory_noreplace_at(
+                    source_parent_fd=parent_fd,
+                    source_name=stage,
+                    destination_parent_fd=parent_fd,
+                    destination_name=leaf,
                 )
-            except OSError:
-                try:
-                    raced_fd = os.open(
-                        leaf, _DIRECTORY_OPEN_FLAGS, dir_fd=parent_fd
-                    )
-                except OSError:
-                    raise
+            except FileExistsError:
+                raced_fd = _open_directory_at(parent_fd, leaf)
                 try:
                     _verify_bundle(
                         raced_fd,
                         expected_files=expected_files,
                         expected_directories=expected_directories,
                     )
+                    os.fsync(raced_fd)
                 finally:
                     os.close(raced_fd)
-                _remove_directory_tree_at(parent_fd, stage)
+                _remove_directory_tree_at(
+                    parent_fd,
+                    stage,
+                    expected_identity=stage_identity,
+                )
+            except CanonicalContractError as exc:
+                raise V32SecureWriteOnceStoreError(
+                    "V32_SECURE_STORE_BUNDLE_WRITE_FAILED"
+                ) from exc
+            else:
+                published_fd = _open_directory_at(parent_fd, leaf)
+                try:
+                    published = os.fstat(published_fd)
+                    if (published.st_dev, published.st_ino) != stage_identity:
+                        raise V32SecureWriteOnceStoreError(
+                            "V32_SECURE_STORE_BUNDLE_STAGE_IDENTITY_CHANGED"
+                        )
+                    _verify_bundle(
+                        published_fd,
+                        expected_files=expected_files,
+                        expected_directories=expected_directories,
+                    )
+                    os.fsync(published_fd)
+                finally:
+                    os.close(published_fd)
             os.fsync(parent_fd)
         for relative_ref, row in prepared.items():
             if secure_read_bytes(root, relative_ref) != row["payload"]:
@@ -674,33 +1056,68 @@ def secure_publish_json_directory_bundle(
                     "V32_SECURE_STORE_BUNDLE_READBACK_DRIFT"
                 )
     except V32SecureWriteOnceStoreError:
-        try:
-            _remove_directory_tree_at(parent_fd, stage)
-        except OSError:
-            pass
+        _cleanup_preserving_primary(
+            [
+                (
+                    "BUNDLE_STAGE_REMOVE",
+                    lambda: _remove_directory_tree_at(parent_fd, stage),
+                )
+            ]
+        )
         raise
     except OSError as exc:
-        try:
-            _remove_directory_tree_at(parent_fd, stage)
-        except OSError:
-            pass
+        _cleanup_preserving_primary(
+            [
+                (
+                    "BUNDLE_STAGE_REMOVE",
+                    lambda: _remove_directory_tree_at(parent_fd, stage),
+                )
+            ]
+        )
         raise V32SecureWriteOnceStoreError(
             "V32_SECURE_STORE_BUNDLE_WRITE_FAILED"
         ) from exc
     finally:
-        os.close(parent_fd)
+        _cleanup_preserving_primary(
+            [("BUNDLE_PARENT_CLOSE", lambda: os.close(parent_fd))]
+        )
     return {
         relative_ref: dict(row["binding"])
         for relative_ref, row in prepared.items()
     }
 
 
+def secure_publish_json_directory_bundle(
+    project_root: Path,
+    *,
+    bundle_relative_ref: str,
+    documents: list[Mapping[str, Any]],
+) -> dict[str, dict[str, str]]:
+    """Serialize helper writers before the anchored directory publication."""
+
+    root = _root(project_root)
+    bundle_ref = _relative(bundle_relative_ref)
+    bundle_path = PurePosixPath(bundle_ref)
+    lock_name = f".{bundle_path.name}.v32-bundle-publish.lock"
+    lock_ref = (
+        lock_name
+        if bundle_path.parent.as_posix() == "."
+        else f"{bundle_path.parent.as_posix()}/{lock_name}"
+    )
+    with secure_exclusive_lock_file(root, lock_ref):
+        return _secure_publish_json_directory_bundle_locked(
+            root,
+            bundle_relative_ref=bundle_ref,
+            documents=documents,
+        )
+
+
 __all__ = [
     "V32SecureWriteOnceStoreError",
     "secure_binding_for_existing_document",
     "secure_ensure_directory",
+    "secure_exclusive_lock_file",
     "secure_load_json_document",
-    "secure_open_lock_file",
     "secure_preflight_write_once_json",
     "secure_publish_json_directory_bundle",
     "secure_read_bytes",

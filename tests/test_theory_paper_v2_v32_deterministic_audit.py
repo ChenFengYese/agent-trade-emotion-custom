@@ -15,6 +15,7 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import (
     self_digest,
 )
 from trade_system.theory_paper_v2.domain.v32_cycle_audit_narrative import (
+    DIRECTORY_DIGEST_FIELD,
     REQUIRED_SECTION_IDS,
     verify_v32_cycle_audit_narrative_bundle_v1,
 )
@@ -150,6 +151,55 @@ class V32DeterministicAuditTests(unittest.TestCase):
             **arguments, sealed_sources=[second, first]
         )
         self.assertEqual(left, right)
+
+    def test_legacy_exact_layout_replays_the_original_public_bundle(self) -> None:
+        bundle = compose_v32_deterministic_boundary_audit_v1(
+            narrative_id="legacy-audit-1",
+            run_id=RUN_ID,
+            cycle_index=1,
+            boundary_type="ACCEPTANCE",
+            boundary_sealed_at="2026-08-08T01:00:00Z",
+            generated_at="2026-08-08T01:00:01Z",
+            sealed_sources=[_source()],
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = (
+                root
+                / "v32-authorized-revisions-v1"
+                / RUN_ID
+                / "cycles"
+                / "0001"
+                / "audit"
+                / "acceptance"
+            )
+            shard_root = base / "shards"
+            shard_root.mkdir(parents=True)
+            directory_document = bundle["directory"]
+            (
+                base / f"{directory_document[DIRECTORY_DIGEST_FIELD]}.json"
+            ).write_bytes(canonical_bytes(directory_document) + b"\n")
+            for index, shard in enumerate(bundle["shards"]):
+                (shard_root / f"{index:04d}.json").write_bytes(
+                    canonical_bytes(shard) + b"\n"
+                )
+
+            store = LocalV32AuthorizedRevisionStore(root)
+            self.assertEqual(
+                {"directory": bundle["directory"], "shards": bundle["shards"]},
+                store.load_audit_bundle(
+                    run_id=RUN_ID,
+                    cycle_index=1,
+                    boundary_type="ACCEPTANCE",
+                ),
+            )
+            (shard_root / "unexpected.json").write_text("{}\n", encoding="utf-8")
+            with self.assertRaises(V32AuthorizedRevisionStoreError):
+                store.load_audit_bundle(
+                    run_id=RUN_ID,
+                    cycle_index=1,
+                    boundary_type="ACCEPTANCE",
+                )
 
     def test_tamper_private_reasoning_and_preboundary_time_fail(self) -> None:
         source = _source()

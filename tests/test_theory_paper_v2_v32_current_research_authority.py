@@ -33,6 +33,7 @@ from trade_system.theory_paper_v2.domain.governance.v32_authorization import (
     TARGET_PHASE_PROFILE,
     TARGET_PROFILE,
     THEORY_APPROVAL_DIGEST_FIELD,
+    V32AuthorizationError,
     build_v32_actual_capability_receipt_v1,
     build_v32_authority_v1,
     build_v32_authorization_receipt_v1,
@@ -41,7 +42,9 @@ from trade_system.theory_paper_v2.domain.governance.v32_authorization import (
     build_v32_qualification_gate_evidence_v1,
     build_v32_qualification_retirement_receipt_v1,
     build_v32_runtime_manifest_v1,
+    build_v32_runtime_manifest_v2,
     build_v32_theory_approval_receipt_v1,
+    verify_v32_runtime_manifest,
 )
 from trade_system.theory_paper_v2.application.v32_authorized_revision_orchestration import (
     SUPPORT_BUNDLE_DIGEST_FIELD,
@@ -52,11 +55,16 @@ from trade_system.theory_paper_v2.domain.governance.v32_workspace_freeze import 
     build_v32_workspace_freeze_receipt_v1,
     build_v32_workspace_freeze_receipt_v1_1,
 )
+from trade_system.theory_paper_v2.domain.governance.v311_fresh_process_trace_v2 import (
+    build_v311_fresh_process_trace_receipt_v2,
+)
 from trade_system.theory_paper_v2.domain.governance.v32_postcommit_regression import (
     qualification_support_paths_v1,
 )
 from trade_system.theory_paper_v2.domain.governance.v32_preflight_gate_subject import (
     DIGEST_FIELD as PREFLIGHT_SUBJECT_DIGEST_FIELD,
+    FAILED_CONTEXT_CAPACITY_SUBJECT_DIGESTS,
+    FAILED_MATERIALIZATION_SUBJECT_DIGESTS,
     FAILED_PRE_NETWORK_SUBJECT_DIGESTS,
     GATE_ANCHOR_ROLES,
     GATE_IMPLEMENTATION_PATHS,
@@ -66,6 +74,10 @@ from trade_system.theory_paper_v2.domain.governance.v32_preflight_gate_subject i
     verify_v32_typed_preflight_gate_subject_v1,
 )
 from trade_system.theory_paper_v2.domain.governance.v32_qualification_identity import (
+    FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID,
+    FAILED_V32_CONTEXT_CAPACITY_TARGET_RUN_ID,
+    FAILED_V32_MATERIALIZATION_QUALIFICATION_RUN_ID,
+    FAILED_V32_MATERIALIZATION_TARGET_RUN_ID,
     FAILED_V32_QUALIFICATION_RUN_ID,
     FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID,
     FAILED_V32_PUBLIC_SOURCE_TARGET_RUN_ID,
@@ -385,9 +397,16 @@ def build_fixture(
     contract_mismatch_key: str | None = None,
     semantic_drift_key: str | None = None,
     legacy_workspace: bool = False,
+    runtime_manifest_version: int = 2,
+    fresh_trace_completed_at: str = "2026-08-06T23:58:01Z",
+    theory_bytes: bytes | None = None,
 ) -> dict:
     theory_ref = "CURRENT_RESEARCH_THEORY_v3_2_DYNAMIC_AGGRESSIVE.md"
-    theory_bytes = "# V3.2\n\npublic-only non-executable theory\n".encode()
+    theory_bytes = (
+        "# V3.2\n\npublic-only non-executable theory\n".encode()
+        if theory_bytes is None
+        else theory_bytes
+    )
     (root / theory_ref).write_bytes(theory_bytes)
     theory_sha = hashlib.sha256(theory_bytes).hexdigest()
     theory_semantic_document = build_v32_theory_semantic_document_v1(
@@ -458,6 +477,24 @@ def build_fixture(
         )
     roots = tuple(sorted({"runtime/probe.py", *PRODUCTION_ROOT_PATHS}))
     trace = roots
+    fresh_process_trace = build_v311_fresh_process_trace_receipt_v2(
+        trace_id="v32-current-loader-fixture-trace",
+        started_at="2026-08-06T23:58:00Z",
+        completed_at=fresh_trace_completed_at,
+        parent_pid=200,
+        worker_pid=201,
+        invocation_nonce="fixture-nonce",
+        echoed_nonce="fixture-nonce",
+        python_executable="/opt/homebrew/bin/python3.12",
+        python_version="3.12-fixture",
+        production_root_paths=roots,
+        imported_root_modules=tuple(
+            sorted(f"trace_root_{index}" for index, _ in enumerate(roots))
+        ),
+        observed_project_python_paths=trace,
+        stderr_sha256=hashlib.sha256(b"").hexdigest(),
+        stderr_empty=True,
+    )
     implementation_bindings = build_v31_runtime_closure_bindings_v2(
         project_root=root,
         production_root_paths=roots,
@@ -537,6 +574,13 @@ def build_fixture(
     workspace_binding = write_document(
         root, f"{AUTHORITY_ROOT}/support/workspace-freeze.json", workspace
     )
+    fresh_process_trace_binding = None
+    if runtime_manifest_version == 2:
+        fresh_process_trace_binding = write_document(
+            root,
+            f"{AUTHORITY_ROOT}/support/fresh-process-trace.json",
+            fresh_process_trace,
+        )
 
     association = build_v32_association_preregistration(
         run_scope_id=TARGET_RUN,
@@ -737,7 +781,12 @@ def build_fixture(
     approval_binding = write_document(
         root, f"{AUTHORITY_ROOT}/theory-approval.json", approval
     )
-    manifest = build_v32_runtime_manifest_v1(
+    manifest_builder = (
+        build_v32_runtime_manifest_v2
+        if runtime_manifest_version == 2
+        else build_v32_runtime_manifest_v1
+    )
+    manifest_kwargs = dict(
         manifest_id="v32-manifest-fixture",
         created_at="2026-08-07T00:03:00Z",
         runtime_frozen_at="2026-08-07T00:01:00Z",
@@ -751,6 +800,11 @@ def build_fixture(
         fresh_trace_paths=trace,
         implementation_bindings=implementation_bindings,
     )
+    if runtime_manifest_version == 2:
+        manifest_kwargs["fresh_process_trace_binding"] = (
+            fresh_process_trace_binding
+        )
+    manifest = manifest_builder(**manifest_kwargs)
     manifest_binding = write_document(
         root, f"{AUTHORITY_ROOT}/runtime-manifest.json", manifest
     )
@@ -1093,6 +1147,83 @@ class V32CurrentResearchAuthorityTests(unittest.TestCase):
         self.assertNotIn("q0_q8_evidence_bindings", projected)
         self.assertEqual(before, after)
 
+    def test_legacy_v1_manifest_replays_without_synthetic_fresh_trace_receipt(self) -> None:
+        root = Path(tempfile.mkdtemp(dir=self.temp.name))
+        fixture = build_fixture(root, runtime_manifest_version=1)
+        trace_path = root / AUTHORITY_ROOT / "support/fresh-process-trace.json"
+        self.assertFalse(trace_path.exists())
+
+        projected = self.load(root, fixture)
+
+        self.assertEqual("1.0.0", projected["manifest"]["schema_version"])
+        self.assertNotIn("fresh_process_trace_binding", projected["manifest"])
+        self.assertFalse(trace_path.exists())
+
+    def test_manifest_router_rejects_schema_and_version_shape_mismatch(self) -> None:
+        v2_manifest = self.fixture["manifest"]
+        self.assertEqual(
+            v2_manifest[RUNTIME_MANIFEST_DIGEST_FIELD],
+            verify_v32_runtime_manifest(v2_manifest),
+        )
+
+        v2_shape_claiming_v1 = copy.deepcopy(v2_manifest)
+        v2_shape_claiming_v1["schema_version"] = "1.0.0"
+        v2_shape_claiming_v1 = self_digest(
+            v2_shape_claiming_v1, RUNTIME_MANIFEST_DIGEST_FIELD
+        )
+        with self.assertRaises(V32AuthorizationError):
+            verify_v32_runtime_manifest(v2_shape_claiming_v1)
+
+        wrong_schema_family = copy.deepcopy(v2_manifest)
+        wrong_schema_family["schema_id"] = "theory_paper_v32_runtime_manifest_v2"
+        wrong_schema_family = self_digest(
+            wrong_schema_family, RUNTIME_MANIFEST_DIGEST_FIELD
+        )
+        with self.assertRaisesRegex(
+            V32AuthorizationError, "V32_MANIFEST_SCHEMA_UNSUPPORTED"
+        ):
+            verify_v32_runtime_manifest(wrong_schema_family)
+
+        unknown_version = copy.deepcopy(v2_manifest)
+        unknown_version["schema_version"] = "3.0.0"
+        unknown_version = self_digest(
+            unknown_version, RUNTIME_MANIFEST_DIGEST_FIELD
+        )
+        with self.assertRaisesRegex(
+            V32AuthorizationError, "V32_MANIFEST_VERSION_UNSUPPORTED"
+        ):
+            verify_v32_runtime_manifest(unknown_version)
+
+    def test_v2_full_loaders_reject_trace_completed_after_workspace_observation(self) -> None:
+        root = Path(tempfile.mkdtemp(dir=self.temp.name))
+        fixture = build_fixture(
+            root,
+            fresh_trace_completed_at="2026-08-07T00:00:01Z",
+        )
+        with patch(
+            f"{LOADER_MODULE}.load_v31_active_authorization_chain",
+            return_value=fixture["legacy_chain"],
+        ), patch(
+            f"{LOADER_MODULE}.load_v311_legacy_failure_evidence_v2",
+            return_value=fixture["legacy_failure"],
+        ):
+            with self.assertRaisesRegex(
+                V32CurrentResearchAuthorityError, "V32_CHRONOLOGY_INVALID"
+            ):
+                load_v32_qualification_phase_a_authority(
+                    root,
+                    expected_target_run_id=TARGET_RUN,
+                    expected_qualification_run_id=QUALIFICATION_RUN,
+                )
+            with self.assertRaisesRegex(
+                V32CurrentResearchAuthorityError, "V32_CHRONOLOGY_INVALID"
+            ):
+                load_v32_current_research_authority(
+                    root,
+                    expected_run_id=TARGET_RUN,
+                    capability_verifiers=fixture_capability_verifiers(),
+                )
+
     def test_phase_a_loader_replays_complete_read_only_qualification_base(self) -> None:
         before = {
             path.relative_to(self.root).as_posix(): path.read_bytes()
@@ -1139,6 +1270,9 @@ class V32CurrentResearchAuthorityTests(unittest.TestCase):
             "revision_component": self.fixture["revision_component_bindings"][
                 "context_compaction_policy"
             ]["relative_ref"],
+            "fresh_process_trace_receipt": manifest[
+                "fresh_process_trace_binding"
+            ]["path"],
             "transitive_non_entry_implementation": transitive_non_entry,
         }
         side_effect_names = (
@@ -1226,6 +1360,7 @@ class V32CurrentResearchAuthorityTests(unittest.TestCase):
                 qualification_run_id=QUALIFICATION_RUN,
                 stage="PROPOSAL",
                 expected_request_digest="not-opened",
+                expected_current_codex_presentation_digest="0" * 64,
                 payload_utf8="not-written",
             ),
             "finalize": lambda: qualification_composition.finalize_v32_target_authority_from_completed_qualification_v1(
@@ -1400,6 +1535,41 @@ class V32CurrentResearchAuthorityTests(unittest.TestCase):
                         verify_v32_typed_preflight_gate_subject_v1(
                             historical
                         ),
+                    )
+
+        for qualification_id, target_id, expected_digests in (
+            (
+                FAILED_V32_MATERIALIZATION_QUALIFICATION_RUN_ID,
+                FAILED_V32_MATERIALIZATION_TARGET_RUN_ID,
+                FAILED_MATERIALIZATION_SUBJECT_DIGESTS,
+            ),
+            (
+                FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID,
+                FAILED_V32_CONTEXT_CAPACITY_TARGET_RUN_ID,
+                FAILED_CONTEXT_CAPACITY_SUBJECT_DIGESTS,
+            ),
+        ):
+            historical_root = (
+                Path(__file__).resolve().parents[1]
+                / ".runtime/v32/qualifications"
+                / qualification_id
+                / "qualification/subjects"
+            )
+            if not historical_root.is_dir():
+                continue
+            for historical_gate, expected_digest in expected_digests.items():
+                with self.subTest(
+                    qualification_id=qualification_id,
+                    historical_gate=historical_gate,
+                ):
+                    historical = load_json_strict(
+                        historical_root / f"{historical_gate.lower()}.json"
+                    )
+                    self.assertEqual(qualification_id, historical["run_id"])
+                    self.assertEqual(target_id, historical["target_run_id"])
+                    self.assertEqual(
+                        expected_digest,
+                        verify_v32_typed_preflight_gate_subject_v1(historical),
                     )
 
     def test_full_loader_requires_and_invokes_all_owning_replayers(self) -> None:

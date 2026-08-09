@@ -8,6 +8,7 @@ registries are selected inside this composition root.
 from __future__ import annotations
 
 from pathlib import Path
+import secrets
 from typing import Any, Mapping
 
 from ..application.v32_actual_capability_qualification_controller import (
@@ -23,8 +24,13 @@ from ..domain.governance.v32_qualification_identity import (
 )
 from ..domain.v32_current_root_agent_mailbox import (
     CHECKPOINT_DIGEST_FIELD as MAILBOX_CHECKPOINT_DIGEST_FIELD,
+    CURRENT_CODEX_PRESENTATION_DIGEST_FIELD,
     REQUEST_DIGEST_FIELD,
+    build_v32_current_codex_presentation_envelope_v1,
+    build_v32_current_root_agent_mailbox_claim_v1,
+    claim_v32_current_root_agent_mailbox_request_v1,
 )
+from ..domain.contracts.canonical import self_digest, verify_self_digest
 from ..domain.v32_cycle_source_admission import build_v32_active_authority_projection
 from ..infrastructure.authority.v32_actual_capability_attempt_ports import (
     V32CurrentCodexQualificationAttemptPort,
@@ -62,8 +68,18 @@ from ..infrastructure.authority.v32_postcommit_regression import (
     V32PostCommitRegressionInfrastructureError,
     run_v32_postcommit_regressions_once_v1,
 )
+from ..infrastructure.authority.v32_secure_write_once_store import (
+    V32SecureWriteOnceStoreError,
+    secure_load_json_document,
+    secure_read_bytes,
+    secure_write_once_json,
+)
+from ..infrastructure.authority.v311_fresh_process_trace_v2 import (
+    collect_v311_fresh_process_trace_v2,
+)
 from ..infrastructure.v32_current_root_agent_mailbox import (
     LocalV32CurrentRootAgentMailbox,
+    V32CurrentRootAgentMailboxStoreError,
 )
 from ..infrastructure.v32_cycle_source_admission_store import (
     LocalV32CycleSourceAdmissionStore,
@@ -106,6 +122,20 @@ _PUBLIC_HTTPS_LOCALIZATION_ADAPTER = {
     "changes_data_timing": False,
     "changes_authority_boundary": False,
 }
+_PHASE_A_INTENT_BASE = ".runtime/v32/qualification-phase-a-intents"
+_PHASE_A_INTENT_SCHEMA_ID = "theory_paper_v32_phase_a_materialization_intent_v1"
+_PHASE_A_INTENT_DIGEST_FIELD = "phase_a_materialization_intent_digest"
+_PHASE_A_TIME_KEYS = (
+    "workspace_observed_at",
+    "support_frozen_at",
+    "runtime_frozen_at",
+    "approved_at",
+    "manifest_created_at",
+    "qualification_gate_evaluated_at",
+    "qualification_phase_evaluated_at",
+    "qualification_authorization_issued_at",
+    "qualification_authority_recorded_at",
+)
 
 
 def _ids(target_run_id: str, qualification_run_id: str) -> tuple[str, str]:
@@ -296,6 +326,88 @@ def _replay_controller_before_agent_v1(
     return checkpoint, evidence
 
 
+def _phase_a_intent_ref(qualification_run_id: str) -> str:
+    return f"{_PHASE_A_INTENT_BASE}/{qualification_run_id}.json"
+
+
+def _verify_phase_a_intent_v1(
+    document: Mapping[str, Any],
+    *,
+    target_run_id: str,
+    qualification_run_id: str,
+    runtime_root: str,
+) -> None:
+    expected_fields = {
+        "schema_id",
+        "schema_version",
+        "target_run_id",
+        "qualification_run_id",
+        "runtime_root_relative_ref",
+        "fresh_process_trace_receipt",
+        "phase_times",
+        "recovery_policy",
+        "network_calls",
+        "authority_boundary",
+        _PHASE_A_INTENT_DIGEST_FIELD,
+    }
+    try:
+        verify_self_digest(document, _PHASE_A_INTENT_DIGEST_FIELD)
+    except (TypeError, ValueError) as exc:
+        raise V32QualificationCompositionError(
+            "V32_QUALIFICATION_PHASE_A_INTENT_INVALID"
+        ) from exc
+    phase_times = document.get("phase_times")
+    if (
+        set(document) != expected_fields
+        or document.get("schema_id") != _PHASE_A_INTENT_SCHEMA_ID
+        or document.get("schema_version") != "1.0.0"
+        or document.get("target_run_id") != target_run_id
+        or document.get("qualification_run_id") != qualification_run_id
+        or document.get("runtime_root_relative_ref") != runtime_root
+        or not isinstance(document.get("fresh_process_trace_receipt"), Mapping)
+        or not isinstance(phase_times, Mapping)
+        or set(phase_times) != set(_PHASE_A_TIME_KEYS)
+        or not all(
+            isinstance(phase_times.get(key), str) and phase_times.get(key)
+            for key in _PHASE_A_TIME_KEYS
+        )
+        or document.get("recovery_policy")
+        != "REPLAY_EXACT_SEALED_INPUTS_WITHOUT_NEW_TRACE_OR_CLOCK"
+        or document.get("network_calls") != 0
+        or document.get("authority_boundary")
+        != "PUBLIC_LOCAL_NON_EXECUTABLE"
+    ):
+        raise V32QualificationCompositionError(
+            "V32_QUALIFICATION_PHASE_A_INTENT_INVALID"
+        )
+
+
+def _replayed_phase_a_result(
+    *, target_run_id: str, qualification_run_id: str
+) -> Mapping[str, Any]:
+    try:
+        replay = load_v32_qualification_phase_a_authority(
+            PROJECT_ROOT,
+            expected_target_run_id=target_run_id,
+            expected_qualification_run_id=qualification_run_id,
+        )
+    except V32CurrentResearchAuthorityError as exc:
+        raise V32QualificationCompositionError(
+            f"V32_QUALIFICATION_PHASE_A_FULL_REPLAY_FAILED:{exc}"
+        ) from exc
+    return {
+        **replay,
+        "status": "QUALIFICATION_AUTHORITY_READY",
+        "support_document_bindings": replay["runtime_manifest"][
+            "support_document_bindings"
+        ],
+        "current_pointer_written": False,
+        "network_calls": 0,
+        "authority_boundary": "PUBLIC_LOCAL_NON_EXECUTABLE",
+        "phase_a_recovery_status": "EXISTING_FULL_REPLAY",
+    }
+
+
 def prepare_v32_qualification_from_committed_workspace_v1(
     *, target_run_id: str, qualification_run_id: str
 ) -> Mapping[str, Any]:
@@ -303,14 +415,69 @@ def prepare_v32_qualification_from_committed_workspace_v1(
 
     target, qualification = _ids(target_run_id, qualification_run_id)
     paths = _runtime_paths(qualification)
-    clock = build_v32_system_clock_v1()
-    keys = (
-        "workspace_observed_at", "support_frozen_at", "runtime_frozen_at",
-        "approved_at", "manifest_created_at", "qualification_gate_evaluated_at",
-        "qualification_phase_evaluated_at", "qualification_authorization_issued_at",
-        "qualification_authority_recorded_at",
+    runtime_path = PROJECT_ROOT.joinpath(*Path(paths["root"]).parts)
+    if runtime_path.exists() or runtime_path.is_symlink():
+        return _replayed_phase_a_result(
+            target_run_id=target,
+            qualification_run_id=qualification,
+        )
+
+    intent_ref = _phase_a_intent_ref(qualification)
+    try:
+        intent_exists = (
+            secure_read_bytes(PROJECT_ROOT, intent_ref, missing_ok=True)
+            is not None
+        )
+        if intent_exists:
+            intent = secure_load_json_document(PROJECT_ROOT, intent_ref)
+        else:
+            fresh_process_trace = collect_v311_fresh_process_trace_v2(
+                project_root=PROJECT_ROOT,
+                python_executable=Path("/opt/homebrew/bin/python3.12"),
+                trace_id=f"{qualification}-fresh-trace",
+                invocation_nonce=secrets.token_hex(32),
+                production_root_paths=PRODUCTION_ROOT_PATHS,
+            )
+            clock = build_v32_system_clock_v1()
+            times = {key: clock() for key in _PHASE_A_TIME_KEYS}
+            intent = self_digest(
+                {
+                    "schema_id": _PHASE_A_INTENT_SCHEMA_ID,
+                    "schema_version": "1.0.0",
+                    "target_run_id": target,
+                    "qualification_run_id": qualification,
+                    "runtime_root_relative_ref": paths["root"],
+                    "fresh_process_trace_receipt": dict(fresh_process_trace),
+                    "phase_times": times,
+                    "recovery_policy": (
+                        "REPLAY_EXACT_SEALED_INPUTS_WITHOUT_NEW_TRACE_OR_CLOCK"
+                    ),
+                    "network_calls": 0,
+                    "authority_boundary": "PUBLIC_LOCAL_NON_EXECUTABLE",
+                },
+                _PHASE_A_INTENT_DIGEST_FIELD,
+            )
+            secure_write_once_json(
+                PROJECT_ROOT,
+                intent_ref,
+                intent,
+                digest_field=_PHASE_A_INTENT_DIGEST_FIELD,
+            )
+            intent = secure_load_json_document(PROJECT_ROOT, intent_ref)
+    except (OSError, TypeError, ValueError, V32SecureWriteOnceStoreError) as exc:
+        if isinstance(exc, V32QualificationCompositionError):
+            raise
+        raise V32QualificationCompositionError(
+            "V32_QUALIFICATION_PHASE_A_INTENT_FAILED"
+        ) from exc
+    _verify_phase_a_intent_v1(
+        intent,
+        target_run_id=target,
+        qualification_run_id=qualification,
+        runtime_root=paths["root"],
     )
-    times = {key: clock() for key in keys}
+    fresh_process_trace = intent["fresh_process_trace_receipt"]
+    times = intent["phase_times"]
     prepared = prepare_v32_qualification_authority(
         project_root=PROJECT_ROOT,
         runtime_root_relative_ref=paths["root"],
@@ -318,7 +485,7 @@ def prepare_v32_qualification_from_committed_workspace_v1(
         qualification_run_id=qualification,
         theory_relative_ref=THEORY_REF,
         phase_times=times,
-        fresh_trace_paths=PRODUCTION_ROOT_PATHS,
+        fresh_process_trace_receipt=fresh_process_trace,
         public_network_status="UNKNOWN",
         codex_delivery_status="UNKNOWN",
         automation_status="UNKNOWN",
@@ -326,7 +493,12 @@ def prepare_v32_qualification_from_committed_workspace_v1(
         localization_adapters=(_PUBLIC_HTTPS_LOCALIZATION_ADAPTER,),
     )
     _assert_namespace(qualification)
-    return prepared
+    return {
+        **prepared,
+        "phase_a_recovery_status": (
+            "RECOVERED_SEALED_INPUTS" if intent_exists else "CREATED_SEALED_INPUTS"
+        ),
+    }
 
 
 def run_v32_postcommit_regressions_for_qualification_once_v1(
@@ -631,35 +803,38 @@ def read_and_claim_v32_qualification_agent_request_v1(
         raise V32QualificationCompositionError(
             "V32_QUALIFICATION_CURRENT_CODEX_RESERVATION_DRIFT"
         )
-    boundary_at = build_v32_system_clock_v1()()
-    verify_v32_current_codex_attempt_time_v1(
-        qualification_authority=authority,
-        reservation=current_attempt["reservation"],
-        observed_at=boundary_at,
-    )
     mailbox = LocalV32CurrentRootAgentMailbox(
         PROJECT_ROOT / paths["mailbox"]
     )
     checkpoint = mailbox.load_checkpoint(run_id=qualification_run_id, cycle_index=1)
     pending = mailbox.next_pending_request(run_id=qualification_run_id, cycle_index=1)
-    if (
-        pending is None
-        or pending.get("stage_status") != "REQUESTED"
-        or pending.get("next_action") != "CURRENT_ROOT_CODEX_CLAIM"
-    ):
+    if pending is None:
         raise V32QualificationCompositionError("V32_QUALIFICATION_AGENT_REQUEST_NOT_READY")
-    claimed = mailbox.claim_request(
-        run_id=qualification_run_id,
-        cycle_index=1,
-        stage=str(pending["stage"]),
-        expected_checkpoint_digest=checkpoint[MAILBOX_CHECKPOINT_DIGEST_FIELD],
-        claimed_at=boundary_at,
+    valid_pending = (
+        pending.get("stage_status") == "REQUESTED"
+        and pending.get("next_action") == "CURRENT_ROOT_CODEX_CLAIM"
+    ) or (
+        pending.get("stage_status") == "CLAIMED"
+        and pending.get("next_action")
+        == "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY"
     )
-    chain = mailbox.load_stage_chain(
+    if not valid_pending:
+        raise V32QualificationCompositionError("V32_QUALIFICATION_AGENT_REQUEST_NOT_READY")
+    chain_before = mailbox.load_stage_chain(
         run_id=qualification_run_id, cycle_index=1, stage=str(pending["stage"])
     )
+    if (
+        chain_before.get("stage_status") != pending.get("stage_status")
+        or chain_before.get("checkpoint_digest")
+        != checkpoint.get(MAILBOX_CHECKPOINT_DIGEST_FIELD)
+        or chain_before.get("request") != pending.get("request")
+        or chain_before.get("claim") != pending.get("claim")
+    ):
+        raise V32QualificationCompositionError(
+            "V32_QUALIFICATION_AGENT_REQUEST_CHAIN_INVALID"
+        )
     authority_packet = (
-        chain["canonical_packet_original"]
+        chain_before["canonical_packet_original"]
         if pending["stage"] == "PROPOSAL"
         else mailbox.load_stage_chain(
             run_id=qualification_run_id, cycle_index=1, stage="PROPOSAL"
@@ -667,17 +842,84 @@ def read_and_claim_v32_qualification_agent_request_v1(
     )
     if authority_packet.get("authority_document") != authority:
         raise V32QualificationCompositionError("V32_QUALIFICATION_AGENT_AUTHORITY_DRIFT")
-    result = {
-        **claimed,
-        "input_materials": {
-            "canonical_packet_original": chain["canonical_packet_original"],
-            "lossless_context_package": chain["lossless_context_package"],
-            "ordered_delivery_units": chain[
-                "ordered_agent_input_delivery_units"
+    request = pending["request"]
+    orphan_claim = chain_before.get("claim")
+    if pending["stage_status"] == "CLAIMED":
+        if not isinstance(orphan_claim, Mapping):
+            raise V32QualificationCompositionError(
+                "V32_QUALIFICATION_AGENT_CLAIMED_REPLAY_INVALID"
+            )
+        claim_at = str(orphan_claim["claimed_at"])
+        verify_v32_current_codex_attempt_time_v1(
+            qualification_authority=authority,
+            reservation=current_attempt["reservation"],
+            observed_at=claim_at,
+        )
+        result = build_v32_current_codex_presentation_envelope_v1(
+            mailbox_checkpoint=checkpoint,
+            request=request,
+            claim=orphan_claim,
+            lossless_context_package=chain_before[
+                "lossless_context_package"
             ],
+            control_context={
+                "presentation_kind": "QUALIFICATION_AGENT_CLAIM",
+                "stage": pending["stage"],
+                "stage_status": "CLAIMED",
+                "next_action": "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY",
+            },
+        )
+        _assert_namespace(qualification_run_id)
+        return result
+    if orphan_claim is None:
+        claim_at = str(build_v32_system_clock_v1()())
+        preview_claim = build_v32_current_root_agent_mailbox_claim_v1(
+            request=request, claimed_at=claim_at
+        )
+    elif isinstance(orphan_claim, Mapping):
+        # The immutable claim may have reached disk before the checkpoint CAS.
+        # Recovery must use those first bytes and their original boundary time;
+        # a new wall-clock value would create a conflicting second claim.
+        preview_claim = dict(orphan_claim)
+        claim_at = str(preview_claim["claimed_at"])
+    else:
+        raise V32QualificationCompositionError(
+            "V32_QUALIFICATION_AGENT_ORPHAN_CLAIM_INVALID"
+        )
+    verify_v32_current_codex_attempt_time_v1(
+        qualification_authority=authority,
+        reservation=current_attempt["reservation"],
+        observed_at=claim_at,
+    )
+    preview_checkpoint = claim_v32_current_root_agent_mailbox_request_v1(
+        checkpoint=checkpoint,
+        request=request,
+        claim=preview_claim,
+    )
+    result = build_v32_current_codex_presentation_envelope_v1(
+        mailbox_checkpoint=preview_checkpoint,
+        request=request,
+        claim=preview_claim,
+        lossless_context_package=chain_before["lossless_context_package"],
+        control_context={
+            "presentation_kind": "QUALIFICATION_AGENT_CLAIM",
+            "stage": pending["stage"],
+            "stage_status": "CLAIMED",
+            "next_action": "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY",
         },
-    }
+    )
+    # Namespace replay and every authority/presentation check are complete
+    # before the sole durable CAS.  After this call returns, the mailbox store
+    # owns verification and exact-tail recovery; this composition performs no
+    # fallible reread that could report failure after a successful mutation.
     _assert_namespace(qualification_run_id)
+    mailbox.claim_request(
+        run_id=qualification_run_id,
+        cycle_index=1,
+        stage=str(pending["stage"]),
+        expected_checkpoint_digest=checkpoint[MAILBOX_CHECKPOINT_DIGEST_FIELD],
+        claimed_at=claim_at,
+    )
     return result
 
 
@@ -687,6 +929,7 @@ def submit_v32_qualification_agent_delivery_v1(
     qualification_run_id: str,
     stage: str,
     expected_request_digest: str,
+    expected_current_codex_presentation_digest: str,
     payload_utf8: str,
 ) -> Mapping[str, Any]:
     """Submit one current-Codex UTF-8 delivery to the already claimed request."""
@@ -713,30 +956,144 @@ def submit_v32_qualification_agent_delivery_v1(
         raise V32QualificationCompositionError(
             "V32_QUALIFICATION_CURRENT_CODEX_RESERVATION_DRIFT"
         )
-    boundary_at = build_v32_system_clock_v1()()
+    mailbox = LocalV32CurrentRootAgentMailbox(
+        PROJECT_ROOT / paths["mailbox"]
+    )
+    checkpoint = mailbox.load_checkpoint(run_id=qualification_run_id, cycle_index=1)
+    try:
+        chain = mailbox.load_stage_chain(
+            run_id=qualification_run_id, cycle_index=1, stage=stage
+        )
+    except V32CurrentRootAgentMailboxStoreError as exc:
+        if str(exc) not in {
+            "V32_MAILBOX_STORE_DELIVERY_CHAIN_INCOMPLETE",
+            "V32_MAILBOX_STORE_CONSUMPTION_CHAIN_INCOMPLETE",
+        }:
+            raise
+        chain = mailbox.load_verified_recovery_stage_view(
+            run_id=qualification_run_id,
+            cycle_index=1,
+            stage=stage,
+        )
+    if (
+        chain.get("stage_status") == "CLAIMED"
+        and isinstance(chain.get("agent_delivery"), Mapping)
+        and chain.get("recovery_tail_kind") is None
+    ):
+        chain = mailbox.load_verified_recovery_stage_view(
+            run_id=qualification_run_id,
+            cycle_index=1,
+            stage=stage,
+        )
+    if chain["request"].get(REQUEST_DIGEST_FIELD) != expected_request_digest:
+        raise V32QualificationCompositionError("V32_QUALIFICATION_REQUEST_DIGEST_DRIFT")
+    status = chain.get("stage_status")
+    if status not in {"CLAIMED", "DELIVERED"} or (
+        chain.get("checkpoint_digest")
+        != checkpoint.get(MAILBOX_CHECKPOINT_DIGEST_FIELD)
+        or not isinstance(chain.get("claim"), Mapping)
+    ):
+        raise V32QualificationCompositionError(
+            "V32_QUALIFICATION_AGENT_PRESENTATION_STATE_INVALID"
+        )
+    orphan_delivery_recovery = chain.get("recovery_tail_kind") in {
+        "DELIVERY_ONLY",
+        "DELIVERY_RECEIPT_PRE_CAS",
+    }
+    if status == "DELIVERED":
+        try:
+            snapshot = mailbox.load_claimed_stage_snapshot(
+                run_id=qualification_run_id,
+                cycle_index=1,
+                stage=stage,
+            )
+        except Exception as exc:
+            raise V32QualificationCompositionError(
+                "V32_QUALIFICATION_AGENT_DELIVERY_REPLAY_INVALID"
+            ) from exc
+        if (
+            snapshot.get("request") != chain.get("request")
+            or snapshot.get("claim") != chain.get("claim")
+            or snapshot.get("lossless_context_package")
+            != chain.get("lossless_context_package")
+            or not isinstance(chain.get("agent_delivery"), Mapping)
+            or not isinstance(chain.get("delivery_receipt"), Mapping)
+        ):
+            raise V32QualificationCompositionError(
+                "V32_QUALIFICATION_AGENT_DELIVERY_REPLAY_INVALID"
+            )
+        presentation_checkpoint = snapshot["mailbox_checkpoint"]
+        boundary_at = str(chain["agent_delivery"]["delivered_at"])
+    elif orphan_delivery_recovery:
+        try:
+            snapshot = {
+                "mailbox_checkpoint": chain["mailbox_checkpoint"],
+                "request": chain["request"],
+                "claim": chain["claim"],
+                "lossless_context_package": chain[
+                    "lossless_context_package"
+                ],
+            }
+            presentation_checkpoint = snapshot["mailbox_checkpoint"]
+            boundary_at = str(chain["agent_delivery"]["delivered_at"])
+        except Exception as exc:
+            raise V32QualificationCompositionError(
+                "V32_QUALIFICATION_AGENT_DELIVERY_RECOVERY_VIEW_INVALID"
+            ) from exc
+    else:
+        snapshot = None
+        presentation_checkpoint = checkpoint
+        boundary_at = build_v32_system_clock_v1()()
     verify_v32_current_codex_attempt_time_v1(
         qualification_authority=authority,
         reservation=current_attempt["reservation"],
         observed_at=boundary_at,
     )
-    mailbox = LocalV32CurrentRootAgentMailbox(
-        PROJECT_ROOT / paths["mailbox"]
+    presentation = build_v32_current_codex_presentation_envelope_v1(
+        mailbox_checkpoint=presentation_checkpoint,
+        request=(snapshot or chain)["request"],
+        claim=(snapshot or chain)["claim"],
+        lossless_context_package=(snapshot or chain)[
+            "lossless_context_package"
+        ],
+        control_context={
+            "presentation_kind": "QUALIFICATION_AGENT_CLAIM",
+            "stage": stage,
+            "stage_status": "CLAIMED",
+            "next_action": "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY",
+        },
     )
-    checkpoint = mailbox.load_checkpoint(run_id=qualification_run_id, cycle_index=1)
-    chain = mailbox.load_stage_chain(
-        run_id=qualification_run_id, cycle_index=1, stage=stage
-    )
-    if chain["request"].get(REQUEST_DIGEST_FIELD) != expected_request_digest:
-        raise V32QualificationCompositionError("V32_QUALIFICATION_REQUEST_DIGEST_DRIFT")
+    if presentation.get(
+        CURRENT_CODEX_PRESENTATION_DIGEST_FIELD
+    ) != expected_current_codex_presentation_digest:
+        raise V32QualificationCompositionError(
+            "V32_QUALIFICATION_AGENT_PRESENTATION_DIGEST_DRIFT"
+        )
+    if (
+        chain.get("delivery_receipt") is not None
+        and chain["delivery_receipt"].get(
+            "current_codex_presentation_digest"
+        )
+        != expected_current_codex_presentation_digest
+    ):
+        raise V32QualificationCompositionError(
+            "V32_QUALIFICATION_AGENT_PRESENTATION_DIGEST_DRIFT"
+        )
+    _assert_namespace(qualification_run_id)
     result = mailbox.submit_delivery(
         run_id=qualification_run_id,
         cycle_index=1,
         stage=stage,
-        expected_checkpoint_digest=checkpoint[MAILBOX_CHECKPOINT_DIGEST_FIELD],
+        expected_checkpoint_digest=presentation_checkpoint[
+            MAILBOX_CHECKPOINT_DIGEST_FIELD
+        ],
+        current_codex_presentation_envelope=presentation,
+        expected_current_codex_presentation_digest=(
+            expected_current_codex_presentation_digest
+        ),
         delivered_at=boundary_at,
         payload_utf8=payload_utf8,
     )
-    _assert_namespace(qualification_run_id)
     return result
 
 

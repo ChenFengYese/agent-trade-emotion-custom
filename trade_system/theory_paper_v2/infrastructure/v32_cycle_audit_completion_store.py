@@ -10,7 +10,12 @@ from ..application.v32_cycle_audit_completion import (
     DIGEST_FIELD,
     verify_v32_cycle_audit_completion_receipt_v1,
 )
-from ..domain.contracts.canonical import load_json_strict, write_once_json
+from ..domain.contracts.canonical import canonical_bytes, load_json_strict
+from ..v32_durable_json import (
+    confirm_existing_json,
+    ensure_directory_tree,
+    write_once_json,
+)
 
 
 class V32CycleAuditCompletionStoreError(ValueError):
@@ -23,7 +28,7 @@ STORE_ROOT = "v32-cycle-audit-completion-v1"
 class LocalV32CycleAuditCompletionStore:
     def __init__(self, run_root: Path) -> None:
         supplied = Path(run_root).absolute()
-        supplied.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(supplied)
         if supplied.is_symlink() or not supplied.is_dir():
             raise V32CycleAuditCompletionStoreError(
                 "V32_AUDIT_COMPLETION_STORE_ROOT_INVALID"
@@ -87,6 +92,7 @@ class LocalV32CycleAuditCompletionStore:
         path = self._path(str(completion["run_id"]), int(completion["cycle_index"]))
         try:
             write_once_json(path, completion)
+            confirm_existing_json(path, completion)
         except (OSError, TypeError, ValueError) as exc:
             raise V32CycleAuditCompletionStoreError(
                 "V32_AUDIT_COMPLETION_STORE_WRITE_CONFLICT"
@@ -96,7 +102,9 @@ class LocalV32CycleAuditCompletionStore:
             "schema_id": completion["schema_id"],
             "digest_field": DIGEST_FIELD,
             "semantic_digest": digest,
-            "physical_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "physical_sha256": hashlib.sha256(
+                canonical_bytes(dict(completion)) + b"\n"
+            ).hexdigest(),
         }
 
     def load_completion(
@@ -106,7 +114,9 @@ class LocalV32CycleAuditCompletionStore:
         if not path.exists():
             return None
         try:
-            return load_json_strict(path)
+            document = load_json_strict(path)
+            confirm_existing_json(path, document)
+            return document
         except (OSError, TypeError, ValueError) as exc:
             raise V32CycleAuditCompletionStoreError(
                 "V32_AUDIT_COMPLETION_STORE_DOCUMENT_INVALID"

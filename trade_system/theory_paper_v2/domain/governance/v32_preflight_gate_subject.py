@@ -15,7 +15,9 @@ from typing import Any, Mapping
 
 from ..contracts.canonical import self_digest, verify_self_digest
 from .v32_qualification_identity import (
+    FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID,
     FAILED_V32_FUNDING_TIME_QUALIFICATION_RUN_ID,
+    FAILED_V32_MATERIALIZATION_QUALIFICATION_RUN_ID,
     FAILED_V32_OPENAPI_ROUTE_QUALIFICATION_RUN_ID,
     FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID,
     TOMBSTONED_V32_RUN_IDS,
@@ -49,6 +51,7 @@ GATE_IMPLEMENTATION_PATHS = {
     "Q1": (
         "trade_system/theory_paper_v2/infrastructure/authority/v31_runtime_closure_v2.py",
         "trade_system/theory_paper_v2/infrastructure/authority/v32_workspace_freeze.py",
+        "trade_system/theory_paper_v2/v32_durable_json.py",
     ),
     "Q2": (
         "trade_system/theory_paper_v2/application/v32_actual_capability_qualification_controller.py",
@@ -62,6 +65,7 @@ GATE_IMPLEMENTATION_PATHS = {
         "trade_system/theory_paper_v2/infrastructure/v32_public_https_route.py",
         "trade_system/theory_paper_v2/infrastructure/v32_public_source_collector.py",
         "trade_system/theory_paper_v2/presentation/v32_qualification_composition.py",
+        "trade_system/theory_paper_v2/v32_durable_json.py",
     ),
     "Q3": (
         "trade_system/theory_paper_v2/application/v32_actual_capability_qualification_controller.py",
@@ -71,6 +75,7 @@ GATE_IMPLEMENTATION_PATHS = {
         "trade_system/theory_paper_v2/infrastructure/authority/v32_secure_write_once_store.py",
         "trade_system/theory_paper_v2/infrastructure/v32_current_root_agent_mailbox.py",
         "trade_system/theory_paper_v2/presentation/v32_qualification_composition.py",
+        "trade_system/theory_paper_v2/v32_durable_json.py",
     ),
     "Q4": (
         "trade_system/theory_paper_v2/application/v32_agent_semantic_compiler.py",
@@ -90,6 +95,7 @@ GATE_IMPLEMENTATION_PATHS = {
         "trade_system/theory_paper_v2/infrastructure/v32_runtime_clock.py",
         "trade_system/theory_paper_v2/presentation/v32_target_run_composition.py",
         "trade_system/theory_paper_v2/presentation/v32_target_wake_composition.py",
+        "trade_system/theory_paper_v2/v32_durable_json.py",
     ),
     "Q6": (
         "trade_system/theory_paper_v2/application/v32_actual_capability_qualification_controller.py",
@@ -107,6 +113,7 @@ GATE_IMPLEMENTATION_PATHS = {
         "trade_system/theory_paper_v2/infrastructure/v32_outcome_tick_store.py",
         "trade_system/theory_paper_v2/infrastructure/v32_public_https_route.py",
         "trade_system/theory_paper_v2/presentation/v32_qualification_composition.py",
+        "trade_system/theory_paper_v2/v32_durable_json.py",
     ),
     "Q7": (
         "trade_system/theory_paper_v2/application/v32_actual_capability_qualification_controller.py",
@@ -123,10 +130,12 @@ GATE_IMPLEMENTATION_PATHS = {
         "trade_system/theory_paper_v2/infrastructure/v32_runtime_clock.py",
         "trade_system/theory_paper_v2/presentation/v32_target_run_composition.py",
         "trade_system/theory_paper_v2/presentation/v32_target_wake_composition.py",
+        "trade_system/theory_paper_v2/v32_durable_json.py",
     ),
     "Q8": (
         "trade_system/theory_paper_v2/domain/governance/v32_authorization.py",
         "trade_system/theory_paper_v2/infrastructure/authority/v32_current_research.py",
+        "trade_system/theory_paper_v2/v32_durable_json.py",
     ),
 }
 # Exact semantic identities of the permanently FAILED_CLOSED qualifications.
@@ -176,6 +185,28 @@ FAILED_FUNDING_TIME_SUBJECT_DIGESTS = {
     "Q7": "bf16a6185ed81e4622ccae3b047fc6e3c66d974b77ab79dc8fe72f88191f1087",
     "Q8": "2bdf85b371c30c3f50e4265463d9f7ecda61f29edbf2a37cb25e424ca021ee30",
 }
+FAILED_MATERIALIZATION_SUBJECT_DIGESTS = {
+    "Q0": "7a1593bdd53ecab39ed84627fc85aba8ffdf63fcb1754907b1bb5345381ec6d8",
+    "Q1": "0f0a30b6ea23d9e4de5ea250985035f203820153aba4dbb54d91a467768ef288",
+    "Q2": "11c694b27898f2e45e2de2513fd69f6c5c00b73389afe0d13139188c8e798aca",
+    "Q3": "8c50fcecfb4835792601464d2a0cb1d728fef333773546fcb6e9acb1a3d74c7e",
+    "Q4": "33a7570009cb47447b901476f4ec21a57d7392d6cb377fe307533cbcb3016594",
+    "Q5": "e219d840628cf913b7cfbfe6523bcae493c4def8d1fa4e96f47ecd857d0c5a0e",
+    "Q6": "8ca529bb3c41eccb8816c99728327c33a2a4f1b791c95697a7a4e2151fffb78c",
+    "Q7": "07ddfad46b397e0c44c31df4056b0af32f15dbaf83c34f251ba02f7b14ecae83",
+    "Q8": "9d309eeec9553cc5d0bb8f095cf8cb3e10a12d38372e0b40189e07265ffec10b",
+}
+FAILED_CONTEXT_CAPACITY_SUBJECT_DIGESTS = {
+    "Q0": "bcc926e9b407a1cf7cbf95c27b5778c0d9288936478a2c1bca8a9dd4ecd0f533",
+    "Q1": "e1e5a480d3139fa2b840c8bd51cb5fa9b10e84f035792585bc7e5951c7665433",
+    "Q2": "c0b7c1a36428657921035440c62932d61a30ea76163f794d40c706d5521ebc91",
+    "Q3": "e2708e5b2e4501f1fcf6a4759ee97094cb763660b3bf7068c0a3a49e33e81848",
+    "Q4": "c762f7db204cb9b709f9308b59c143ee74a164457d91964f9089f51e8816ab8a",
+    "Q5": "6a48a2bb9e60eb7095cc3928e9a41cb80f0ce7693e3ec59dea89998886b1d6fc",
+    "Q6": "f310225ee53426cce64922ab4016bc0c505520bc6ea856e6f1f9980e9788cb05",
+    "Q7": "927b56b68c8ebdd302b19fd45b94e0acb82d82a3e05fd4a489f97435e895eae0",
+    "Q8": "61742f50e6a0a1a6d07ed15be67068de057bd61bf75ae5ec54bba690c68990dd",
+}
 _FAILED_SUBJECT_DIGESTS_BY_QUALIFICATION_RUN_ID = {
     # The first failed qualification used the earlier pre-network closure.
     # The second reached its sole public request and is frozen separately.
@@ -190,6 +221,12 @@ _FAILED_SUBJECT_DIGESTS_BY_QUALIFICATION_RUN_ID = {
     ),
     FAILED_V32_FUNDING_TIME_QUALIFICATION_RUN_ID: (
         FAILED_FUNDING_TIME_SUBJECT_DIGESTS
+    ),
+    FAILED_V32_MATERIALIZATION_QUALIFICATION_RUN_ID: (
+        FAILED_MATERIALIZATION_SUBJECT_DIGESTS
+    ),
+    FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID: (
+        FAILED_CONTEXT_CAPACITY_SUBJECT_DIGESTS
     ),
 }
 
@@ -493,6 +530,8 @@ __all__ = [
     "GATE_ANCHOR_ROLES",
     "GATE_IDS",
     "GATE_IMPLEMENTATION_PATHS",
+    "FAILED_CONTEXT_CAPACITY_SUBJECT_DIGESTS",
+    "FAILED_MATERIALIZATION_SUBJECT_DIGESTS",
     "FAILED_OPENAPI_ROUTE_SUBJECT_DIGESTS",
     "FAILED_PUBLIC_SOURCE_SUBJECT_DIGESTS",
     "FAILED_PRE_NETWORK_SUBJECT_DIGESTS",

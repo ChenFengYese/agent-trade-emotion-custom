@@ -3,9 +3,11 @@ from __future__ import annotations
 import ast
 import copy
 import hashlib
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from trade_system.theory_paper_v2.application.v32_authorized_revision_orchestration import (
     CYCLE_REGISTRY_DIGEST_FIELD,
@@ -29,6 +31,8 @@ from trade_system.theory_paper_v2.domain.v32_context_compaction import (
     build_v32_context_shard_selection_v1,
 )
 from trade_system.theory_paper_v2.domain.v32_cycle_audit_narrative import (
+    REQUIRED_SECTION_IDS,
+    build_v32_cycle_audit_narrative_bundle_v1,
     build_v32_cycle_audit_policy_v1,
 )
 from trade_system.theory_paper_v2.domain.v32_data_gap_escalation import (
@@ -44,6 +48,11 @@ from trade_system.theory_paper_v2.domain.v32_unknown_assessment import (
 )
 from trade_system.theory_paper_v2.infrastructure.v32_authorized_revision_store import (
     LocalV32AuthorizedRevisionStore,
+    STORE_ROOT,
+    V32AuthorizedRevisionStoreError,
+)
+from trade_system.theory_paper_v2 import (
+    v32_durable_json as durable_json_module,
 )
 
 
@@ -408,6 +417,209 @@ class AuthorizedRevisionAggregateTests(unittest.TestCase):
                 manual_evidence_entries=[],
                 environment_conformance=None,
                 recovery_traces=[],
+            )
+
+
+class AuthorizedRevisionStorePathSafetyTests(unittest.TestCase):
+    def test_root_is_lexical_absolute_and_relative_refs_are_strict(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            supplied = Path(os.path.relpath(temporary, Path.cwd()))
+            store = LocalV32AuthorizedRevisionStore(supplied)
+            self.assertEqual(
+                store.root,
+                Path(os.path.abspath(os.fspath(supplied))),
+            )
+            for invalid in (
+                f"{STORE_ROOT}//run/cycles/0000/item.json",
+                f"{STORE_ROOT}/./run/cycles/0000/item.json",
+                f"{STORE_ROOT}/../item.json",
+                f"{STORE_ROOT}\\run\\item.json",
+                f" {STORE_ROOT}/run/item.json",
+                f"{STORE_ROOT}/run/item.json ",
+                "/absolute/item.json",
+                "different-root/run/item.json",
+            ):
+                with self.subTest(relative_ref=invalid):
+                    with self.assertRaises(V32AuthorizedRevisionStoreError):
+                        store._path(invalid)
+
+    def test_root_and_root_ancestor_symlinks_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            sandbox = Path(temporary)
+            actual_root = sandbox / "actual-root"
+            actual_root.mkdir()
+            root_alias = sandbox / "root-alias"
+            root_alias.symlink_to(actual_root, target_is_directory=True)
+            with self.assertRaises(V32AuthorizedRevisionStoreError):
+                LocalV32AuthorizedRevisionStore(root_alias)
+
+            actual_parent = sandbox / "actual-parent"
+            nested_root = actual_parent / "store"
+            nested_root.mkdir(parents=True)
+            parent_alias = sandbox / "parent-alias"
+            parent_alias.symlink_to(actual_parent, target_is_directory=True)
+            with self.assertRaises(V32AuthorizedRevisionStoreError):
+                LocalV32AuthorizedRevisionStore(parent_alias / "store")
+
+    def test_store_ancestor_and_leaf_symlinks_fail_closed_without_mutation(
+        self,
+    ) -> None:
+        context = _support_components()[0]
+        digest = context["context_compaction_policy_digest"]
+        relative_ref = (
+            f"{STORE_ROOT}/{RUN_ID}/cycles/0000/context_compaction_policy/"
+            f"{digest}.json"
+        )
+        payload = canonical_bytes(context) + b"\n"
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = LocalV32AuthorizedRevisionStore(root)
+            redirected = root / "redirected-namespace"
+            redirected.mkdir()
+            (root / STORE_ROOT).symlink_to(
+                redirected, target_is_directory=True
+            )
+            with self.assertRaises(V32AuthorizedRevisionStoreError):
+                store.persist_document(
+                    role="context_compaction_policy", document=context
+                )
+            self.assertEqual(list(redirected.iterdir()), [])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = LocalV32AuthorizedRevisionStore(root)
+            target = root / relative_ref
+            target.parent.mkdir(parents=True)
+            redirected = root / "redirected-document.json"
+            redirected.write_bytes(payload)
+            target.symlink_to(redirected)
+            with self.assertRaises(V32AuthorizedRevisionStoreError):
+                store.persist_document(
+                    role="context_compaction_policy", document=context
+                )
+            self.assertEqual(redirected.read_bytes(), payload)
+
+    def test_audit_read_rejects_a_symlinked_boundary_leaf(self) -> None:
+        sections = [
+            {
+                "section_id": section_id,
+                "title_zh": f"审计章节：{section_id}",
+                "content_zh": f"记录{section_id}的事实与未知。",
+                "source_bindings": [
+                    {
+                        "relative_ref": "accepted/cycle.json",
+                        "schema_id": "test_accepted_cycle_v1",
+                        "digest_field": "accepted_cycle_digest",
+                        "semantic_digest": "a" * 64,
+                        "physical_sha256": "b" * 64,
+                    }
+                ],
+            }
+            for section_id in REQUIRED_SECTION_IDS
+        ]
+        bundle = build_v32_cycle_audit_narrative_bundle_v1(
+            narrative_id="path-safety-audit",
+            run_id=RUN_ID,
+            cycle_index=1,
+            boundary_type="ACCEPTANCE",
+            generated_at=T1,
+            sections=sections,
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = LocalV32AuthorizedRevisionStore(root)
+            store.persist_audit_bundle(
+                directory=bundle["directory"], shards=bundle["shards"]
+            )
+            base = (
+                root
+                / STORE_ROOT
+                / RUN_ID
+                / "cycles"
+                / "0001"
+                / "audit"
+                / "acceptance"
+            )
+            redirected = root / "redirected-audit-boundary"
+            base.rename(redirected)
+            base.symlink_to(redirected, target_is_directory=True)
+            with self.assertRaises(V32AuthorizedRevisionStoreError):
+                store.load_audit_bundle(
+                    run_id=RUN_ID,
+                    cycle_index=1,
+                    boundary_type="ACCEPTANCE",
+                )
+
+    def test_audit_bundle_crash_before_publish_exposes_no_partial_boundary(self) -> None:
+        sections = [
+            {
+                "section_id": section_id,
+                "title_zh": f"审计章节：{section_id}",
+                "content_zh": f"记录{section_id}的事实与未知。",
+                "source_bindings": [
+                    {
+                        "relative_ref": "accepted/cycle.json",
+                        "schema_id": "test_accepted_cycle_v1",
+                        "digest_field": "accepted_cycle_digest",
+                        "semantic_digest": "a" * 64,
+                        "physical_sha256": "b" * 64,
+                    }
+                ],
+            }
+            for section_id in REQUIRED_SECTION_IDS
+        ]
+        bundle = build_v32_cycle_audit_narrative_bundle_v1(
+            narrative_id="atomic-audit",
+            run_id=RUN_ID,
+            cycle_index=1,
+            boundary_type="ACCEPTANCE",
+            generated_at=T1,
+            sections=sections,
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = LocalV32AuthorizedRevisionStore(root)
+            base = (
+                root
+                / STORE_ROOT
+                / RUN_ID
+                / "cycles/0001/audit/acceptance"
+            )
+            with mock.patch.object(
+                durable_json_module,
+                "rename_directory_noreplace_at",
+                side_effect=OSError("injected pre-publication crash"),
+            ), self.assertRaisesRegex(
+                V32AuthorizedRevisionStoreError,
+                "V32_REVISION_STORE_WRITE_ONCE_FAILED",
+            ):
+                store.persist_audit_bundle(
+                    directory=bundle["directory"], shards=bundle["shards"]
+                )
+            self.assertFalse(base.exists())
+            self.assertEqual(
+                [],
+                list(base.parent.glob(".v32-write-once-directory-*.tmp")),
+            )
+
+            created = store.persist_audit_bundle(
+                directory=bundle["directory"], shards=bundle["shards"]
+            )
+            replay = store.load_audit_bundle(
+                run_id=RUN_ID,
+                cycle_index=1,
+                boundary_type="ACCEPTANCE",
+            )
+            self.assertEqual(
+                {"directory": bundle["directory"], "shards": bundle["shards"]},
+                replay,
+            )
+            self.assertEqual(
+                created,
+                store.persist_audit_bundle(
+                    directory=bundle["directory"], shards=bundle["shards"]
+                ),
             )
 
 

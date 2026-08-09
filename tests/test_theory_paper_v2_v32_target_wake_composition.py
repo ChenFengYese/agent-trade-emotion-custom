@@ -23,6 +23,7 @@ from trade_system.theory_paper_v2.domain.governance.v32_authorization import (
 from trade_system.theory_paper_v2.domain.governance.v32_experiment_contract import (
     DIGEST_FIELD as EXPERIMENT_CONTRACT_DIGEST_FIELD,
 )
+from trade_system.theory_paper_v2.domain.contracts.canonical import canonical_bytes
 from trade_system.theory_paper_v2.domain.v32_cycle_audit_narrative import (
     build_v32_cycle_audit_policy_v1,
 )
@@ -34,6 +35,9 @@ from trade_system.theory_paper_v2.domain.v32_agent_lifecycle import (
 )
 from trade_system.theory_paper_v2.domain.v32_current_root_agent_mailbox import (
     CHECKPOINT_DIGEST_FIELD as MAILBOX_CHECKPOINT_DIGEST_FIELD,
+    CURRENT_CODEX_PRESENTATION_DIGEST_FIELD,
+    MAX_CURRENT_CODEX_PRESENTATION_CANONICAL_BYTES,
+    verify_v32_current_codex_presentation_envelope_v1,
 )
 from trade_system.theory_paper_v2.domain.v32_tick_supervisor import (
     build_v32_analysis_tick_permit,
@@ -47,6 +51,7 @@ from trade_system.theory_paper_v2.infrastructure.v32_dynamic_store import (
 )
 from trade_system.theory_paper_v2.infrastructure.v32_current_root_agent_mailbox import (
     LocalV32CurrentRootAgentMailbox,
+    V32CurrentRootAgentMailboxStoreError,
 )
 from trade_system.theory_paper_v2.infrastructure.v32_outcome_tick_store import (
     LocalV32OutcomeTickStore,
@@ -69,6 +74,7 @@ OUTCOME_DIGEST = "5" * 64
 MAILBOX_BEFORE_DIGEST = "6" * 64
 MAILBOX_AFTER_DIGEST = "7" * 64
 REQUEST_DIGEST = "8" * 64
+PRESENTATION_DIGEST = "9" * 64
 
 
 class _UnusedMaterial:
@@ -194,7 +200,28 @@ def _pending_request(*, stage: str, status: str) -> dict:
         "request": {
             "current_root_agent_mailbox_request_digest": REQUEST_DIGEST
         },
-        "claim": None if status == "REQUESTED" else {"claim": "bound"},
+        "claim": (
+            None
+            if status == "REQUESTED"
+            else {
+                "claim": "bound",
+                "claimed_at": "2026-08-08T00:00:59Z",
+            }
+        ),
+    }
+
+
+def _fake_presentation_preview(**kwargs) -> dict:
+    return {
+        "mailbox_checkpoint": kwargs["mailbox_checkpoint"],
+        "request": kwargs["request"],
+        "claim": kwargs["claim"],
+        "lossless_context_package": kwargs["lossless_context_package"],
+        "control_context": kwargs["control_context"],
+        "current_root_codex_only": True,
+        "complete_packet_exactly_once": True,
+        "executable": False,
+        CURRENT_CODEX_PRESENTATION_DIGEST_FIELD: PRESENTATION_DIGEST,
     }
 
 
@@ -417,6 +444,7 @@ def _temporal_agent_mocks(*, entry_kind: str) -> dict:
             "checkpoint_digest": MAILBOX_BEFORE_DIGEST,
             "request": pending["request"],
             "canonical_packet_original": {},
+            "lossless_context_package": None,
         }
         after = {
             **before,
@@ -434,6 +462,9 @@ def _temporal_agent_mocks(*, entry_kind: str) -> dict:
             "claim": claim,
         }
         write = mailbox.claim_request
+        mailbox.load_checkpoint.return_value = {
+            MAILBOX_CHECKPOINT_DIGEST_FIELD: MAILBOX_BEFORE_DIGEST
+        }
     else:
         pending = _pending_request(stage="SELECTION", status="CLAIMED")
         before = {
@@ -461,6 +492,10 @@ def _temporal_agent_mocks(*, entry_kind: str) -> dict:
             "delivery_receipt": receipt,
         }
         write = mailbox.submit_delivery
+        mailbox.load_checkpoint.return_value = {
+            MAILBOX_CHECKPOINT_DIGEST_FIELD: MAILBOX_BEFORE_DIGEST
+        }
+        before["lossless_context_package"] = None
     mailbox.next_pending_request.return_value = pending
     mailbox.load_stage_chain.side_effect = [before, after]
     return {
@@ -468,6 +503,14 @@ def _temporal_agent_mocks(*, entry_kind: str) -> dict:
         "outcome": outcome,
         "mailbox": mailbox,
         "write": write,
+        "preview_claim": claim if entry_kind == "CLAIM" else None,
+        "preview_checkpoint": (
+            {
+                MAILBOX_CHECKPOINT_DIGEST_FIELD: MAILBOX_AFTER_DIGEST
+            }
+            if entry_kind == "CLAIM"
+            else None
+        ),
     }
 
 
@@ -524,6 +567,21 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
                     "_assert_target_agent_anchor_unchanged",
                     return_value=anchor,
                 ),
+                mock.patch.object(
+                    composition,
+                    "build_v32_current_root_agent_mailbox_claim_v1",
+                    return_value=dependencies["preview_claim"],
+                ),
+                mock.patch.object(
+                    composition,
+                    "claim_v32_current_root_agent_mailbox_request_v1",
+                    return_value=dependencies["preview_checkpoint"],
+                ),
+                mock.patch.object(
+                    composition,
+                    "build_v32_current_codex_presentation_envelope_v1",
+                    side_effect=_fake_presentation_preview,
+                ),
             ):
                 with self.assertRaisesRegex(
                     composition.V32TargetWakeCompositionError,
@@ -540,10 +598,102 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
                             expected_run_id=RUN_ID,
                             stage="SELECTION",
                             expected_request_digest=REQUEST_DIGEST,
+                            expected_current_codex_presentation_digest=(
+                                PRESENTATION_DIGEST
+                            ),
                             payload_utf8='{"selected":"WAIT"}',
                         )
             self.assertEqual(
                 dependencies["write"].call_count, expected_write_count
+            )
+
+    def _assert_agent_cas_has_no_postcheck(self, *, entry_kind: str) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            run_root = (
+                project / ".runtime" / "theory-paper-v32" / "runs" / RUN_ID
+            )
+            run_root.mkdir(parents=True)
+            dependencies = _temporal_agent_mocks(entry_kind=entry_kind)
+            anchor = {"anchor": "stable"}
+            with (
+                mock.patch.object(
+                    composition,
+                    "replay_v32_target_run_from_current_authority_v1",
+                    return_value=_fake_replay(run_root),
+                ),
+                mock.patch.object(
+                    composition,
+                    "LocalV32TickSupervisorStore",
+                    return_value=dependencies["supervisor"],
+                ),
+                mock.patch.object(
+                    composition,
+                    "LocalV32OutcomeTickStore",
+                    return_value=dependencies["outcome"],
+                ),
+                mock.patch.object(
+                    composition,
+                    "LocalV32CurrentRootAgentMailbox",
+                    return_value=dependencies["mailbox"],
+                ),
+                mock.patch.object(
+                    composition,
+                    "build_v32_system_clock_v1",
+                    # Exactly two pre-CAS observations.  A legacy third,
+                    # post-CAS read would exhaust this clock and fail the test.
+                    return_value=_SequenceClock(
+                        [
+                            "2026-08-08T00:01:00Z",
+                            "2026-08-08T00:01:01Z",
+                        ]
+                    ),
+                ),
+                mock.patch.object(
+                    composition,
+                    "_verify_target_agent_request_anchor",
+                    return_value=anchor,
+                ),
+                mock.patch.object(
+                    composition,
+                    "_assert_target_agent_anchor_unchanged",
+                    return_value=anchor,
+                ),
+                mock.patch.object(
+                    composition,
+                    "build_v32_current_root_agent_mailbox_claim_v1",
+                    return_value=dependencies["preview_claim"],
+                ),
+                mock.patch.object(
+                    composition,
+                    "claim_v32_current_root_agent_mailbox_request_v1",
+                    return_value=dependencies["preview_checkpoint"],
+                ),
+                mock.patch.object(
+                    composition,
+                    "build_v32_current_codex_presentation_envelope_v1",
+                    side_effect=_fake_presentation_preview,
+                ),
+            ):
+                if entry_kind == "CLAIM":
+                    composition.read_and_claim_v32_target_agent_request_v1(
+                        project_root=project,
+                        expected_run_id=RUN_ID,
+                    )
+                else:
+                    composition.submit_v32_target_agent_delivery_v1(
+                        project_root=project,
+                        expected_run_id=RUN_ID,
+                        stage="SELECTION",
+                        expected_request_digest=REQUEST_DIGEST,
+                        expected_current_codex_presentation_digest=(
+                            PRESENTATION_DIGEST
+                        ),
+                        payload_utf8='{"selected":"WAIT"}',
+                    )
+            self.assertEqual(dependencies["write"].call_count, 1)
+            self.assertEqual(
+                dependencies["mailbox"].load_stage_chain.call_count, 1
             )
 
     def test_public_signature_exposes_no_clock_document_or_adapter_injection(self) -> None:
@@ -565,6 +715,7 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
                     "expected_run_id",
                     "stage",
                     "expected_request_digest",
+                    "expected_current_codex_presentation_digest",
                     "payload_utf8",
                 ),
             ),
@@ -590,21 +741,46 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
         for signature, _ in signatures.values():
             self.assertFalse(forbidden.intersection(signature.parameters))
 
-    def test_expired_agent_entry_rejects_without_touching_mailbox(self) -> None:
+    def test_target_wake_passes_agent_envelope_through_by_identity(self) -> None:
+        envelope = {
+            "schema_id": composition.CURRENT_CODEX_PRESENTATION_SCHEMA_ID,
+            "sentinel": "exact-object",
+        }
+        with mock.patch.object(
+            composition,
+            "verify_v32_current_codex_presentation_envelope_v1",
+        ) as verify:
+            self.assertIs(
+                composition._current_codex_presentation_from_routed_wake(
+                    envelope
+                ),
+                envelope,
+            )
+            wrapper = {
+                "runtime_status": "AWAITING_CURRENT_ROOT_CODEX",
+                "external_action_request": envelope,
+            }
+            self.assertIs(
+                composition._current_codex_presentation_from_routed_wake(
+                    wrapper
+                ),
+                envelope,
+            )
+            self.assertIsNone(
+                composition._current_codex_presentation_from_routed_wake(
+                    {"runtime_status": "NOT_DUE"}
+                )
+            )
+        self.assertEqual(verify.call_args_list, [mock.call(envelope)] * 2)
+
+    def test_expired_agent_entry_rejects_without_mutating_mailbox(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             project = Path(temporary)
             run_root = (
                 project / ".runtime" / "theory-paper-v32" / "runs" / RUN_ID
             )
             run_root.mkdir(parents=True)
-            checkpoint, permit, predecessor = _active_analysis_boundary()
-            supervisor = mock.Mock()
-            supervisor.load_checkpoint.return_value = checkpoint
-            supervisor.load_permit.return_value = permit
-            supervisor.load_checkpoint_by_digest.return_value = predecessor
-            outcome = mock.Mock()
-            outcome.load_schedule_sets.return_value = []
-            mailbox_constructor = mock.Mock()
+            dependencies = _temporal_agent_mocks(entry_kind="CLAIM")
             deadline = "2026-08-08T00:11:01Z"
             with (
                 mock.patch.object(
@@ -615,17 +791,17 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
                 mock.patch.object(
                     composition,
                     "LocalV32TickSupervisorStore",
-                    return_value=supervisor,
+                    return_value=dependencies["supervisor"],
                 ),
                 mock.patch.object(
                     composition,
                     "LocalV32OutcomeTickStore",
-                    return_value=outcome,
+                    return_value=dependencies["outcome"],
                 ),
                 mock.patch.object(
                     composition,
                     "LocalV32CurrentRootAgentMailbox",
-                    mailbox_constructor,
+                    return_value=dependencies["mailbox"],
                 ),
                 mock.patch.object(
                     composition,
@@ -641,8 +817,8 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
                         project_root=project,
                         expected_run_id=RUN_ID,
                     )
-            mailbox_constructor.assert_not_called()
-            supervisor.fail_closed.assert_not_called()
+            dependencies["mailbox"].claim_request.assert_not_called()
+            dependencies["supervisor"].fail_closed.assert_not_called()
 
     def test_pre_cas_deadline_boundary_writes_nothing_for_claim_and_submit(
         self,
@@ -660,24 +836,13 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
                     expected_write_count=0,
                 )
 
-    def test_post_cas_deadline_boundary_quarantines_claim_and_submit(
+    def test_successful_agent_cas_has_no_post_cas_clock_or_external_reread(
         self,
     ) -> None:
-        deadline = "2026-08-08T00:11:01Z"
         for entry_kind in ("CLAIM", "SUBMIT"):
             with self.subTest(entry_kind=entry_kind):
-                self._assert_temporal_agent_failure(
-                    entry_kind=entry_kind,
-                    clock_values=[
-                        "2026-08-08T00:11:00.999998Z",
-                        "2026-08-08T00:11:00.999999Z",
-                        deadline,
-                    ],
-                    expected_code=(
-                        "V32_TARGET_AGENT_PERSISTED_MAILBOX_"
-                        "QUARANTINED_AFTER_WINDOW"
-                    ),
-                    expected_write_count=1,
+                self._assert_agent_cas_has_no_postcheck(
+                    entry_kind=entry_kind
                 )
 
     def test_pre_cas_clock_regression_writes_nothing_for_claim_and_submit(
@@ -693,25 +858,6 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
                     ],
                     expected_code="V32_TARGET_AGENT_CLOCK_REGRESSION",
                     expected_write_count=0,
-                )
-
-    def test_post_cas_clock_regression_requires_unresolved_replay(
-        self,
-    ) -> None:
-        for entry_kind in ("CLAIM", "SUBMIT"):
-            with self.subTest(entry_kind=entry_kind):
-                self._assert_temporal_agent_failure(
-                    entry_kind=entry_kind,
-                    clock_values=[
-                        "2026-08-08T00:01:00Z",
-                        "2026-08-08T00:01:01Z",
-                        "2026-08-08T00:01:00.500000Z",
-                    ],
-                    expected_code=(
-                        "V32_TARGET_AGENT_PERSISTED_POSTCHECK_"
-                        "UNRESOLVED_REPLAY_REQUIRED"
-                    ),
-                    expected_write_count=1,
                 )
 
     def test_claim_and_wake_share_one_per_run_exclusion_guard(self) -> None:
@@ -822,19 +968,578 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
                 result["request"], prepared["queued"]["request"]
             )
             self.assertEqual(
-                result["supervisor_checkpoint_digest"],
+                result["control_context"]["supervisor_checkpoint_digest"],
                 prepared["opened"]["tick_supervisor_checkpoint_digest"],
             )
             self.assertEqual(
                 prepared["outcome_store"].load_schedule_sets(run_id=run_id), []
             )
             self.assertEqual(
-                result["agent_boundary_at"], "2026-08-07T00:15:51Z"
+                result["control_context"]["agent_boundary_at"],
+                "2026-08-07T00:15:51Z",
+            )
+            verify_v32_current_codex_presentation_envelope_v1(result)
+            self.assertLessEqual(
+                len(canonical_bytes(result)),
+                MAX_CURRENT_CODEX_PRESENTATION_CANONICAL_BYTES,
+            )
+            packet = result["request"]["agent_input_context"][
+                "canonical_packet"
+            ]
+            self.assertEqual(
+                canonical_bytes(result).count(canonical_bytes(packet)), 1
+            )
+
+    def test_target_claim_response_loss_replays_identical_envelope_without_write(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            prepared = _prepare_real_proposal_request(project=project)
+            run_id = prepared["run_id"]
+            replay = _fake_replay(prepared["run_root"], run_id)
+            with (
+                mock.patch.object(
+                    composition,
+                    "replay_v32_target_run_from_current_authority_v1",
+                    return_value=replay,
+                ),
+                mock.patch.object(
+                    composition,
+                    "build_v32_system_clock_v1",
+                    return_value=_SequenceClock(
+                        [
+                            "2026-08-07T00:15:50Z",
+                            "2026-08-07T00:15:51Z",
+                        ]
+                    ),
+                ),
+            ):
+                first = composition.read_and_claim_v32_target_agent_request_v1(
+                    project_root=project,
+                    expected_run_id=run_id,
+                )
+            checkpoint_before = prepared["mailbox"].load_checkpoint(
+                run_id=run_id, cycle_index=1
+            )
+            json_before = tuple(
+                (path.relative_to(prepared["run_root"]).as_posix(), path.read_bytes())
+                for path in sorted(prepared["run_root"].rglob("*.json"))
+            )
+
+            # Simulate loss of the first response after the claim CAS.  The
+            # next call must use the unique historical CLAIMED snapshot and
+            # original claimed_at; allocating a new clock would be attempt two.
+            with (
+                mock.patch.object(
+                    composition,
+                    "replay_v32_target_run_from_current_authority_v1",
+                    return_value=replay,
+                ),
+                mock.patch.object(
+                    composition,
+                    "build_v32_system_clock_v1",
+                    side_effect=AssertionError(
+                        "CLAIMED replay must not allocate a new clock"
+                    ),
+                ),
+            ):
+                second = composition.read_and_claim_v32_target_agent_request_v1(
+                    project_root=project,
+                    expected_run_id=run_id,
+                )
+
+            checkpoint_after = prepared["mailbox"].load_checkpoint(
+                run_id=run_id, cycle_index=1
+            )
+            json_after = tuple(
+                (path.relative_to(prepared["run_root"]).as_posix(), path.read_bytes())
+                for path in sorted(prepared["run_root"].rglob("*.json"))
+            )
+            self.assertEqual(first, second)
+            self.assertEqual(checkpoint_before, checkpoint_after)
+            self.assertEqual(json_before, json_after)
+            self.assertEqual(
+                "CLAIMED",
+                prepared["mailbox"].next_pending_request(
+                    run_id=run_id, cycle_index=1
+                )["stage_status"],
+            )
+            verify_v32_current_codex_presentation_envelope_v1(second)
+
+    def test_target_wake_replays_lost_claim_envelope_accepted_by_submit(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            prepared = _prepare_real_proposal_request(project=project)
+            run_id = prepared["run_id"]
+            replay = _fake_replay(prepared["run_root"], run_id)
+            with (
+                mock.patch.object(
+                    composition,
+                    "replay_v32_target_run_from_current_authority_v1",
+                    return_value=replay,
+                ),
+                mock.patch.object(
+                    composition,
+                    "build_v32_system_clock_v1",
+                    return_value=_SequenceClock(
+                        [
+                            "2026-08-07T00:15:50Z",
+                            "2026-08-07T00:15:51Z",
+                        ]
+                    ),
+                ),
+            ):
+                lost = composition.read_and_claim_v32_target_agent_request_v1(
+                    project_root=project,
+                    expected_run_id=run_id,
+                )
+
+            files_after_lost_claim = tuple(
+                (path.relative_to(prepared["run_root"]).as_posix(), path.read_bytes())
+                for path in sorted(prepared["run_root"].rglob("*.json"))
+            )
+            qualified_revision_store = mock.Mock()
+            qualified_revision_store.load_audit_bundle.return_value = {
+                "qualification_audit": "present"
+            }
+            with (
+                mock.patch.object(
+                    composition,
+                    "replay_v32_target_run_from_current_authority_v1",
+                    return_value=replay,
+                ),
+                mock.patch.object(
+                    composition,
+                    "_load_verified_analysis_materials",
+                    return_value={
+                        "theory_semantic_document": {},
+                        "theory_semantic_document_binding": {},
+                        "support_documents": {},
+                        "support_bindings": {},
+                    },
+                ),
+                mock.patch.object(
+                    composition,
+                    "LocalV32AnalysisMaterialAdapter",
+                    return_value=_UnusedMaterial(),
+                ),
+                mock.patch.object(
+                    composition,
+                    "LocalV32AuthorizedRevisionStore",
+                    return_value=qualified_revision_store,
+                ),
+                mock.patch.object(
+                    composition,
+                    "LocalV32BoundaryAuditLane",
+                    return_value=mock.Mock(),
+                ),
+                mock.patch.object(
+                    composition,
+                    "build_v32_system_clock_v1",
+                    return_value=_FixedClock("2026-08-07T00:15:52Z"),
+                ),
+            ):
+                recovered = composition.run_v32_target_wake_v1(
+                    project_root=project,
+                    expected_run_id=run_id,
+                )
+
+            self.assertEqual(lost, recovered)
+            self.assertEqual(
+                files_after_lost_claim,
+                tuple(
+                    (
+                        path.relative_to(prepared["run_root"]).as_posix(),
+                        path.read_bytes(),
+                    )
+                    for path in sorted(prepared["run_root"].rglob("*.json"))
+                ),
             )
             self.assertEqual(
-                result["agent_boundary_completed_at"],
-                "2026-08-07T00:15:52Z",
+                recovered["control_context"]["presentation_kind"],
+                "TARGET_AGENT_CLAIM",
             )
+            generic_claimed = (
+                composition.build_v32_current_codex_presentation_envelope_v1(
+                    mailbox_checkpoint=recovered["mailbox_checkpoint"],
+                    request=recovered["request"],
+                    claim=recovered["claim"],
+                    lossless_context_package=recovered[
+                        "lossless_context_package"
+                    ],
+                    control_context={
+                        "presentation_kind": (
+                            "PROSPECTIVE_PENDING_AGENT_ACTION"
+                        ),
+                        "request_kind": (
+                            "CURRENT_ROOT_CODEX_AGENT_ACTION_REQUIRED"
+                        ),
+                        "stage": "PROPOSAL",
+                        "stage_status": "CLAIMED",
+                        "next_action": (
+                            "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY"
+                        ),
+                    },
+                )
+            )
+            before_wrong_digest = tuple(
+                (path.relative_to(prepared["run_root"]).as_posix(), path.read_bytes())
+                for path in sorted(prepared["run_root"].rglob("*.json"))
+            )
+            with (
+                mock.patch.object(
+                    composition,
+                    "replay_v32_target_run_from_current_authority_v1",
+                    return_value=replay,
+                ),
+                mock.patch.object(
+                    composition,
+                    "build_v32_system_clock_v1",
+                    return_value=_SequenceClock(
+                        [
+                            "2026-08-07T00:15:53Z",
+                            "2026-08-07T00:15:54Z",
+                        ]
+                    ),
+                ),
+            ):
+                with self.assertRaisesRegex(
+                    composition.V32TargetWakeCompositionError,
+                    "V32_TARGET_AGENT_PRESENTATION_DIGEST_DRIFT",
+                ):
+                    composition.submit_v32_target_agent_delivery_v1(
+                        project_root=project,
+                        expected_run_id=run_id,
+                        stage="PROPOSAL",
+                        expected_request_digest=generic_claimed["request"][
+                            "current_root_agent_mailbox_request_digest"
+                        ],
+                        expected_current_codex_presentation_digest=(
+                            generic_claimed[
+                                CURRENT_CODEX_PRESENTATION_DIGEST_FIELD
+                            ]
+                        ),
+                        payload_utf8=prepared["fixture"][
+                            "proposal_payload"
+                        ],
+                    )
+            self.assertEqual(
+                before_wrong_digest,
+                tuple(
+                    (
+                        path.relative_to(prepared["run_root"]).as_posix(),
+                        path.read_bytes(),
+                    )
+                    for path in sorted(prepared["run_root"].rglob("*.json"))
+                ),
+            )
+            with (
+                mock.patch.object(
+                    composition,
+                    "replay_v32_target_run_from_current_authority_v1",
+                    return_value=replay,
+                ),
+                mock.patch.object(
+                    composition,
+                    "build_v32_system_clock_v1",
+                    return_value=_SequenceClock(
+                        [
+                            "2026-08-07T00:15:53Z",
+                            "2026-08-07T00:15:54Z",
+                        ]
+                    ),
+                ),
+            ):
+                delivered = composition.submit_v32_target_agent_delivery_v1(
+                    project_root=project,
+                    expected_run_id=run_id,
+                    stage="PROPOSAL",
+                    expected_request_digest=recovered["request"][
+                        "current_root_agent_mailbox_request_digest"
+                    ],
+                    expected_current_codex_presentation_digest=recovered[
+                        CURRENT_CODEX_PRESENTATION_DIGEST_FIELD
+                    ],
+                    payload_utf8=prepared["fixture"]["proposal_payload"],
+                )
+            self.assertEqual(
+                prepared["mailbox"].next_pending_request(
+                    run_id=run_id, cycle_index=1
+                )["stage_status"],
+                "DELIVERED",
+            )
+            self.assertEqual(
+                delivered["delivery_receipt"][
+                    "current_codex_presentation_digest"
+                ],
+                recovered[CURRENT_CODEX_PRESENTATION_DIGEST_FIELD],
+            )
+
+    def test_target_delivery_response_loss_replays_first_delivery_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            prepared = _prepare_real_proposal_request(project=project)
+            run_id = prepared["run_id"]
+            replay = _fake_replay(prepared["run_root"], run_id)
+            with (
+                mock.patch.object(
+                    composition,
+                    "replay_v32_target_run_from_current_authority_v1",
+                    return_value=replay,
+                ),
+                mock.patch.object(
+                    composition,
+                    "build_v32_system_clock_v1",
+                    return_value=_SequenceClock(
+                        [
+                            "2026-08-07T00:15:50Z",
+                            "2026-08-07T00:15:51Z",
+                        ]
+                    ),
+                ),
+            ):
+                claim = composition.read_and_claim_v32_target_agent_request_v1(
+                    project_root=project,
+                    expected_run_id=run_id,
+                )
+            with (
+                mock.patch.object(
+                    composition,
+                    "replay_v32_target_run_from_current_authority_v1",
+                    return_value=replay,
+                ),
+                mock.patch.object(
+                    composition,
+                    "build_v32_system_clock_v1",
+                    return_value=_SequenceClock(
+                        [
+                            "2026-08-07T00:15:52Z",
+                            "2026-08-07T00:15:53Z",
+                        ]
+                    ),
+                ),
+            ):
+                first = composition.submit_v32_target_agent_delivery_v1(
+                    project_root=project,
+                    expected_run_id=run_id,
+                    stage="PROPOSAL",
+                    expected_request_digest=claim["request"][
+                        "current_root_agent_mailbox_request_digest"
+                    ],
+                    expected_current_codex_presentation_digest=claim[
+                        CURRENT_CODEX_PRESENTATION_DIGEST_FIELD
+                    ],
+                    payload_utf8=prepared["fixture"]["proposal_payload"],
+                )
+            json_before = tuple(
+                (path.relative_to(prepared["run_root"]).as_posix(), path.read_bytes())
+                for path in sorted(prepared["run_root"].rglob("*.json"))
+            )
+            with (
+                mock.patch.object(
+                    composition,
+                    "replay_v32_target_run_from_current_authority_v1",
+                    return_value=replay,
+                ),
+                mock.patch.object(
+                    composition,
+                    "build_v32_system_clock_v1",
+                    side_effect=AssertionError(
+                        "DELIVERED replay must reuse the first delivered_at"
+                    ),
+                ),
+            ):
+                replayed = composition.submit_v32_target_agent_delivery_v1(
+                    project_root=project,
+                    expected_run_id=run_id,
+                    stage="PROPOSAL",
+                    expected_request_digest=claim["request"][
+                        "current_root_agent_mailbox_request_digest"
+                    ],
+                    expected_current_codex_presentation_digest=claim[
+                        CURRENT_CODEX_PRESENTATION_DIGEST_FIELD
+                    ],
+                    payload_utf8="different retry payload must not overwrite",
+                )
+            json_after = tuple(
+                (path.relative_to(prepared["run_root"]).as_posix(), path.read_bytes())
+                for path in sorted(prepared["run_root"].rglob("*.json"))
+            )
+            self.assertEqual(first, replayed)
+            self.assertEqual(json_before, json_after)
+            self.assertEqual(
+                "2026-08-07T00:15:53Z",
+                replayed["agent_delivery"]["delivered_at"],
+            )
+            self.assertEqual(
+                prepared["fixture"]["proposal_payload"],
+                replayed["agent_delivery"]["payload_utf8"],
+            )
+
+    def test_target_delivery_recovers_both_pre_cas_partial_tails_without_new_clock(
+        self,
+    ) -> None:
+        for crash_kind in ("DELIVERY_ONLY", "DELIVERY_AND_RECEIPT"):
+            with self.subTest(crash_kind=crash_kind), tempfile.TemporaryDirectory() as temporary:
+                project = Path(temporary)
+                prepared = _prepare_real_proposal_request(project=project)
+                run_id = prepared["run_id"]
+                replay = _fake_replay(prepared["run_root"], run_id)
+                with (
+                    mock.patch.object(
+                        composition,
+                        "replay_v32_target_run_from_current_authority_v1",
+                        return_value=replay,
+                    ),
+                    mock.patch.object(
+                        composition,
+                        "build_v32_system_clock_v1",
+                        return_value=_SequenceClock(
+                            [
+                                "2026-08-07T00:15:50Z",
+                                "2026-08-07T00:15:51Z",
+                            ]
+                        ),
+                    ),
+                ):
+                    claim = composition.read_and_claim_v32_target_agent_request_v1(
+                        project_root=project,
+                        expected_run_id=run_id,
+                    )
+
+                original_write = LocalV32CurrentRootAgentMailbox._write_document
+
+                def crash_before_receipt(store, **kwargs):
+                    if str(kwargs["relative_ref"]).endswith(
+                        "delivery-receipt.json"
+                    ):
+                        raise V32CurrentRootAgentMailboxStoreError(
+                            "injected-delivery-only-crash"
+                        )
+                    return original_write(store, **kwargs)
+
+                def crash_before_checkpoint_cas(store, **kwargs):
+                    del store, kwargs
+                    raise V32CurrentRootAgentMailboxStoreError(
+                        "injected-delivery-receipt-pre-cas-crash"
+                    )
+
+                crash_patch = (
+                    mock.patch.object(
+                        LocalV32CurrentRootAgentMailbox,
+                        "_write_document",
+                        new=crash_before_receipt,
+                    )
+                    if crash_kind == "DELIVERY_ONLY"
+                    else mock.patch.object(
+                        LocalV32CurrentRootAgentMailbox,
+                        "_commit",
+                        new=crash_before_checkpoint_cas,
+                    )
+                )
+                with (
+                    mock.patch.object(
+                        composition,
+                        "replay_v32_target_run_from_current_authority_v1",
+                        return_value=replay,
+                    ),
+                    mock.patch.object(
+                        composition,
+                        "build_v32_system_clock_v1",
+                        return_value=_SequenceClock(
+                            [
+                                "2026-08-07T00:15:52Z",
+                                "2026-08-07T00:15:53Z",
+                            ]
+                        ),
+                    ),
+                    crash_patch,
+                    self.assertRaises(V32CurrentRootAgentMailboxStoreError),
+                ):
+                    composition.submit_v32_target_agent_delivery_v1(
+                        project_root=project,
+                        expected_run_id=run_id,
+                        stage="PROPOSAL",
+                        expected_request_digest=claim["request"][
+                            "current_root_agent_mailbox_request_digest"
+                        ],
+                        expected_current_codex_presentation_digest=claim[
+                            CURRENT_CODEX_PRESENTATION_DIGEST_FIELD
+                        ],
+                        payload_utf8=prepared["fixture"]["proposal_payload"],
+                    )
+
+                delivery_path = (
+                    prepared["run_root"]
+                    / "v32-current-root-agent-mailbox-v1"
+                    / "cycles/0001/proposal/agent-delivery.json"
+                )
+                receipt_path = delivery_path.with_name("delivery-receipt.json")
+                first_delivery_bytes = delivery_path.read_bytes()
+                first_receipt_bytes = (
+                    receipt_path.read_bytes() if receipt_path.is_file() else None
+                )
+                checkpoint_before = prepared["mailbox"].load_checkpoint(
+                    run_id=run_id, cycle_index=1
+                )
+                self.assertEqual(
+                    "CLAIMED",
+                    checkpoint_before["stage_states"]["PROPOSAL"]["status"],
+                )
+
+                with (
+                    mock.patch.object(
+                        composition,
+                        "replay_v32_target_run_from_current_authority_v1",
+                        return_value=replay,
+                    ),
+                    mock.patch.object(
+                        composition,
+                        "build_v32_system_clock_v1",
+                        side_effect=AssertionError(
+                            "partial delivery recovery must not allocate a new clock"
+                        ),
+                    ),
+                ):
+                    recovered = composition.submit_v32_target_agent_delivery_v1(
+                        project_root=project,
+                        expected_run_id=run_id,
+                        stage="PROPOSAL",
+                        expected_request_digest=claim["request"][
+                            "current_root_agent_mailbox_request_digest"
+                        ],
+                        expected_current_codex_presentation_digest=claim[
+                            CURRENT_CODEX_PRESENTATION_DIGEST_FIELD
+                        ],
+                        payload_utf8="retry payload must never replace first delivery",
+                    )
+
+                self.assertEqual(first_delivery_bytes, delivery_path.read_bytes())
+                if first_receipt_bytes is not None:
+                    self.assertEqual(first_receipt_bytes, receipt_path.read_bytes())
+                self.assertEqual(
+                    "2026-08-07T00:15:53Z",
+                    recovered["agent_delivery"]["delivered_at"],
+                )
+                self.assertEqual(
+                    prepared["fixture"]["proposal_payload"],
+                    recovered["agent_delivery"]["payload_utf8"],
+                )
+                self.assertEqual(
+                    claim[CURRENT_CODEX_PRESENTATION_DIGEST_FIELD],
+                    recovered["delivery_receipt"][
+                        "current_codex_presentation_digest"
+                    ],
+                )
+                self.assertEqual(
+                    "DELIVERED",
+                    recovered["checkpoint"]["stage_states"]["PROPOSAL"][
+                        "status"
+                    ],
+                )
 
     def test_real_claim_rejects_packet_decision_stale_to_active_permit(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -934,11 +1639,15 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
             mailbox = mock.Mock()
             mailbox.next_pending_request.return_value = pending
             mailbox.claim_request.return_value = claimed
+            mailbox.load_checkpoint.return_value = {
+                MAILBOX_CHECKPOINT_DIGEST_FIELD: MAILBOX_BEFORE_DIGEST
+            }
             chain_before = {
                 "stage_status": "REQUESTED",
                 "checkpoint_digest": MAILBOX_BEFORE_DIGEST,
                 "request": pending["request"],
                 "canonical_packet_original": {"packet": "complete"},
+                "lossless_context_package": None,
             }
             chain_after = {
                 "stage_status": "CLAIMED",
@@ -996,7 +1705,6 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
                         [
                             "2026-08-08T00:01:00Z",
                             "2026-08-08T00:01:01Z",
-                            "2026-08-08T00:01:02Z",
                         ]
                     ),
                 ),
@@ -1016,6 +1724,21 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
                 mock.patch.object(
                     composition, "V32OkxPublicMarkCaptureAdapter"
                 ) as outcome_adapter,
+                mock.patch.object(
+                    composition,
+                    "build_v32_current_root_agent_mailbox_claim_v1",
+                    return_value=claim,
+                ),
+                mock.patch.object(
+                    composition,
+                    "claim_v32_current_root_agent_mailbox_request_v1",
+                    return_value=claimed["checkpoint"],
+                ),
+                mock.patch.object(
+                    composition,
+                    "build_v32_current_codex_presentation_envelope_v1",
+                    side_effect=_fake_presentation_preview,
+                ),
             ):
                 result = composition.read_and_claim_v32_target_agent_request_v1(
                     project_root=project,
@@ -1031,33 +1754,146 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
                 claimed_at="2026-08-08T00:01:01Z",
             )
             self.assertEqual(
-                result["input_materials"]["canonical_packet_original"],
-                {"packet": "complete"},
-            )
-            self.assertEqual(
-                result["active_analysis_permit_digest"],
+                result["control_context"]["active_analysis_permit_digest"],
                 permit["tick_supervisor_permit_digest"],
             )
             self.assertEqual(
-                result["supervisor_checkpoint_digest"],
+                result["control_context"]["supervisor_checkpoint_digest"],
                 supervisor_checkpoint["tick_supervisor_checkpoint_digest"],
             )
             self.assertEqual(
-                result["agent_boundary_at"], "2026-08-08T00:01:01Z"
+                result["control_context"]["agent_boundary_at"],
+                "2026-08-08T00:01:01Z",
             )
-            self.assertEqual(
-                result["agent_boundary_completed_at"],
-                "2026-08-08T00:01:02Z",
-            )
-            self.assertEqual(supervisor.load_checkpoint.call_count, 6)
+            self.assertEqual(supervisor.load_checkpoint.call_count, 5)
             self.assertEqual(supervisor.load_permit.call_count, 3)
             self.assertEqual(
-                supervisor.load_checkpoint_by_digest.call_count, 3
+                supervisor.load_checkpoint_by_digest.call_count, 2
             )
-            self.assertEqual(outcome.load_schedule_sets.call_count, 3)
+            self.assertEqual(outcome.load_schedule_sets.call_count, 2)
             source_transport.assert_not_called()
             outcome_adapter.assert_not_called()
             self.assertFalse(result["executable"])
+
+    def test_target_claim_exactly_recovers_orphan_with_original_claim_time(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            run_root = (
+                project / ".runtime" / "theory-paper-v32" / "runs" / RUN_ID
+            )
+            run_root.mkdir(parents=True)
+            supervisor_checkpoint, permit, predecessor = (
+                _active_analysis_boundary()
+            )
+            supervisor = mock.Mock()
+            supervisor.load_checkpoint.return_value = supervisor_checkpoint
+            supervisor.load_permit.return_value = permit
+            supervisor.load_checkpoint_by_digest.return_value = predecessor
+            outcome = mock.Mock()
+            outcome.load_schedule_sets.return_value = []
+            pending = _pending_request(stage="PROPOSAL", status="REQUESTED")
+            orphan_claim = {
+                "claim": "first-immutable-bytes",
+                "claimed_at": "2026-08-08T00:01:01Z",
+            }
+            pending["claim"] = orphan_claim
+            chain = {
+                "stage_status": "REQUESTED",
+                "checkpoint_digest": MAILBOX_BEFORE_DIGEST,
+                "request": pending["request"],
+                "claim": orphan_claim,
+                "canonical_packet_original": {"packet": "complete"},
+                "lossless_context_package": None,
+            }
+            preview_checkpoint = {
+                MAILBOX_CHECKPOINT_DIGEST_FIELD: MAILBOX_AFTER_DIGEST
+            }
+            mailbox = mock.Mock()
+            mailbox.next_pending_request.return_value = pending
+            mailbox.load_stage_chain.return_value = chain
+            mailbox.load_checkpoint.return_value = {
+                MAILBOX_CHECKPOINT_DIGEST_FIELD: MAILBOX_BEFORE_DIGEST
+            }
+            mailbox.claim_request.return_value = {
+                "checkpoint": preview_checkpoint,
+                "request": pending["request"],
+                "claim": orphan_claim,
+            }
+            clock = mock.Mock(
+                side_effect=AssertionError(
+                    "orphan tail recovery must not invent a new wall-clock boundary"
+                )
+            )
+            anchor = {"anchor": "stable"}
+            with (
+                mock.patch.object(
+                    composition,
+                    "replay_v32_target_run_from_current_authority_v1",
+                    return_value=_fake_replay(run_root),
+                ),
+                mock.patch.object(
+                    composition,
+                    "LocalV32TickSupervisorStore",
+                    return_value=supervisor,
+                ),
+                mock.patch.object(
+                    composition,
+                    "LocalV32OutcomeTickStore",
+                    return_value=outcome,
+                ),
+                mock.patch.object(
+                    composition,
+                    "LocalV32CurrentRootAgentMailbox",
+                    return_value=mailbox,
+                ),
+                mock.patch.object(
+                    composition,
+                    "build_v32_system_clock_v1",
+                    return_value=clock,
+                ),
+                mock.patch.object(
+                    composition,
+                    "_verify_target_agent_request_anchor",
+                    return_value=anchor,
+                ),
+                mock.patch.object(
+                    composition,
+                    "_assert_target_agent_anchor_unchanged",
+                    return_value=anchor,
+                ),
+                mock.patch.object(
+                    composition,
+                    "build_v32_current_root_agent_mailbox_claim_v1",
+                ) as build_claim,
+                mock.patch.object(
+                    composition,
+                    "claim_v32_current_root_agent_mailbox_request_v1",
+                    return_value=preview_checkpoint,
+                ),
+                mock.patch.object(
+                    composition,
+                    "build_v32_current_codex_presentation_envelope_v1",
+                    side_effect=_fake_presentation_preview,
+                ),
+            ):
+                result = composition.read_and_claim_v32_target_agent_request_v1(
+                    project_root=project,
+                    expected_run_id=RUN_ID,
+                )
+            clock.assert_not_called()
+            build_claim.assert_not_called()
+            mailbox.claim_request.assert_called_once_with(
+                run_id=RUN_ID,
+                cycle_index=1,
+                stage="PROPOSAL",
+                expected_checkpoint_digest=MAILBOX_BEFORE_DIGEST,
+                claimed_at="2026-08-08T00:01:01Z",
+            )
+            self.assertEqual(result["claim"], orphan_claim)
+            self.assertEqual(
+                result["control_context"]["agent_boundary_at"],
+                orphan_claim["claimed_at"],
+            )
 
     def test_target_agent_submit_checks_request_and_replays_delivery_chain(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1094,6 +1930,7 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
                 "checkpoint_digest": MAILBOX_BEFORE_DIGEST,
                 "request": pending["request"],
                 "claim": pending["claim"],
+                "lossless_context_package": None,
             }
             chain_after = {
                 **chain_before,
@@ -1105,6 +1942,9 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
             mailbox = mock.Mock()
             mailbox.next_pending_request.return_value = pending
             mailbox.load_stage_chain.side_effect = [chain_before, chain_after]
+            mailbox.load_checkpoint.return_value = {
+                MAILBOX_CHECKPOINT_DIGEST_FIELD: MAILBOX_BEFORE_DIGEST
+            }
             mailbox.submit_delivery.return_value = delivered
             anchor = {"anchor": "stable"}
             with (
@@ -1135,7 +1975,6 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
                         [
                             "2026-08-08T00:01:00Z",
                             "2026-08-08T00:01:01Z",
-                            "2026-08-08T00:01:02Z",
                         ]
                     ),
                 ),
@@ -1149,12 +1988,20 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
                     "_assert_target_agent_anchor_unchanged",
                     return_value=anchor,
                 ),
+                mock.patch.object(
+                    composition,
+                    "build_v32_current_codex_presentation_envelope_v1",
+                    side_effect=_fake_presentation_preview,
+                ),
             ):
                 result = composition.submit_v32_target_agent_delivery_v1(
                     project_root=project,
                     expected_run_id=RUN_ID,
                     stage="SELECTION",
                     expected_request_digest=REQUEST_DIGEST,
+                    expected_current_codex_presentation_digest=(
+                        PRESENTATION_DIGEST
+                    ),
                     payload_utf8='{"selected":"WAIT"}',
                 )
 
@@ -1166,26 +2013,21 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
                 cycle_index=1,
                 stage="SELECTION",
                 expected_checkpoint_digest=MAILBOX_BEFORE_DIGEST,
+                current_codex_presentation_envelope=mock.ANY,
+                expected_current_codex_presentation_digest=(
+                    PRESENTATION_DIGEST
+                ),
                 delivered_at="2026-08-08T00:01:01Z",
                 payload_utf8='{"selected":"WAIT"}',
             )
             self.assertEqual(result["agent_delivery"], delivery)
-            self.assertEqual(
-                result["agent_boundary_at"], "2026-08-08T00:01:01Z"
-            )
-            self.assertEqual(
-                result["agent_boundary_completed_at"],
-                "2026-08-08T00:01:02Z",
-            )
-            self.assertEqual(supervisor.load_checkpoint.call_count, 6)
+            self.assertEqual(result, delivered)
+            self.assertEqual(supervisor.load_checkpoint.call_count, 5)
             self.assertEqual(supervisor.load_permit.call_count, 3)
             self.assertEqual(
-                supervisor.load_checkpoint_by_digest.call_count, 3
+                supervisor.load_checkpoint_by_digest.call_count, 2
             )
-            self.assertEqual(outcome.load_schedule_sets.call_count, 3)
-            self.assertFalse(result["account_access"])
-            self.assertFalse(result["order_submission"])
-            self.assertFalse(result["executable"])
+            self.assertEqual(outcome.load_schedule_sets.call_count, 2)
 
     def test_target_agent_entry_refuses_without_active_analysis_permit(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1230,7 +2072,7 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
             supervisor.load_permit.assert_not_called()
             mailbox_constructor.assert_not_called()
 
-    def test_target_agent_claim_detects_supervisor_change_after_mailbox_write(self) -> None:
+    def test_target_agent_claim_detects_supervisor_change_before_mailbox_write(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             project = Path(temporary)
             run_root = (
@@ -1251,7 +2093,6 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
                 supervisor_checkpoint,
                 supervisor_checkpoint,
                 supervisor_checkpoint,
-                supervisor_checkpoint,
                 changed_checkpoint,
                 changed_checkpoint,
             ]
@@ -1263,7 +2104,7 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
             claim = {"claim": "bound"}
             mailbox = mock.Mock()
             mailbox.next_pending_request.return_value = pending
-            mailbox.claim_request.return_value = {
+            claimed = {
                 "checkpoint": {
                     "current_root_agent_mailbox_checkpoint_digest": (
                         MAILBOX_AFTER_DIGEST
@@ -1272,11 +2113,16 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
                 "request": pending["request"],
                 "claim": claim,
             }
+            mailbox.claim_request.return_value = claimed
+            mailbox.load_checkpoint.return_value = {
+                MAILBOX_CHECKPOINT_DIGEST_FIELD: MAILBOX_BEFORE_DIGEST
+            }
             chain_before = {
                 "stage_status": "REQUESTED",
                 "checkpoint_digest": MAILBOX_BEFORE_DIGEST,
                 "request": pending["request"],
                 "canonical_packet_original": {},
+                "lossless_context_package": None,
             }
             chain_after = {
                 "stage_status": "CLAIMED",
@@ -1317,7 +2163,6 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
                         [
                             "2026-08-08T00:01:00Z",
                             "2026-08-08T00:01:01Z",
-                            "2026-08-08T00:01:02Z",
                         ]
                     ),
                 ),
@@ -1331,17 +2176,31 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
                     "_assert_target_agent_anchor_unchanged",
                     return_value=anchor,
                 ),
+                mock.patch.object(
+                    composition,
+                    "build_v32_current_root_agent_mailbox_claim_v1",
+                    return_value=claim,
+                ),
+                mock.patch.object(
+                    composition,
+                    "claim_v32_current_root_agent_mailbox_request_v1",
+                    return_value=claimed["checkpoint"],
+                ),
+                mock.patch.object(
+                    composition,
+                    "build_v32_current_codex_presentation_envelope_v1",
+                    side_effect=_fake_presentation_preview,
+                ),
             ):
                 with self.assertRaisesRegex(
                     composition.V32TargetWakeCompositionError,
-                    "V32_TARGET_AGENT_PERSISTED_POSTCHECK_"
-                    "UNRESOLVED_REPLAY_REQUIRED",
+                    "V32_TARGET_AGENT_SUPERVISOR_BOUNDARY_CHANGED",
                 ):
                     composition.read_and_claim_v32_target_agent_request_v1(
                         project_root=project,
                         expected_run_id=RUN_ID,
                     )
-            mailbox.claim_request.assert_called_once()
+            mailbox.claim_request.assert_not_called()
 
     def test_missing_qualification_audit_blocks_before_public_network(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

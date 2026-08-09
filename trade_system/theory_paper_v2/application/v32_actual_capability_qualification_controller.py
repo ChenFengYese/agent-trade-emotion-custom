@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import UTC, datetime
-import fcntl
 import hashlib
 from pathlib import Path, PurePosixPath
 import re
@@ -21,6 +20,11 @@ from ..domain.contracts.canonical import (
     load_json_strict,
     self_digest,
     verify_self_digest,
+)
+from ..v32_durable_json import (
+    confirm_existing_json,
+    ensure_directory_tree,
+    exclusive_lock_file,
     write_once_json,
 )
 from ..domain.governance.v32_authorization import (
@@ -1083,9 +1087,9 @@ class LocalV32ActualCapabilityQualificationControllerStore:
             root_relative_ref, "V32_ACTUAL_CONTROLLER_STORE_ROOT_INVALID"
         )
         self.root = self._safe_path(self.root_relative_ref)
-        self.root.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(self.root)
         self.events = self._safe_path(f"{self.root_relative_ref}/checkpoints")
-        self.events.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(self.events)
         self.lock_path = self._safe_path(f"{self.root_relative_ref}/store.lock")
 
     @property
@@ -1112,16 +1116,12 @@ class LocalV32ActualCapabilityQualificationControllerStore:
 
     @contextmanager
     def _lock(self):
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(self.lock_path.parent)
         key = str(self.lock_path)
         with _THREAD_LOCKS_GUARD:
             local = _THREAD_LOCKS.setdefault(key, threading.RLock())
-        with local, self.lock_path.open("a+b") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        with local, exclusive_lock_file(self.lock_path):
+            yield
 
     def _documents(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
@@ -1140,6 +1140,12 @@ class LocalV32ActualCapabilityQualificationControllerStore:
                 raise V32ActualCapabilityQualificationControllerError(
                     "V32_ACTUAL_CONTROLLER_STORE_EVENT_INVALID"
                 )
+            try:
+                confirm_existing_json(path, document)
+            except (OSError, TypeError, ValueError) as exc:
+                raise V32ActualCapabilityQualificationControllerError(
+                    "V32_ACTUAL_CONTROLLER_STORE_EVENT_INVALID"
+                ) from exc
             rows.append(document)
         for index, document in enumerate(rows):
             if document["revision"] != index:
@@ -1179,6 +1185,12 @@ class LocalV32ActualCapabilityQualificationControllerStore:
             raise V32ActualCapabilityQualificationControllerError(
                 "V32_ACTUAL_MATERIAL_FAILURE_BINDING_INVALID"
             )
+        try:
+            confirm_existing_json(path, document)
+        except (OSError, TypeError, ValueError) as exc:
+            raise V32ActualCapabilityQualificationControllerError(
+                "V32_ACTUAL_MATERIAL_FAILURE_BINDING_INVALID"
+            ) from exc
         return dict(document)
 
     def _load_materialization_failure_unlocked(
@@ -1209,6 +1221,12 @@ class LocalV32ActualCapabilityQualificationControllerStore:
             raise V32ActualCapabilityQualificationControllerError(
                 "V32_ACTUAL_MATERIAL_FAILURE_STORE_INVALID"
             )
+        try:
+            confirm_existing_json(path, document)
+        except (OSError, TypeError, ValueError) as exc:
+            raise V32ActualCapabilityQualificationControllerError(
+                "V32_ACTUAL_MATERIAL_FAILURE_STORE_INVALID"
+            ) from exc
         return dict(document), {
             "path": self.materialization_failure_ref,
             "schema_id": MATERIALIZATION_FAILURE_SCHEMA_ID,

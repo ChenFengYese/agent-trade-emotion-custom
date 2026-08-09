@@ -32,11 +32,14 @@ REQUIRED_REACHABLE_V32_PATHS = frozenset(
         "trade_system/theory_paper_v2/application/v32_actual_capability_qualification.py",
         "trade_system/theory_paper_v2/application/v32_dynamic_state_continuity.py",
         "trade_system/theory_paper_v2/application/v32_prospective_runtime.py",
+        "trade_system/theory_paper_v2/domain/governance/v311_fresh_process_trace_v2.py",
+        "trade_system/theory_paper_v2/domain/v32_current_root_agent_mailbox.py",
         "trade_system/theory_paper_v2/domain/v32_dynamic_research.py",
         "trade_system/theory_paper_v2/domain/v32_qualification_monitor_probe.py",
         "trade_system/theory_paper_v2/domain/v32_timeframe_cache.py",
         "trade_system/theory_paper_v2/infrastructure/authority/v32_actual_capability_attempt_ports.py",
         "trade_system/theory_paper_v2/infrastructure/authority/v32_actual_capability_replay.py",
+        "trade_system/theory_paper_v2/infrastructure/authority/v311_fresh_process_trace_v2.py",
         "trade_system/theory_paper_v2/infrastructure/authority/v32_qualification_materializer.py",
         "trade_system/theory_paper_v2/infrastructure/authority/v32_qualification_monitor_probe_store.py",
         "trade_system/theory_paper_v2/infrastructure/authority/v32_qualification_runtime_namespace.py",
@@ -44,6 +47,7 @@ REQUIRED_REACHABLE_V32_PATHS = frozenset(
         "trade_system/theory_paper_v2/domain/governance/v32_qualification_identity.py",
         "trade_system/theory_paper_v2/infrastructure/v32_analysis_material_adapter.py",
         "trade_system/theory_paper_v2/infrastructure/v32_authorized_revision_store.py",
+        "trade_system/theory_paper_v2/v32_durable_json.py",
         "trade_system/theory_paper_v2/infrastructure/v32_incremental_market_graph.py",
         "trade_system/theory_paper_v2/infrastructure/v32_local_audit_lane.py",
         "trade_system/theory_paper_v2/infrastructure/v32_public_market_graph_projection.py",
@@ -55,6 +59,24 @@ REQUIRED_REACHABLE_V32_PATHS = frozenset(
 
 
 class V32ProductionRootClosureTests(unittest.TestCase):
+    def test_v32_runtime_has_no_path_based_lock_or_temp_replace_regression(self):
+        forbidden = (
+            '.open("a+b")',
+            ".open('a+b')",
+            "tempfile.mkstemp(",
+            "tempfile.mkdtemp(",
+            "secure_open_lock_file(",
+        )
+        findings: list[tuple[str, str]] = []
+        production_root = PROJECT_ROOT / "trade_system" / "theory_paper_v2"
+        for path in production_root.rglob("*v32*.py"):
+            relative = path.relative_to(PROJECT_ROOT).as_posix()
+            source = path.read_text(encoding="utf-8")
+            for marker in forbidden:
+                if marker in source:
+                    findings.append((relative, marker))
+        self.assertEqual([], findings)
+
     def test_raw_dynamic_artifact_mutator_requires_one_lane_capability(self):
         """The Store does not expose an ordinary document write entry point."""
 
@@ -220,9 +242,9 @@ class V32ProductionRootClosureTests(unittest.TestCase):
             # the minimum trace and proves the full AST closure is still bound.
             trace_paths=PRODUCTION_ROOT_PATHS,
         )
-        self.assertEqual(42, len(PRODUCTION_ROOT_PATHS))
-        self.assertEqual(192, len(closure))
-        self.assertEqual(192, len(bindings))
+        self.assertEqual(43, len(PRODUCTION_ROOT_PATHS))
+        self.assertEqual(194, len(closure))
+        self.assertEqual(194, len(bindings))
         self.assertEqual(closure, tuple(bindings))
         self.assertTrue(REQUIRED_REACHABLE_V32_PATHS.issubset(closure))
         self.assertTrue(
@@ -254,6 +276,12 @@ class V32ProductionRootClosureTests(unittest.TestCase):
         for gate_id in ("Q5", "Q7"):
             with self.subTest(gate_id=gate_id):
                 self.assertIn(wake, GATE_IMPLEMENTATION_PATHS[gate_id])
+        durable_writer = (
+            "trade_system/theory_paper_v2/v32_durable_json.py"
+        )
+        for gate_id in ("Q1", "Q2", "Q3", "Q5", "Q6", "Q7", "Q8"):
+            with self.subTest(gate_id=gate_id):
+                self.assertIn(durable_writer, GATE_IMPLEMENTATION_PATHS[gate_id])
 
     def test_legacy_report_apis_remain_available_by_direct_module_import(self):
         from trade_system.theory_paper_v2.presentation.formal_report import (

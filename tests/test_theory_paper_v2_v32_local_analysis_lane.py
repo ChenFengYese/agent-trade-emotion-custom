@@ -24,6 +24,8 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import (
 )
 from trade_system.theory_paper_v2.domain.v32_current_root_agent_mailbox import (
     CHECKPOINT_DIGEST_FIELD as MAILBOX_CHECKPOINT_DIGEST_FIELD,
+    CURRENT_CODEX_PRESENTATION_DIGEST_FIELD,
+    build_v32_current_codex_presentation_envelope_v1,
 )
 from trade_system.theory_paper_v2.domain.v32_environment_capability import (
     CAPABILITY_CATEGORIES,
@@ -48,6 +50,7 @@ from trade_system.theory_paper_v2.infrastructure.v32_cycle_source_admission_stor
 from trade_system.theory_paper_v2.infrastructure.v32_dynamic_store import (
     CHECKPOINT_DIGEST_FIELD as RESEARCH_CHECKPOINT_DIGEST_FIELD,
     LocalV32DynamicStore,
+    STORE_ROOT as RESEARCH_STORE_ROOT,
 )
 from trade_system.theory_paper_v2.infrastructure.v32_local_analysis_lane import (
     LocalV32AnalysisLane,
@@ -81,6 +84,20 @@ class _KeyedClock:
     def timestamp(self, *, boundary: str, permit: dict) -> str:
         del permit
         return self.VALUES[boundary]
+
+
+class _NoClock:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def timestamp(self, *, boundary: str, permit: dict) -> str:
+        del boundary, permit
+        self.calls += 1
+        raise AssertionError("orphan recovery must not read a new clock")
+
+
+class _SimulatedProcessCrash(BaseException):
+    pass
 
 
 class _FixtureMaterial:
@@ -456,6 +473,20 @@ class V32LocalAnalysisLaneTests(unittest.TestCase):
                 ],
                 claimed_at=claimed_at,
             )
+            current_codex_presentation = (
+                build_v32_current_codex_presentation_envelope_v1(
+                    mailbox_checkpoint=claimed["checkpoint"],
+                    request=claimed["request"],
+                    claim=claimed["claim"],
+                    lossless_context_package=None,
+                    control_context={
+                        "presentation_kind": "MAILBOX_AGENT_CLAIM",
+                        "stage": stage,
+                        "stage_status": "CLAIMED",
+                        "next_action": "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY",
+                    },
+                )
+            )
             if stage == "PROPOSAL":
                 template = self.fx["semantic"]["proposal_output"]
                 candidate_material = template["preselection_candidate_material"]
@@ -482,6 +513,12 @@ class V32LocalAnalysisLaneTests(unittest.TestCase):
                 stage=stage,
                 expected_checkpoint_digest=claimed["checkpoint"]
                 [MAILBOX_CHECKPOINT_DIGEST_FIELD],
+                current_codex_presentation_envelope=current_codex_presentation,
+                expected_current_codex_presentation_digest=(
+                    current_codex_presentation[
+                        CURRENT_CODEX_PRESENTATION_DIGEST_FIELD
+                    ]
+                ),
                 delivered_at=delivered_at,
                 payload_utf8=canonical_v32_agent_semantic_json_v1(output),
             )
@@ -571,6 +608,197 @@ class V32LocalAnalysisLaneTests(unittest.TestCase):
             )
         self.assertEqual(again["advance_status"], "COMPLETION_SEALED")
         self.assertEqual(collector.calls, 0)
+
+    def test_proposal_input_file_pre_cas_crash_is_attached_without_new_clock(self):
+        (
+            lane,
+            dynamic,
+            _,
+            _,
+            collector,
+            before,
+            permit,
+            opened,
+            cached,
+        ) = self._full_lane()
+        run_id = permit["run_id"]
+        with self._cached_source_patches(cached):
+            for _ in range(48):
+                checkpoint = dynamic.load_checkpoint(run_id=run_id)
+                roles = {
+                    row["role"]
+                    for row in checkpoint["artifact_bindings"]
+                    if row["cycle_index"] == 1
+                }
+                if "proposal_packet" in roles and "proposal_input" not in roles:
+                    break
+                result = lane.advance_analysis(
+                    permit=permit,
+                    supervisor_checkpoint_before_permit=before,
+                    supervisor_open_checkpoint=opened,
+                )
+                self.assertEqual("PENDING", result["advance_status"])
+            else:
+                self.fail("proposal input boundary was not reached")
+
+            predecessor = dynamic.load_checkpoint(run_id=run_id)
+            with (
+                mock.patch.object(
+                    dynamic,
+                    "_replace_checkpoint",
+                    side_effect=_SimulatedProcessCrash(
+                        "proposal-input-file-before-checkpoint"
+                    ),
+                ),
+                self.assertRaisesRegex(
+                    _SimulatedProcessCrash, "proposal-input-file"
+                ),
+            ):
+                lane.advance_analysis(
+                    permit=permit,
+                    supervisor_checkpoint_before_permit=before,
+                    supervisor_open_checkpoint=opened,
+                )
+
+            orphan_path = (
+                self.root
+                / RESEARCH_STORE_ROOT
+                / "cycles/0001/analysis-lane/proposal_input.json"
+            )
+            orphan_bytes = orphan_path.read_bytes()
+            self.assertEqual(
+                predecessor[RESEARCH_CHECKPOINT_DIGEST_FIELD],
+                dynamic.load_checkpoint(run_id=run_id)[
+                    RESEARCH_CHECKPOINT_DIGEST_FIELD
+                ],
+            )
+            no_clock = _NoClock()
+            lane._clock = no_clock
+            recovered = lane.advance_analysis(
+                permit=permit,
+                supervisor_checkpoint_before_permit=before,
+                supervisor_open_checkpoint=opened,
+            )
+
+        self.assertEqual("PENDING", recovered["advance_status"])
+        self.assertEqual(0, no_clock.calls)
+        self.assertEqual(0, collector.calls)
+        self.assertEqual(orphan_bytes, orphan_path.read_bytes())
+        checkpoint = dynamic.load_checkpoint(run_id=run_id)
+        proposal_bindings = [
+            row
+            for row in checkpoint["artifact_bindings"]
+            if row["cycle_index"] == 1 and row["role"] == "proposal_input"
+        ]
+        self.assertEqual(1, len(proposal_bindings))
+        self.assertEqual(
+            load_json_strict(orphan_path),
+            dynamic.load_artifact(proposal_bindings[0]),
+        )
+
+    def test_acceptance_file_pre_cas_crash_reuses_sealed_time_without_agent_or_clock(
+        self,
+    ):
+        (
+            lane,
+            dynamic,
+            _,
+            mailbox,
+            collector,
+            before,
+            permit,
+            opened,
+            cached,
+        ) = self._full_lane()
+        run_id = permit["run_id"]
+        deliveries: list[str] = []
+        with self._cached_source_patches(cached):
+            for _ in range(96):
+                checkpoint = dynamic.load_checkpoint(run_id=run_id)
+                roles = {
+                    row["role"]
+                    for row in checkpoint["artifact_bindings"]
+                    if row["cycle_index"] == 1
+                }
+                if "commit_envelope" in roles and "analysis_acceptance" not in roles:
+                    break
+                result = lane.advance_analysis(
+                    permit=permit,
+                    supervisor_checkpoint_before_permit=before,
+                    supervisor_open_checkpoint=opened,
+                )
+                delivered = self._deliver_requested_agent_stage(mailbox, permit)
+                if delivered is not None:
+                    deliveries.append(delivered)
+                self.assertEqual("PENDING", result["advance_status"])
+            else:
+                self.fail("acceptance boundary was not reached")
+
+            predecessor = dynamic.load_checkpoint(run_id=run_id)
+            with (
+                mock.patch.object(
+                    dynamic,
+                    "_replace_checkpoint",
+                    side_effect=_SimulatedProcessCrash(
+                        "acceptance-file-before-checkpoint"
+                    ),
+                ),
+                self.assertRaisesRegex(_SimulatedProcessCrash, "acceptance-file"),
+            ):
+                lane.advance_analysis(
+                    permit=permit,
+                    supervisor_checkpoint_before_permit=before,
+                    supervisor_open_checkpoint=opened,
+                )
+
+            orphan_path = (
+                self.root
+                / RESEARCH_STORE_ROOT
+                / "cycles/0001/final/analysis-acceptance.json"
+            )
+            orphan_bytes = orphan_path.read_bytes()
+            sealed_acceptance = load_json_strict(orphan_path)
+            self.assertEqual(
+                predecessor[RESEARCH_CHECKPOINT_DIGEST_FIELD],
+                dynamic.load_checkpoint(run_id=run_id)[
+                    RESEARCH_CHECKPOINT_DIGEST_FIELD
+                ],
+            )
+            no_clock = _NoClock()
+            lane._clock = no_clock
+            attached = lane.advance_analysis(
+                permit=permit,
+                supervisor_checkpoint_before_permit=before,
+                supervisor_open_checkpoint=opened,
+            )
+            with mock.patch.object(
+                lane,
+                "_seal_failure",
+                side_effect=lambda *, permit, error: (_ for _ in ()).throw(error),
+            ):
+                accepted = lane.advance_analysis(
+                    permit=permit,
+                    supervisor_checkpoint_before_permit=before,
+                    supervisor_open_checkpoint=opened,
+                )
+
+        self.assertEqual("PENDING", attached["advance_status"])
+        self.assertEqual("PENDING", accepted["advance_status"])
+        self.assertEqual(0, no_clock.calls)
+        self.assertEqual(0, collector.calls)
+        self.assertEqual(["PROPOSAL", "SELECTION"], deliveries)
+        self.assertEqual(orphan_bytes, orphan_path.read_bytes())
+        checkpoint = dynamic.load_checkpoint(run_id=run_id)
+        self.assertEqual(1, checkpoint["accepted_analysis_cycles"])
+        self.assertEqual(
+            sealed_acceptance["accepted_at"],
+            checkpoint["accepted_cycle_bindings"][0]["accepted_at"],
+        )
+        mailbox_checkpoint = mailbox.load_checkpoint(run_id=run_id, cycle_index=1)
+        self.assertEqual(
+            {stage: mailbox_checkpoint["stage_states"][stage]["attempt_count"] for stage in ("PROPOSAL", "SELECTION")},
+            {"PROPOSAL": 1, "SELECTION": 1},
+        )
 
     def test_requested_agent_stage_is_pending_and_never_fabricated(self):
         lane, _, _, mailbox, _, before, permit, opened, cached = self._full_lane()

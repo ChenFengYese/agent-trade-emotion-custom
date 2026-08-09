@@ -279,6 +279,87 @@ class V32PublicMarketGraphProjectionTests(unittest.TestCase):
             rebuilt[PROJECTION_CLOSURE_DIGEST_FIELD],
         )
 
+    def test_registry_build_and_verify_each_rebuild_current_closure_once(
+        self,
+    ) -> None:
+        with mock.patch.object(
+            graph_projection_module,
+            "_build_evidence_dependency_closure",
+            wraps=graph_projection_module._build_evidence_dependency_closure,
+        ) as full_history_builder:
+            registry = build_v32_verified_graph_dependency_registry_v1(
+                graph_projection=self.projection,
+                analysis_bundle=self.analysis,
+                decision_time="2026-08-07T00:00:06Z",
+            )
+        full_history_builder.assert_called_once_with(
+            self.projection["knowledge_graph"]
+        )
+
+        with mock.patch.object(
+            graph_projection_module,
+            "_build_evidence_dependency_closure",
+            wraps=graph_projection_module._build_evidence_dependency_closure,
+        ) as full_history_verifier:
+            verify_v32_verified_graph_dependency_registry_v1(
+                registry,
+                graph_projection=self.projection,
+                analysis_bundle=self.analysis,
+            )
+        full_history_verifier.assert_called_once_with(
+            self.projection["knowledge_graph"]
+        )
+
+        second = self._collect_analysis_for_cycle(
+            cycle_index=2,
+            base=datetime(2026, 8, 7, 0, 0, 7, tzinfo=UTC),
+        )
+        transitioned = build_v32_public_market_graph_projection_v1(
+            second,
+            previous_projection=self.projection,
+        )
+        with mock.patch.object(
+            graph_projection_module,
+            "_build_evidence_dependency_closure",
+            wraps=graph_projection_module._build_evidence_dependency_closure,
+        ) as transitioned_full_history_builder:
+            build_v32_verified_graph_dependency_registry_v1(
+                graph_projection=transitioned,
+                analysis_bundle=second,
+                previous_projection=self.projection,
+                decision_time="2026-08-07T00:00:13Z",
+            )
+        transitioned_full_history_builder.assert_called_once_with(
+            transitioned["knowledge_graph"]
+        )
+
+    def test_registry_single_rebuild_still_rejects_self_resigned_closure_tamper(
+        self,
+    ) -> None:
+        forged = deepcopy(self.projection)
+        row = forged["evidence_dependency_closure"][0]
+        row["evidence_refs"] = sorted(
+            [f"{row['evidence_refs'][0]}:SELF_RESIGNED_TAMPER"]
+        )
+        forged["evidence_dependency_closure"][0] = self_digest(
+            row,
+            EVIDENCE_DEPENDENCY_CLOSURE_DIGEST_FIELD,
+        )
+        forged[PROJECTION_CLOSURE_DIGEST_FIELD] = canonical_digest(
+            forged["evidence_dependency_closure"]
+        )
+        forged = self_digest(forged, GRAPH_PROJECTION_DIGEST_FIELD)
+
+        with self.assertRaisesRegex(
+            V32PublicMarketGraphProjectionError,
+            "CLOSURE_RECONSTRUCTION_MISMATCH",
+        ):
+            build_v32_verified_graph_dependency_registry_v1(
+                graph_projection=forged,
+                analysis_bundle=self.analysis,
+                decision_time="2026-08-07T00:00:06Z",
+            )
+
     def test_graph_edges_are_explicitly_noncausal(self) -> None:
         graph = self.projection["knowledge_graph"]
         self.assertGreater(len(graph["association_history"]), len(self.analysis["datums"]))

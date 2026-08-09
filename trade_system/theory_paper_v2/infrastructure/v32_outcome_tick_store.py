@@ -17,12 +17,9 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-import fcntl
 import hashlib
-import os
 from pathlib import Path, PurePosixPath
 import re
-import tempfile
 import threading
 from typing import Any, Mapping, Sequence
 
@@ -50,6 +47,14 @@ from ..domain.contracts.canonical import (
     load_json_strict,
     self_digest,
     verify_self_digest,
+)
+from ..v32_durable_json import (
+    atomic_replace_json,
+    confirm_existing_directory,
+    confirm_existing_json,
+    ensure_directory_tree,
+    exclusive_lock_file,
+    write_once_directory,
     write_once_json,
 )
 from ..domain.v32_outcome_tick import (
@@ -250,29 +255,15 @@ def _file_sha256(path: Path) -> str:
 
 
 def _atomic_json(path: Path, document: Mapping[str, Any]) -> None:
-    payload = canonical_bytes(dict(document)) + b"\n"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    atomic_replace_json(
+        path,
+        document,
+        short_write_error="V32_OUTCOME_CHECKPOINT_SHORT_WRITE",
     )
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-        directory_descriptor = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory_descriptor)
-        finally:
-            os.close(directory_descriptor)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def _generic_document_binding(
-    *, relative_ref: str, document: Mapping[str, Any], digest_field: str, path: Path
+    *, relative_ref: str, document: Mapping[str, Any], digest_field: str
 ) -> dict[str, str]:
     try:
         semantic = verify_self_digest(document, digest_field)
@@ -283,7 +274,9 @@ def _generic_document_binding(
         "schema_id": str(document.get("schema_id")),
         "digest_field": digest_field,
         "semantic_digest": semantic,
-        "physical_sha256": _file_sha256(path),
+        "physical_sha256": hashlib.sha256(
+            canonical_bytes(dict(document)) + b"\n"
+        ).hexdigest(),
     }
 
 
@@ -797,7 +790,7 @@ class LocalV32OutcomeTickStore:
         if supplied.exists() and supplied.is_symlink():
             raise V32OutcomeTickStoreError("V32_TICK_STORE_ROOT_SYMLINK_FORBIDDEN")
         self.run_root = supplied.absolute()
-        self.run_root.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(self.run_root)
         if self.run_root.is_symlink():
             raise V32OutcomeTickStoreError("V32_TICK_STORE_ROOT_SYMLINK_FORBIDDEN")
         self.checkpoint_path = self._safe_path("outcome-v32/checkpoint.json")
@@ -805,33 +798,25 @@ class LocalV32OutcomeTickStore:
     @contextmanager
     def _lock(self):
         path = self._safe_path(".locks/v32-outcome-tick-store.lock")
-        path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(path.parent)
         key = str(path)
         with _THREAD_LOCKS_GUARD:
             thread_lock = _THREAD_LOCKS.setdefault(key, threading.RLock())
         with thread_lock:
-            with path.open("a+b") as handle:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            with exclusive_lock_file(path):
+                yield
 
     @contextmanager
     def resolution_guard(self, *, run_id: str):
         _text(run_id, "V32_TICK_STORE_RUN_ID_INVALID")
         path = self._safe_path(".locks/v32-outcome-composition.lock")
-        path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(path.parent)
         key = str(path)
         with _THREAD_LOCKS_GUARD:
             thread_lock = _THREAD_LOCKS.setdefault(key, threading.RLock())
         with thread_lock:
-            with path.open("a+b") as handle:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            with exclusive_lock_file(path):
+                yield
 
     def _safe_path(self, relative_ref: str) -> Path:
         if not isinstance(relative_ref, str) or not relative_ref:
@@ -880,6 +865,7 @@ class LocalV32OutcomeTickStore:
                     raise V32OutcomeTickStoreError(
                         "V32_TICK_STORE_INITIALIZATION_CONFLICT"
                     )
+                confirm_existing_json(self.checkpoint_path, current)
                 return current
             self._validate_checkpoint(checkpoint, run_id=run)
             write_once_json(self.checkpoint_path, checkpoint)
@@ -899,6 +885,12 @@ class LocalV32OutcomeTickStore:
         except ValueError as exc:
             raise V32OutcomeTickStoreError("V32_TICK_STORE_CHECKPOINT_INVALID") from exc
         self._validate_checkpoint(checkpoint, run_id=run_id)
+        try:
+            confirm_existing_json(checkpoint_path, checkpoint)
+        except (OSError, TypeError, ValueError) as exc:
+            raise V32OutcomeTickStoreError(
+                "V32_TICK_STORE_CHECKPOINT_INVALID"
+            ) from exc
         return checkpoint
 
     def _validate_checkpoint(self, checkpoint: Mapping[str, Any], *, run_id: str) -> None:
@@ -1179,7 +1171,6 @@ class LocalV32OutcomeTickStore:
             relative_ref=relative_ref,
             document=document,
             digest_field=digest_field,
-            path=path,
         )
 
     def _read_generic_binding(self, binding: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -1209,12 +1200,20 @@ class LocalV32OutcomeTickStore:
             != _digest(
                 binding.get("semantic_digest"), "V32_TICK_STORE_BINDING_INVALID"
             )
-            or _file_sha256(path)
+            or hashlib.sha256(
+                canonical_bytes(dict(document)) + b"\n"
+            ).hexdigest()
             != _digest(
                 binding.get("physical_sha256"), "V32_TICK_STORE_BINDING_INVALID"
             )
         ):
             raise V32OutcomeTickStoreError("V32_TICK_STORE_BINDING_INVALID")
+        try:
+            confirm_existing_json(path, document)
+        except (OSError, TypeError, ValueError) as exc:
+            raise V32OutcomeTickStoreError(
+                "V32_TICK_STORE_BINDING_INVALID"
+            ) from exc
         return document
 
     def register_schedule_set(
@@ -1419,8 +1418,6 @@ class LocalV32OutcomeTickStore:
         tick = int(attempt["tick_index"])
         bundle_ref, raw_ref, record_ref = self._raw_paths(tick)
         bundle_path = self._safe_path(bundle_ref)
-        raw_path = self._safe_path(raw_ref)
-        record_path = self._safe_path(record_ref)
         capture = build_v32_public_raw_capture(
             attempt=attempt,
             recorded_at=recorded_at,
@@ -1431,58 +1428,37 @@ class LocalV32OutcomeTickStore:
             capture_completed_at=capture_completed_at,
             final_url=final_url,
         )
-        if bundle_path.exists():
-            durable, durable_raw = self._load_raw_bundle(
-                attempt=attempt, bundle_ref=bundle_ref
+        try:
+            write_once_directory(
+                bundle_path,
+                {
+                    "raw.bin": raw_payload,
+                    "capture.json": canonical_bytes(capture) + b"\n",
+                },
             )
-            if durable != capture or durable_raw != raw_payload:
-                raise V32OutcomeTickStoreError(
-                    "V32_TICK_STORE_RAW_WRITE_ONCE_CONFLICT"
-                )
-        else:
-            bundle_path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = Path(
-                tempfile.mkdtemp(prefix=".raw.", dir=bundle_path.parent)
+        except ValueError as exc:
+            raise V32OutcomeTickStoreError(
+                "V32_TICK_STORE_RAW_WRITE_ONCE_CONFLICT"
+            ) from exc
+        durable, durable_raw = self._load_raw_bundle(
+            attempt=attempt, bundle_ref=bundle_ref
+        )
+        if durable != capture or durable_raw != raw_payload:
+            raise V32OutcomeTickStoreError(
+                "V32_TICK_STORE_RAW_WRITE_ONCE_CONFLICT"
             )
-            moved = False
-            try:
-                temporary_raw = temporary / "raw.bin"
-                temporary_record = temporary / "capture.json"
-                with temporary_raw.open("xb") as handle:
-                    handle.write(raw_payload)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                with temporary_record.open("xb") as handle:
-                    handle.write(canonical_bytes(capture) + b"\n")
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                directory_descriptor = os.open(temporary, os.O_RDONLY)
-                try:
-                    os.fsync(directory_descriptor)
-                finally:
-                    os.close(directory_descriptor)
-                os.replace(temporary, bundle_path)
-                moved = True
-                parent_descriptor = os.open(bundle_path.parent, os.O_RDONLY)
-                try:
-                    os.fsync(parent_descriptor)
-                finally:
-                    os.close(parent_descriptor)
-            finally:
-                if not moved and temporary.exists():
-                    for child in temporary.iterdir():
-                        child.unlink(missing_ok=True)
-                    temporary.rmdir()
         binding = {
             "relative_ref": record_ref,
             "schema_id": RAW_CAPTURE_SCHEMA_ID,
             "digest_field": RAW_CAPTURE_DIGEST_FIELD,
             "semantic_digest": capture[RAW_CAPTURE_DIGEST_FIELD],
-            "physical_sha256": _file_sha256(record_path),
+            "physical_sha256": hashlib.sha256(
+                canonical_bytes(capture) + b"\n"
+            ).hexdigest(),
             "tick_index": tick,
             "evidence_kind": "PUBLIC_RAW_CAPTURE",
             "raw_payload_ref": raw_ref,
-            "raw_payload_sha256": _file_sha256(raw_path),
+            "raw_payload_sha256": _sha256(raw_payload),
         }
         return capture, binding
 
@@ -1510,6 +1486,18 @@ class LocalV32OutcomeTickStore:
             )
         except ValueError as exc:
             raise V32OutcomeTickStoreError("V32_TICK_STORE_RAW_BINDING_INVALID") from exc
+        try:
+            confirm_existing_directory(
+                self._safe_path(bundle_ref),
+                {
+                    "raw.bin": raw,
+                    "capture.json": canonical_bytes(document) + b"\n",
+                },
+            )
+        except (OSError, TypeError, ValueError) as exc:
+            raise V32OutcomeTickStoreError(
+                "V32_TICK_STORE_RAW_BINDING_INVALID"
+            ) from exc
         return document, raw
 
     def commit_raw_capture(
@@ -1676,7 +1664,9 @@ class LocalV32OutcomeTickStore:
                     "schema_id": RAW_CAPTURE_SCHEMA_ID,
                     "digest_field": RAW_CAPTURE_DIGEST_FIELD,
                     "semantic_digest": capture[RAW_CAPTURE_DIGEST_FIELD],
-                    "physical_sha256": _file_sha256(record_path),
+                    "physical_sha256": hashlib.sha256(
+                        canonical_bytes(dict(capture)) + b"\n"
+                    ).hexdigest(),
                     "tick_index": tick,
                     "evidence_kind": "PUBLIC_RAW_CAPTURE",
                     "raw_payload_ref": capture["raw_payload_ref"],
@@ -1694,7 +1684,6 @@ class LocalV32OutcomeTickStore:
                     relative_ref=transport_ref,
                     document=receipt,
                     digest_field=TRANSPORT_FAILURE_DIGEST_FIELD,
-                    path=transport_path,
                 )
                 binding = {
                     **base,

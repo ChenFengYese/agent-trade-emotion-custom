@@ -61,6 +61,8 @@ from trade_system.theory_paper_v2.domain.v32_agent_lifecycle import (
 )
 from trade_system.theory_paper_v2.domain.v32_current_root_agent_mailbox import (
     CHECKPOINT_DIGEST_FIELD as MAILBOX_CHECKPOINT_DIGEST_FIELD,
+    CURRENT_CODEX_PRESENTATION_DIGEST_FIELD,
+    build_v32_current_codex_presentation_envelope_v1,
 )
 from trade_system.theory_paper_v2.domain.v32_outcome_tick import (
     build_v32_outcome_schedule_set,
@@ -301,12 +303,30 @@ class CurrentCodexAttempt:
             ],
             claimed_at="2026-08-07T00:16:10Z",
         )
+        current_codex_presentation = (
+            build_v32_current_codex_presentation_envelope_v1(
+                mailbox_checkpoint=claimed["checkpoint"],
+                request=claimed["request"],
+                claim=claimed["claim"],
+                lossless_context_package=None,
+                control_context={
+                    "presentation_kind": "QUALIFICATION_AGENT_CLAIM",
+                    "stage": "PROPOSAL",
+                    "stage_status": "CLAIMED",
+                    "next_action": "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY",
+                },
+            )
+        )
         delivered = mailbox.submit_delivery(
             run_id=authority["run_id"],
             cycle_index=1,
             stage="PROPOSAL",
             expected_checkpoint_digest=claimed["checkpoint"][
                 MAILBOX_CHECKPOINT_DIGEST_FIELD
+            ],
+            current_codex_presentation_envelope=current_codex_presentation,
+            expected_current_codex_presentation_digest=current_codex_presentation[
+                CURRENT_CODEX_PRESENTATION_DIGEST_FIELD
             ],
             delivered_at="2026-08-07T00:16:20Z",
             payload_utf8=self.fixture["proposal_payload"],
@@ -342,12 +362,30 @@ class CurrentCodexAttempt:
             ],
             claimed_at="2026-08-07T00:17:00Z",
         )
+        current_codex_presentation = (
+            build_v32_current_codex_presentation_envelope_v1(
+                mailbox_checkpoint=claimed["checkpoint"],
+                request=claimed["request"],
+                claim=claimed["claim"],
+                lossless_context_package=None,
+                control_context={
+                    "presentation_kind": "QUALIFICATION_AGENT_CLAIM",
+                    "stage": "SELECTION",
+                    "stage_status": "CLAIMED",
+                    "next_action": "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY",
+                },
+            )
+        )
         delivered = mailbox.submit_delivery(
             run_id=authority["run_id"],
             cycle_index=1,
             stage="SELECTION",
             expected_checkpoint_digest=claimed["checkpoint"][
                 MAILBOX_CHECKPOINT_DIGEST_FIELD
+            ],
+            current_codex_presentation_envelope=current_codex_presentation,
+            expected_current_codex_presentation_digest=current_codex_presentation[
+                CURRENT_CODEX_PRESENTATION_DIGEST_FIELD
             ],
             delivered_at="2026-08-07T00:17:10Z",
             payload_utf8=selection_payload,
@@ -689,7 +727,7 @@ class V32ActualCapabilityQualificationTests(unittest.TestCase):
             return_value=replayers,
         ), patch(
             "trade_system.theory_paper_v2.infrastructure.authority."
-            "v32_secure_write_once_store.os.rename",
+            "v32_secure_write_once_store.rename_directory_noreplace_at",
             side_effect=OSError("injected atomic publish failure"),
         ), self.assertRaisesRegex(ValueError, "BATCH_WRITE_FAILED"):
             seal_v32_actual_capability_qualification_from_completed_attempts(

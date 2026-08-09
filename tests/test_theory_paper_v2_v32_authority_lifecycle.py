@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -14,6 +15,9 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import (
 )
 from trade_system.theory_paper_v2.domain.governance.v311_successor_authority_envelope_v2 import (
     V311_LEGACY_RUN_ID,
+)
+from trade_system.theory_paper_v2.domain.governance.v311_fresh_process_trace_v2 import (
+    build_v311_fresh_process_trace_receipt_v2,
 )
 from trade_system.theory_paper_v2.domain.governance.v32_authorization import (
     AUTHORITY_DIGEST_FIELD,
@@ -119,6 +123,31 @@ def legacy_materials(root: Path) -> tuple[dict, dict]:
     return chain, failure
 
 
+def fresh_trace_receipt(paths: tuple[str, ...]) -> dict:
+    modules = tuple(
+        sorted(
+            f"trace_root_{index}"
+            for index, _ in enumerate(paths)
+        )
+    )
+    return build_v311_fresh_process_trace_receipt_v2(
+        trace_id="v32-lifecycle-fixture-trace",
+        started_at="2026-08-06T23:58:00Z",
+        completed_at="2026-08-06T23:58:01Z",
+        parent_pid=100,
+        worker_pid=101,
+        invocation_nonce="fixture-nonce",
+        echoed_nonce="fixture-nonce",
+        python_executable="/opt/homebrew/bin/python3.12",
+        python_version="3.12-fixture",
+        production_root_paths=paths,
+        imported_root_modules=modules,
+        observed_project_python_paths=paths,
+        stderr_sha256=hashlib.sha256(b"").hexdigest(),
+        stderr_empty=True,
+    )
+
+
 class V32AuthorityLifecycleTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = TemporaryDirectory()
@@ -200,7 +229,9 @@ class V32AuthorityLifecycleTests(unittest.TestCase):
                 "qualification_authorization_issued_at": "2026-08-07T00:05:00Z",
                 "qualification_authority_recorded_at": "2026-08-07T00:06:00Z",
             },
-            fresh_trace_paths=PRODUCTION_ROOT_PATHS,
+            fresh_process_trace_receipt=fresh_trace_receipt(
+                PRODUCTION_ROOT_PATHS
+            ),
             public_network_status="UNKNOWN",
             codex_delivery_status="UNKNOWN",
             automation_status="UNKNOWN",
@@ -346,11 +377,22 @@ class V32AuthorityLifecycleTests(unittest.TestCase):
             return_value=self.legacy_failure,
         ):
             first = self.phase_a()
-            with self.assertRaisesRegex(
-                V32AuthorityLifecycleComposerError,
-                "NAMESPACE_ALREADY_EXISTS",
-            ):
-                self.phase_a()
+            self.assertEqual(
+                "2.0.0", first["runtime_manifest"]["schema_version"]
+            )
+            fresh_trace_binding = first["runtime_manifest"][
+                "fresh_process_trace_binding"
+            ]
+            self.assertEqual(
+                f"{RUNTIME_ROOT}/support/fresh-process-trace.json",
+                fresh_trace_binding["path"],
+            )
+            self.assertTrue((self.root / fresh_trace_binding["path"]).is_file())
+            replayed = self.phase_a()
+            self.assertEqual(
+                first["qualification_authority_binding"],
+                replayed["qualification_authority_binding"],
+            )
             _, qualification_binding = self.actual_qualification(first)
             target = self.phase_b(first, qualification_binding)
         self.assertTrue(target["full_loader_verified"])
@@ -367,6 +409,124 @@ class V32AuthorityLifecycleTests(unittest.TestCase):
             target["application_projection"]["authority"]["run_id"],
         )
         self.assertEqual("", git(self.root, "status", "--porcelain"))
+
+    def test_phase_a_batch_crash_exposes_no_partial_runtime_and_replays_intact(self):
+        with patch(
+            f"{LOADER_MODULE}.load_v31_active_authorization_chain",
+            return_value=self.legacy_chain,
+        ), patch(
+            f"{LOADER_MODULE}.load_v311_legacy_failure_evidence_v2",
+            return_value=self.legacy_failure,
+        ):
+            real_write = secure_store._write_new_payload_at
+            calls = 0
+
+            def fail_after_prefix(parent_fd, leaf, payload):
+                nonlocal calls
+                calls += 1
+                if calls == 4:
+                    raise OSError("injected phase-a batch crash")
+                return real_write(parent_fd, leaf, payload)
+
+            with patch.object(
+                secure_store,
+                "_write_new_payload_at",
+                side_effect=fail_after_prefix,
+            ), self.assertRaisesRegex(
+                V32AuthorityLifecycleComposerError,
+                "V32_LIFECYCLE_WRITE_ONCE_FAILED",
+            ):
+                self.phase_a()
+            self.assertFalse((self.root / RUNTIME_ROOT).exists())
+
+            recovered = self.phase_a()
+            self.assertEqual(
+                "QUALIFICATION_AUTHORITY_READY", recovered["status"]
+            )
+            self.assertTrue((self.root / RUNTIME_ROOT).is_dir())
+
+    def test_phase_a_entry_reuses_sealed_trace_and_times_after_response_loss(self):
+        trace_calls = 0
+        clock_factory_calls = 0
+        prepare_calls: list[dict] = []
+        phase_times = [
+            "2026-08-06T23:59:00Z",
+            "2026-08-07T00:00:00Z",
+            "2026-08-07T00:01:00Z",
+            "2026-08-07T00:02:00Z",
+            "2026-08-07T00:03:00Z",
+            "2026-08-07T00:04:00Z",
+            "2026-08-07T00:04:00Z",
+            "2026-08-07T00:05:00Z",
+            "2026-08-07T00:06:00Z",
+        ]
+
+        def collect_once(**kwargs):
+            nonlocal trace_calls
+            del kwargs
+            trace_calls += 1
+            if trace_calls > 1:
+                raise AssertionError("fresh trace repeated")
+            return fresh_trace_receipt(PRODUCTION_ROOT_PATHS)
+
+        def clock_factory():
+            nonlocal clock_factory_calls
+            clock_factory_calls += 1
+            if clock_factory_calls > 1:
+                raise AssertionError("system clock recreated")
+            values = iter(phase_times)
+            return lambda: next(values)
+
+        def prepare_then_lose(**kwargs):
+            prepare_calls.append(kwargs)
+            if len(prepare_calls) == 1:
+                raise V32AuthorityLifecycleComposerError(
+                    "injected post-intent response loss"
+                )
+            return {"status": "QUALIFICATION_AUTHORITY_READY"}
+
+        with patch.object(
+            qualification_composition, "PROJECT_ROOT", self.root
+        ), patch.object(
+            qualification_composition,
+            "collect_v311_fresh_process_trace_v2",
+            side_effect=collect_once,
+        ), patch.object(
+            qualification_composition,
+            "build_v32_system_clock_v1",
+            side_effect=clock_factory,
+        ), patch.object(
+            qualification_composition,
+            "prepare_v32_qualification_authority",
+            side_effect=prepare_then_lose,
+        ), patch.object(
+            qualification_composition, "_assert_namespace", return_value={}
+        ):
+            with self.assertRaisesRegex(
+                V32AuthorityLifecycleComposerError,
+                "post-intent response loss",
+            ):
+                qualification_composition.prepare_v32_qualification_from_committed_workspace_v1(
+                    target_run_id=TARGET_RUN,
+                    qualification_run_id=QUALIFICATION_RUN,
+                )
+            recovered = qualification_composition.prepare_v32_qualification_from_committed_workspace_v1(
+                target_run_id=TARGET_RUN,
+                qualification_run_id=QUALIFICATION_RUN,
+            )
+        self.assertEqual(1, trace_calls)
+        self.assertEqual(1, clock_factory_calls)
+        self.assertEqual(
+            prepare_calls[0]["fresh_process_trace_receipt"],
+            prepare_calls[1]["fresh_process_trace_receipt"],
+        )
+        self.assertEqual(
+            prepare_calls[0]["phase_times"], prepare_calls[1]["phase_times"]
+        )
+        self.assertEqual(
+            "RECOVERED_SEALED_INPUTS",
+            recovered["phase_a_recovery_status"],
+        )
 
     def test_phase_b_recovers_after_retirement_before_target_tail(self):
         with patch(
@@ -830,6 +990,364 @@ class V32AuthorityLifecycleTests(unittest.TestCase):
             if path.is_file()
         }
         self.assertEqual(old_before, old_after)
+
+    def test_secure_write_once_rejects_short_write_and_rechecks_directory_durability(self):
+        document = self_digest(
+            {"schema_id": "v32_secure_durability_fixture_v1", "value": "fixed"},
+            "fixture_digest",
+        )
+        relative_ref = "durability/nested/document.json"
+        target = self.root / relative_ref
+        real_fdopen = secure_store.os.fdopen
+
+        class ShortWriteHandle:
+            def __init__(self, handle):
+                self.handle = handle
+
+            def __enter__(self):
+                self.handle.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self.handle.__exit__(*args)
+
+            def write(self, payload):
+                return self.handle.write(payload[: max(1, len(payload) // 2)])
+
+            def flush(self):
+                self.handle.flush()
+
+            def fileno(self):
+                return self.handle.fileno()
+
+        with patch.object(
+            secure_store.os,
+            "fdopen",
+            side_effect=lambda *args, **kwargs: ShortWriteHandle(
+                real_fdopen(*args, **kwargs)
+            ),
+        ), self.assertRaisesRegex(ValueError, "PUBLICATION_FAILED"):
+            secure_write_once_json(
+                self.root,
+                relative_ref,
+                document,
+                digest_field="fixture_digest",
+            )
+        self.assertFalse(target.exists())
+        self.assertEqual([], list(target.parent.glob(".*.tmp")))
+
+        cleanup_ref = "durability/nested/cleanup-failure.json"
+        cleanup_target = self.root / cleanup_ref
+        with patch.object(
+            secure_store,
+            "_unlink_at_missing_ok",
+            side_effect=OSError("injected temp cleanup failure"),
+        ), self.assertRaisesRegex(
+            ValueError, "V32_SECURE_STORE_PUBLICATION_FAILED"
+        ) as captured:
+            secure_write_once_json(
+                self.root,
+                cleanup_ref,
+                document,
+                digest_field="fixture_digest",
+            )
+        self.assertTrue(cleanup_target.is_file())
+        self.assertIsInstance(captured.exception.__cause__, OSError)
+        self.assertIn(
+            "injected temp cleanup failure",
+            str(captured.exception.__cause__),
+        )
+
+        secure_write_once_json(
+            self.root,
+            relative_ref,
+            document,
+            digest_field="fixture_digest",
+        )
+        with patch.object(
+            secure_store.os,
+            "fsync",
+            side_effect=OSError("injected identical directory fsync failure"),
+        ), self.assertRaisesRegex(ValueError, "PUBLICATION_FAILED"):
+            secure_write_once_json(
+                self.root,
+                relative_ref,
+                document,
+                digest_field="fixture_digest",
+            )
+        self.assertEqual(
+            target.read_bytes(),
+            canonical_bytes(document) + b"\n",
+        )
+        secure_write_once_json(
+            self.root,
+            relative_ref,
+            document,
+            digest_field="fixture_digest",
+        )
+
+    def test_secure_exclusive_lock_rejects_post_flock_inode_swap(self):
+        relative_ref = "locks/qualification.lock"
+        lock_path = self.root / relative_ref
+        moved = self.root / "locks/qualification-original.lock"
+        real_flock = secure_store.fcntl.flock
+        swapped = False
+
+        def flock_then_swap(descriptor, operation):
+            nonlocal swapped
+            real_flock(descriptor, operation)
+            if operation == secure_store.fcntl.LOCK_EX and not swapped:
+                swapped = True
+                lock_path.rename(moved)
+                lock_path.write_bytes(b"replacement")
+
+        with patch.object(
+            secure_store.fcntl,
+            "flock",
+            side_effect=flock_then_swap,
+        ), self.assertRaisesRegex(ValueError, "LOCK_IDENTITY_CHANGED"):
+            with secure_store.secure_exclusive_lock_file(
+                self.root, relative_ref
+            ):
+                self.fail("replaced secure lock must not guard the critical section")
+
+    def test_secure_bundle_fsyncs_each_new_nested_directory_entry(self):
+        stage = self.root / "bundle-stage"
+        stage.mkdir()
+        base_fd = os.open(stage, os.O_RDONLY)
+        fsynced_inodes: list[int] = []
+        real_fsync = secure_store.os.fsync
+
+        def record_fsync(descriptor: int) -> None:
+            fsynced_inodes.append(os.fstat(descriptor).st_ino)
+            real_fsync(descriptor)
+
+        try:
+            with patch.object(
+                secure_store.os,
+                "fsync",
+                side_effect=record_fsync,
+            ):
+                nested_fd = secure_store._ensure_relative_directory(
+                    base_fd,
+                    ("qualification", "gates"),
+                )
+                os.close(nested_fd)
+            self.assertEqual(
+                [
+                    stage.stat().st_ino,
+                    (stage / "qualification").stat().st_ino,
+                ],
+                fsynced_inodes,
+            )
+        finally:
+            os.close(base_fd)
+
+    def _secure_bundle_recovery_fixture(
+        self, bundle_ref: str
+    ) -> list[dict]:
+        first = self_digest(
+            {
+                "schema_id": "v32_secure_bundle_recovery_first_v1",
+                "value": "first",
+            },
+            "fixture_digest",
+        )
+        second = self_digest(
+            {
+                "schema_id": "v32_secure_bundle_recovery_second_v1",
+                "value": "second",
+            },
+            "fixture_digest",
+        )
+        return [
+            {
+                "relative_ref": f"{bundle_ref}/first.json",
+                "document": first,
+                "schema_id": first["schema_id"],
+                "digest_field": "fixture_digest",
+            },
+            {
+                "relative_ref": f"{bundle_ref}/nested/second.json",
+                "document": second,
+                "schema_id": second["schema_id"],
+                "digest_field": "fixture_digest",
+            },
+        ]
+
+    def test_secure_bundle_adopts_complete_stage_after_pre_rename_crash(self):
+        bundle_ref = "stage-recovery/complete-seal"
+        documents = self._secure_bundle_recovery_fixture(bundle_ref)
+        real_activate = secure_store.rename_directory_noreplace_at
+
+        def crash_before_publish(**kwargs):
+            if kwargs["source_name"].startswith(".complete-seal-stage-"):
+                raise KeyboardInterrupt("simulated process loss before rename")
+            return real_activate(**kwargs)
+
+        with patch.object(
+            secure_store,
+            "rename_directory_noreplace_at",
+            side_effect=crash_before_publish,
+        ), self.assertRaises(KeyboardInterrupt):
+            secure_store.secure_publish_json_directory_bundle(
+                self.root,
+                bundle_relative_ref=bundle_ref,
+                documents=documents,
+            )
+        parent = self.root / "stage-recovery"
+        stages = list(parent.glob(".complete-seal-stage-*"))
+        self.assertEqual(1, len(stages))
+        staged_identity = (stages[0].stat().st_dev, stages[0].stat().st_ino)
+
+        with patch.object(
+            secure_store,
+            "_write_new_payload_at",
+            side_effect=AssertionError(
+                "complete recovery must not rematerialize the sealed bundle"
+            ),
+        ):
+            bindings = secure_store.secure_publish_json_directory_bundle(
+                self.root,
+                bundle_relative_ref=bundle_ref,
+                documents=documents,
+            )
+        final = self.root / bundle_ref
+        self.assertEqual(
+            staged_identity,
+            (final.stat().st_dev, final.stat().st_ino),
+        )
+        self.assertEqual([], list(parent.glob(".complete-seal-stage-*")))
+        self.assertEqual(
+            {item["relative_ref"] for item in documents}, set(bindings)
+        )
+
+    def test_secure_bundle_rebuilds_partial_or_different_single_stage(self):
+        for kind in ("partial", "different"):
+            with self.subTest(kind=kind):
+                bundle_ref = f"stage-recovery/{kind}-seal"
+                documents = self._secure_bundle_recovery_fixture(bundle_ref)
+                real_write = secure_store._write_new_payload_at
+                real_activate = secure_store.rename_directory_noreplace_at
+                writes = 0
+
+                def leave_stage(parent_fd, leaf, payload):
+                    nonlocal writes
+                    writes += 1
+                    if kind == "partial" and writes == 2:
+                        raise KeyboardInterrupt("simulated partial stage")
+                    return real_write(parent_fd, leaf, payload)
+
+                def crash_before_publish(**kwargs):
+                    if kwargs["source_name"].startswith(f".{kind}-seal-stage-"):
+                        raise KeyboardInterrupt("simulated complete stage")
+                    return real_activate(**kwargs)
+
+                with patch.object(
+                    secure_store,
+                    "_write_new_payload_at",
+                    side_effect=leave_stage,
+                ), patch.object(
+                    secure_store,
+                    "rename_directory_noreplace_at",
+                    side_effect=crash_before_publish,
+                ), self.assertRaises(KeyboardInterrupt):
+                    secure_store.secure_publish_json_directory_bundle(
+                        self.root,
+                        bundle_relative_ref=bundle_ref,
+                        documents=documents,
+                    )
+
+                parent = self.root / "stage-recovery"
+                stage = next(parent.glob(f".{kind}-seal-stage-*"))
+                stale_identity = (stage.stat().st_dev, stage.stat().st_ino)
+                if kind == "different":
+                    (stage / "first.json").write_bytes(b"{}\n")
+
+                secure_store.secure_publish_json_directory_bundle(
+                    self.root,
+                    bundle_relative_ref=bundle_ref,
+                    documents=documents,
+                )
+                final = self.root / bundle_ref
+                self.assertNotEqual(
+                    stale_identity,
+                    (final.stat().st_dev, final.stat().st_ino),
+                )
+                self.assertEqual([], list(parent.glob(f".{kind}-seal-stage-*")))
+                for item in documents:
+                    self.assertEqual(
+                        canonical_bytes(item["document"]) + b"\n",
+                        (self.root / item["relative_ref"]).read_bytes(),
+                    )
+
+    def test_secure_bundle_does_not_replace_raced_empty_final(self):
+        bundle_ref = "stage-recovery/raced-empty-final"
+        documents = self._secure_bundle_recovery_fixture(bundle_ref)
+        real_activate = secure_store.rename_directory_noreplace_at
+
+        def install_empty_final_then_activate(**kwargs):
+            os.mkdir(
+                kwargs["destination_name"],
+                dir_fd=kwargs["destination_parent_fd"],
+            )
+            real_activate(**kwargs)
+
+        with patch.object(
+            secure_store,
+            "rename_directory_noreplace_at",
+            side_effect=install_empty_final_then_activate,
+        ), self.assertRaisesRegex(ValueError, "BUNDLE_CONFLICT"):
+            secure_store.secure_publish_json_directory_bundle(
+                self.root,
+                bundle_relative_ref=bundle_ref,
+                documents=documents,
+            )
+
+        final = self.root / bundle_ref
+        self.assertTrue(final.is_dir())
+        self.assertEqual([], list(final.iterdir()))
+        self.assertEqual(
+            [], list(final.parent.glob(".raced-empty-final-stage-*"))
+        )
+
+    def test_secure_bundle_stage_ambiguity_and_unsafe_objects_fail_closed(self):
+        cases = ("multiple", "non-directory", "foreign-name", "unsafe-child")
+        for kind in cases:
+            with self.subTest(kind=kind):
+                bundle_ref = f"unsafe-stage/{kind}/seal"
+                documents = self._secure_bundle_recovery_fixture(bundle_ref)
+                parent = (self.root / bundle_ref).parent
+                parent.mkdir(parents=True)
+                prefix = ".seal-stage-"
+                first = parent / f"{prefix}{'1' * 32}"
+                if kind == "multiple":
+                    first.mkdir()
+                    (parent / f"{prefix}{'2' * 32}").mkdir()
+                    expected_error = "STAGE_AMBIGUOUS"
+                elif kind == "non-directory":
+                    first.write_bytes(b"not a directory")
+                    expected_error = "STAGE_UNSAFE"
+                elif kind == "foreign-name":
+                    (parent / f"{prefix}foreign").mkdir()
+                    expected_error = "STAGE_UNSAFE"
+                else:
+                    first.mkdir()
+                    (first / "unsafe-link").symlink_to(self.root)
+                    expected_error = "BUNDLE_INVALID"
+                (parent / ".seal.v32-bundle-publish.lock").touch()
+                before = sorted(path.name for path in parent.iterdir())
+                with self.assertRaisesRegex(ValueError, expected_error):
+                    secure_store.secure_publish_json_directory_bundle(
+                        self.root,
+                        bundle_relative_ref=bundle_ref,
+                        documents=documents,
+                    )
+                self.assertFalse((self.root / bundle_ref).exists())
+                self.assertEqual(
+                    before,
+                    sorted(path.name for path in parent.iterdir()),
+                )
 
     def test_phase_a_binds_the_one_preserved_untracked_user_artifact(self):
         relative_ref = "THEORY_AND_EXPERIMENT_EVOLUTION_AUDIT_2026-08-05_副本.md"

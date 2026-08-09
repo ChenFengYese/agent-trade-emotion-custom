@@ -49,14 +49,15 @@ from ...domain.governance.v32_authorization import (
     build_v32_phase_a_qualification_receipt_v1,
     build_v32_qualification_gate_evidence_v1,
     build_v32_qualification_retirement_receipt_v1,
-    build_v32_runtime_manifest_v1,
+    build_v32_runtime_manifest_v2,
     build_v32_theory_approval_receipt_v1,
     verify_v32_authority_v1,
     verify_v32_authorization_receipt_v1,
     verify_v32_phase_a_qualification_receipt_v1,
     verify_v32_qualification_gate_evidence_v1,
     verify_v32_qualification_retirement_receipt_v1,
-    verify_v32_runtime_manifest_v1,
+    verify_v32_runtime_manifest,
+    verify_v32_runtime_manifest_v2,
     verify_v32_theory_approval_receipt_v1,
 )
 from ...domain.governance.v32_experiment_contract import (
@@ -82,6 +83,10 @@ from ...domain.governance.v32_workspace_freeze import (
     SCHEMA_ID as WORKSPACE_SCHEMA_ID,
     SCHEMA_VERSION_POSTCOMMIT as WORKSPACE_POSTCOMMIT_SCHEMA_VERSION,
     build_v32_workspace_freeze_receipt_v1_1,
+)
+from ...domain.governance.v311_fresh_process_trace_v2 import (
+    FRESH_PROCESS_TRACE_DIGEST_FIELD,
+    verify_v311_fresh_process_trace_receipt_v2,
 )
 from ...domain.governance.v32_postcommit_regression import (
     FIXED_ENVIRONMENT,
@@ -140,11 +145,11 @@ from .v32_qualification_runtime_namespace import (
     V32QualificationRuntimeNamespaceError,
     assert_v32_qualification_runtime_namespace_v1,
     build_v32_qualification_runtime_paths_v1,
-    create_v32_qualification_runtime_namespace_v1,
 )
 from .v32_secure_write_once_store import (
     secure_binding_for_existing_document,
     secure_preflight_write_once_json,
+    secure_publish_json_directory_bundle,
     secure_read_bytes,
     secure_write_once_json,
 )
@@ -529,6 +534,41 @@ def _persist_batch(
     return bindings
 
 
+def _persist_atomic_runtime_bundle(
+    root: Path,
+    *,
+    runtime_root: str,
+    artifacts: Sequence[tuple[str, Mapping[str, Any], str]],
+) -> dict[str, dict[str, str]]:
+    """Publish the complete Phase-A authority as one directory boundary."""
+
+    paths = [path for path, _, _ in artifacts]
+    if len(paths) != len(set(paths)) or any(
+        not path.startswith(f"{runtime_root}/") for path in paths
+    ):
+        raise V32AuthorityLifecycleComposerError(
+            "V32_LIFECYCLE_PATH_DUPLICATE"
+        )
+    try:
+        return secure_publish_json_directory_bundle(
+            root,
+            bundle_relative_ref=runtime_root,
+            documents=[
+                {
+                    "relative_ref": path,
+                    "document": document,
+                    "schema_id": str(document["schema_id"]),
+                    "digest_field": digest_field,
+                }
+                for path, document, digest_field in artifacts
+            ],
+        )
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        raise V32AuthorityLifecycleComposerError(
+            "V32_LIFECYCLE_WRITE_ONCE_FAILED"
+        ) from exc
+
+
 def _workspace_receipt(
     root: Path,
     *,
@@ -676,7 +716,7 @@ def prepare_v32_qualification_authority(
     qualification_run_id: str,
     theory_relative_ref: str,
     phase_times: Mapping[str, str],
-    fresh_trace_paths: Sequence[str],
+    fresh_process_trace_receipt: Mapping[str, Any],
     public_network_status: str,
     codex_delivery_status: str,
     automation_status: str,
@@ -754,6 +794,37 @@ def prepare_v32_qualification_authority(
     legacy = replay_v32_legacy_predecessor(root)
     predecessor_binding = legacy["predecessor_authority_binding"]
 
+    try:
+        verify_v311_fresh_process_trace_receipt_v2(
+            fresh_process_trace_receipt
+        )
+        fresh_trace_paths = tuple(
+            fresh_process_trace_receipt["observed_project_python_paths"]
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise V32AuthorityLifecycleComposerError(
+            "V32_LIFECYCLE_FRESH_PROCESS_TRACE_INVALID"
+        ) from exc
+    if (
+        tuple(fresh_process_trace_receipt.get("production_root_paths", ()))
+        != tuple(PRODUCTION_ROOT_PATHS)
+        or _moment(
+            fresh_process_trace_receipt.get("completed_at"),
+            "V32_LIFECYCLE_FRESH_PROCESS_TRACE_INVALID",
+        )
+        > chronology[0]
+    ):
+        raise V32AuthorityLifecycleComposerError(
+            "V32_LIFECYCLE_FRESH_PROCESS_TRACE_INVALID"
+        )
+    fresh_trace_path = _join(
+        runtime_root, "support/fresh-process-trace.json"
+    )
+    fresh_trace_binding = _canonical_binding(
+        fresh_trace_path,
+        fresh_process_trace_receipt,
+        FRESH_PROCESS_TRACE_DIGEST_FIELD,
+    )
     implementation_bindings = build_v31_runtime_closure_bindings_v2(
         project_root=root,
         production_root_paths=PRODUCTION_ROOT_PATHS,
@@ -986,7 +1057,7 @@ def prepare_v32_qualification_authority(
     approval_binding = _canonical_binding(
         approval_path, approval, THEORY_APPROVAL_DIGEST_FIELD
     )
-    manifest = build_v32_runtime_manifest_v1(
+    manifest = build_v32_runtime_manifest_v2(
         manifest_id=f"{target}:runtime-manifest",
         created_at=times["manifest_created_at"],
         runtime_frozen_at=times["runtime_frozen_at"],
@@ -998,9 +1069,10 @@ def prepare_v32_qualification_authority(
         support_document_bindings=support_bindings,
         production_root_paths=PRODUCTION_ROOT_PATHS,
         fresh_trace_paths=fresh_trace_paths,
+        fresh_process_trace_binding=fresh_trace_binding,
         implementation_bindings=implementation_bindings,
     )
-    verify_v32_runtime_manifest_v1(manifest)
+    verify_v32_runtime_manifest_v2(manifest)
     manifest_path = _join(runtime_root, "runtime-manifest.json")
     manifest_binding = _canonical_binding(
         manifest_path, manifest, RUNTIME_MANIFEST_DIGEST_FIELD
@@ -1075,6 +1147,13 @@ def prepare_v32_qualification_authority(
     )
 
     artifacts: list[tuple[str, Mapping[str, Any], str]] = []
+    artifacts.append(
+        (
+            fresh_trace_path,
+            fresh_process_trace_receipt,
+            FRESH_PROCESS_TRACE_DIGEST_FIELD,
+        )
+    )
     artifacts.extend(postcommit_regression["support_artifacts"])
     artifacts.extend(
         (
@@ -1108,14 +1187,9 @@ def prepare_v32_qualification_authority(
             (authority_path, authority, AUTHORITY_DIGEST_FIELD),
         ]
     )
-    try:
-        create_v32_qualification_runtime_namespace_v1(
-            project_root=root,
-            qualification_run_id=qualification,
-        )
-    except V32QualificationRuntimeNamespaceError as exc:
-        raise V32AuthorityLifecycleComposerError(str(exc)) from exc
-    persisted = _persist_batch(root, artifacts)
+    persisted = _persist_atomic_runtime_bundle(
+        root, runtime_root=runtime_root, artifacts=artifacts
+    )
     try:
         assert_v32_qualification_runtime_namespace_v1(
             project_root=root,
@@ -1401,7 +1475,7 @@ def finalize_v32_target_authority(
         manifest_binding,
         schema_id="theory_paper_v32_runtime_manifest_v1",
         digest_field=RUNTIME_MANIFEST_DIGEST_FIELD,
-        verifier=verify_v32_runtime_manifest_v1,
+        verifier=verify_v32_runtime_manifest,
     )
     if (
         contract.get("run_id") != target

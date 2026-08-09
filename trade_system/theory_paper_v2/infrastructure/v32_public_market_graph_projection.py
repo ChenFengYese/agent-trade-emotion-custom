@@ -508,10 +508,10 @@ def _latest_graph_rows_for_ids(
     return result
 
 
-def _verify_projection_evidence_dependency_closure(
+def _verify_projection_evidence_dependency_closure_binding(
     projection: Mapping[str, Any],
 ) -> str:
-    """Verify a projection closure without rescanning cumulative graph history."""
+    """Verify closure rows, digest and projection membership without graph rebuild."""
 
     supplied = projection.get(PROJECTION_CLOSURE_DIGEST_FIELD)
     rows = projection.get("evidence_dependency_closure")
@@ -519,12 +519,6 @@ def _verify_projection_evidence_dependency_closure(
     if not isinstance(supplied, str) or supplied != verified:
         raise V32PublicMarketGraphProjectionError(
             "V32_GRAPH_PROJECTION_CLOSURE_DIGEST_INVALID"
-        )
-    graph = projection["knowledge_graph"]
-    expected = _build_evidence_dependency_closure(graph)
-    if rows != expected:
-        raise V32PublicMarketGraphProjectionError(
-            "V32_GRAPH_PROJECTION_CLOSURE_RECONSTRUCTION_MISMATCH"
         )
     closure_members = sorted(
         {
@@ -536,6 +530,25 @@ def _verify_projection_evidence_dependency_closure(
     if closure_members != projection.get("dependency_group_ids"):
         raise V32PublicMarketGraphProjectionError(
             "V32_GRAPH_PROJECTION_CLOSURE_INCOMPLETE"
+        )
+    return verified
+
+
+def _verify_projection_evidence_dependency_closure(
+    projection: Mapping[str, Any],
+) -> str:
+    """Verify one projection closure against one complete graph reconstruction."""
+
+    verified = _verify_projection_evidence_dependency_closure_binding(
+        projection
+    )
+    rows = projection["evidence_dependency_closure"]
+    expected = _build_evidence_dependency_closure(
+        projection["knowledge_graph"]
+    )
+    if rows != expected:
+        raise V32PublicMarketGraphProjectionError(
+            "V32_GRAPH_PROJECTION_CLOSURE_RECONSTRUCTION_MISMATCH"
         )
     return verified
 
@@ -820,6 +833,9 @@ def _association(
 def _projection_parts(
     analysis_bundle: Mapping[str, Any],
     previous_projection: Mapping[str, Any] | None,
+    *,
+    verify_previous_closure_fully: bool = True,
+    verified_current_closure: list[dict[str, Any]] | None = None,
 ) -> tuple[
     dict[str, Any],
     dict[str, Any],
@@ -882,7 +898,14 @@ def _projection_parts(
             verify_market_knowledge_graph(
                 graph, decision_at=previous_projection["available_at"]
             )
-            _verify_projection_evidence_dependency_closure(previous_projection)
+            if verify_previous_closure_fully:
+                _verify_projection_evidence_dependency_closure(
+                    previous_projection
+                )
+            else:
+                _verify_projection_evidence_dependency_closure_binding(
+                    previous_projection
+                )
         except (KeyError, TypeError, ValueError) as exc:
             raise V32PublicMarketGraphProjectionError(
                 "V32_GRAPH_PREVIOUS_PROJECTION_INVALID"
@@ -1162,15 +1185,23 @@ def _projection_parts(
         decision_at=available_at,
         prior_graph=graph,
     )
-    evidence_dependency_closure = (
-        _build_evidence_dependency_closure(projected)
-        if previous_projection is None
-        else _build_incremental_evidence_dependency_closure(
-            previous_projection=previous_projection,
-            graph=projected,
-            graph_delta=delta,
+    if verified_current_closure is not None:
+        evidence_dependency_closure = [
+            dict(row) for row in verified_current_closure
+        ]
+        _verify_evidence_dependency_closure_rows(
+            evidence_dependency_closure
         )
-    )
+    else:
+        evidence_dependency_closure = (
+            _build_evidence_dependency_closure(projected)
+            if previous_projection is None
+            else _build_incremental_evidence_dependency_closure(
+                previous_projection=previous_projection,
+                graph=projected,
+                graph_delta=delta,
+            )
+        )
     cumulative_dependencies = sorted(projected["dependency_index"])
     return (
         projected,
@@ -1184,10 +1215,12 @@ def _projection_parts(
     )
 
 
-def build_v32_public_market_graph_projection_v1(
+def _build_v32_public_market_graph_projection_v1(
     analysis_bundle: Mapping[str, Any],
     *,
     previous_projection: Mapping[str, Any] | None = None,
+    verify_previous_closure_fully: bool = True,
+    verified_current_closure: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     (
         graph,
@@ -1198,7 +1231,12 @@ def build_v32_public_market_graph_projection_v1(
         axis_ids,
         association_ids,
         dependencies,
-    ) = _projection_parts(analysis_bundle, previous_projection)
+    ) = _projection_parts(
+        analysis_bundle,
+        previous_projection,
+        verify_previous_closure_fully=verify_previous_closure_fully,
+        verified_current_closure=verified_current_closure,
+    )
     native_axes, proxy_axes, derived_axes, unknown_axes = _axis_coverage_sets(
         analysis_bundle["axis_source_evidence"]
     )
@@ -1251,21 +1289,52 @@ def build_v32_public_market_graph_projection_v1(
     )
 
 
-def verify_v32_public_market_graph_projection_v1(
+def build_v32_public_market_graph_projection_v1(
+    analysis_bundle: Mapping[str, Any],
+    *,
+    previous_projection: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    return _build_v32_public_market_graph_projection_v1(
+        analysis_bundle,
+        previous_projection=previous_projection,
+    )
+
+
+def _verify_v32_public_market_graph_projection_once(
     document: Mapping[str, Any],
     *,
     analysis_bundle: Mapping[str, Any],
     previous_projection: Mapping[str, Any] | None = None,
-) -> str:
+) -> tuple[str, str]:
+    """Verify one projection with exactly one full current-graph closure rebuild.
+
+    The reconstructed closure is reused to rebuild the projection.  A cycle-2+
+    predecessor is checked structurally and by its sealed digest here; its full
+    closure was owned by the preceding projection scope.  The public projection
+    builder keeps its stronger standalone predecessor check.
+    """
+
     if not isinstance(document, Mapping) or set(document) != _PROJECTION_FIELDS:
-        raise V32PublicMarketGraphProjectionError("V32_GRAPH_PROJECTION_SCHEMA_INVALID")
+        raise V32PublicMarketGraphProjectionError(
+            "V32_GRAPH_PROJECTION_SCHEMA_INVALID"
+        )
     try:
         supplied = verify_self_digest(document, GRAPH_PROJECTION_DIGEST_FIELD)
-        closure_digest = _verify_projection_evidence_dependency_closure(
+        closure_digest = _verify_projection_evidence_dependency_closure_binding(
             document
         )
-        rebuilt = build_v32_public_market_graph_projection_v1(
-            analysis_bundle, previous_projection=previous_projection
+        expected_closure = _build_evidence_dependency_closure(
+            document["knowledge_graph"]
+        )
+        if document["evidence_dependency_closure"] != expected_closure:
+            raise V32PublicMarketGraphProjectionError(
+                "V32_GRAPH_PROJECTION_CLOSURE_RECONSTRUCTION_MISMATCH"
+            )
+        rebuilt = _build_v32_public_market_graph_projection_v1(
+            analysis_bundle,
+            previous_projection=previous_projection,
+            verify_previous_closure_fully=False,
+            verified_current_closure=expected_closure,
         )
     except (KeyError, TypeError, ValueError) as exc:
         if isinstance(exc, V32PublicMarketGraphProjectionError):
@@ -1281,6 +1350,20 @@ def verify_v32_public_market_graph_projection_v1(
         raise V32PublicMarketGraphProjectionError(
             "V32_GRAPH_PROJECTION_RECONSTRUCTION_MISMATCH"
         )
+    return supplied, closure_digest
+
+
+def verify_v32_public_market_graph_projection_v1(
+    document: Mapping[str, Any],
+    *,
+    analysis_bundle: Mapping[str, Any],
+    previous_projection: Mapping[str, Any] | None = None,
+) -> str:
+    supplied, _ = _verify_v32_public_market_graph_projection_once(
+        document,
+        analysis_bundle=analysis_bundle,
+        previous_projection=previous_projection,
+    )
     return supplied
 
 
@@ -1291,10 +1374,12 @@ def build_v32_verified_graph_dependency_registry_v1(
     decision_time: str,
     previous_projection: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    projection_digest = verify_v32_public_market_graph_projection_v1(
-        graph_projection,
-        analysis_bundle=analysis_bundle,
-        previous_projection=previous_projection,
+    projection_digest, projection_closure_digest = (
+        _verify_v32_public_market_graph_projection_once(
+            graph_projection,
+            analysis_bundle=analysis_bundle,
+            previous_projection=previous_projection,
+        )
     )
     decision = _moment(decision_time, "V32_GRAPH_REGISTRY_TIME_INVALID")
     if decision < _moment(
@@ -1303,9 +1388,6 @@ def build_v32_verified_graph_dependency_registry_v1(
         raise V32PublicMarketGraphProjectionError(
             "V32_GRAPH_REGISTRY_FUTURE_PROJECTION_FORBIDDEN"
         )
-    projection_closure_digest = _verify_projection_evidence_dependency_closure(
-        graph_projection
-    )
     evidence_dependency_closure = [
         dict(row) for row in graph_projection["evidence_dependency_closure"]
     ]

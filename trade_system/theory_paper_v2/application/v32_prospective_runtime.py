@@ -22,6 +22,9 @@ from ..domain.contracts.canonical import canonical_digest, verify_self_digest
 from ..domain.v32_cycle_audit_narrative import (
     verify_v32_cycle_audit_policy_v1,
 )
+from ..domain.v32_current_root_agent_mailbox import (
+    build_v32_current_codex_presentation_envelope_v1,
+)
 from ..domain.v32_outcome_tick import (
     build_v32_outcome_tick_attempt,
     verify_v32_outcome_schedule_set,
@@ -113,6 +116,14 @@ class V32ProspectiveMailboxPort(Protocol):
     def next_pending_request(
         self, *, run_id: str, cycle_index: int
     ) -> Mapping[str, Any] | None: ...
+
+    def load_checkpoint(
+        self, *, run_id: str, cycle_index: int
+    ) -> Mapping[str, Any]: ...
+
+    def load_stage_chain(
+        self, *, run_id: str, cycle_index: int, stage: str
+    ) -> Mapping[str, Any]: ...
 
 
 class V32ProspectiveAuditRevisionPort(Protocol):
@@ -665,45 +676,127 @@ def _pending_external_action(
         ) from exc
     if pending is None:
         return None
-    if (
-        pending.get("stage") not in {"PROPOSAL", "SELECTION"}
-        or pending.get("stage_status") not in {"REQUESTED", "CLAIMED"}
-        or pending.get("next_action")
-        not in {
-            "CURRENT_ROOT_CODEX_CLAIM",
-            "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY",
-        }
-    ):
-        return None
-    return {
-        "request_kind": "CURRENT_ROOT_CODEX_AGENT_ACTION_REQUIRED",
-        "run_id": run_id,
-        "cycle_index": cycle_index,
-        "stage": pending["stage"],
-        "stage_status": pending["stage_status"],
-        "next_action": pending["next_action"],
-        "mailbox_checkpoint_digest": pending["checkpoint_digest"],
-        "mailbox_request": deepcopy(dict(pending["request"])),
-        "mailbox_claim": (
-            None
-            if pending.get("claim") is None
-            else deepcopy(dict(pending["claim"]))
-        ),
-        "ordered_agent_input_delivery_units": deepcopy(
-            list(pending["ordered_agent_input_delivery_units"])
-        ),
-        "canonical_packet_original_binding": deepcopy(
-            dict(pending["canonical_packet_original_binding"])
-        ),
-        "current_root_codex_only": True,
-        "single_attempt": True,
-        "automatic_agent_output_forbidden": True,
-        "retry_allowed": False,
-        "network_request_count": 0,
-        "account_access": False,
-        "order_submission": False,
-        "executable": False,
+    expected_action_by_status = {
+        "REQUESTED": "CURRENT_ROOT_CODEX_CLAIM",
+        "CLAIMED": "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY",
+        "DELIVERED": "CONTROLLER_CONSUME_DELIVERY",
     }
+    if not isinstance(pending, Mapping) or (
+        pending.get("stage") not in {"PROPOSAL", "SELECTION"}
+        or pending.get("run_id") != run_id
+        or pending.get("cycle_index") != cycle_index
+        or not isinstance(pending.get("stage_status"), str)
+        or pending.get("stage_status") not in expected_action_by_status
+        or pending.get("next_action")
+        != expected_action_by_status.get(pending.get("stage_status"))
+    ):
+        raise V32ProspectiveRuntimeError(
+            "V32_RUNTIME_MAILBOX_PENDING_STATE_INVALID"
+        )
+    try:
+        checkpoint = mailbox.load_checkpoint(
+            run_id=run_id, cycle_index=cycle_index
+        )
+        chain = mailbox.load_stage_chain(
+            run_id=run_id,
+            cycle_index=cycle_index,
+            stage=str(pending["stage"]),
+        )
+    except Exception as exc:
+        raise V32ProspectiveRuntimeError(
+            "V32_RUNTIME_MAILBOX_PRESENTATION_READ_FAILED"
+        ) from exc
+    if (
+        not isinstance(checkpoint, Mapping)
+        or not isinstance(chain, Mapping)
+        or not isinstance(pending.get("request"), Mapping)
+        or chain.get("request") != pending.get("request")
+        or chain.get("claim") != pending.get("claim")
+        or chain.get("stage_status") != pending.get("stage_status")
+        or chain.get("checkpoint_digest") != pending.get("checkpoint_digest")
+        or chain.get("ordered_agent_input_delivery_units")
+        != pending.get("ordered_agent_input_delivery_units")
+    ):
+        raise V32ProspectiveRuntimeError(
+            "V32_RUNTIME_MAILBOX_PRESENTATION_REPLAY_INVALID"
+        )
+    if pending["stage_status"] == "DELIVERED":
+        if (
+            not isinstance(chain.get("claim"), Mapping)
+            or not isinstance(chain.get("agent_delivery"), Mapping)
+            or not isinstance(chain.get("delivery_receipt"), Mapping)
+            or chain.get("agent_consumption") is not None
+            or chain.get("consumption_receipt") is not None
+        ):
+            raise V32ProspectiveRuntimeError(
+                "V32_RUNTIME_MAILBOX_DELIVERED_REPLAY_INVALID"
+            )
+        # Delivery is already durable, including the exact current-Codex
+        # presentation acknowledgement.  It is controller-owned work now;
+        # return no external action so the analysis lane can consume it.
+        return None
+    if pending["stage_status"] == "REQUESTED":
+        if (
+            chain.get("claim") is not None
+            and not isinstance(chain.get("claim"), Mapping)
+        ) or any(
+            chain.get(field) is not None
+            for field in (
+                "agent_delivery",
+                "delivery_receipt",
+                "agent_consumption",
+                "consumption_receipt",
+            )
+        ):
+            raise V32ProspectiveRuntimeError(
+                "V32_RUNTIME_MAILBOX_REQUESTED_REPLAY_INVALID"
+            )
+        # A claim file can be durable before the checkpoint CAS.  REQUESTED is
+        # still the owning state until exact-tail recovery completes, so the
+        # read-only wake must present a REQUESTED envelope and leave the orphan
+        # claim to the dedicated claim entry.  Passing it here would create an
+        # impossible REQUESTED-checkpoint/CLAIMED-presentation combination.
+        presentation_claim: Mapping[str, Any] | None = None
+    else:
+        if not isinstance(chain.get("claim"), Mapping) or any(
+            chain.get(field) is not None
+            for field in (
+                "agent_delivery",
+                "delivery_receipt",
+                "agent_consumption",
+                "consumption_receipt",
+            )
+        ):
+            raise V32ProspectiveRuntimeError(
+                "V32_RUNTIME_MAILBOX_CLAIMED_REPLAY_INVALID"
+            )
+        presentation_claim = chain["claim"]
+    request = chain["request"]
+    if (
+        not isinstance(request, Mapping)
+        or request.get("context_delivery_mode") != "INLINE"
+    ):
+        raise V32ProspectiveRuntimeError(
+            "V32_RUNTIME_AGENT_PRESENTATION_MODE_NOT_QUALIFIED"
+        )
+    try:
+        return build_v32_current_codex_presentation_envelope_v1(
+            mailbox_checkpoint=checkpoint,
+            request=request,
+            claim=presentation_claim,
+            lossless_context_package=chain.get("lossless_context_package"),
+            control_context={
+                "presentation_kind": "PROSPECTIVE_PENDING_AGENT_ACTION",
+                "request_kind": "CURRENT_ROOT_CODEX_AGENT_ACTION_REQUIRED",
+                "stage": pending["stage"],
+                "stage_status": pending["stage_status"],
+                "next_action": pending["next_action"],
+            },
+        )
+    except Exception as exc:
+        raise V32ProspectiveRuntimeError(
+            "V32_RUNTIME_AGENT_PRESENTATION_BUILD_FAILED"
+        ) from exc
 
 
 def _audit_gate_or_next(
@@ -1289,23 +1382,11 @@ def route_v32_prospective_wake_v1(
             mailbox=mailbox, run_id=run_id, cycle_index=cycle
         )
         if external is not None:
-            result = {
-                **_base_result(
-                    run_id=run_id,
-                    status="AWAITING_CURRENT_ROOT_CODEX",
-                    now=now,
-                ),
-                "boundary_kind": "NO_MUTATION_EXTERNAL_AGENT_WAIT",
-                "high_level_boundaries_completed_this_wake": 0,
-                "durable_state_boundaries_this_wake": 0,
-                "internal_append_only_substages": 0,
-                "next_due_at": next_due_at,
-                "permit_deadline_at": permit_deadline_at,
-                "external_action_request": external,
-            }
-            return _with_alert(
-                result, run_id=run_id, alert_port=supervisor_alert_port
-            )
+            # This is the object consumed by the current Codex.  Return the
+            # already capacity-bounded presentation itself: adding a runtime
+            # wrapper or an unbounded alert outside it would invalidate the
+            # one-megabyte Agent-facing ceiling checked by its constructor.
+            return external
 
         burst_started_ns = _monotonic_ns(clock)
         transition_digests: list[str] = []
@@ -1348,9 +1429,42 @@ def route_v32_prospective_wake_v1(
             }:
                 stop_reason = str(last_result["lane_advance_status"])
                 break
-            external = _pending_external_action(
-                mailbox=mailbox, run_id=run_id, cycle_index=cycle
-            )
+            try:
+                external = _pending_external_action(
+                    mailbox=mailbox, run_id=run_id, cycle_index=cycle
+                )
+            except V32ProspectiveRuntimeError as exc:
+                # The lane step may already be durable.  Preserve that exact
+                # boundary in the response and never run another substage in
+                # this wake merely because the read-only presentation failed.
+                count = len(transition_digests)
+                result = {
+                    **_base_result(
+                        run_id=run_id,
+                        status="PENDING",
+                        now=now,
+                    ),
+                    "boundary_kind": (
+                        "ANALYSIS_SUBSTAGE_COMMITTED_AGENT_PRESENTATION_FAILED"
+                    ),
+                    "high_level_boundaries_completed_this_wake": 1,
+                    "durable_state_boundaries_this_wake": count,
+                    "internal_append_only_substages": count,
+                    "analysis_burst_stop_reason": (
+                        "AGENT_PRESENTATION_FAILED"
+                    ),
+                    "internal_transition_digests": transition_digests,
+                    "agent_presentation_error_code": str(exc),
+                    "outcome_values_read": False,
+                    "permit_digest": active_permit[PERMIT_DIGEST_FIELD],
+                    "next_due_at": next_due_at,
+                    "permit_deadline_at": permit_deadline_at,
+                }
+                return _with_alert(
+                    result,
+                    run_id=run_id,
+                    alert_port=supervisor_alert_port,
+                )
             if external is not None:
                 stop_reason = "CURRENT_ROOT_CODEX_REQUIRED"
                 break
@@ -1360,6 +1474,10 @@ def route_v32_prospective_wake_v1(
             raise V32ProspectiveRuntimeError(
                 "V32_RUNTIME_ANALYSIS_BURST_EMPTY"
             )
+        if external is not None:
+            # As above, the current Codex receives exactly the verified,
+            # capacity-bounded envelope and no outer runtime/alert object.
+            return external
         result = {
             **_base_result(run_id=run_id, status="PENDING", now=now),
             "boundary_kind": "ANALYSIS_BOUNDED_APPEND_ONLY_BURST",
@@ -1383,7 +1501,6 @@ def route_v32_prospective_wake_v1(
             "permit_digest": active_permit[PERMIT_DIGEST_FIELD],
             "next_due_at": next_due_at,
             "permit_deadline_at": permit_deadline_at,
-            "external_action_request": external,
             "last_lane_advance_status": last_result.get(
                 "lane_advance_status"
             ),

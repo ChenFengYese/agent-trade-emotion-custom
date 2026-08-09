@@ -3,9 +3,13 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 import hashlib
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 
 from tests import test_theory_paper_v2_v32_tick_supervisor as supervisor_fixture
+from tests.test_theory_paper_v2_v32_agent_semantic_compiler import _full_fixture
 from trade_system.theory_paper_v2.application.v32_cycle_acceptance import (
     DIGEST_FIELD as ACCEPTANCE_DIGEST_FIELD,
 )
@@ -20,6 +24,12 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import (
     canonical_bytes,
     canonical_digest,
     self_digest,
+)
+from trade_system.theory_paper_v2.domain.v32_current_root_agent_mailbox import (
+    CHECKPOINT_DIGEST_FIELD as MAILBOX_CHECKPOINT_DIGEST_FIELD,
+    CURRENT_CODEX_PRESENTATION_DIGEST_FIELD,
+    MAX_CURRENT_CODEX_PRESENTATION_CANONICAL_BYTES,
+    verify_v32_current_codex_presentation_envelope_v1,
 )
 from trade_system.theory_paper_v2.domain.v32_cycle_audit_narrative import (
     build_v32_cycle_audit_policy_v1,
@@ -40,6 +50,9 @@ from trade_system.theory_paper_v2.domain.v32_tick_supervisor import (
     complete_v32_analysis_tick,
     open_v32_tick_supervisor_permit,
 )
+from trade_system.theory_paper_v2.infrastructure.v32_current_root_agent_mailbox import (
+    LocalV32CurrentRootAgentMailbox,
+)
 
 
 RUN_ID = "v32-prospective-runtime-test"
@@ -54,17 +67,17 @@ def digest(seed: str) -> str:
     return canonical_digest({"seed": seed})
 
 
-def policy() -> dict:
+def policy(run_id: str = RUN_ID) -> dict:
     return build_v32_cycle_audit_policy_v1(
         policy_id="v32-prospective-audit",
-        run_scope_id=RUN_ID,
+        run_scope_id=run_id,
         frozen_at=ts(BASE),
     )
 
 
-def genesis() -> dict:
+def genesis(run_id: str = RUN_ID) -> dict:
     return build_v32_tick_supervisor_checkpoint(
-        run_id=RUN_ID,
+        run_id=run_id,
         experiment_contract_digest="a" * 64,
         active_authority_digest="b" * 64,
         research_checkpoint_digest="c" * 64,
@@ -74,8 +87,8 @@ def genesis() -> dict:
     )
 
 
-def active_analysis() -> tuple[dict, dict]:
-    before = genesis()
+def active_analysis(run_id: str = RUN_ID) -> tuple[dict, dict]:
+    before = genesis(run_id)
     permit = build_v32_analysis_tick_permit(
         checkpoint=before,
         schedule_sets=[],
@@ -185,7 +198,7 @@ class FakeSupervisorStore:
         return deepcopy(self.checkpoint)
 
     def load_checkpoint_by_digest(self, *, run_id, checkpoint_digest):
-        return genesis()
+        return genesis(run_id)
 
     def load_permit(self, *, run_id, permit_digest):
         assert self.permit is not None
@@ -289,11 +302,33 @@ class FakeDynamicStore:
 class FakeMailbox:
     def __init__(self) -> None:
         self.pending = None
+        self.checkpoint = None
+        self.chain = None
         self.reads = 0
 
     def next_pending_request(self, *, run_id, cycle_index):
         self.reads += 1
         return deepcopy(self.pending)
+
+    def load_checkpoint(self, *, run_id, cycle_index):
+        return deepcopy(self.checkpoint)
+
+    def load_stage_chain(self, *, run_id, cycle_index, stage):
+        return deepcopy(self.chain)
+
+    def install_pending(self) -> None:
+        self.pending = pending_request()
+        self.checkpoint = {"checkpoint": "bound"}
+        self.chain = {
+            "request": deepcopy(self.pending["request"]),
+            "claim": deepcopy(self.pending["claim"]),
+            "stage_status": self.pending["stage_status"],
+            "checkpoint_digest": self.pending["checkpoint_digest"],
+            "lossless_context_package": None,
+            "ordered_agent_input_delivery_units": deepcopy(
+                self.pending["ordered_agent_input_delivery_units"]
+            ),
+        }
 
 
 def pending_request() -> dict:
@@ -304,7 +339,10 @@ def pending_request() -> dict:
         "stage_status": "REQUESTED",
         "next_action": "CURRENT_ROOT_CODEX_CLAIM",
         "checkpoint_digest": digest("mailbox"),
-        "request": {"request_id": "proposal-request"},
+        "request": {
+            "request_id": "proposal-request",
+            "context_delivery_mode": "INLINE",
+        },
         "claim": None,
         "ordered_agent_input_delivery_units": [
             {"sequence": 1, "document": {"packet": "complete"}}
@@ -312,6 +350,15 @@ def pending_request() -> dict:
         "canonical_packet_original_binding": {
             "semantic_digest": digest("packet")
         },
+    }
+
+
+def fake_presentation(**kwargs) -> dict:
+    return {
+        "request": deepcopy(kwargs["request"]),
+        "control_context": deepcopy(kwargs["control_context"]),
+        "current_root_codex_only": True,
+        "complete_packet_exactly_once": True,
     }
 
 
@@ -385,7 +432,7 @@ class RecordingWakeRunner:
     def __call__(self, **kwargs):
         self.calls.append(deepcopy(kwargs))
         if self.request_after_call and self.mailbox is not None:
-            self.mailbox.pending = pending_request()
+            self.mailbox.install_pending()
         lane = kwargs["lane_requests"][0]["lane"]
         if self.supervisor_close:
             return {
@@ -401,7 +448,14 @@ class RecordingWakeRunner:
         }
 
 
-def common_ports(*, checkpoint, permit=None, schedules=None, acceptance=None):
+def common_ports(
+    *,
+    checkpoint,
+    permit=None,
+    schedules=None,
+    acceptance=None,
+    run_id: str = RUN_ID,
+):
     revision = FakeRevisionStore()
     completion = FakeCompletionStore()
     return {
@@ -414,12 +468,16 @@ def common_ports(*, checkpoint, permit=None, schedules=None, acceptance=None):
         "audit_lane": FakeAuditLane(revision),
         "analysis_port": FakeAnalysisPort(),
         "outcome_port": object(),
-        "cycle_audit_policy": policy(),
-        "run_id": RUN_ID,
+        "cycle_audit_policy": policy(run_id),
+        "run_id": run_id,
     }
 
 
 class V32ProspectiveRuntimeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mailbox_fixture = _full_fixture()
+
     def test_agent_window_accepts_one_microsecond_before_and_rejects_deadline(self) -> None:
         checkpoint, permit = active_analysis()
         deadline = datetime.fromisoformat(
@@ -671,31 +729,39 @@ class V32ProspectiveRuntimeTests(unittest.TestCase):
         runner = RecordingWakeRunner(
             mailbox=mailbox, request_after_call=True
         )
-        result = route_v32_prospective_wake_v1(
-            **ports,
-            clock=ConstantClock(ts(BASE + timedelta(minutes=1))),
-            wake_runner=runner,
-        )
+        with mock.patch(
+            "trade_system.theory_paper_v2.application.v32_prospective_runtime."
+            "build_v32_current_codex_presentation_envelope_v1",
+            side_effect=fake_presentation,
+        ):
+            result = route_v32_prospective_wake_v1(
+                **ports,
+                clock=ConstantClock(ts(BASE + timedelta(minutes=1))),
+                wake_runner=runner,
+            )
         self.assertEqual(1, len(runner.calls))
-        self.assertEqual(1, result["internal_append_only_substages"])
-        self.assertEqual(
-            "CURRENT_ROOT_CODEX_REQUIRED", result["analysis_burst_stop_reason"]
-        )
-        request = result["external_action_request"]
-        self.assertEqual("PROPOSAL", request["stage"])
+        request = result
+        self.assertEqual("PROPOSAL", request["control_context"]["stage"])
         self.assertTrue(request["current_root_codex_only"])
-        self.assertTrue(request["automatic_agent_output_forbidden"])
-        self.assertEqual(1, len(request["ordered_agent_input_delivery_units"]))
+        self.assertTrue(request["complete_packet_exactly_once"])
+        self.assertEqual(
+            request["request"]["request_id"], "proposal-request"
+        )
 
     def test_analysis_burst_has_a_hard_sixty_four_step_reentry_bound(self) -> None:
         checkpoint, permit = active_analysis()
         ports = common_ports(checkpoint=checkpoint, permit=permit)
         runner = RecordingWakeRunner()
-        result = route_v32_prospective_wake_v1(
-            **ports,
-            clock=ConstantClock(ts(BASE + timedelta(minutes=1))),
-            wake_runner=runner,
-        )
+        with mock.patch(
+            "trade_system.theory_paper_v2.application.v32_prospective_runtime."
+            "build_v32_current_codex_presentation_envelope_v1",
+            side_effect=fake_presentation,
+        ):
+            result = route_v32_prospective_wake_v1(
+                **ports,
+                clock=ConstantClock(ts(BASE + timedelta(minutes=1))),
+                wake_runner=runner,
+            )
         self.assertEqual(MAX_ANALYSIS_SUBSTAGES_PER_WAKE, len(runner.calls))
         self.assertEqual(
             MAX_ANALYSIS_SUBSTAGES_PER_WAKE,
@@ -713,16 +779,349 @@ class V32ProspectiveRuntimeTests(unittest.TestCase):
     def test_already_requested_mailbox_is_zero_write_wait(self) -> None:
         checkpoint, permit = active_analysis()
         ports = common_ports(checkpoint=checkpoint, permit=permit)
-        ports["mailbox"].pending = pending_request()
+        ports["mailbox"].install_pending()
         runner = RecordingWakeRunner()
-        result = route_v32_prospective_wake_v1(
-            **ports,
-            clock=ConstantClock(ts(BASE + timedelta(minutes=1))),
-            wake_runner=runner,
-        )
+        with mock.patch(
+            "trade_system.theory_paper_v2.application.v32_prospective_runtime."
+            "build_v32_current_codex_presentation_envelope_v1",
+            side_effect=fake_presentation,
+        ):
+            result = route_v32_prospective_wake_v1(
+                **ports,
+                clock=ConstantClock(ts(BASE + timedelta(minutes=1))),
+                wake_runner=runner,
+            )
         self.assertEqual([], runner.calls)
-        self.assertEqual("AWAITING_CURRENT_ROOT_CODEX", result["runtime_status"])
-        self.assertEqual(0, result["durable_state_boundaries_this_wake"])
+        self.assertEqual(
+            "PROSPECTIVE_PENDING_AGENT_ACTION",
+            result["control_context"]["presentation_kind"],
+        )
+        self.assertNotIn("runtime_status", result)
+        self.assertNotIn("external_action_request", result)
+        self.assertNotIn("supervisor_alert_status", result)
+
+    def test_real_local_mailbox_requested_and_claimed_are_exact_bounded_outputs(
+        self,
+    ) -> None:
+        fixture = self.mailbox_fixture
+        run_id = fixture["proposal_context"]["run_id"]
+        packet = fixture["proposal_context"]["canonical_packet"]
+        for stage_status in ("REQUESTED", "CLAIMED"):
+            with self.subTest(stage_status=stage_status), TemporaryDirectory() as root:
+                mailbox = LocalV32CurrentRootAgentMailbox(Path(root))
+                initial = mailbox.initialize_checkpoint(
+                    mailbox_id=f"mailbox::{run_id}::1",
+                    run_id=run_id,
+                    cycle_index=1,
+                    created_at="2026-08-07T00:16:00Z",
+                )
+                opened = mailbox.enqueue_request(
+                    run_id=run_id,
+                    cycle_index=1,
+                    expected_checkpoint_digest=initial[
+                        MAILBOX_CHECKPOINT_DIGEST_FIELD
+                    ],
+                    agent_input_context=fixture["proposal_context"],
+                    agent_input_context_binding=fixture[
+                        "proposal_context_binding"
+                    ],
+                    reserved_at="2026-08-07T00:16:05Z",
+                )
+                current = opened["checkpoint"]
+                if stage_status == "CLAIMED":
+                    claimed = mailbox.claim_request(
+                        run_id=run_id,
+                        cycle_index=1,
+                        stage="PROPOSAL",
+                        expected_checkpoint_digest=current[
+                            MAILBOX_CHECKPOINT_DIGEST_FIELD
+                        ],
+                        claimed_at="2026-08-07T00:16:10Z",
+                    )
+                    current = claimed["checkpoint"]
+                checkpoint, permit = active_analysis(run_id)
+                ports = common_ports(
+                    checkpoint=checkpoint,
+                    permit=permit,
+                    run_id=run_id,
+                )
+                ports["mailbox"] = mailbox
+                alert = mock.Mock()
+
+                result = route_v32_prospective_wake_v1(
+                    **ports,
+                    clock=ConstantClock(ts(BASE + timedelta(minutes=1))),
+                    supervisor_alert_port=alert,
+                    wake_runner=RecordingWakeRunner(),
+                )
+
+                verify_v32_current_codex_presentation_envelope_v1(result)
+                self.assertLessEqual(
+                    len(canonical_bytes(result)),
+                    MAX_CURRENT_CODEX_PRESENTATION_CANONICAL_BYTES,
+                )
+                self.assertEqual(
+                    canonical_bytes(result).count(canonical_bytes(packet)), 1
+                )
+                self.assertEqual(
+                    stage_status, result["control_context"]["stage_status"]
+                )
+                self.assertNotIn("external_action_request", result)
+                self.assertNotIn("supervisor_alert_status", result)
+                alert.load_alert_status.assert_not_called()
+                after = mailbox.load_checkpoint(run_id=run_id, cycle_index=1)
+                self.assertEqual(
+                    current[MAILBOX_CHECKPOINT_DIGEST_FIELD],
+                    after[MAILBOX_CHECKPOINT_DIGEST_FIELD],
+                )
+
+    def test_orphan_claim_tail_remains_requested_and_wake_is_zero_write(
+        self,
+    ) -> None:
+        fixture = self.mailbox_fixture
+        run_id = fixture["proposal_context"]["run_id"]
+        with TemporaryDirectory() as root:
+            mailbox = LocalV32CurrentRootAgentMailbox(Path(root))
+            initial = mailbox.initialize_checkpoint(
+                mailbox_id=f"mailbox::{run_id}::1",
+                run_id=run_id,
+                cycle_index=1,
+                created_at="2026-08-07T00:16:00Z",
+            )
+            opened = mailbox.enqueue_request(
+                run_id=run_id,
+                cycle_index=1,
+                expected_checkpoint_digest=initial[
+                    MAILBOX_CHECKPOINT_DIGEST_FIELD
+                ],
+                agent_input_context=fixture["proposal_context"],
+                agent_input_context_binding=fixture[
+                    "proposal_context_binding"
+                ],
+                reserved_at="2026-08-07T00:16:05Z",
+            )
+            with mock.patch.object(
+                mailbox,
+                "_commit",
+                side_effect=RuntimeError("simulated crash before checkpoint CAS"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "simulated crash"):
+                    mailbox.claim_request(
+                        run_id=run_id,
+                        cycle_index=1,
+                        stage="PROPOSAL",
+                        expected_checkpoint_digest=opened["checkpoint"][
+                            MAILBOX_CHECKPOINT_DIGEST_FIELD
+                        ],
+                        claimed_at="2026-08-07T00:16:10Z",
+                    )
+            chain = mailbox.load_stage_chain(
+                run_id=run_id, cycle_index=1, stage="PROPOSAL"
+            )
+            self.assertEqual(chain["stage_status"], "REQUESTED")
+            self.assertIsNotNone(chain["claim"])
+            before = tuple(
+                (path.relative_to(root).as_posix(), path.read_bytes())
+                for path in sorted(Path(root).rglob("*.json"))
+            )
+            checkpoint, permit = active_analysis(run_id)
+            ports = common_ports(
+                checkpoint=checkpoint,
+                permit=permit,
+                run_id=run_id,
+            )
+            ports["mailbox"] = mailbox
+            result = route_v32_prospective_wake_v1(
+                **ports,
+                clock=ConstantClock(ts(BASE + timedelta(minutes=1))),
+                wake_runner=RecordingWakeRunner(),
+            )
+            after = tuple(
+                (path.relative_to(root).as_posix(), path.read_bytes())
+                for path in sorted(Path(root).rglob("*.json"))
+            )
+            verify_v32_current_codex_presentation_envelope_v1(result)
+            self.assertEqual(result["control_context"]["stage_status"], "REQUESTED")
+            self.assertEqual(
+                result["control_context"]["next_action"],
+                "CURRENT_ROOT_CODEX_CLAIM",
+            )
+            self.assertIsNone(result["claim"])
+            self.assertEqual(before, after)
+
+    def test_durable_delivery_after_response_loss_is_consumed_by_analysis_lane(
+        self,
+    ) -> None:
+        fixture = self.mailbox_fixture
+        run_id = fixture["proposal_context"]["run_id"]
+        with TemporaryDirectory() as root:
+            mailbox = LocalV32CurrentRootAgentMailbox(Path(root))
+            initial = mailbox.initialize_checkpoint(
+                mailbox_id=f"mailbox::{run_id}::1",
+                run_id=run_id,
+                cycle_index=1,
+                created_at="2026-08-07T00:16:00Z",
+            )
+            opened = mailbox.enqueue_request(
+                run_id=run_id,
+                cycle_index=1,
+                expected_checkpoint_digest=initial[
+                    MAILBOX_CHECKPOINT_DIGEST_FIELD
+                ],
+                agent_input_context=fixture["proposal_context"],
+                agent_input_context_binding=fixture[
+                    "proposal_context_binding"
+                ],
+                reserved_at="2026-08-07T00:16:05Z",
+            )
+            claimed = mailbox.claim_request(
+                run_id=run_id,
+                cycle_index=1,
+                stage="PROPOSAL",
+                expected_checkpoint_digest=opened["checkpoint"][
+                    MAILBOX_CHECKPOINT_DIGEST_FIELD
+                ],
+                claimed_at="2026-08-07T00:16:10Z",
+            )
+            supervisor, permit = active_analysis(run_id)
+            ports = common_ports(
+                checkpoint=supervisor,
+                permit=permit,
+                run_id=run_id,
+            )
+            ports["mailbox"] = mailbox
+            presentation = route_v32_prospective_wake_v1(
+                **ports,
+                clock=ConstantClock(ts(BASE + timedelta(minutes=1))),
+                wake_runner=RecordingWakeRunner(),
+            )
+            verify_v32_current_codex_presentation_envelope_v1(presentation)
+            mailbox.submit_delivery(
+                run_id=run_id,
+                cycle_index=1,
+                stage="PROPOSAL",
+                expected_checkpoint_digest=claimed["checkpoint"][
+                    MAILBOX_CHECKPOINT_DIGEST_FIELD
+                ],
+                current_codex_presentation_envelope=presentation,
+                expected_current_codex_presentation_digest=presentation[
+                    CURRENT_CODEX_PRESENTATION_DIGEST_FIELD
+                ],
+                delivered_at="2026-08-07T00:16:20Z",
+                payload_utf8=fixture["proposal_payload"],
+            )
+            self.assertEqual(
+                "DELIVERED",
+                mailbox.next_pending_request(
+                    run_id=run_id, cycle_index=1
+                )["stage_status"],
+            )
+
+            consume_calls: list[dict] = []
+
+            def consume_runner(**kwargs):
+                consume_calls.append(deepcopy(kwargs))
+                checkpoint = mailbox.load_checkpoint(
+                    run_id=run_id, cycle_index=1
+                )
+                mailbox.consume_delivery(
+                    run_id=run_id,
+                    cycle_index=1,
+                    stage="PROPOSAL",
+                    expected_checkpoint_digest=checkpoint[
+                        MAILBOX_CHECKPOINT_DIGEST_FIELD
+                    ],
+                    consumed_at="2026-08-07T00:16:30Z",
+                )
+                return {
+                    "runtime_status": "PENDING",
+                    "boundary_kind": "ANALYSIS_SUBSTAGE_ADVANCED",
+                    "lane_advance_status": "COMPLETION_SEALED",
+                    "durable_transition_digest": digest("consumed-delivery"),
+                }
+
+            # The delivery response is deliberately ignored above.  A fresh
+            # wake must treat DELIVERED as controller work, not ask Codex to
+            # submit the same payload again.
+            result = route_v32_prospective_wake_v1(
+                **ports,
+                clock=ConstantClock(ts(BASE + timedelta(minutes=1))),
+                wake_runner=consume_runner,
+            )
+            self.assertEqual(1, len(consume_calls))
+            self.assertEqual(
+                "COMPLETION_SEALED", result["analysis_burst_stop_reason"]
+            )
+            self.assertEqual(
+                "CONSUMED",
+                mailbox.load_stage_chain(
+                    run_id=run_id,
+                    cycle_index=1,
+                    stage="PROPOSAL",
+                )["stage_status"],
+            )
+
+    def test_pending_mailbox_read_failure_is_one_stable_runtime_error(self) -> None:
+        checkpoint, permit = active_analysis()
+        ports = common_ports(checkpoint=checkpoint, permit=permit)
+        mailbox = mock.Mock()
+        mailbox.next_pending_request.return_value = pending_request()
+        mailbox.load_checkpoint.side_effect = RuntimeError("host-specific")
+        ports["mailbox"] = mailbox
+        with self.assertRaisesRegex(
+            ValueError, "V32_RUNTIME_MAILBOX_PRESENTATION_READ_FAILED"
+        ):
+            route_v32_prospective_wake_v1(
+                **ports,
+                clock=ConstantClock(ts(BASE + timedelta(minutes=1))),
+                wake_runner=RecordingWakeRunner(),
+            )
+
+    def test_malformed_pending_mailbox_state_fails_before_lane_advance(self) -> None:
+        checkpoint, permit = active_analysis()
+        ports = common_ports(checkpoint=checkpoint, permit=permit)
+        malformed = pending_request()
+        malformed["run_id"] = "wrong-run"
+        ports["mailbox"].pending = malformed
+        runner = RecordingWakeRunner()
+        with self.assertRaisesRegex(
+            ValueError, "V32_RUNTIME_MAILBOX_PENDING_STATE_INVALID"
+        ):
+            route_v32_prospective_wake_v1(
+                **ports,
+                clock=ConstantClock(ts(BASE + timedelta(minutes=1))),
+                wake_runner=runner,
+            )
+        self.assertEqual([], runner.calls)
+
+    def test_post_substage_presentation_failure_returns_boundary_report(
+        self,
+    ) -> None:
+        checkpoint, permit = active_analysis()
+        ports = common_ports(checkpoint=checkpoint, permit=permit)
+        mailbox = ports["mailbox"]
+        runner = RecordingWakeRunner(mailbox=mailbox, request_after_call=True)
+        with mock.patch(
+            "trade_system.theory_paper_v2.application.v32_prospective_runtime."
+            "build_v32_current_codex_presentation_envelope_v1",
+            side_effect=ValueError("host-specific"),
+        ):
+            result = route_v32_prospective_wake_v1(
+                **ports,
+                clock=ConstantClock(ts(BASE + timedelta(minutes=1))),
+                wake_runner=runner,
+            )
+        self.assertEqual(1, len(runner.calls))
+        self.assertEqual(
+            "ANALYSIS_SUBSTAGE_COMMITTED_AGENT_PRESENTATION_FAILED",
+            result["boundary_kind"],
+        )
+        self.assertEqual(
+            "V32_RUNTIME_AGENT_PRESENTATION_BUILD_FAILED",
+            result["agent_presentation_error_code"],
+        )
+        self.assertEqual(1, result["durable_state_boundaries_this_wake"])
+        self.assertFalse(result["outcome_values_read"])
 
     def test_active_analysis_runs_inside_budget_and_reserves_outcome_window(self) -> None:
         checkpoint, permit = active_analysis()

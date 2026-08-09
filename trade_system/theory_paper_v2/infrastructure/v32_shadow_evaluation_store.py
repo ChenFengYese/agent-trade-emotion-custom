@@ -15,12 +15,9 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import UTC, datetime
-import fcntl
 import hashlib
-import os
 from pathlib import Path, PurePosixPath
 import re
-import tempfile
 import threading
 from typing import Any, Mapping
 
@@ -35,6 +32,13 @@ from ..domain.contracts.canonical import (
     load_json_strict,
     self_digest,
     verify_self_digest,
+)
+from ..v32_durable_json import (
+    atomic_replace_json,
+    confirm_existing_bytes,
+    confirm_existing_json,
+    ensure_directory_tree,
+    exclusive_lock_file,
     write_once_json,
 )
 from ..domain.v32_outcome_tick import (
@@ -285,7 +289,7 @@ class LocalV32ShadowEvaluationStore:
                 "V32_SHADOW_STORE_ROOT_SYMLINK_FORBIDDEN"
             )
         self.run_root = supplied.absolute()
-        self.run_root.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(self.run_root)
         if self.run_root.is_symlink():
             raise V32ShadowEvaluationStoreError(
                 "V32_SHADOW_STORE_ROOT_SYMLINK_FORBIDDEN"
@@ -311,7 +315,7 @@ class LocalV32ShadowEvaluationStore:
                 "V32_SHADOW_STORE_SYMLINK_FORBIDDEN"
             )
         if create_parent:
-            target.parent.mkdir(parents=True, exist_ok=True)
+            ensure_directory_tree(target.parent)
             cursor = self.run_root
             for part in lexical.parts[:-1]:
                 cursor = cursor / part
@@ -336,12 +340,8 @@ class LocalV32ShadowEvaluationStore:
         with _THREAD_LOCKS_GUARD:
             thread_lock = _THREAD_LOCKS.setdefault(key, threading.RLock())
         with thread_lock:
-            with path.open("a+b") as handle:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            with exclusive_lock_file(path):
+                yield
 
     @contextmanager
     def evaluation_guard(self, *, run_id: str):
@@ -353,12 +353,8 @@ class LocalV32ShadowEvaluationStore:
         with _THREAD_LOCKS_GUARD:
             thread_lock = _THREAD_LOCKS.setdefault(key, threading.RLock())
         with thread_lock:
-            with path.open("a+b") as handle:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            with exclusive_lock_file(path):
+                yield
 
     def initialize_checkpoint(
         self, *, run_id: str, created_at: str
@@ -376,6 +372,7 @@ class LocalV32ShadowEvaluationStore:
                     raise V32ShadowEvaluationStoreError(
                         "V32_SHADOW_STORE_INITIALIZATION_CONFLICT"
                     )
+                confirm_existing_json(self.checkpoint_path, current)
                 return current
             try:
                 write_once_json(self.checkpoint_path, candidate)
@@ -400,6 +397,12 @@ class LocalV32ShadowEvaluationStore:
                 "V32_SHADOW_STORE_CHECKPOINT_INVALID"
             ) from exc
         self._validate_checkpoint(checkpoint, run_id=run_id)
+        try:
+            confirm_existing_json(self.checkpoint_path, checkpoint)
+        except (OSError, TypeError, ValueError) as exc:
+            raise V32ShadowEvaluationStoreError(
+                "V32_SHADOW_STORE_CHECKPOINT_INVALID"
+            ) from exc
         return checkpoint
 
     def load_checkpoint(self, *, run_id: str) -> Mapping[str, Any]:
@@ -485,6 +488,12 @@ class LocalV32ShadowEvaluationStore:
             payload = path.read_bytes()
             document = load_json_strict(path)
         except (OSError, ValueError) as exc:
+            raise V32ShadowEvaluationStoreError(
+                "V32_SHADOW_STORE_BOUND_DOCUMENT_INVALID"
+            ) from exc
+        try:
+            confirm_existing_bytes(path, payload)
+        except (OSError, TypeError, ValueError) as exc:
             raise V32ShadowEvaluationStoreError(
                 "V32_SHADOW_STORE_BOUND_DOCUMENT_INVALID"
             ) from exc
@@ -631,26 +640,11 @@ class LocalV32ShadowEvaluationStore:
         return evaluation
 
     def _atomic_checkpoint(self, document: Mapping[str, Any]) -> None:
-        payload = canonical_bytes(dict(document)) + b"\n"
-        parent = self.checkpoint_path.parent
-        parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary_name = tempfile.mkstemp(
-            prefix=".checkpoint.", dir=parent
+        atomic_replace_json(
+            self.checkpoint_path,
+            document,
+            short_write_error="V32_SHADOW_CHECKPOINT_SHORT_WRITE",
         )
-        temporary = Path(temporary_name)
-        try:
-            with os.fdopen(descriptor, "wb") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, self.checkpoint_path)
-            directory_descriptor = os.open(parent, os.O_RDONLY)
-            try:
-                os.fsync(directory_descriptor)
-            finally:
-                os.close(directory_descriptor)
-        finally:
-            temporary.unlink(missing_ok=True)
 
     def _after_evaluation_write(self, binding: Mapping[str, Any]) -> None:
         """Crash-injection seam; production behavior is deliberately empty."""
@@ -728,6 +722,7 @@ class LocalV32ShadowEvaluationStore:
                     raise V32ShadowEvaluationStoreError(
                         "V32_SHADOW_STORE_SCHEDULE_WRITE_ONCE_CONFLICT"
                     )
+                confirm_existing_json(self._safe_path(relative_ref), evaluation)
                 return {
                     "status": "IDEMPOTENT_REPLAY",
                     "evaluation_binding": dict(existing),

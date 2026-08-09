@@ -30,7 +30,7 @@ from .governance.v32_authorization import (
     V32AuthorizationError,
     verify_v32_authority_v1,
     verify_v32_authorization_receipt_v1,
-    verify_v32_runtime_manifest_v1,
+    verify_v32_runtime_manifest,
     verify_v32_theory_approval_receipt_v1,
 )
 from .governance.v32_experiment_contract import (
@@ -379,7 +379,7 @@ def validate_v32_target_projection_v1(
         digests = {
             "theory_approval": verify_v32_theory_approval_receipt_v1(approval),
             "experiment_contract": verify_v32_experiment_contract_v1(contract),
-            "manifest": verify_v32_runtime_manifest_v1(manifest),
+            "manifest": verify_v32_runtime_manifest(manifest),
             "authorization_receipt": verify_v32_authorization_receipt_v1(
                 authorization
             ),

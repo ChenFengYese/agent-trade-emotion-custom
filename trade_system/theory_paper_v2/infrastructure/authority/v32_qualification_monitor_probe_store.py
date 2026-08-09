@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import UTC, datetime
-import fcntl
 import hashlib
 from pathlib import Path
 import threading
@@ -17,6 +16,11 @@ from ...application.v32_outcome_tick_composition import (
 from ...domain.contracts.canonical import (
     canonical_bytes,
     load_json_strict,
+)
+from ...v32_durable_json import (
+    confirm_existing_json,
+    ensure_directory_tree,
+    exclusive_lock_file,
     write_once_json,
 )
 from ...domain.v32_outcome_tick import (
@@ -101,14 +105,14 @@ class LocalV32QualificationMonitorProbeStore:
         clock: Callable[[], str],
     ) -> None:
         candidate = Path(root)
-        candidate.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(candidate)
         if candidate.is_symlink() or not candidate.is_dir():
             raise V32QualificationMonitorProbeStoreError("V32_PROBE_STORE_INVALID")
         self.root = candidate.resolve(strict=True)
         self.store = self.root / STORE_ROOT
         if self.store.exists() and self.store.is_symlink():
             raise V32QualificationMonitorProbeStoreError("V32_PROBE_STORE_INVALID")
-        self.store.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(self.store)
         if not callable(getattr(capture_port, "capture_public_mark", None)):
             raise V32QualificationMonitorProbeStoreError("V32_PROBE_CAPTURE_PORT_INVALID")
         if not callable(clock):
@@ -123,16 +127,8 @@ class LocalV32QualificationMonitorProbeStore:
         with _THREAD_LOCKS_GUARD:
             thread_lock = _THREAD_LOCKS.setdefault(key, threading.RLock())
         with thread_lock:
-            with self.lock_path.open("a+b") as handle:
-                if self.lock_path.is_symlink():
-                    raise V32QualificationMonitorProbeStoreError(
-                        "V32_PROBE_STORE_INVALID"
-                    )
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            with exclusive_lock_file(self.lock_path):
+                yield
 
     def _path(self, role: str) -> Path:
         if role not in _FILES:
@@ -149,6 +145,12 @@ class LocalV32QualificationMonitorProbeStore:
         document = load_json_strict(path)
         if path.read_bytes() != canonical_bytes(document) + b"\n":
             raise V32QualificationMonitorProbeStoreError("V32_PROBE_BYTES_INVALID")
+        try:
+            confirm_existing_json(path, document)
+        except (OSError, TypeError, ValueError) as exc:
+            raise V32QualificationMonitorProbeStoreError(
+                "V32_PROBE_BYTES_INVALID"
+            ) from exc
         return document
 
     def _write(self, role: str, document: Mapping[str, Any]) -> None:

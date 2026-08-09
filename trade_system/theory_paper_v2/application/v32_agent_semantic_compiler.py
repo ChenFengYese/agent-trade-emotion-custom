@@ -668,9 +668,13 @@ def _verify_stage_chain(
     agent_input_context: Mapping[str, Any],
     agent_delivery: Mapping[str, Any],
     agent_consumption: Mapping[str, Any],
+    lossless_context_package: Mapping[str, Any] | None,
 ) -> tuple[str, str, str]:
     try:
-        context_digest = verify_v32_agent_input_context_v1(agent_input_context)
+        context_digest = verify_v32_agent_input_context_v1(
+            agent_input_context,
+            lossless_context_package=lossless_context_package,
+        )
         delivery_digest = verify_v32_agent_delivery_v1(
             agent_delivery, agent_input_context=agent_input_context
         )
@@ -962,7 +966,10 @@ def build_v32_proposal_semantic_output_v1(
     """Build the exact JSON object the Proposal Agent must deliver."""
 
     try:
-        context_digest = verify_v32_agent_input_context_v1(proposal_input_context)
+        context_digest = verify_v32_agent_input_context_v1(
+            proposal_input_context,
+            lossless_context_package=proposal_lossless_context_package,
+        )
         dynamic_digest = verify_v32_dynamic_research_state_v1(
             current_dynamic_research_state
         )
@@ -1111,6 +1118,7 @@ def compile_v32_proposal_delivery_v1(
         agent_input_context=proposal_input_context,
         agent_delivery=proposal_delivery,
         agent_consumption=proposal_consumption,
+        lossless_context_package=proposal_lossless_context_package,
     )
     compiled = _time(compiled_at, "V32_AGENT_PROPOSAL_COMPILE_TIME_INVALID")
     if _moment(compiled, "V32_AGENT_PROPOSAL_COMPILE_TIME_INVALID") < _moment(
@@ -1322,7 +1330,10 @@ def build_v32_selection_semantic_output_v1(
     """Build the only admissible Selection Agent response object."""
 
     try:
-        context_digest = verify_v32_agent_input_context_v1(selection_input_context)
+        context_digest = verify_v32_agent_input_context_v1(
+            selection_input_context,
+            lossless_context_package=selection_lossless_context_package,
+        )
     except (V32AgentLifecycleError, KeyError, TypeError, ValueError) as exc:
         raise V32AgentSemanticCompilerError(
             "V32_AGENT_SELECTION_SEMANTIC_INPUT_INVALID"
@@ -1474,6 +1485,7 @@ def compile_v32_selection_delivery_v1(
         agent_input_context=selection_input_context,
         agent_delivery=selection_delivery,
         agent_consumption=selection_consumption,
+        lossless_context_package=selection_lossless_context_package,
     )
     try:
         packet = resolve_v32_agent_canonical_packet_v1(

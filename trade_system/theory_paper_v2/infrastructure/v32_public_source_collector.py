@@ -5944,6 +5944,109 @@ class V32RawFirstOkxPublicBundleCollector:
         )
         return binding
 
+    def seal_interrupted_attempt_failure(
+        self,
+        *,
+        qualification_id: str,
+        run_id: str,
+        cycle_index: int,
+        active_authority: Mapping[str, Any],
+    ) -> Mapping[str, str]:
+        """Seal a local crash prefix without repeating the public request."""
+
+        authority_projection_digest = verify_v32_active_authority_projection(
+            active_authority
+        )
+        attempt = loads_json_strict(
+            self._store.read_raw(relative_ref=_attempt_ref(qualification_id))
+        )
+        try:
+            verify_self_digest(attempt, ATTEMPT_DIGEST_FIELD)
+        except (TypeError, ValueError) as exc:
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_SOURCE_INTERRUPTED_ATTEMPT_INVALID"
+            ) from exc
+        if (
+            attempt.get("qualification_id") != qualification_id
+            or attempt.get("run_id") != run_id
+            or attempt.get("cycle_index") != cycle_index
+            or attempt.get(ACTIVE_AUTHORITY_PROJECTION_DIGEST_FIELD)
+            != authority_projection_digest
+            or attempt.get(GOVERNING_AUTHORITY_DIGEST_FIELD)
+            != active_authority.get(GOVERNING_AUTHORITY_DIGEST_FIELD)
+            or attempt.get("experiment_contract_digest")
+            != active_authority.get("experiment_contract_digest")
+            or attempt.get("attempt_number") != 1
+            or attempt.get("retry_allowed") is not False
+        ):
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_SOURCE_INTERRUPTED_ATTEMPT_INVALID"
+            )
+        if self._store.artifact_exists(
+            relative_ref=qualification_ref(qualification_id)
+        ):
+            raise V32PublicSourceCollectorError(
+                "V32_PUBLIC_SOURCE_INTERRUPTED_ATTEMPT_ALREADY_COMPLETE"
+            )
+        try:
+            recovered = recover_durable_v32_public_source_failure_v1(
+                store=self._store,
+                qualification_id=qualification_id,
+                active_authority=active_authority,
+                expected_run_id=run_id,
+                expected_cycle_index=cycle_index,
+            )
+        except V32PublicSourceCollectorError as exc:
+            if exc.failure_code != "V32_PUBLIC_SOURCE_DURABLE_FAILURE_SET_INVALID":
+                raise
+        else:
+            return dict(recovered["failure_evidence_binding"])
+
+        raw_binding: Mapping[str, str] | None = None
+        capture_binding: Mapping[str, str] | None = None
+        raw_ref = _raw_ref(qualification_id)
+        if self._store.artifact_exists(relative_ref=raw_ref):
+            raw = self._store.read_raw(relative_ref=raw_ref)
+            raw_digest = hashlib.sha256(raw).hexdigest()
+            raw_binding = {
+                "relative_ref": raw_ref,
+                "semantic_digest": raw_digest,
+                "physical_sha256": raw_digest,
+            }
+        capture_ref = _capture_ref(qualification_id)
+        if self._store.artifact_exists(relative_ref=capture_ref):
+            _, capture_binding = _read_document_binding(
+                store=self._store,
+                relative_ref=capture_ref,
+                schema_id=CAPTURE_SCHEMA_ID,
+                digest_field=CAPTURE_DIGEST_FIELD,
+            )
+            if raw_binding is None:
+                raise V32PublicSourceCollectorError(
+                    "V32_PUBLIC_SOURCE_INTERRUPTED_ATTEMPT_INVALID"
+                )
+        failure_phase = (
+            "PRE_AGGREGATE_RAW_VALIDATION"
+            if raw_binding is None
+            else (
+                "PRE_CAPTURE_AGGREGATE_VALIDATION"
+                if capture_binding is None
+                else "POST_CAPTURE_FORMALIZATION"
+            )
+        )
+        return self._seal_local_validation_failure(
+            qualification_id=qualification_id,
+            run_id=run_id,
+            cycle_index=cycle_index,
+            attempt=attempt,
+            failure_phase=failure_phase,
+            failure_code=(
+                "V32_PUBLIC_SOURCE_LOCAL_CRASH_PREFIX_FAILED_CLOSED"
+            ),
+            raw_binding=raw_binding,
+            capture_binding=capture_binding,
+        )
+
     def collect_and_qualify(
         self,
         *,

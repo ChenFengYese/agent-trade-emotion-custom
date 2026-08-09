@@ -330,12 +330,16 @@ V32_LIFECYCLE_CLAIM = (
     "DIRECT_UTF8_INPUT_AND_DURABLE_SINGLE_DELIVERY_ONLY_NOT_COGNITIVE_PROOF"
 )
 
-# Explicit resource ceilings.  Packet ceilings decide whether direct inline
-# delivery is legal; packets above them are retained as originals and must use
-# lossless shards.  No builder truncates, summarizes, or silently drops data.
-MAX_PROPOSAL_CANONICAL_PACKET_BYTES = 512 * 1024
-MAX_SELECTION_CANONICAL_PACKET_BYTES = 768 * 1024
+# Explicit resource ceilings.  Direct delivery is decided by the canonical
+# size of the complete Agent input envelope, not by a second stage-specific
+# packet cliff.  The historical proposal/selection names remain compatibility
+# aliases only; they are not independent gates.  The current-Codex
+# Presentation envelope owns the final aggregate delivery cap because only it
+# knows the exact request/claim/package object that will actually be returned.
+# No builder truncates, summarizes, or silently drops data.
 MAX_AGENT_INPUT_CONTEXT_CANONICAL_BYTES = 1024 * 1024
+MAX_PROPOSAL_CANONICAL_PACKET_BYTES = MAX_AGENT_INPUT_CONTEXT_CANONICAL_BYTES
+MAX_SELECTION_CANONICAL_PACKET_BYTES = MAX_AGENT_INPUT_CONTEXT_CANONICAL_BYTES
 MAX_AGENT_DELIVERY_UTF8_BYTES = 256 * 1024
 
 # Compatibility exports for callers that previously sourced the formal graph
@@ -1992,7 +1996,9 @@ def build_v32_selection_canonical_packet_v1(
     sealed_action_evaluation_binding: Mapping[str, Any],
     prepared_at: str,
 ) -> dict[str, Any]:
-    proposal_context_digest = verify_v32_agent_input_context_v1(proposal_input_context)
+    proposal_context_digest = verify_v32_agent_input_context_descriptor_v1(
+        proposal_input_context
+    )
     if proposal_input_context.get("agent_stage") != "PROPOSAL":
         raise V32AgentLifecycleError("V32_AGENT_SELECTION_PROPOSAL_STAGE_INVALID")
     delivery_digest = verify_v32_agent_delivery_v1(proposal_delivery, agent_input_context=proposal_input_context)
@@ -2148,14 +2154,6 @@ _LOSSLESS_CONTEXT_PACKAGE_FIELDS = frozenset(
         "selection_binding",
     }
 )
-
-
-def _inline_packet_limit(stage: str) -> int:
-    return (
-        MAX_PROPOSAL_CANONICAL_PACKET_BYTES
-        if stage == "PROPOSAL"
-        else MAX_SELECTION_CANONICAL_PACKET_BYTES
-    )
 
 
 def _packet_evaluation_contract_digest(
@@ -2392,10 +2390,7 @@ def build_v32_agent_input_context_v1(
         },
         AGENT_INPUT_CONTEXT_DIGEST_FIELD,
     )
-    if (
-        len(canonical_bytes(canonical_packet)) <= _inline_packet_limit(agent_stage)
-        and len(canonical_bytes(inline)) <= MAX_AGENT_INPUT_CONTEXT_CANONICAL_BYTES
-    ):
+    if len(canonical_bytes(inline)) <= MAX_AGENT_INPUT_CONTEXT_CANONICAL_BYTES:
         if lossless_context_package is not None:
             raise V32AgentLifecycleError(
                 "V32_AGENT_INPUT_UNNEEDED_SHARDED_PACKAGE_INVALID"
@@ -2561,18 +2556,30 @@ def _verify_v32_agent_input_context_structure_v1(
     return supplied
 
 
+@_memoized_lifecycle_verifier("VERIFY_AGENT_INPUT_CONTEXT_DESCRIPTOR_V1")
+def verify_v32_agent_input_context_descriptor_v1(
+    document: Mapping[str, Any],
+) -> str:
+    """Verify the durable descriptor without claiming packet availability."""
+
+    return _verify_v32_agent_input_context_structure_v1(document)
+
+
 @_memoized_lifecycle_verifier("VERIFY_AGENT_INPUT_CONTEXT_V1")
 def verify_v32_agent_input_context_v1(
     document: Mapping[str, Any],
     *,
     lossless_context_package: Mapping[str, Any] | None = None,
 ) -> str:
-    supplied = _verify_v32_agent_input_context_structure_v1(document)
+    supplied = verify_v32_agent_input_context_descriptor_v1(document)
     if document.get("context_delivery_mode") == "LOSSLESS_SHARDED":
-        if lossless_context_package is not None:
-            resolve_v32_agent_canonical_packet_v1(
-                document, lossless_context_package=lossless_context_package
+        if lossless_context_package is None:
+            raise V32AgentLifecycleError(
+                "V32_AGENT_INPUT_DURABLE_ORIGINAL_REQUIRED"
             )
+        resolve_v32_agent_canonical_packet_v1(
+            document, lossless_context_package=lossless_context_package
+        )
     elif lossless_context_package is not None:
         raise V32AgentLifecycleError(
             "V32_AGENT_INPUT_UNNEEDED_SHARDED_PACKAGE_INVALID"
@@ -2647,7 +2654,9 @@ def resolve_v32_agent_canonical_packet_v1(
 def build_v32_agent_delivery_v1(
     *, agent_input_context: Mapping[str, Any], agent_input_context_binding: Mapping[str, Any], reserved_at: str, delivered_at: str, payload_utf8: str
 ) -> dict[str, Any]:
-    context_digest = verify_v32_agent_input_context_v1(agent_input_context)
+    context_digest = verify_v32_agent_input_context_descriptor_v1(
+        agent_input_context
+    )
     context_binding = _embedded_binding(
         document=agent_input_context,
         binding=agent_input_context_binding,
@@ -2726,7 +2735,9 @@ def verify_v32_agent_delivery_v1(document: Mapping[str, Any], *, agent_input_con
 def build_v32_agent_consumption_v1(
     *, agent_input_context: Mapping[str, Any], agent_input_context_binding: Mapping[str, Any], agent_delivery: Mapping[str, Any], agent_delivery_binding: Mapping[str, Any], consumed_at: str
 ) -> dict[str, Any]:
-    context_digest = verify_v32_agent_input_context_v1(agent_input_context)
+    context_digest = verify_v32_agent_input_context_descriptor_v1(
+        agent_input_context
+    )
     delivery_digest = verify_v32_agent_delivery_v1(agent_delivery, agent_input_context=agent_input_context)
     context_binding = _embedded_binding(
         document=agent_input_context,
@@ -2822,7 +2833,7 @@ def verify_v32_agent_consumption_v1(document: Mapping[str, Any], *, agent_input_
 def _verify_stage_chain(
     *, stage: str, context: Mapping[str, Any], delivery: Mapping[str, Any], consumption: Mapping[str, Any]
 ) -> tuple[str, str, str]:
-    context_digest = verify_v32_agent_input_context_v1(context)
+    context_digest = verify_v32_agent_input_context_descriptor_v1(context)
     delivery_digest = verify_v32_agent_delivery_v1(delivery, agent_input_context=context)
     consumption_digest = verify_v32_agent_consumption_v1(
         consumption, agent_input_context=context, agent_delivery=delivery
@@ -3048,6 +3059,7 @@ __all__ = [
     "verify_v32_agent_consumption_v1",
     "verify_v32_agent_delivery_v1",
     "verify_v32_agent_input_context_v1",
+    "verify_v32_agent_input_context_descriptor_v1",
     "resolve_v32_agent_canonical_packet_v1",
     "verify_v32_proposal_canonical_packet_v1",
     "verify_v32_selection_canonical_packet_v1",

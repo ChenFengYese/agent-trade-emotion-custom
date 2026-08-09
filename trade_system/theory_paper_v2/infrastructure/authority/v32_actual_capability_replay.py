@@ -10,9 +10,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import UTC, datetime
-import fcntl
 import hashlib
-import os
 from pathlib import Path, PurePosixPath
 import re
 import threading
@@ -46,7 +44,9 @@ from ...domain.v32_agent_lifecycle import (
 from ...domain.v32_current_root_agent_mailbox import (
     CHECKPOINT_DIGEST_FIELD as MAILBOX_CHECKPOINT_DIGEST_FIELD,
     CHECKPOINT_SCHEMA_ID as MAILBOX_CHECKPOINT_SCHEMA_ID,
+    CURRENT_CODEX_PRESENTATION_DIGEST_FIELD,
     STAGES,
+    build_v32_current_codex_presentation_envelope_v1,
     verify_v32_current_root_agent_mailbox_checkpoint_v1,
     verify_v32_current_root_agent_mailbox_claim_v1,
     verify_v32_current_root_agent_mailbox_consumption_receipt_v1,
@@ -72,7 +72,7 @@ from ..v32_current_root_agent_mailbox import (
 from .v32_secure_write_once_store import (
     V32SecureWriteOnceStoreError,
     secure_ensure_directory,
-    secure_open_lock_file,
+    secure_exclusive_lock_file,
     secure_publish_json_directory_bundle,
     secure_read_bytes,
     secure_write_once_json,
@@ -490,15 +490,10 @@ class LocalV32ActualCapabilityEvidenceStore:
         with _BATCH_LOCKS_GUARD:
             local = _BATCH_LOCKS.setdefault(key, threading.RLock())
         with local:
-            descriptor = secure_open_lock_file(
+            with secure_exclusive_lock_file(
                 self.project_root, self._batch_lock_ref
-            )
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-            try:
+            ):
                 yield
-            finally:
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
-                os.close(descriptor)
 
     def _safe_path(self, relative_ref: str, *, create_parent: bool = False) -> Path:
         relative = _relative(relative_ref, "V32_ACTUAL_STORE_PATH_INVALID")
@@ -1478,6 +1473,32 @@ def _replay_mailbox_stage(
             claim=claim,
             agent_delivery=delivery,
         )
+        claimed_snapshot = mailbox.load_claimed_stage_snapshot(
+            run_id=run_id, cycle_index=cycle_index, stage=stage
+        )
+        presentation = build_v32_current_codex_presentation_envelope_v1(
+            mailbox_checkpoint=claimed_snapshot["mailbox_checkpoint"],
+            request=claimed_snapshot["request"],
+            claim=claimed_snapshot["claim"],
+            lossless_context_package=claimed_snapshot[
+                "lossless_context_package"
+            ],
+            control_context={
+                "presentation_kind": "QUALIFICATION_AGENT_CLAIM",
+                "stage": stage,
+                "stage_status": "CLAIMED",
+                "next_action": "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY",
+            },
+        )
+        if (
+            presentation[CURRENT_CODEX_PRESENTATION_DIGEST_FIELD]
+            != delivery_receipt.get(
+                "current_codex_presentation_digest"
+            )
+        ):
+            raise V32ActualCapabilityReplayError(
+                "V32_ACTUAL_MAILBOX_PRESENTATION_REPLAY_INVALID"
+            )
         verify_v32_agent_consumption_v1(
             consumption,
             agent_input_context=request["agent_input_context"],

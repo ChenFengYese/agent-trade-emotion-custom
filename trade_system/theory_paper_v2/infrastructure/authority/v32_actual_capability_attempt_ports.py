@@ -48,6 +48,7 @@ from ...domain.v32_tick_supervisor import (
     CHECKPOINT_DIGEST_FIELD as SUPERVISOR_CHECKPOINT_DIGEST_FIELD,
 )
 from ..v32_current_root_agent_mailbox import LocalV32CurrentRootAgentMailbox
+from ...v32_durable_json import ensure_directory_tree
 from ..v32_cycle_source_admission_store import (
     LocalV32CycleSourceAdmissionStore,
 )
@@ -151,7 +152,7 @@ def _project_directory(project_root: Path, relative_ref: str) -> Path:
             raise V32ActualCapabilityAttemptAdapterError(
                 "V32_ACTUAL_ATTEMPT_PATH_INVALID"
             )
-    target.mkdir(parents=True, exist_ok=True)
+    ensure_directory_tree(target)
     try:
         target.resolve(strict=True).relative_to(root)
     except (OSError, ValueError) as exc:
@@ -418,13 +419,14 @@ class V32PublicSourceQualificationAttemptPort:
             qualification_relative_ref.rsplit("/", 1)[0]
             + "/attempt-reservation.json"
         )
+        collector = V32RawFirstOkxPublicBundleCollector(
+            transport=self.transport,
+            clock=self.clock,
+            store=source_store,
+        )
         if not source_store.artifact_exists(relative_ref=attempt_relative_ref):
             try:
-                V32RawFirstOkxPublicBundleCollector(
-                    transport=self.transport,
-                    clock=self.clock,
-                    store=source_store,
-                ).collect_and_qualify(
+                collector.collect_and_qualify(
                     qualification_id=self.source_qualification_id,
                     run_id=str(qualification_authority["run_id"]),
                     cycle_index=1,
@@ -441,6 +443,21 @@ class V32PublicSourceQualificationAttemptPort:
         if not source_store.artifact_exists(
             relative_ref=qualification_relative_ref
         ):
+            try:
+                collector.seal_interrupted_attempt_failure(
+                    qualification_id=self.source_qualification_id,
+                    run_id=str(qualification_authority["run_id"]),
+                    cycle_index=1,
+                    active_authority=self.active_authority_projection,
+                )
+            except V32PublicSourceCollectorError as exc:
+                binding = exc.failure_evidence_binding
+                if binding is not None:
+                    project_binding = self._project_failure_binding(binding)
+                    exc.failure_evidence_binding = (
+                        self.verify_failure_evidence_binding(project_binding)
+                    )
+                raise exc from None
             try:
                 recovered_failure = self._recover_failure()
                 project_binding = self._project_failure_binding(

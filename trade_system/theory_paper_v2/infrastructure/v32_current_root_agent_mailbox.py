@@ -9,11 +9,8 @@ claims and submits one payload, and the controller explicitly consumes it.
 from __future__ import annotations
 
 from contextlib import contextmanager
-import fcntl
 import hashlib
-import os
 from pathlib import Path, PurePosixPath
-import tempfile
 import threading
 from typing import Any, Mapping, Sequence
 
@@ -21,6 +18,12 @@ from ..domain.contracts.canonical import (
     canonical_bytes,
     load_json_strict,
     verify_self_digest,
+)
+from ..v32_durable_json import (
+    atomic_replace_json,
+    confirm_existing_json,
+    ensure_directory_tree,
+    exclusive_lock_file,
     write_once_json,
 )
 from ..domain.v32_agent_lifecycle import (
@@ -32,6 +35,8 @@ from ..domain.v32_agent_lifecycle import (
     build_v32_agent_delivery_v1,
     build_v32_embedded_document_binding_v1,
     resolve_v32_agent_canonical_packet_v1,
+    verify_v32_agent_consumption_v1,
+    verify_v32_agent_delivery_v1,
     verify_v32_agent_input_context_v1,
 )
 from ..domain.v32_context_compaction import (
@@ -46,6 +51,7 @@ from ..domain.v32_current_root_agent_mailbox import (
     CHECKPOINT_DIGEST_FIELD,
     CLAIM_DIGEST_FIELD,
     CLAIM_SCHEMA_ID,
+    CURRENT_CODEX_PRESENTATION_DIGEST_FIELD,
     CONSUMPTION_RECEIPT_DIGEST_FIELD,
     CONSUMPTION_RECEIPT_SCHEMA_ID,
     DELIVERY_RECEIPT_DIGEST_FIELD,
@@ -53,6 +59,7 @@ from ..domain.v32_current_root_agent_mailbox import (
     REQUEST_DIGEST_FIELD,
     REQUEST_SCHEMA_ID,
     STAGES,
+    build_v32_current_codex_presentation_envelope_v1,
     build_v32_current_root_agent_mailbox_checkpoint_v1,
     build_v32_current_root_agent_mailbox_claim_v1,
     build_v32_current_root_agent_mailbox_consumption_receipt_v1,
@@ -68,6 +75,7 @@ from ..domain.v32_current_root_agent_mailbox import (
     verify_v32_current_root_agent_mailbox_delivery_receipt_v1,
     verify_v32_current_root_agent_mailbox_request_v1,
     verify_v32_current_root_agent_mailbox_transition_v1,
+    verify_v32_current_codex_presentation_envelope_v1,
 )
 
 
@@ -93,25 +101,11 @@ def _text(value: Any, code: str) -> str:
 
 
 def _atomic_json(path: Path, document: Mapping[str, Any]) -> None:
-    payload = canonical_bytes(dict(document)) + b"\n"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    atomic_replace_json(
+        path,
+        document,
+        short_write_error="V32_MAILBOX_CHECKPOINT_SHORT_WRITE",
     )
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-        directory = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 class LocalV32CurrentRootAgentMailbox:
@@ -123,7 +117,7 @@ class LocalV32CurrentRootAgentMailbox:
             raise V32CurrentRootAgentMailboxStoreError(
                 "V32_MAILBOX_STORE_ROOT_SYMLINK_FORBIDDEN"
             )
-        supplied.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(supplied)
         if supplied.is_symlink() or not supplied.is_dir():
             raise V32CurrentRootAgentMailboxStoreError(
                 "V32_MAILBOX_STORE_ROOT_INVALID"
@@ -174,22 +168,14 @@ class LocalV32CurrentRootAgentMailbox:
     @contextmanager
     def _lock(self):
         lock_path = self._safe_path(f"{STORE_ROOT}/.locks/store.lock")
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(lock_path.parent)
         lock_path = self._safe_path(f"{STORE_ROOT}/.locks/store.lock")
         key = str(lock_path)
         with _THREAD_LOCKS_GUARD:
             thread_lock = _THREAD_LOCKS.setdefault(key, threading.RLock())
         with thread_lock:
-            with lock_path.open("a+b") as handle:
-                if lock_path.is_symlink():
-                    raise V32CurrentRootAgentMailboxStoreError(
-                        "V32_MAILBOX_STORE_SYMLINK_FORBIDDEN"
-                    )
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            with exclusive_lock_file(lock_path):
+                yield
 
     @staticmethod
     def _base(cycle_index: int) -> str:
@@ -223,6 +209,12 @@ class LocalV32CurrentRootAgentMailbox:
             raise V32CurrentRootAgentMailboxStoreError(
                 "V32_MAILBOX_STORE_NONCANONICAL_FILE"
             )
+        try:
+            confirm_existing_json(path, document)
+        except (OSError, TypeError, ValueError) as exc:
+            raise V32CurrentRootAgentMailboxStoreError(
+                "V32_MAILBOX_STORE_DOCUMENT_INVALID"
+            ) from exc
         return document
 
     def _write_document(
@@ -284,10 +276,10 @@ class LocalV32CurrentRootAgentMailbox:
     ) -> Mapping[str, str]:
         path = self._safe_path(relative_ref)
         payload = canonical_bytes(dict(document)) + b"\n"
-        if path.read_bytes() != payload:
-            raise V32CurrentRootAgentMailboxStoreError(
-                "V32_MAILBOX_STORE_BINDING_BYTES_INVALID"
-            )
+        # Existing immutable bytes may be an orphan transition tail whose
+        # parent fsync response was lost.  Re-enter the durable primitive so a
+        # successful replay repairs that proof without replacing the file.
+        confirm_existing_json(path, document)
         return {
             "relative_ref": relative_ref,
             "schema_id": schema_id,
@@ -522,6 +514,13 @@ class LocalV32CurrentRootAgentMailbox:
                     raise V32CurrentRootAgentMailboxStoreError(
                         "V32_MAILBOX_STORE_ALREADY_INITIALIZED"
                     )
+                digest = verify_v32_current_root_agent_mailbox_checkpoint_v1(
+                    current
+                )
+                confirm_existing_json(
+                    self._checkpoint_history_path(cycle_index, digest), current
+                )
+                confirm_existing_json(current_path, current)
                 return current
             digest = verify_v32_current_root_agent_mailbox_checkpoint_v1(candidate)
             write_once_json(
@@ -562,6 +561,12 @@ class LocalV32CurrentRootAgentMailbox:
                 raise V32CurrentRootAgentMailboxStoreError(
                     "V32_MAILBOX_STORE_CHECKPOINT_HISTORY_INVALID"
                 )
+            try:
+                confirm_existing_json(history, document)
+            except (OSError, TypeError, ValueError) as exc:
+                raise V32CurrentRootAgentMailboxStoreError(
+                    "V32_MAILBOX_STORE_CHECKPOINT_HISTORY_INVALID"
+                ) from exc
             return document
 
         if _already_locked:
@@ -635,6 +640,58 @@ class LocalV32CurrentRootAgentMailbox:
             )
         return current
 
+    def _current_or_committed_successor(
+        self,
+        *,
+        run_id: str,
+        cycle_index: int,
+        expected_checkpoint_digest: str,
+    ) -> tuple[Mapping[str, Any], Mapping[str, Any] | None]:
+        """Load the requested CAS base or its one already-committed successor.
+
+        Every mailbox mutation is single-attempt and the expected checkpoint
+        digest is its idempotency key.  If the process lost its response after
+        the checkpoint pointer advanced, the caller is allowed to replay only
+        that exact one-step transition.  Anything older/newer remains a hard
+        CAS conflict.
+        """
+
+        current = self.load_checkpoint(
+            run_id=run_id,
+            cycle_index=cycle_index,
+            _already_locked=True,
+        )
+        if current[CHECKPOINT_DIGEST_FIELD] == expected_checkpoint_digest:
+            return current, None
+        history_path = self._checkpoint_history_path(
+            cycle_index, expected_checkpoint_digest
+        )
+        if not history_path.is_file():
+            raise V32CurrentRootAgentMailboxStoreError(
+                "V32_MAILBOX_STORE_CAS_CONFLICT"
+            )
+        before = self._load_canonical(history_path)
+        try:
+            before_digest = verify_v32_current_root_agent_mailbox_checkpoint_v1(
+                before
+            )
+            verify_v32_current_root_agent_mailbox_transition_v1(before, current)
+        except (TypeError, ValueError) as exc:
+            raise V32CurrentRootAgentMailboxStoreError(
+                "V32_MAILBOX_STORE_CAS_CONFLICT"
+            ) from exc
+        if (
+            before_digest != expected_checkpoint_digest
+            or before.get("run_id") != run_id
+            or before.get("cycle_index") != cycle_index
+            or current.get("predecessor_checkpoint_digest")
+            != expected_checkpoint_digest
+        ):
+            raise V32CurrentRootAgentMailboxStoreError(
+                "V32_MAILBOX_STORE_CAS_CONFLICT"
+            )
+        return before, current
+
     def _commit(
         self,
         *,
@@ -666,7 +723,11 @@ class LocalV32CurrentRootAgentMailbox:
         return after
 
     def _stage_documents(
-        self, *, cycle_index: int, stage: str
+        self,
+        *,
+        cycle_index: int,
+        stage: str,
+        allow_partial_transition_tail: bool = False,
     ) -> dict[str, Mapping[str, Any] | None]:
         request = self._read_document(
             relative_ref=self._artifact_ref(cycle_index, stage, "request.json"),
@@ -730,35 +791,54 @@ class LocalV32CurrentRootAgentMailbox:
                     claim, request=request
                 )
             if delivery is not None or delivery_receipt is not None:
-                if claim is None or delivery is None or delivery_receipt is None:
+                if claim is None or delivery is None:
                     raise V32CurrentRootAgentMailboxStoreError(
                         "V32_MAILBOX_STORE_DELIVERY_CHAIN_INCOMPLETE"
                     )
-                verify_v32_current_root_agent_mailbox_delivery_receipt_v1(
-                    delivery_receipt,
-                    request=request,
-                    claim=claim,
-                    agent_delivery=delivery,
+                verify_v32_agent_delivery_v1(
+                    delivery, agent_input_context=request["agent_input_context"]
                 )
+                if delivery_receipt is None:
+                    if not allow_partial_transition_tail:
+                        raise V32CurrentRootAgentMailboxStoreError(
+                            "V32_MAILBOX_STORE_DELIVERY_CHAIN_INCOMPLETE"
+                        )
+                else:
+                    verify_v32_current_root_agent_mailbox_delivery_receipt_v1(
+                        delivery_receipt,
+                        request=request,
+                        claim=claim,
+                        agent_delivery=delivery,
+                    )
             if consumption is not None or consumption_receipt is not None:
                 if (
                     claim is None
                     or delivery is None
                     or delivery_receipt is None
                     or consumption is None
-                    or consumption_receipt is None
                 ):
                     raise V32CurrentRootAgentMailboxStoreError(
                         "V32_MAILBOX_STORE_CONSUMPTION_CHAIN_INCOMPLETE"
                     )
-                verify_v32_current_root_agent_mailbox_consumption_receipt_v1(
-                    consumption_receipt,
-                    request=request,
-                    claim=claim,
-                    delivery_receipt=delivery_receipt,
+                verify_v32_agent_consumption_v1(
+                    consumption,
+                    agent_input_context=request["agent_input_context"],
                     agent_delivery=delivery,
-                    agent_consumption=consumption,
                 )
+                if consumption_receipt is None:
+                    if not allow_partial_transition_tail:
+                        raise V32CurrentRootAgentMailboxStoreError(
+                            "V32_MAILBOX_STORE_CONSUMPTION_CHAIN_INCOMPLETE"
+                        )
+                else:
+                    verify_v32_current_root_agent_mailbox_consumption_receipt_v1(
+                        consumption_receipt,
+                        request=request,
+                        claim=claim,
+                        delivery_receipt=delivery_receipt,
+                        agent_delivery=delivery,
+                        agent_consumption=consumption,
+                    )
         except (TypeError, ValueError) as exc:
             if isinstance(exc, V32CurrentRootAgentMailboxStoreError):
                 raise
@@ -779,12 +859,174 @@ class LocalV32CurrentRootAgentMailbox:
         lossless_context_package: Mapping[str, Any] | None = None,
     ) -> Mapping[str, Any]:
         with self._lock():
-            current = self._current(
+            current, committed = self._current_or_committed_successor(
                 run_id=run_id,
                 cycle_index=cycle_index,
                 expected_checkpoint_digest=expected_checkpoint_digest,
             )
             try:
+                stage_hint = agent_input_context.get("agent_stage")
+                if agent_input_context.get("context_delivery_mode") != "INLINE":
+                    # The present local Codex pilot has one bounded, atomic
+                    # Agent-facing object.  LOSSLESS_SHARDED remains a domain
+                    # construction primitive, not a qualified production
+                    # transport; pretending otherwise would exceed 1 MiB.
+                    raise V32CurrentRootAgentMailboxStoreError(
+                        "V32_MAILBOX_STORE_INLINE_ONLY"
+                    )
+                if committed is not None:
+                    if stage_hint not in STAGES:
+                        raise V32CurrentRootAgentMailboxStoreError(
+                            "V32_MAILBOX_STORE_ENQUEUE_REPLAY_INVALID"
+                        )
+                    if (
+                        current["stage_states"][str(stage_hint)]["status"]
+                        != "READY"
+                        or committed["stage_states"][str(stage_hint)]["status"]
+                        != "REQUESTED"
+                    ):
+                        raise V32CurrentRootAgentMailboxStoreError(
+                            "V32_MAILBOX_STORE_CAS_CONFLICT"
+                        )
+                    existing = self._stage_documents(
+                        cycle_index=cycle_index, stage=str(stage_hint)
+                    )
+                    request = existing["request"]
+                    material = existing["input_materials"]
+                    if (
+                        request is None
+                        or existing["claim"] is not None
+                        or existing["agent_delivery"] is not None
+                        or existing["delivery_receipt"] is not None
+                        or existing["agent_consumption"] is not None
+                        or existing["consumption_receipt"] is not None
+                        or request.get("agent_input_context")
+                        != agent_input_context
+                        or request.get("agent_input_context_binding")
+                        != agent_input_context_binding
+                        or material["lossless_context_package"]
+                        != lossless_context_package
+                    ):
+                        raise V32CurrentRootAgentMailboxStoreError(
+                            "V32_MAILBOX_STORE_ENQUEUE_REPLAY_INVALID"
+                        )
+                    replay_after = open_v32_current_root_agent_mailbox_request_v1(
+                        checkpoint=current, request=request
+                    )
+                    if replay_after != committed:
+                        raise V32CurrentRootAgentMailboxStoreError(
+                            "V32_MAILBOX_STORE_ENQUEUE_REPLAY_INVALID"
+                        )
+                    request_ref = self._artifact_ref(
+                        cycle_index, str(stage_hint), "request.json"
+                    )
+                    return {
+                        "checkpoint": committed,
+                        "request": request,
+                        "request_binding": self._binding(
+                            relative_ref=request_ref,
+                            document=request,
+                            schema_id=REQUEST_SCHEMA_ID,
+                            digest_field=REQUEST_DIGEST_FIELD,
+                        ),
+                        "ordered_agent_input_delivery_units": material[
+                            "ordered_delivery_units"
+                        ],
+                    }
+                if stage_hint in STAGES:
+                    request_ref = self._artifact_ref(
+                        cycle_index, str(stage_hint), "request.json"
+                    )
+                    if self._safe_path(request_ref).is_file():
+                        # A prior process may have durably published the exact
+                        # request/material tail and then failed before the
+                        # checkpoint CAS.  The first immutable bytes win;
+                        # finish only that deterministic transition instead
+                        # of rebuilding it with a new reservation timestamp.
+                        existing = self._stage_documents(
+                            cycle_index=cycle_index, stage=str(stage_hint)
+                        )
+                        request = existing["request"]
+                        material = existing["input_materials"]
+                        if (
+                            request is None
+                            or existing["claim"] is not None
+                            or existing["agent_delivery"] is not None
+                            or existing["delivery_receipt"] is not None
+                            or existing["agent_consumption"] is not None
+                            or existing["consumption_receipt"] is not None
+                            or request.get("agent_input_context")
+                            != agent_input_context
+                            or request.get("agent_input_context_binding")
+                            != agent_input_context_binding
+                            or material["lossless_context_package"]
+                            != lossless_context_package
+                        ):
+                            raise V32CurrentRootAgentMailboxStoreError(
+                                "V32_MAILBOX_STORE_ENQUEUE_ORPHAN_CONFLICT"
+                            )
+                        after = open_v32_current_root_agent_mailbox_request_v1(
+                            checkpoint=current, request=request
+                        )
+                        capacity_claimed_at = (
+                            "9999-12-31T23:59:59.999998Z"
+                        )
+                        capacity_claim = (
+                            build_v32_current_root_agent_mailbox_claim_v1(
+                                request=request,
+                                claimed_at=capacity_claimed_at,
+                            )
+                        )
+                        capacity_checkpoint = (
+                            claim_v32_current_root_agent_mailbox_request_v1(
+                                checkpoint=after,
+                                request=request,
+                                claim=capacity_claim,
+                            )
+                        )
+                        build_v32_current_codex_presentation_envelope_v1(
+                            mailbox_checkpoint=capacity_checkpoint,
+                            request=request,
+                            claim=capacity_claim,
+                            lossless_context_package=material[
+                                "lossless_context_package"
+                            ],
+                            control_context={
+                                "presentation_kind": "TARGET_AGENT_CLAIM",
+                                "stage": stage_hint,
+                                "stage_status": "CLAIMED",
+                                "next_action": (
+                                    "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY"
+                                ),
+                                "active_analysis_permit_digest": "0" * 64,
+                                "supervisor_checkpoint_digest": "0" * 64,
+                                "permit_deadline_at": (
+                                    "9999-12-31T23:59:59.999999Z"
+                                ),
+                                "agent_boundary_at": capacity_claimed_at,
+                            },
+                        )
+                        request_binding = self._binding(
+                            relative_ref=request_ref,
+                            document=request,
+                            schema_id=REQUEST_SCHEMA_ID,
+                            digest_field=REQUEST_DIGEST_FIELD,
+                        )
+                        checkpoint = self._commit(
+                            current=current,
+                            after=after,
+                            expected_checkpoint_digest=(
+                                expected_checkpoint_digest
+                            ),
+                        )
+                        return {
+                            "checkpoint": checkpoint,
+                            "request": request,
+                            "request_binding": request_binding,
+                            "ordered_agent_input_delivery_units": material[
+                                "ordered_delivery_units"
+                            ],
+                        }
                 request = build_v32_current_root_agent_mailbox_request_v1(
                     mailbox_id=current["mailbox_id"],
                     agent_input_context=agent_input_context,
@@ -832,14 +1074,39 @@ class LocalV32CurrentRootAgentMailbox:
                         raise V32CurrentRootAgentMailboxStoreError(
                             "V32_MAILBOX_STORE_SELECTION_PROPOSAL_CHAIN_INVALID"
                         )
+                after = open_v32_current_root_agent_mailbox_request_v1(
+                    checkpoint=current, request=request
+                )
+                capacity_claimed_at = "9999-12-31T23:59:59.999998Z"
+                capacity_claim = build_v32_current_root_agent_mailbox_claim_v1(
+                    request=request, claimed_at=capacity_claimed_at
+                )
+                capacity_checkpoint = claim_v32_current_root_agent_mailbox_request_v1(
+                    checkpoint=after,
+                    request=request,
+                    claim=capacity_claim,
+                )
+                build_v32_current_codex_presentation_envelope_v1(
+                    mailbox_checkpoint=capacity_checkpoint,
+                    request=request,
+                    claim=capacity_claim,
+                    lossless_context_package=lossless_context_package,
+                    control_context={
+                        "presentation_kind": "TARGET_AGENT_CLAIM",
+                        "stage": stage,
+                        "stage_status": "CLAIMED",
+                        "next_action": "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY",
+                        "active_analysis_permit_digest": "0" * 64,
+                        "supervisor_checkpoint_digest": "0" * 64,
+                        "permit_deadline_at": "9999-12-31T23:59:59.999999Z",
+                        "agent_boundary_at": capacity_claimed_at,
+                    },
+                )
                 material = self._persist_input_materials(
                     cycle_index=cycle_index,
                     stage=stage,
                     agent_input_context=agent_input_context,
                     lossless_context_package=lossless_context_package,
-                )
-                after = open_v32_current_root_agent_mailbox_request_v1(
-                    checkpoint=current, request=request
                 )
                 request_ref = self._artifact_ref(
                     cycle_index, stage, "request.json"
@@ -880,7 +1147,7 @@ class LocalV32CurrentRootAgentMailbox:
         claimed_at: str,
     ) -> Mapping[str, Any]:
         with self._lock():
-            current = self._current(
+            current, committed = self._current_or_committed_successor(
                 run_id=run_id,
                 cycle_index=cycle_index,
                 expected_checkpoint_digest=expected_checkpoint_digest,
@@ -889,27 +1156,86 @@ class LocalV32CurrentRootAgentMailbox:
             request = documents["request"]
             assert request is not None
             try:
-                claim = build_v32_current_root_agent_mailbox_claim_v1(
-                    request=request, claimed_at=claimed_at
-                )
+                if committed is not None and (
+                    current["stage_states"][stage]["status"] != "REQUESTED"
+                    or committed["stage_states"][stage]["status"] != "CLAIMED"
+                ):
+                    raise V32CurrentRootAgentMailboxStoreError(
+                        "V32_MAILBOX_STORE_CAS_CONFLICT"
+                    )
+                if any(
+                    documents[name] is not None
+                    for name in (
+                        "agent_delivery",
+                        "delivery_receipt",
+                        "agent_consumption",
+                        "consumption_receipt",
+                    )
+                ):
+                    raise V32CurrentRootAgentMailboxStoreError(
+                        "V32_MAILBOX_STORE_CLAIM_TAIL_CONFLICT"
+                    )
+                existing_claim = documents["claim"]
+                if existing_claim is None:
+                    claim = build_v32_current_root_agent_mailbox_claim_v1(
+                        request=request, claimed_at=claimed_at
+                    )
+                    claim_binding = self._write_document(
+                        relative_ref=self._artifact_ref(
+                            cycle_index, stage, "claim.json"
+                        ),
+                        document=claim,
+                        schema_id=CLAIM_SCHEMA_ID,
+                        digest_field=CLAIM_DIGEST_FIELD,
+                    )
+                else:
+                    # Recover the first immutable claim after a crash between
+                    # artifact publication and checkpoint advancement.  A new
+                    # wall-clock value must never create attempt two.
+                    claim = existing_claim
+                    claim_binding = self._binding(
+                        relative_ref=self._artifact_ref(
+                            cycle_index, stage, "claim.json"
+                        ),
+                        document=claim,
+                        schema_id=CLAIM_SCHEMA_ID,
+                        digest_field=CLAIM_DIGEST_FIELD,
+                    )
                 after = claim_v32_current_root_agent_mailbox_request_v1(
                     checkpoint=current, request=request, claim=claim
                 )
-                claim_binding = self._write_document(
-                    relative_ref=self._artifact_ref(cycle_index, stage, "claim.json"),
-                    document=claim,
-                    schema_id=CLAIM_SCHEMA_ID,
-                    digest_field=CLAIM_DIGEST_FIELD,
+                build_v32_current_codex_presentation_envelope_v1(
+                    mailbox_checkpoint=after,
+                    request=request,
+                    claim=claim,
+                    lossless_context_package=documents["input_materials"][
+                        "lossless_context_package"
+                    ],
+                    control_context={
+                        "presentation_kind": "MAILBOX_AGENT_CLAIM",
+                        "stage": stage,
+                        "stage_status": "CLAIMED",
+                        "next_action": "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY",
+                    },
                 )
             except (KeyError, TypeError, ValueError) as exc:
+                if isinstance(exc, V32CurrentRootAgentMailboxStoreError):
+                    raise
                 raise V32CurrentRootAgentMailboxStoreError(
                     "V32_MAILBOX_STORE_CLAIM_INVALID"
                 ) from exc
-            checkpoint = self._commit(
-                current=current,
-                after=after,
-                expected_checkpoint_digest=expected_checkpoint_digest,
-            )
+            if committed is not None:
+                if after != committed:
+                    raise V32CurrentRootAgentMailboxStoreError(
+                        "V32_MAILBOX_STORE_CLAIM_REPLAY_INVALID"
+                    )
+                checkpoint = committed
+            else:
+                checkpoint = self._commit(
+                    current=current,
+                    after=after,
+                    expected_checkpoint_digest=expected_checkpoint_digest,
+                )
             return {
                 "checkpoint": checkpoint,
                 "request": request,
@@ -924,18 +1250,24 @@ class LocalV32CurrentRootAgentMailbox:
         cycle_index: int,
         stage: str,
         expected_checkpoint_digest: str,
+        current_codex_presentation_envelope: Mapping[str, Any],
+        expected_current_codex_presentation_digest: str,
         delivered_at: str,
         payload_utf8: str,
     ) -> Mapping[str, Any]:
         """Persist one explicit current-root payload; never generate one."""
 
         with self._lock():
-            current = self._current(
+            current, committed = self._current_or_committed_successor(
                 run_id=run_id,
                 cycle_index=cycle_index,
                 expected_checkpoint_digest=expected_checkpoint_digest,
             )
-            documents = self._stage_documents(cycle_index=cycle_index, stage=stage)
+            documents = self._stage_documents(
+                cycle_index=cycle_index,
+                stage=stage,
+                allow_partial_transition_tail=True,
+            )
             request = documents["request"]
             claim = documents["claim"]
             if request is None or claim is None:
@@ -943,33 +1275,138 @@ class LocalV32CurrentRootAgentMailbox:
                     "V32_MAILBOX_STORE_DELIVERY_REQUIRES_CLAIM"
                 )
             try:
+                if committed is not None and (
+                    current["stage_states"][stage]["status"] != "CLAIMED"
+                    or committed["stage_states"][stage]["status"]
+                    != "DELIVERED"
+                ):
+                    raise V32CurrentRootAgentMailboxStoreError(
+                        "V32_MAILBOX_STORE_CAS_CONFLICT"
+                    )
+                presentation_digest = (
+                    verify_v32_current_codex_presentation_envelope_v1(
+                        current_codex_presentation_envelope
+                    )
+                )
+                if (
+                    presentation_digest
+                    != expected_current_codex_presentation_digest
+                    or current_codex_presentation_envelope.get(
+                        CURRENT_CODEX_PRESENTATION_DIGEST_FIELD
+                    )
+                    != expected_current_codex_presentation_digest
+                    or current_codex_presentation_envelope.get(
+                        "mailbox_checkpoint"
+                    )
+                    != current
+                    or current_codex_presentation_envelope.get("request")
+                    != request
+                    or current_codex_presentation_envelope.get("claim")
+                    != claim
+                    or current_codex_presentation_envelope.get(
+                        "lossless_context_package"
+                    )
+                    != documents["input_materials"][
+                        "lossless_context_package"
+                    ]
+                ):
+                    raise V32CurrentRootAgentMailboxStoreError(
+                        "V32_MAILBOX_STORE_PRESENTATION_BINDING_INVALID"
+                    )
                 verify_v32_current_root_agent_mailbox_claim_v1(
                     claim, request=request
                 )
-                agent_delivery = build_v32_agent_delivery_v1(
-                    agent_input_context=request["agent_input_context"],
-                    agent_input_context_binding=request[
-                        "agent_input_context_binding"
-                    ],
-                    reserved_at=claim["claimed_at"],
-                    delivered_at=delivered_at,
-                    payload_utf8=payload_utf8,
+                if (
+                    documents["agent_consumption"] is not None
+                    or documents["consumption_receipt"] is not None
+                ):
+                    raise V32CurrentRootAgentMailboxStoreError(
+                        "V32_MAILBOX_STORE_DELIVERY_TAIL_CONFLICT"
+                    )
+                delivery_ref = self._artifact_ref(
+                    cycle_index, stage, "agent-delivery.json"
                 )
-                delivery_ref = self._artifact_ref(cycle_index, stage, "agent-delivery.json")
-                delivery_binding = build_v32_embedded_document_binding_v1(
-                    relative_ref=delivery_ref,
-                    document=agent_delivery,
-                    schema_id=AGENT_DELIVERY_SCHEMA_ID,
-                    digest_field=AGENT_DELIVERY_DIGEST_FIELD,
-                )
-                receipt = (
-                    build_v32_current_root_agent_mailbox_delivery_receipt_v1(
+                existing_delivery = documents["agent_delivery"]
+                if existing_delivery is None:
+                    agent_delivery = build_v32_agent_delivery_v1(
+                        agent_input_context=request["agent_input_context"],
+                        agent_input_context_binding=request[
+                            "agent_input_context_binding"
+                        ],
+                        reserved_at=claim["claimed_at"],
+                        delivered_at=delivered_at,
+                        payload_utf8=payload_utf8,
+                    )
+                    delivery_binding = build_v32_embedded_document_binding_v1(
+                        relative_ref=delivery_ref,
+                        document=agent_delivery,
+                        schema_id=AGENT_DELIVERY_SCHEMA_ID,
+                        digest_field=AGENT_DELIVERY_DIGEST_FIELD,
+                    )
+                    persisted_delivery_binding = self._write_document(
+                        relative_ref=delivery_ref,
+                        document=agent_delivery,
+                        schema_id=AGENT_DELIVERY_SCHEMA_ID,
+                        digest_field=AGENT_DELIVERY_DIGEST_FIELD,
+                    )
+                    if persisted_delivery_binding != delivery_binding:
+                        raise V32CurrentRootAgentMailboxStoreError(
+                            "V32_MAILBOX_STORE_DELIVERY_BINDING_DRIFT"
+                        )
+                else:
+                    # The first durable payload/time pair is the transition
+                    # intent.  Retrying with different arguments can only
+                    # finish or replay it, never overwrite it.
+                    agent_delivery = existing_delivery
+                    delivery_binding = self._binding(
+                        relative_ref=delivery_ref,
+                        document=agent_delivery,
+                        schema_id=AGENT_DELIVERY_SCHEMA_ID,
+                        digest_field=AGENT_DELIVERY_DIGEST_FIELD,
+                    )
+                existing_receipt = documents["delivery_receipt"]
+                if existing_receipt is None:
+                    receipt = (
+                        build_v32_current_root_agent_mailbox_delivery_receipt_v1(
+                            request=request,
+                            claim=claim,
+                            current_codex_presentation_digest=(
+                                presentation_digest
+                            ),
+                            agent_delivery=agent_delivery,
+                            agent_delivery_binding=delivery_binding,
+                        )
+                    )
+                    receipt_binding = self._write_document(
+                        relative_ref=self._artifact_ref(
+                            cycle_index, stage, "delivery-receipt.json"
+                        ),
+                        document=receipt,
+                        schema_id=DELIVERY_RECEIPT_SCHEMA_ID,
+                        digest_field=DELIVERY_RECEIPT_DIGEST_FIELD,
+                    )
+                else:
+                    receipt = existing_receipt
+                    verify_v32_current_root_agent_mailbox_delivery_receipt_v1(
+                        receipt,
                         request=request,
                         claim=claim,
                         agent_delivery=agent_delivery,
-                        agent_delivery_binding=delivery_binding,
                     )
-                )
+                    if receipt.get(
+                        "current_codex_presentation_digest"
+                    ) != presentation_digest:
+                        raise V32CurrentRootAgentMailboxStoreError(
+                            "V32_MAILBOX_STORE_PRESENTATION_BINDING_INVALID"
+                        )
+                    receipt_binding = self._binding(
+                        relative_ref=self._artifact_ref(
+                            cycle_index, stage, "delivery-receipt.json"
+                        ),
+                        document=receipt,
+                        schema_id=DELIVERY_RECEIPT_SCHEMA_ID,
+                        digest_field=DELIVERY_RECEIPT_DIGEST_FIELD,
+                    )
                 after = deliver_v32_current_root_agent_mailbox_request_v1(
                     checkpoint=current,
                     request=request,
@@ -977,33 +1414,24 @@ class LocalV32CurrentRootAgentMailbox:
                     delivery_receipt=receipt,
                     agent_delivery=agent_delivery,
                 )
-                persisted_delivery_binding = self._write_document(
-                    relative_ref=delivery_ref,
-                    document=agent_delivery,
-                    schema_id=AGENT_DELIVERY_SCHEMA_ID,
-                    digest_field=AGENT_DELIVERY_DIGEST_FIELD,
-                )
-                if persisted_delivery_binding != delivery_binding:
-                    raise V32CurrentRootAgentMailboxStoreError(
-                        "V32_MAILBOX_STORE_DELIVERY_BINDING_DRIFT"
-                    )
-                receipt_binding = self._write_document(
-                    relative_ref=self._artifact_ref(
-                        cycle_index, stage, "delivery-receipt.json"
-                    ),
-                    document=receipt,
-                    schema_id=DELIVERY_RECEIPT_SCHEMA_ID,
-                    digest_field=DELIVERY_RECEIPT_DIGEST_FIELD,
-                )
             except (KeyError, TypeError, ValueError) as exc:
+                if isinstance(exc, V32CurrentRootAgentMailboxStoreError):
+                    raise
                 raise V32CurrentRootAgentMailboxStoreError(
                     "V32_MAILBOX_STORE_DELIVERY_INVALID"
                 ) from exc
-            checkpoint = self._commit(
-                current=current,
-                after=after,
-                expected_checkpoint_digest=expected_checkpoint_digest,
-            )
+            if committed is not None:
+                if after != committed:
+                    raise V32CurrentRootAgentMailboxStoreError(
+                        "V32_MAILBOX_STORE_DELIVERY_REPLAY_INVALID"
+                    )
+                checkpoint = committed
+            else:
+                checkpoint = self._commit(
+                    current=current,
+                    after=after,
+                    expected_checkpoint_digest=expected_checkpoint_digest,
+                )
             return {
                 "checkpoint": checkpoint,
                 "request": request,
@@ -1024,12 +1452,16 @@ class LocalV32CurrentRootAgentMailbox:
         consumed_at: str,
     ) -> Mapping[str, Any]:
         with self._lock():
-            current = self._current(
+            current, committed = self._current_or_committed_successor(
                 run_id=run_id,
                 cycle_index=cycle_index,
                 expected_checkpoint_digest=expected_checkpoint_digest,
             )
-            documents = self._stage_documents(cycle_index=cycle_index, stage=stage)
+            documents = self._stage_documents(
+                cycle_index=cycle_index,
+                stage=stage,
+                allow_partial_transition_tail=True,
+            )
             request = documents["request"]
             claim = documents["claim"]
             agent_delivery = documents["agent_delivery"]
@@ -1046,6 +1478,14 @@ class LocalV32CurrentRootAgentMailbox:
             assert agent_delivery is not None
             assert delivery_receipt is not None
             try:
+                if committed is not None and (
+                    current["stage_states"][stage]["status"] != "DELIVERED"
+                    or committed["stage_states"][stage]["status"]
+                    != "CONSUMED"
+                ):
+                    raise V32CurrentRootAgentMailboxStoreError(
+                        "V32_MAILBOX_STORE_CAS_CONFLICT"
+                    )
                 verify_v32_current_root_agent_mailbox_delivery_receipt_v1(
                     delivery_receipt,
                     request=request,
@@ -1055,34 +1495,84 @@ class LocalV32CurrentRootAgentMailbox:
                 agent_delivery_binding = delivery_receipt[
                     "agent_delivery_binding"
                 ]
-                agent_consumption = build_v32_agent_consumption_v1(
-                    agent_input_context=request["agent_input_context"],
-                    agent_input_context_binding=request[
-                        "agent_input_context_binding"
-                    ],
-                    agent_delivery=agent_delivery,
-                    agent_delivery_binding=agent_delivery_binding,
-                    consumed_at=consumed_at,
-                )
                 consumption_ref = self._artifact_ref(
                     cycle_index, stage, "agent-consumption.json"
                 )
-                consumption_binding = build_v32_embedded_document_binding_v1(
-                    relative_ref=consumption_ref,
-                    document=agent_consumption,
-                    schema_id=AGENT_CONSUMPTION_SCHEMA_ID,
-                    digest_field=AGENT_CONSUMPTION_DIGEST_FIELD,
-                )
-                receipt = (
-                    build_v32_current_root_agent_mailbox_consumption_receipt_v1(
+                existing_consumption = documents["agent_consumption"]
+                if existing_consumption is None:
+                    agent_consumption = build_v32_agent_consumption_v1(
+                        agent_input_context=request["agent_input_context"],
+                        agent_input_context_binding=request[
+                            "agent_input_context_binding"
+                        ],
+                        agent_delivery=agent_delivery,
+                        agent_delivery_binding=agent_delivery_binding,
+                        consumed_at=consumed_at,
+                    )
+                    consumption_binding = (
+                        build_v32_embedded_document_binding_v1(
+                            relative_ref=consumption_ref,
+                            document=agent_consumption,
+                            schema_id=AGENT_CONSUMPTION_SCHEMA_ID,
+                            digest_field=AGENT_CONSUMPTION_DIGEST_FIELD,
+                        )
+                    )
+                    persisted_consumption_binding = self._write_document(
+                        relative_ref=consumption_ref,
+                        document=agent_consumption,
+                        schema_id=AGENT_CONSUMPTION_SCHEMA_ID,
+                        digest_field=AGENT_CONSUMPTION_DIGEST_FIELD,
+                    )
+                    if persisted_consumption_binding != consumption_binding:
+                        raise V32CurrentRootAgentMailboxStoreError(
+                            "V32_MAILBOX_STORE_CONSUMPTION_BINDING_DRIFT"
+                        )
+                else:
+                    agent_consumption = existing_consumption
+                    consumption_binding = self._binding(
+                        relative_ref=consumption_ref,
+                        document=agent_consumption,
+                        schema_id=AGENT_CONSUMPTION_SCHEMA_ID,
+                        digest_field=AGENT_CONSUMPTION_DIGEST_FIELD,
+                    )
+                existing_receipt = documents["consumption_receipt"]
+                if existing_receipt is None:
+                    receipt = (
+                        build_v32_current_root_agent_mailbox_consumption_receipt_v1(
+                            request=request,
+                            claim=claim,
+                            delivery_receipt=delivery_receipt,
+                            agent_delivery=agent_delivery,
+                            agent_consumption=agent_consumption,
+                            agent_consumption_binding=consumption_binding,
+                        )
+                    )
+                    receipt_binding = self._write_document(
+                        relative_ref=self._artifact_ref(
+                            cycle_index, stage, "consumption-receipt.json"
+                        ),
+                        document=receipt,
+                        schema_id=CONSUMPTION_RECEIPT_SCHEMA_ID,
+                        digest_field=CONSUMPTION_RECEIPT_DIGEST_FIELD,
+                    )
+                else:
+                    receipt = existing_receipt
+                    verify_v32_current_root_agent_mailbox_consumption_receipt_v1(
+                        receipt,
                         request=request,
                         claim=claim,
                         delivery_receipt=delivery_receipt,
                         agent_delivery=agent_delivery,
                         agent_consumption=agent_consumption,
-                        agent_consumption_binding=consumption_binding,
                     )
-                )
+                    receipt_binding = self._binding(
+                        relative_ref=self._artifact_ref(
+                            cycle_index, stage, "consumption-receipt.json"
+                        ),
+                        document=receipt,
+                        schema_id=CONSUMPTION_RECEIPT_SCHEMA_ID,
+                        digest_field=CONSUMPTION_RECEIPT_DIGEST_FIELD,
+                    )
                 after = consume_v32_current_root_agent_mailbox_request_v1(
                     checkpoint=current,
                     request=request,
@@ -1092,33 +1582,24 @@ class LocalV32CurrentRootAgentMailbox:
                     consumption_receipt=receipt,
                     agent_consumption=agent_consumption,
                 )
-                persisted_consumption_binding = self._write_document(
-                    relative_ref=consumption_ref,
-                    document=agent_consumption,
-                    schema_id=AGENT_CONSUMPTION_SCHEMA_ID,
-                    digest_field=AGENT_CONSUMPTION_DIGEST_FIELD,
-                )
-                if persisted_consumption_binding != consumption_binding:
-                    raise V32CurrentRootAgentMailboxStoreError(
-                        "V32_MAILBOX_STORE_CONSUMPTION_BINDING_DRIFT"
-                    )
-                receipt_binding = self._write_document(
-                    relative_ref=self._artifact_ref(
-                        cycle_index, stage, "consumption-receipt.json"
-                    ),
-                    document=receipt,
-                    schema_id=CONSUMPTION_RECEIPT_SCHEMA_ID,
-                    digest_field=CONSUMPTION_RECEIPT_DIGEST_FIELD,
-                )
             except (KeyError, TypeError, ValueError) as exc:
+                if isinstance(exc, V32CurrentRootAgentMailboxStoreError):
+                    raise
                 raise V32CurrentRootAgentMailboxStoreError(
                     "V32_MAILBOX_STORE_CONSUMPTION_INVALID"
                 ) from exc
-            checkpoint = self._commit(
-                current=current,
-                after=after,
-                expected_checkpoint_digest=expected_checkpoint_digest,
-            )
+            if committed is not None:
+                if after != committed:
+                    raise V32CurrentRootAgentMailboxStoreError(
+                        "V32_MAILBOX_STORE_CONSUMPTION_REPLAY_INVALID"
+                    )
+                checkpoint = committed
+            else:
+                checkpoint = self._commit(
+                    current=current,
+                    after=after,
+                    expected_checkpoint_digest=expected_checkpoint_digest,
+                )
             return {
                 "checkpoint": checkpoint,
                 "request": request,
@@ -1238,6 +1719,220 @@ class LocalV32CurrentRootAgentMailbox:
                 ],
                 "ordered_agent_input_delivery_units": materials[
                     "ordered_delivery_units"
+                ],
+                "read_only": True,
+                "network_request_count": 0,
+                "account_access": False,
+                "order_submission": False,
+                "executable": False,
+            }
+
+    def load_verified_recovery_stage_view(
+        self, *, run_id: str, cycle_index: int, stage: str
+    ) -> Mapping[str, Any]:
+        """Reopen one stage including an exact immutable pre-CAS tail.
+
+        Normal readers deliberately require a complete artifact chain.  A
+        mutation owner has one narrower need after process/response loss: it
+        must be able to see the already-published first delivery or
+        consumption and finish only its missing receipt/checkpoint CAS.  This
+        view is assembled and verified under the mailbox lock; it never
+        creates a timestamp, payload, Agent attempt, receipt, or checkpoint.
+        """
+
+        if stage not in STAGES:
+            raise V32CurrentRootAgentMailboxStoreError(
+                "V32_MAILBOX_STORE_STAGE_INVALID"
+            )
+        with self._lock():
+            checkpoint = self.load_checkpoint(
+                run_id=run_id,
+                cycle_index=cycle_index,
+                _already_locked=True,
+            )
+            documents = self._stage_documents(
+                cycle_index=cycle_index,
+                stage=stage,
+                allow_partial_transition_tail=True,
+            )
+            request = documents["request"]
+            claim = documents["claim"]
+            delivery = documents["agent_delivery"]
+            delivery_receipt = documents["delivery_receipt"]
+            consumption = documents["agent_consumption"]
+            consumption_receipt = documents["consumption_receipt"]
+            state = checkpoint["stage_states"][stage]
+            status = state["status"]
+            present = (
+                claim is not None,
+                delivery is not None,
+                delivery_receipt is not None,
+                consumption is not None,
+                consumption_receipt is not None,
+            )
+            allowed: dict[str, dict[tuple[bool, ...], str | None]] = {
+                "REQUESTED": {
+                    (False, False, False, False, False): None,
+                    (True, False, False, False, False): "CLAIM_ONLY_PRE_CAS",
+                },
+                "CLAIMED": {
+                    (True, False, False, False, False): None,
+                    (True, True, False, False, False): "DELIVERY_ONLY",
+                    (
+                        True,
+                        True,
+                        True,
+                        False,
+                        False,
+                    ): "DELIVERY_RECEIPT_PRE_CAS",
+                },
+                "DELIVERED": {
+                    (True, True, True, False, False): None,
+                    (True, True, True, True, False): "CONSUMPTION_ONLY",
+                    (
+                        True,
+                        True,
+                        True,
+                        True,
+                        True,
+                    ): "CONSUMPTION_RECEIPT_PRE_CAS",
+                },
+                "CONSUMED": {
+                    (True, True, True, True, True): None,
+                },
+            }
+            tail_kind = allowed.get(status, {}).get(present, "INVALID")
+            if tail_kind == "INVALID":
+                raise V32CurrentRootAgentMailboxStoreError(
+                    "V32_MAILBOX_STORE_RECOVERY_TAIL_INVALID"
+                )
+            if (
+                request is None
+                or state.get("request_digest")
+                != request.get(REQUEST_DIGEST_FIELD)
+                or (
+                    status in {"CLAIMED", "DELIVERED", "CONSUMED"}
+                    and (
+                        claim is None
+                        or state.get("claim_digest")
+                        != claim.get(CLAIM_DIGEST_FIELD)
+                    )
+                )
+                or (
+                    status in {"DELIVERED", "CONSUMED"}
+                    and (
+                        delivery_receipt is None
+                        or state.get("delivery_receipt_digest")
+                        != delivery_receipt.get(DELIVERY_RECEIPT_DIGEST_FIELD)
+                    )
+                )
+                or (
+                    status == "CONSUMED"
+                    and (
+                        consumption_receipt is None
+                        or state.get("consumption_receipt_digest")
+                        != consumption_receipt.get(
+                            CONSUMPTION_RECEIPT_DIGEST_FIELD
+                        )
+                    )
+                )
+            ):
+                raise V32CurrentRootAgentMailboxStoreError(
+                    "V32_MAILBOX_STORE_RECOVERY_CHECKPOINT_BINDING_INVALID"
+                )
+            materials = documents["input_materials"]
+            return {
+                "run_id": run_id,
+                "cycle_index": cycle_index,
+                "stage": stage,
+                "stage_status": status,
+                "checkpoint_digest": checkpoint[CHECKPOINT_DIGEST_FIELD],
+                "mailbox_checkpoint": checkpoint,
+                "request": request,
+                "claim": claim,
+                "agent_delivery": delivery,
+                "delivery_receipt": delivery_receipt,
+                "agent_consumption": consumption,
+                "consumption_receipt": consumption_receipt,
+                "canonical_packet_original": materials[
+                    "canonical_packet_original"
+                ],
+                "lossless_context_package": materials[
+                    "lossless_context_package"
+                ],
+                "ordered_agent_input_delivery_units": materials[
+                    "ordered_delivery_units"
+                ],
+                "recovery_tail_kind": tail_kind,
+                "read_only": True,
+                "network_request_count": 0,
+                "account_access": False,
+                "order_submission": False,
+                "agent_invocation_count": 0,
+                "clock_read_count": 0,
+                "executable": False,
+            }
+
+    def load_claimed_stage_snapshot(
+        self, *, run_id: str, cycle_index: int, stage: str
+    ) -> Mapping[str, Any]:
+        """Reopen the unique historical CLAIMED checkpoint and its inputs."""
+
+        if stage not in STAGES:
+            raise V32CurrentRootAgentMailboxStoreError(
+                "V32_MAILBOX_STORE_STAGE_INVALID"
+            )
+        with self._lock():
+            documents = self._stage_documents(
+                cycle_index=cycle_index, stage=stage
+            )
+            request = documents["request"]
+            claim = documents["claim"]
+            if request is None or claim is None:
+                raise V32CurrentRootAgentMailboxStoreError(
+                    "V32_MAILBOX_STORE_CLAIMED_SNAPSHOT_INCOMPLETE"
+                )
+            request_digest = request[REQUEST_DIGEST_FIELD]
+            claim_digest = claim[CLAIM_DIGEST_FIELD]
+            history_root = self._safe_path(
+                f"{self._base(cycle_index)}/checkpoints"
+            )
+            matches: list[Mapping[str, Any]] = []
+            for path in sorted(history_root.glob("*.json")):
+                checkpoint = self._load_canonical(path)
+                try:
+                    digest = verify_v32_current_root_agent_mailbox_checkpoint_v1(
+                        checkpoint
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise V32CurrentRootAgentMailboxStoreError(
+                        "V32_MAILBOX_STORE_CHECKPOINT_HISTORY_INVALID"
+                    ) from exc
+                if (
+                    path.name != f"{digest}.json"
+                    or checkpoint.get("run_id") != run_id
+                    or checkpoint.get("cycle_index") != cycle_index
+                ):
+                    raise V32CurrentRootAgentMailboxStoreError(
+                        "V32_MAILBOX_STORE_CHECKPOINT_HISTORY_INVALID"
+                    )
+                state = checkpoint["stage_states"][stage]
+                if (
+                    state["status"] == "CLAIMED"
+                    and state["request_digest"] == request_digest
+                    and state["claim_digest"] == claim_digest
+                ):
+                    matches.append(checkpoint)
+            if len(matches) != 1:
+                raise V32CurrentRootAgentMailboxStoreError(
+                    "V32_MAILBOX_STORE_CLAIMED_SNAPSHOT_INVALID"
+                )
+            return {
+                "mailbox_checkpoint": matches[0],
+                "request": request,
+                "claim": claim,
+                "lossless_context_package": documents["input_materials"][
+                    "lossless_context_package"
                 ],
                 "read_only": True,
                 "network_request_count": 0,

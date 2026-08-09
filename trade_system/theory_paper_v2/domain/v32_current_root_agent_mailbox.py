@@ -15,7 +15,12 @@ from datetime import UTC, datetime
 import re
 from typing import Any, Mapping
 
-from .contracts.canonical import canonical_digest, self_digest, verify_self_digest
+from .contracts.canonical import (
+    canonical_bytes,
+    canonical_digest,
+    self_digest,
+    verify_self_digest,
+)
 from .v32_agent_lifecycle import (
     AGENT_CONSUMPTION_DIGEST_FIELD,
     AGENT_CONSUMPTION_SCHEMA_ID,
@@ -26,8 +31,10 @@ from .v32_agent_lifecycle import (
     V32_CURRENT_ROOT_AGENT_ID,
     V32_CURRENT_ROOT_DELIVERY_ORIGIN,
     build_v32_embedded_document_binding_v1,
+    resolve_v32_agent_canonical_packet_v1,
     verify_v32_agent_consumption_v1,
     verify_v32_agent_delivery_v1,
+    verify_v32_agent_input_context_descriptor_v1,
     verify_v32_agent_input_context_v1,
 )
 
@@ -53,6 +60,13 @@ CONSUMPTION_RECEIPT_SCHEMA_ID = (
 CONSUMPTION_RECEIPT_DIGEST_FIELD = (
     "current_root_agent_mailbox_consumption_receipt_digest"
 )
+CURRENT_CODEX_PRESENTATION_SCHEMA_ID = (
+    "theory_paper_v32_current_codex_presentation_envelope_v1"
+)
+CURRENT_CODEX_PRESENTATION_DIGEST_FIELD = (
+    "current_codex_presentation_envelope_digest"
+)
+MAX_CURRENT_CODEX_PRESENTATION_CANONICAL_BYTES = 1024 * 1024
 
 STAGES = ("PROPOSAL", "SELECTION")
 MAILBOX_STATUSES = (
@@ -81,6 +95,60 @@ _BINDING_FIELDS = frozenset(
         "digest_field",
         "semantic_digest",
         "physical_sha256",
+    }
+)
+_PRESENTATION_CONTROL_FIELDS_BY_KIND = {
+    "READ_ONLY_PENDING_AGENT_REQUEST": frozenset(
+        {"presentation_kind", "stage", "stage_status", "next_action", "read_only"}
+    ),
+    "QUALIFICATION_AGENT_CLAIM": frozenset(
+        {"presentation_kind", "stage", "stage_status", "next_action"}
+    ),
+    "MAILBOX_AGENT_CLAIM": frozenset(
+        {"presentation_kind", "stage", "stage_status", "next_action"}
+    ),
+    "TARGET_AGENT_CLAIM": frozenset(
+        {
+            "presentation_kind",
+            "stage",
+            "stage_status",
+            "next_action",
+            "active_analysis_permit_digest",
+            "supervisor_checkpoint_digest",
+            "permit_deadline_at",
+            "agent_boundary_at",
+        }
+    ),
+    "PROSPECTIVE_PENDING_AGENT_ACTION": frozenset(
+        {
+            "presentation_kind",
+            "request_kind",
+            "stage",
+            "stage_status",
+            "next_action",
+        }
+    ),
+}
+_PRESENTATION_FIELDS = frozenset(
+    {
+        "schema_id",
+        "schema_version",
+        "mailbox_checkpoint",
+        "request",
+        "claim",
+        "canonical_packet_original_binding",
+        "lossless_context_package",
+        "input_document_representation",
+        "control_context",
+        "current_root_codex_only",
+        "complete_packet_exactly_once",
+        "private_chain_of_thought_requested",
+        "network_request_count",
+        "account_access",
+        "order_submission",
+        "retry_allowed",
+        "executable",
+        CURRENT_CODEX_PRESENTATION_DIGEST_FIELD,
     }
 )
 _STAGE_STATE_FIELDS = frozenset(
@@ -188,6 +256,7 @@ _DELIVERY_RECEIPT_FIELDS = frozenset(
         "cycle_index",
         "stage",
         "delivered_at",
+        "current_codex_presentation_digest",
         "agent_delivery_digest",
         "agent_delivery_binding",
         "attempt_number",
@@ -478,7 +547,9 @@ def build_v32_current_root_agent_mailbox_request_v1(
     reserved_at: str,
 ) -> dict[str, Any]:
     try:
-        context_digest = verify_v32_agent_input_context_v1(agent_input_context)
+        context_digest = verify_v32_agent_input_context_descriptor_v1(
+            agent_input_context
+        )
         binding = _binding(
             agent_input_context_binding,
             document=agent_input_context,
@@ -635,10 +706,227 @@ def verify_v32_current_root_agent_mailbox_claim_v1(
     return supplied
 
 
+def build_v32_current_codex_presentation_envelope_v1(
+    *,
+    mailbox_checkpoint: Mapping[str, Any],
+    request: Mapping[str, Any],
+    claim: Mapping[str, Any] | None,
+    lossless_context_package: Mapping[str, Any] | None,
+    control_context: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build the exact bounded object exposed to the current Codex.
+
+    The durable mailbox may retain several physical views of the same packet,
+    but this presentation carries every input document exactly once.  INLINE
+    delivery uses the packet already embedded in ``request``.  SHARDED
+    delivery uses the one package while the request carries bindings/order
+    only.  Callers must build this object before the claim CAS and return the
+    same object after the CAS succeeds.
+    """
+
+    try:
+        checkpoint_digest = verify_v32_current_root_agent_mailbox_checkpoint_v1(
+            mailbox_checkpoint
+        )
+        request_digest = verify_v32_current_root_agent_mailbox_request_v1(request)
+        claim_digest = None
+        if claim is not None:
+            claim_digest = verify_v32_current_root_agent_mailbox_claim_v1(
+                claim, request=request
+            )
+        stage = request["stage"]
+        state = mailbox_checkpoint["stage_states"][stage]
+        expected_status = "CLAIMED" if claim is not None else "REQUESTED"
+        if (
+            mailbox_checkpoint["run_id"] != request["run_id"]
+            or mailbox_checkpoint["cycle_index"] != request["cycle_index"]
+            or mailbox_checkpoint["active_stage"] != stage
+            or state["status"] != expected_status
+            or state["request_digest"] != request_digest
+            or state["claim_digest"] != claim_digest
+        ):
+            raise V32CurrentRootAgentMailboxError(
+                "V32_CURRENT_CODEX_PRESENTATION_CHECKPOINT_INVALID"
+            )
+        context = request["agent_input_context"]
+        mode = context["context_delivery_mode"]
+        if mode == "INLINE":
+            if lossless_context_package is not None:
+                raise V32CurrentRootAgentMailboxError(
+                    "V32_CURRENT_CODEX_PRESENTATION_PACKAGE_INVALID"
+                )
+            verify_v32_agent_input_context_v1(context)
+            resolve_v32_agent_canonical_packet_v1(context)
+            representation = "INLINE_REQUEST_CONTEXT_PACKET_ONCE"
+        elif mode == "LOSSLESS_SHARDED":
+            if lossless_context_package is None:
+                raise V32CurrentRootAgentMailboxError(
+                    "V32_CURRENT_CODEX_PRESENTATION_PACKAGE_REQUIRED"
+                )
+            verify_v32_agent_input_context_v1(
+                context,
+                lossless_context_package=lossless_context_package,
+            )
+            resolve_v32_agent_canonical_packet_v1(
+                context,
+                lossless_context_package=lossless_context_package,
+            )
+            representation = "SHARDED_PACKAGE_DOCUMENTS_ONCE"
+        else:
+            raise V32CurrentRootAgentMailboxError(
+                "V32_CURRENT_CODEX_PRESENTATION_MODE_INVALID"
+            )
+        kind = control_context.get("presentation_kind") if isinstance(
+            control_context, Mapping
+        ) else None
+        expected_control_fields = _PRESENTATION_CONTROL_FIELDS_BY_KIND.get(kind)
+        if (
+            expected_control_fields is None
+            or set(control_context) != expected_control_fields
+            or any(
+                not isinstance(value, (str, int, bool)) or isinstance(value, float)
+                for value in control_context.values()
+            )
+        ):
+            raise V32CurrentRootAgentMailboxError(
+                "V32_CURRENT_CODEX_PRESENTATION_CONTROL_INVALID"
+            )
+        expected_action = {
+            "REQUESTED": "CURRENT_ROOT_CODEX_CLAIM",
+            "CLAIMED": "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY",
+        }[expected_status]
+        if (
+            control_context.get("stage") != stage
+            or control_context.get("stage_status") != expected_status
+            or control_context.get("next_action") != expected_action
+            or (
+                kind
+                in {
+                    "MAILBOX_AGENT_CLAIM",
+                    "QUALIFICATION_AGENT_CLAIM",
+                    "TARGET_AGENT_CLAIM",
+                }
+                and claim is None
+            )
+            or (
+                kind == "READ_ONLY_PENDING_AGENT_REQUEST"
+                and control_context.get("read_only") is not True
+            )
+            or (
+                kind == "PROSPECTIVE_PENDING_AGENT_ACTION"
+                and control_context.get("request_kind")
+                != "CURRENT_ROOT_CODEX_AGENT_ACTION_REQUIRED"
+            )
+        ):
+            raise V32CurrentRootAgentMailboxError(
+                "V32_CURRENT_CODEX_PRESENTATION_CONTROL_INVALID"
+            )
+        if kind == "TARGET_AGENT_CLAIM":
+            _digest(
+                control_context["active_analysis_permit_digest"],
+                "V32_CURRENT_CODEX_PRESENTATION_CONTROL_INVALID",
+            )
+            _digest(
+                control_context["supervisor_checkpoint_digest"],
+                "V32_CURRENT_CODEX_PRESENTATION_CONTROL_INVALID",
+            )
+            boundary_at = _moment(
+                control_context["agent_boundary_at"],
+                "V32_CURRENT_CODEX_PRESENTATION_CONTROL_INVALID",
+            )
+            deadline_at = _moment(
+                control_context["permit_deadline_at"],
+                "V32_CURRENT_CODEX_PRESENTATION_CONTROL_INVALID",
+            )
+            if (
+                boundary_at >= deadline_at
+                or claim is None
+                or claim["claimed_at"] != control_context["agent_boundary_at"]
+            ):
+                raise V32CurrentRootAgentMailboxError(
+                    "V32_CURRENT_CODEX_PRESENTATION_CONTROL_INVALID"
+                )
+        # Force a deterministic JSON-domain check before self-digesting.
+        canonical_bytes(dict(control_context))
+        candidate = self_digest(
+            {
+                "schema_id": CURRENT_CODEX_PRESENTATION_SCHEMA_ID,
+                "schema_version": SCHEMA_VERSION,
+                "mailbox_checkpoint": deepcopy(dict(mailbox_checkpoint)),
+                "request": deepcopy(dict(request)),
+                "claim": None if claim is None else deepcopy(dict(claim)),
+                "canonical_packet_original_binding": deepcopy(
+                    dict(context["canonical_packet_binding"])
+                ),
+                "lossless_context_package": (
+                    None
+                    if lossless_context_package is None
+                    else deepcopy(dict(lossless_context_package))
+                ),
+                "input_document_representation": representation,
+                "control_context": deepcopy(dict(control_context)),
+                "current_root_codex_only": True,
+                "complete_packet_exactly_once": True,
+                "private_chain_of_thought_requested": False,
+                "network_request_count": 0,
+                "account_access": False,
+                "order_submission": False,
+                "retry_allowed": False,
+                "executable": False,
+            },
+            CURRENT_CODEX_PRESENTATION_DIGEST_FIELD,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        if isinstance(exc, V32CurrentRootAgentMailboxError):
+            raise
+        raise V32CurrentRootAgentMailboxError(
+            "V32_CURRENT_CODEX_PRESENTATION_INVALID"
+        ) from exc
+    if len(canonical_bytes(candidate)) > MAX_CURRENT_CODEX_PRESENTATION_CANONICAL_BYTES:
+        raise V32CurrentRootAgentMailboxError(
+            "V32_CURRENT_CODEX_PRESENTATION_CAPACITY_UNRESOLVED"
+        )
+    return candidate
+
+
+def verify_v32_current_codex_presentation_envelope_v1(
+    document: Mapping[str, Any],
+) -> str:
+    if not isinstance(document, Mapping) or set(document) != _PRESENTATION_FIELDS:
+        raise V32CurrentRootAgentMailboxError(
+            "V32_CURRENT_CODEX_PRESENTATION_INVALID"
+        )
+    try:
+        supplied = verify_self_digest(
+            document, CURRENT_CODEX_PRESENTATION_DIGEST_FIELD
+        )
+        rebuilt = build_v32_current_codex_presentation_envelope_v1(
+            mailbox_checkpoint=document["mailbox_checkpoint"],
+            request=document["request"],
+            claim=document["claim"],
+            lossless_context_package=document["lossless_context_package"],
+            control_context=document["control_context"],
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        if isinstance(exc, V32CurrentRootAgentMailboxError):
+            raise
+        raise V32CurrentRootAgentMailboxError(
+            "V32_CURRENT_CODEX_PRESENTATION_INVALID"
+        ) from exc
+    if dict(document) != rebuilt or supplied != rebuilt[
+        CURRENT_CODEX_PRESENTATION_DIGEST_FIELD
+    ]:
+        raise V32CurrentRootAgentMailboxError(
+            "V32_CURRENT_CODEX_PRESENTATION_INVALID"
+        )
+    return supplied
+
+
 def build_v32_current_root_agent_mailbox_delivery_receipt_v1(
     *,
     request: Mapping[str, Any],
     claim: Mapping[str, Any],
+    current_codex_presentation_digest: str,
     agent_delivery: Mapping[str, Any],
     agent_delivery_binding: Mapping[str, Any],
 ) -> dict[str, Any]:
@@ -647,6 +935,10 @@ def build_v32_current_root_agent_mailbox_delivery_receipt_v1(
         claim, request=request
     )
     try:
+        presentation_digest = _digest(
+            current_codex_presentation_digest,
+            "V32_MAILBOX_PRESENTATION_DIGEST_INVALID",
+        )
         delivery_digest = verify_v32_agent_delivery_v1(
             agent_delivery, agent_input_context=request["agent_input_context"]
         )
@@ -681,6 +973,7 @@ def build_v32_current_root_agent_mailbox_delivery_receipt_v1(
             "cycle_index": request["cycle_index"],
             "stage": request["stage"],
             "delivered_at": agent_delivery["delivered_at"],
+            "current_codex_presentation_digest": presentation_digest,
             "agent_delivery_digest": delivery_digest,
             "agent_delivery_binding": delivery_binding,
             "attempt_number": 1,
@@ -706,6 +999,9 @@ def verify_v32_current_root_agent_mailbox_delivery_receipt_v1(
         rebuilt = build_v32_current_root_agent_mailbox_delivery_receipt_v1(
             request=request,
             claim=claim,
+            current_codex_presentation_digest=document[
+                "current_codex_presentation_digest"
+            ],
             agent_delivery=agent_delivery,
             agent_delivery_binding=document["agent_delivery_binding"],
         )
@@ -1098,15 +1394,19 @@ __all__ = [
     "CHECKPOINT_SCHEMA_ID",
     "CLAIM_DIGEST_FIELD",
     "CLAIM_SCHEMA_ID",
+    "CURRENT_CODEX_PRESENTATION_DIGEST_FIELD",
+    "CURRENT_CODEX_PRESENTATION_SCHEMA_ID",
     "CONSUMPTION_RECEIPT_DIGEST_FIELD",
     "CONSUMPTION_RECEIPT_SCHEMA_ID",
     "DELIVERY_RECEIPT_DIGEST_FIELD",
     "DELIVERY_RECEIPT_SCHEMA_ID",
     "MAILBOX_STATUSES",
+    "MAX_CURRENT_CODEX_PRESENTATION_CANONICAL_BYTES",
     "REQUEST_DIGEST_FIELD",
     "REQUEST_SCHEMA_ID",
     "STAGES",
     "V32CurrentRootAgentMailboxError",
+    "build_v32_current_codex_presentation_envelope_v1",
     "build_v32_current_root_agent_mailbox_checkpoint_v1",
     "build_v32_current_root_agent_mailbox_claim_v1",
     "build_v32_current_root_agent_mailbox_consumption_receipt_v1",
@@ -1122,4 +1422,5 @@ __all__ = [
     "verify_v32_current_root_agent_mailbox_delivery_receipt_v1",
     "verify_v32_current_root_agent_mailbox_request_v1",
     "verify_v32_current_root_agent_mailbox_transition_v1",
+    "verify_v32_current_codex_presentation_envelope_v1",
 ]

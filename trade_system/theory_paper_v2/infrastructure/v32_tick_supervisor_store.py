@@ -9,11 +9,8 @@ replaced.  It has no network, Agent, account, order, fill or PnL capability.
 from __future__ import annotations
 
 from contextlib import contextmanager
-import fcntl
-import os
 from pathlib import Path, PurePosixPath
 import re
-import tempfile
 import threading
 from typing import Any, Mapping, Sequence
 
@@ -22,6 +19,12 @@ from ..domain.contracts.canonical import (
     load_json_strict,
     self_digest,
     verify_self_digest,
+)
+from ..v32_durable_json import (
+    atomic_replace_json,
+    confirm_existing_json,
+    ensure_directory_tree,
+    exclusive_lock_file,
     write_once_json,
 )
 from ..domain.v32_tick_supervisor import (
@@ -128,25 +131,11 @@ def _text(value: Any, code: str) -> str:
 
 
 def _atomic_json(path: Path, document: Mapping[str, Any]) -> None:
-    payload = canonical_bytes(dict(document)) + b"\n"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    atomic_replace_json(
+        path,
+        document,
+        short_write_error="V32_SUPERVISOR_CHECKPOINT_SHORT_WRITE",
     )
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-        directory = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def _load_canonical_json(path: Path) -> Mapping[str, Any]:
@@ -298,7 +287,7 @@ class LocalV32TickSupervisorStore:
             raise V32TickSupervisorStoreError(
                 "V32_SUPERVISOR_STORE_ROOT_SYMLINK_FORBIDDEN"
             )
-        supplied.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(supplied)
         if supplied.is_symlink() or not supplied.is_dir():
             raise V32TickSupervisorStoreError("V32_SUPERVISOR_STORE_ROOT_INVALID")
         self.run_root = supplied
@@ -346,22 +335,14 @@ class LocalV32TickSupervisorStore:
     @contextmanager
     def _lock(self):
         lock_path = self._safe_path(f"{STORE_ROOT}/.locks/store.lock")
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(lock_path.parent)
         lock_path = self._safe_path(f"{STORE_ROOT}/.locks/store.lock")
         key = str(lock_path)
         with _THREAD_LOCKS_GUARD:
             thread_lock = _THREAD_LOCKS.setdefault(key, threading.RLock())
         with thread_lock:
-            with lock_path.open("a+b") as handle:
-                if lock_path.is_symlink():
-                    raise V32TickSupervisorStoreError(
-                        "V32_SUPERVISOR_STORE_SYMLINK_FORBIDDEN"
-                    )
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            with exclusive_lock_file(lock_path):
+                yield
 
     def _checkpoint_history_path(self, digest: str) -> Path:
         return self._safe_path(f"{STORE_ROOT}/checkpoints/{digest}.json")
@@ -401,6 +382,8 @@ class LocalV32TickSupervisorStore:
                     raise V32TickSupervisorStoreError(
                         "V32_SUPERVISOR_STORE_INITIALIZATION_CONFLICT"
                     )
+                confirm_existing_json(self._checkpoint_history_path(digest), current)
+                confirm_existing_json(self.checkpoint_path, current)
                 return current
             write_once_json(self._checkpoint_history_path(digest), checkpoint)
             _atomic_json(self.checkpoint_path, checkpoint)
@@ -432,6 +415,13 @@ class LocalV32TickSupervisorStore:
             raise V32TickSupervisorStoreError(
                 "V32_SUPERVISOR_STORE_CHECKPOINT_HISTORY_INVALID"
             )
+        try:
+            confirm_existing_json(self.checkpoint_path, document)
+            confirm_existing_json(history, document)
+        except (OSError, TypeError, ValueError) as exc:
+            raise V32TickSupervisorStoreError(
+                "V32_SUPERVISOR_STORE_CHECKPOINT_HISTORY_INVALID"
+            ) from exc
         return document
 
     def load_checkpoint_by_digest(
@@ -453,6 +443,12 @@ class LocalV32TickSupervisorStore:
                 raise V32TickSupervisorStoreError(
                     "V32_SUPERVISOR_STORE_CHECKPOINT_HISTORY_INVALID"
                 )
+            try:
+                confirm_existing_json(path, document)
+            except (OSError, TypeError, ValueError) as exc:
+                raise V32TickSupervisorStoreError(
+                    "V32_SUPERVISOR_STORE_CHECKPOINT_HISTORY_INVALID"
+                ) from exc
             return document
 
     def _commit_transition(

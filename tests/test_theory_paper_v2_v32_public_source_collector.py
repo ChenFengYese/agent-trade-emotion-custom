@@ -568,6 +568,25 @@ class FailingComponentFailureStore(RecordingStore):
         )
 
 
+class CrashAfterCaptureStore(RecordingStore):
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self.crashed = False
+
+    def write_document(self, *, relative_ref, document, digest_field):
+        if (
+            not self.crashed
+            and relative_ref.endswith("/public-market-analysis-bundle.json")
+        ):
+            self.crashed = True
+            raise KeyboardInterrupt("injected crash after aggregate capture")
+        return super().write_document(
+            relative_ref=relative_ref,
+            document=document,
+            digest_field=digest_field,
+        )
+
+
 class ReadFailureResponse:
     status = 200
 
@@ -660,6 +679,98 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
         self.assertIn(
             "assess_current_v32_public_source_validation_failure_reproduction_v1",
             collector_module.__all__,
+        )
+
+    def test_attempt_only_crash_is_sealed_locally_without_transport_retry(self) -> None:
+        qid = "q-attempt-prefix-crash"
+        store = RecordingStore(self.root / qid)
+
+        class CrashTransport:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def fetch_once(self, *, instrument_id, raw_body_sink):
+                del instrument_id, raw_body_sink
+                self.calls += 1
+                raise KeyboardInterrupt("injected transport process crash")
+
+        transport = CrashTransport()
+        collector = V32RawFirstOkxPublicBundleCollector(
+            transport=transport,
+            clock=SequenceClock(),
+            store=store,
+        )
+        with self.assertRaises(KeyboardInterrupt):
+            collector.collect_and_qualify(
+                qualification_id=qid,
+                run_id=RUN_ID,
+                cycle_index=1,
+                active_authority=authority(),
+            )
+        first = collector.seal_interrupted_attempt_failure(
+            qualification_id=qid,
+            run_id=RUN_ID,
+            cycle_index=1,
+            active_authority=authority(),
+        )
+        second = collector.seal_interrupted_attempt_failure(
+            qualification_id=qid,
+            run_id=RUN_ID,
+            cycle_index=1,
+            active_authority=authority(),
+        )
+        self.assertEqual(first, second)
+        self.assertEqual(1, transport.calls)
+        recovered = recover_durable_v32_public_source_failure_v1(
+            store=store,
+            qualification_id=qid,
+            active_authority=authority(),
+            expected_run_id=RUN_ID,
+            expected_cycle_index=1,
+        )
+        self.assertEqual(
+            "V32_PUBLIC_SOURCE_LOCAL_CRASH_PREFIX_FAILED_CLOSED",
+            recovered["failure"]["failure_code"],
+        )
+        self.assertEqual(
+            "PRE_AGGREGATE_RAW_VALIDATION",
+            recovered["failure"]["failure_phase"],
+        )
+
+    def test_post_capture_crash_is_sealed_from_durable_bytes_without_retry(self) -> None:
+        qid = "q-capture-prefix-crash"
+        store = CrashAfterCaptureStore(self.root / qid)
+        transport = BundleTransport(raw_bundle())
+        collector = V32RawFirstOkxPublicBundleCollector(
+            transport=transport,
+            clock=SequenceClock(),
+            store=store,
+        )
+        with self.assertRaises(KeyboardInterrupt):
+            collector.collect_and_qualify(
+                qualification_id=qid,
+                run_id=RUN_ID,
+                cycle_index=1,
+                active_authority=authority(),
+            )
+        binding = collector.seal_interrupted_attempt_failure(
+            qualification_id=qid,
+            run_id=RUN_ID,
+            cycle_index=1,
+            active_authority=authority(),
+        )
+        self.assertEqual(1, transport.calls)
+        recovered = recover_durable_v32_public_source_failure_v1(
+            store=store,
+            qualification_id=qid,
+            active_authority=authority(),
+            expected_run_id=RUN_ID,
+            expected_cycle_index=1,
+        )
+        self.assertEqual(binding, recovered["failure_evidence_binding"])
+        self.assertEqual(
+            "POST_CAPTURE_FORMALIZATION",
+            recovered["failure"]["failure_phase"],
         )
 
     def execute(

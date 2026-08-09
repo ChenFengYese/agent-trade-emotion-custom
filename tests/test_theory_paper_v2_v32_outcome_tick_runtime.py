@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from trade_system.theory_paper_v2.application.v32_outcome_tick_composition import (
     V32OutcomeTickCompositionError,
@@ -39,6 +40,9 @@ from trade_system.theory_paper_v2.infrastructure.v32_outcome_tick_store import (
     V32OutcomeTickStoreError,
     build_v32_outcome_tick_checkpoint,
     build_v32_public_transport_failure,
+)
+from trade_system.theory_paper_v2 import (
+    v32_durable_json as durable_json_module,
 )
 from trade_system.theory_paper_v2.infrastructure.v32_okx_public_outcome_adapter import (
     OKX_V32_MARK_PRICE_URL,
@@ -285,6 +289,78 @@ class V32OutcomeTickRuntimeTests(unittest.TestCase):
             expected_checkpoint_digest=checkpoint["checkpoint_digest"],
         )
         return attempt
+
+    def test_raw_bundle_short_write_never_publishes_and_existing_replay_fsyncs(self):
+        attempt = self.reserve_direct_attempt()
+        raw = raw_mark()
+        real_fdopen = durable_json_module.os.fdopen
+
+        class ShortWriteHandle:
+            def __init__(self, handle):
+                self.handle = handle
+
+            def __enter__(self):
+                self.handle.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self.handle.__exit__(*args)
+
+            def write(self, payload):
+                return self.handle.write(payload[: max(1, len(payload) // 2)])
+
+            def flush(self):
+                self.handle.flush()
+
+            def fileno(self):
+                return self.handle.fileno()
+
+        calls = 0
+
+        def short_first_fdopen(*args, **kwargs):
+            nonlocal calls
+            handle = real_fdopen(*args, **kwargs)
+            calls += 1
+            if calls == 1:
+                return ShortWriteHandle(handle)
+            return handle
+
+        with patch.object(
+            durable_json_module.os,
+            "fdopen",
+            side_effect=short_first_fdopen,
+        ), self.assertRaises(OSError):
+            self.store._publish_raw_bundle(
+                attempt=attempt,
+                raw_payload=raw,
+                recorded_at="2026-08-07T01:00:02Z",
+            )
+        bundle_path = self.root / "outcome-v32/ticks/0001/raw"
+        self.assertFalse(bundle_path.exists())
+        self.assertEqual(
+            [], list(bundle_path.parent.glob(".v32-write-once-directory-*.tmp"))
+        )
+
+        self.store._publish_raw_bundle(
+            attempt=attempt,
+            raw_payload=raw,
+            recorded_at="2026-08-07T01:00:02Z",
+        )
+        with patch.object(
+            durable_json_module.os,
+            "fsync",
+            side_effect=OSError("injected existing bundle fsync failure"),
+        ), self.assertRaises(OSError):
+            self.store._publish_raw_bundle(
+                attempt=attempt,
+                raw_payload=raw,
+                recorded_at="2026-08-07T01:00:02Z",
+            )
+        self.store._publish_raw_bundle(
+            attempt=attempt,
+            raw_payload=raw,
+            recorded_at="2026-08-07T01:00:02Z",
+        )
 
     def test_happy_shared_tick_resolves_all_due_with_one_call(self) -> None:
         self.register_shared_due_sets()

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
 
@@ -11,9 +10,15 @@ from ..application.v32_cycle_source_store_port import (
     V32CycleSourcePersistenceError,
 )
 from ..domain.contracts.canonical import (
+    CanonicalContractError,
     canonical_bytes,
     loads_json_strict,
     verify_self_digest,
+)
+from ..v32_durable_json import (
+    confirm_existing_bytes,
+    ensure_directory_tree,
+    write_once_bytes,
 )
 
 
@@ -28,7 +33,7 @@ class LocalV32CycleSourceAdmissionStore:
         self.root = Path(root)
         if self.root.exists() and self.root.is_symlink():
             raise V32CycleSourceAdmissionStoreError("V32_SOURCE_STORE_ROOT_SYMLINK")
-        self.root.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(self.root)
         self._root_resolved = self.root.resolve(strict=True)
 
     def _path(self, relative_ref: str, *, create_parent: bool = False) -> Path:
@@ -54,7 +59,7 @@ class LocalV32CycleSourceAdmissionStore:
                 "V32_SOURCE_STORE_SYMLINK_FORBIDDEN"
             )
         if create_parent:
-            target.parent.mkdir(parents=True, exist_ok=True)
+            ensure_directory_tree(target.parent)
             cursor = self.root
             for part in pure.parts[:-1]:
                 cursor = cursor / part
@@ -76,37 +81,22 @@ class LocalV32CycleSourceAdmissionStore:
             raise V32CycleSourceAdmissionStoreError("V32_SOURCE_STORE_BYTES_REQUIRED")
         target = self._path(relative_ref, create_parent=True)
         physical = hashlib.sha256(payload).hexdigest()
-        if target.exists():
-            if not target.is_file() or target.read_bytes() != payload:
-                raise V32CycleSourceAdmissionStoreError(
-                    "V32_SOURCE_STORE_WRITE_ONCE_CONFLICT"
-                )
-            return {"relative_ref": relative_ref, "physical_sha256": physical}
         try:
-            descriptor = os.open(
-                target,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
-            )
-        except FileExistsError as exc:
-            if target.is_file() and not target.is_symlink() and target.read_bytes() == payload:
-                return {"relative_ref": relative_ref, "physical_sha256": physical}
+            write_once_bytes(target, payload)
+        except CanonicalContractError as exc:
             raise V32CycleSourceAdmissionStoreError(
-                "V32_SOURCE_STORE_WRITE_ONCE_RACE"
+                "V32_SOURCE_STORE_WRITE_ONCE_CONFLICT"
+            ) from exc
+        except (OSError, TypeError, ValueError) as exc:
+            raise V32CycleSourceAdmissionStoreError(
+                "V32_SOURCE_STORE_WRITE_ONCE_FAILED"
             ) from exc
         try:
-            with os.fdopen(descriptor, "wb") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-        except Exception:
-            # A partial file is evidence of an interrupted write and remains
-            # fail-closed.  The caller may only replay if the bytes are exact.
-            raise
-        if target.read_bytes() != payload:
+            confirm_existing_bytes(target, payload)
+        except (CanonicalContractError, OSError, TypeError, ValueError) as exc:
             raise V32CycleSourceAdmissionStoreError(
                 "V32_SOURCE_STORE_WRITE_READBACK_MISMATCH"
-            )
+            ) from exc
         return {"relative_ref": relative_ref, "physical_sha256": physical}
 
     def artifact_exists(self, *, relative_ref: str) -> bool:
@@ -136,6 +126,12 @@ class LocalV32CycleSourceAdmissionStore:
             raise V32CycleSourceAdmissionStoreError(
                 "V32_SOURCE_STORE_PHYSICAL_SHA_MISMATCH"
             )
+        try:
+            confirm_existing_bytes(target, payload)
+        except (CanonicalContractError, OSError, TypeError, ValueError) as exc:
+            raise V32CycleSourceAdmissionStoreError(
+                "V32_SOURCE_STORE_FILE_INVALID"
+            ) from exc
         return payload
 
     def write_document(

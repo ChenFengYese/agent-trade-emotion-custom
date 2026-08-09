@@ -45,7 +45,7 @@ from ..domain.governance.v32_authorization import (
     THEORY_SEMANTIC_DOCUMENT_SCHEMA_ID,
     verify_v32_authority_v1,
     verify_v32_authorization_receipt_v1,
-    verify_v32_runtime_manifest_v1,
+    verify_v32_runtime_manifest,
     verify_v32_theory_approval_receipt_v1,
 )
 from ..domain.governance.v32_experiment_contract import (
@@ -94,6 +94,9 @@ from ..domain.v32_cycle_audit_narrative import (
 from ..domain.v32_cycle_source_admission import (
     ACTIVE_AUTHORITY_PROJECTION_DIGEST_FIELD,
     verify_v32_active_authority_projection,
+)
+from ..domain.v32_current_root_agent_mailbox import (
+    build_v32_current_codex_presentation_envelope_v1,
 )
 from ..domain.v32_data_gap_escalation import (
     ESCALATION_DIGEST_FIELD,
@@ -375,7 +378,7 @@ def _verify_full_loader_projection(
     try:
         verify_v32_theory_approval_receipt_v1(documents["theory_approval"])
         verify_v32_experiment_contract_v1(documents["experiment_contract"])
-        verify_v32_runtime_manifest_v1(documents["manifest"])
+        verify_v32_runtime_manifest(documents["manifest"])
         verify_v32_authorization_receipt_v1(documents["authorization_receipt"])
         verify_v32_authority_v1(documents["authority"])
         projection_digest = verify_v32_active_authority_projection(
@@ -1077,6 +1080,49 @@ class LocalV32AnalysisMaterialAdapter:
         canonical_packet: Mapping[str, Any],
         canonical_packet_binding: Mapping[str, Any],
     ) -> Mapping[str, Any] | None:
+        """Return ``None`` for INLINE or fail immediately at its hard cap.
+
+        The prospective production lane is INLINE-only.  It must never enter
+        the expensive all-shard construction path while holding an analysis
+        permit; an oversized packet retains the canonical lifecycle error.
+        """
+
+        return self._lossless_context_package_v1(
+            stage=stage,
+            canonical_packet=canonical_packet,
+            canonical_packet_binding=canonical_packet_binding,
+            future_unqualified_sharded=False,
+        )
+
+    def _future_unqualified_sharded_context_package_v1(
+        self,
+        *,
+        stage: str,
+        canonical_packet: Mapping[str, Any],
+        canonical_packet_binding: Mapping[str, Any],
+        acknowledge_future_unqualified: bool,
+    ) -> Mapping[str, Any] | None:
+        """Exercise unqualified sharding mechanics outside production only."""
+
+        if acknowledge_future_unqualified is not True:
+            raise V32AnalysisMaterialAdapterError(
+                "V32_ANALYSIS_MATERIAL_FUTURE_SHARDING_NOT_ACKNOWLEDGED"
+            )
+        return self._lossless_context_package_v1(
+            stage=stage,
+            canonical_packet=canonical_packet,
+            canonical_packet_binding=canonical_packet_binding,
+            future_unqualified_sharded=True,
+        )
+
+    def _lossless_context_package_v1(
+        self,
+        *,
+        stage: str,
+        canonical_packet: Mapping[str, Any],
+        canonical_packet_binding: Mapping[str, Any],
+        future_unqualified_sharded: bool,
+    ) -> Mapping[str, Any] | None:
         if stage not in {"PROPOSAL", "SELECTION"}:
             raise V32AnalysisMaterialAdapterError(
                 "V32_ANALYSIS_MATERIAL_CONTEXT_STAGE_INVALID"
@@ -1106,6 +1152,10 @@ class LocalV32AnalysisMaterialAdapter:
             if str(exc) != "CONTEXT_CAPACITY_UNRESOLVED":
                 raise V32AnalysisMaterialAdapterError(
                     "V32_ANALYSIS_MATERIAL_PACKET_INVALID"
+                ) from exc
+            if not future_unqualified_sharded:
+                raise V32AnalysisMaterialAdapterError(
+                    "CONTEXT_CAPACITY_UNRESOLVED"
                 ) from exc
 
         policy = self._supports["context_compaction_policy"]
@@ -1344,18 +1394,13 @@ class LocalV32AnalysisMaterialAdapter:
         return schedule
 
 
-def read_current_v32_strategy_agent_request_v1(
+def _read_current_v32_strategy_agent_request_v1(
     *,
     mailbox: LocalV32CurrentRootAgentMailbox,
     run_id: str,
     cycle_index: int,
 ) -> Mapping[str, Any] | None:
-    """Return one complete current mailbox request without claiming it.
-
-    For lossless-sharded delivery this includes the sealed original packet and
-    its complete manifest/selection/shard package in addition to the exact
-    ordered units that the current root Agent must receive.
-    """
+    """Return one bounded current-Codex presentation without claiming it."""
 
     if not isinstance(mailbox, LocalV32CurrentRootAgentMailbox):
         raise V32AnalysisMaterialAdapterError(
@@ -1366,12 +1411,19 @@ def read_current_v32_strategy_agent_request_v1(
     )
     if pending is None:
         return None
+    if pending.get("stage_status") not in {"REQUESTED", "CLAIMED"}:
+        return None
     chain = mailbox.load_stage_chain(
         run_id=run_id, cycle_index=cycle_index, stage=pending["stage"]
     )
+    checkpoint = mailbox.load_checkpoint(run_id=run_id, cycle_index=cycle_index)
     request = chain["request"]
     packet = chain["canonical_packet_original"]
     package = chain["lossless_context_package"]
+    if request.get("context_delivery_mode") != "INLINE" or package is not None:
+        raise V32AnalysisMaterialAdapterError(
+            "V32_ANALYSIS_MATERIAL_AGENT_PRESENTATION_MODE_NOT_QUALIFIED"
+        )
     try:
         verify_v32_agent_input_context_v1(
             request["agent_input_context"],
@@ -1405,19 +1457,46 @@ def read_current_v32_strategy_agent_request_v1(
         raise V32AnalysisMaterialAdapterError(
             "V32_ANALYSIS_MATERIAL_MAILBOX_CROSS_BINDING_INVALID"
         )
-    return {
-        **deepcopy(dict(pending)),
-        "canonical_packet_original": deepcopy(dict(packet)),
-        "lossless_context_package": (
-            None if package is None else deepcopy(dict(package))
-        ),
-        "read_only": True,
-        "network_request_count": 0,
-        "account_access": False,
-        "order_submission": False,
-        "retry_allowed": False,
-        "executable": False,
-    }
+    return build_v32_current_codex_presentation_envelope_v1(
+        mailbox_checkpoint=checkpoint,
+        request=request,
+        claim=chain["claim"],
+        lossless_context_package=package,
+        control_context={
+            "presentation_kind": "READ_ONLY_PENDING_AGENT_REQUEST",
+            "stage": pending["stage"],
+            "stage_status": pending["stage_status"],
+            "next_action": pending["next_action"],
+            "read_only": True,
+        },
+    )
+
+
+def read_current_v32_strategy_agent_request_v1(
+    *,
+    mailbox: LocalV32CurrentRootAgentMailbox,
+    run_id: str,
+    cycle_index: int,
+) -> Mapping[str, Any] | None:
+    """Return one bounded INLINE-only current-Codex presentation.
+
+    Every mailbox replay and presentation-construction failure is normalized
+    to this adapter's stable error type.  The read never claims a request or
+    mutates the durable mailbox.
+    """
+
+    try:
+        return _read_current_v32_strategy_agent_request_v1(
+            mailbox=mailbox,
+            run_id=run_id,
+            cycle_index=cycle_index,
+        )
+    except V32AnalysisMaterialAdapterError:
+        raise
+    except Exception as exc:
+        raise V32AnalysisMaterialAdapterError(
+            "V32_ANALYSIS_MATERIAL_AGENT_PRESENTATION_FAILED"
+        ) from exc
 
 
 __all__ = [

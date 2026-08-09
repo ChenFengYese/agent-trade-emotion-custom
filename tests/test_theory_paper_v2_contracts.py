@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -11,6 +13,16 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import (
     load_json_strict,
     self_digest,
     verify_self_digest,
+)
+from trade_system.theory_paper_v2 import (
+    v32_durable_json as durable_json_module,
+)
+from trade_system.theory_paper_v2.v32_durable_json import (
+    atomic_replace_json,
+    confirm_existing_json,
+    exclusive_lock_file,
+    write_once_directory,
+    write_once_json,
 )
 from trade_system.theory_paper_v2.domain.contracts.catalog import (
     build_canonical_manifest,
@@ -44,6 +56,594 @@ NESTED_REGISTRY_NAMES = (
 
 
 class TheoryPaperV2ContractTests(unittest.TestCase):
+    def test_v32_cleanup_preserves_primary_and_attempts_every_operation(self) -> None:
+        calls: list[str] = []
+
+        def fail(label: str) -> None:
+            calls.append(label)
+            raise OSError(f"cleanup:{label}")
+
+        with self.assertRaisesRegex(OSError, "primary failure") as captured:
+            try:
+                raise OSError("primary failure")
+            finally:
+                durable_json_module._cleanup_preserving_primary(
+                    [
+                        ("FIRST", lambda: fail("first")),
+                        ("SECOND", lambda: fail("second")),
+                    ]
+                )
+        self.assertEqual(["first", "second"], calls)
+        self.assertTrue(
+            any("V32_DURABLE_CLEANUP_FAILURE:FIRST" in note for note in captured.exception.__notes__)
+        )
+
+        calls.clear()
+        with self.assertRaisesRegex(OSError, "cleanup:first"):
+            durable_json_module._cleanup_preserving_primary(
+                [
+                    ("FIRST", lambda: fail("first")),
+                    ("SECOND", lambda: fail("second")),
+                ]
+            )
+        self.assertEqual(["first", "second"], calls)
+
+    def test_write_once_failure_before_publish_never_exposes_final_target(self) -> None:
+        class InjectedHandleFailure:
+            def __init__(self, handle: object, operation: str) -> None:
+                self._handle = handle
+                self._operation = operation
+
+            def __enter__(self) -> "InjectedHandleFailure":
+                self._handle.__enter__()
+                return self
+
+            def __exit__(self, *args: object) -> object:
+                return self._handle.__exit__(*args)
+
+            def write(self, payload: bytes) -> int:
+                if self._operation == "write":
+                    self._handle.write(payload[: max(1, len(payload) // 2)])
+                    raise OSError("injected partial write failure")
+                return self._handle.write(payload)
+
+            def flush(self) -> None:
+                if self._operation == "flush":
+                    raise OSError("injected flush failure")
+                self._handle.flush()
+
+            def fileno(self) -> int:
+                return self._handle.fileno()
+
+        real_fdopen = durable_json_module.os.fdopen
+        for operation in ("write", "flush"):
+            with self.subTest(operation=operation):
+                with tempfile.TemporaryDirectory() as raw:
+                    root = Path(raw)
+                    target = root / "receipt.json"
+
+                    def failing_fdopen(*args: object, **kwargs: object) -> object:
+                        return InjectedHandleFailure(
+                            real_fdopen(*args, **kwargs), operation
+                        )
+
+                    with mock.patch.object(
+                        durable_json_module.os,
+                        "fdopen",
+                        side_effect=failing_fdopen,
+                    ):
+                        with self.assertRaises(OSError):
+                            write_once_json(target, {"value": operation})
+                    self.assertFalse(target.exists())
+                    self.assertEqual([], list(root.iterdir()))
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            target = root / "receipt.json"
+            with mock.patch.object(
+                durable_json_module.os,
+                "fsync",
+                side_effect=OSError("injected fsync failure"),
+            ):
+                with self.assertRaises(OSError):
+                    write_once_json(target, {"value": "fsync"})
+            self.assertFalse(target.exists())
+            self.assertEqual([], list(root.iterdir()))
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            target = root / "receipt.json"
+            calls = 0
+            real_fsync = durable_json_module.os.fsync
+            target_parent_stat = target.parent.stat()
+
+            def fail_directory_fsync(descriptor: int) -> None:
+                nonlocal calls
+                descriptor_stat = durable_json_module.os.fstat(descriptor)
+                is_target_parent = (
+                    descriptor_stat.st_dev == target_parent_stat.st_dev
+                    and descriptor_stat.st_ino == target_parent_stat.st_ino
+                )
+                if is_target_parent:
+                    calls += 1
+                if is_target_parent and target.exists():
+                    raise OSError("injected directory fsync failure")
+                real_fsync(descriptor)
+
+            with mock.patch.object(
+                durable_json_module.os,
+                "fsync",
+                side_effect=fail_directory_fsync,
+            ), self.assertRaises(OSError):
+                write_once_json(target, {"value": "directory-fsync"})
+            self.assertEqual(
+                canonical_bytes({"value": "directory-fsync"}) + b"\n",
+                target.read_bytes(),
+            )
+            retry_calls = 0
+
+            def count_retry_directory_fsync(descriptor: int) -> None:
+                nonlocal retry_calls
+                descriptor_stat = durable_json_module.os.fstat(descriptor)
+                if (
+                    descriptor_stat.st_dev == target_parent_stat.st_dev
+                    and descriptor_stat.st_ino == target_parent_stat.st_ino
+                ):
+                    retry_calls += 1
+                real_fsync(descriptor)
+
+            with mock.patch.object(
+                durable_json_module.os,
+                "fsync",
+                side_effect=count_retry_directory_fsync,
+            ):
+                self.assertEqual(
+                    "EXISTING_IDENTICAL",
+                    write_once_json(target, {"value": "directory-fsync"}),
+                )
+            self.assertEqual(2, retry_calls)
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            target = root / "receipt.json"
+            with mock.patch.object(
+                durable_json_module.os,
+                "link",
+                side_effect=OSError("injected publish failure"),
+            ):
+                with self.assertRaises(OSError):
+                    write_once_json(target, {"value": "publish"})
+            self.assertFalse(target.exists())
+            self.assertEqual([], list(root.iterdir()))
+
+    def test_write_once_atomic_publish_preserves_concurrent_semantics(self) -> None:
+        def run_pair(left: dict[str, str], right: dict[str, str]) -> list[object]:
+            barrier = threading.Barrier(2)
+
+            def invoke(value: dict[str, str]) -> object:
+                barrier.wait(timeout=5)
+                try:
+                    return write_once_json(target, value)
+                except Exception as exc:  # Result is asserted below.
+                    return exc
+
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                futures = (
+                    executor.submit(invoke, left),
+                    executor.submit(invoke, right),
+                )
+                return [future.result(timeout=5) for future in futures]
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            target = root / "same.json"
+            same_results = run_pair({"value": "same"}, {"value": "same"})
+            self.assertEqual(["CREATED", "EXISTING_IDENTICAL"], sorted(same_results))
+            self.assertEqual(
+                canonical_bytes({"value": "same"}) + b"\n",
+                target.read_bytes(),
+            )
+            self.assertEqual([target], list(root.iterdir()))
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            target = root / "different.json"
+            different_results = run_pair({"value": "left"}, {"value": "right"})
+            statuses = [item for item in different_results if isinstance(item, str)]
+            failures = [item for item in different_results if isinstance(item, Exception)]
+            self.assertEqual(["CREATED"], statuses)
+            self.assertEqual(1, len(failures))
+            self.assertIsInstance(failures[0], CanonicalContractError)
+            self.assertRegex(
+                str(failures[0]),
+                r"WRITE_ONCE_(?:CONFLICT|RACE)",
+            )
+            self.assertIn(
+                target.read_bytes(),
+                (
+                    canonical_bytes({"value": "left"}) + b"\n",
+                    canonical_bytes({"value": "right"}) + b"\n",
+                ),
+            )
+            self.assertEqual([target], list(root.iterdir()))
+
+    def test_v32_write_once_rejects_symlink_ancestors_and_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw).resolve()
+            real = root / "real"
+            real.mkdir()
+            alias = root / "alias"
+            alias.symlink_to(real, target_is_directory=True)
+            with self.assertRaisesRegex(
+                CanonicalContractError, "WRITE_ONCE_DIRECTORY_UNSAFE"
+            ):
+                write_once_json(alias / "receipt.json", {"value": "unsafe"})
+            self.assertFalse((real / "receipt.json").exists())
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw).resolve()
+            source = root / "source.json"
+            source.write_bytes(canonical_bytes({"value": "same"}) + b"\n")
+            target = root / "receipt.json"
+            target.symlink_to(source)
+            with self.assertRaisesRegex(
+                CanonicalContractError, "WRITE_ONCE_TARGET_UNSAFE"
+            ):
+                write_once_json(target, {"value": "same"})
+            self.assertTrue(target.is_symlink())
+            self.assertEqual(
+                source.read_bytes(), canonical_bytes({"value": "same"}) + b"\n"
+            )
+
+    def test_v32_directory_retry_repairs_fsync_and_rejects_inode_swap(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw).resolve()
+            durable_json_module.ensure_directory_tree(root)
+            nested = root / "first" / "second"
+            root_stat = root.stat()
+            real_fsync = durable_json_module.os.fsync
+
+            def fail_root_parent_entry(descriptor: int) -> None:
+                descriptor_stat = durable_json_module.os.fstat(descriptor)
+                if (
+                    descriptor_stat.st_dev == root_stat.st_dev
+                    and descriptor_stat.st_ino == root_stat.st_ino
+                ):
+                    raise OSError("injected parent fsync failure")
+                real_fsync(descriptor)
+
+            with mock.patch.object(
+                durable_json_module.os,
+                "fsync",
+                side_effect=fail_root_parent_entry,
+            ):
+                with self.assertRaisesRegex(OSError, "parent fsync failure"):
+                    durable_json_module.ensure_directory_tree(nested)
+            self.assertTrue((root / "first").is_dir())
+            self.assertFalse(nested.exists())
+
+            calls = 0
+
+            def count_fsync(descriptor: int) -> None:
+                nonlocal calls
+                calls += 1
+                real_fsync(descriptor)
+
+            with mock.patch.object(
+                durable_json_module.os, "fsync", side_effect=count_fsync
+            ):
+                durable_json_module.ensure_directory_tree(nested)
+            self.assertGreaterEqual(calls, 2)
+            self.assertTrue(nested.is_dir())
+
+            original = root / "first"
+            moved = root / "first-original"
+            original.rename(moved)
+            original.mkdir()
+            with self.assertRaisesRegex(
+                CanonicalContractError, "WRITE_ONCE_DIRECTORY_IDENTITY_CHANGED"
+            ):
+                durable_json_module.ensure_directory_tree(original)
+
+    def test_v32_write_once_rejects_parent_swap_after_publish_and_read(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw).resolve()
+            state = root / "state"
+            durable_json_module.ensure_directory_tree(state)
+            moved = root / "state-moved"
+            target = state / "receipt.json"
+            real_link = durable_json_module.os.link
+
+            def publish_then_swap(*args: object, **kwargs: object) -> None:
+                real_link(*args, **kwargs)
+                state.rename(moved)
+                state.mkdir()
+
+            with mock.patch.object(
+                durable_json_module.os,
+                "link",
+                side_effect=publish_then_swap,
+            ):
+                with self.assertRaisesRegex(
+                    CanonicalContractError,
+                    "WRITE_ONCE_(?:DIRECTORY_IDENTITY_CHANGED|POST_PUBLISH_VERIFY_FAILED)",
+                ):
+                    write_once_json(target, {"value": "created-before-swap"})
+            self.assertFalse(target.exists())
+            self.assertTrue((moved / "receipt.json").is_file())
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw).resolve()
+            state = root / "state"
+            target = state / "receipt.json"
+            payload = {"value": "existing-before-swap"}
+            write_once_json(target, payload)
+            moved = root / "state-moved"
+            real_read = durable_json_module._read_regular_file_at
+            swapped = False
+
+            def read_then_swap(parent_fd: int, name: str) -> bytes:
+                nonlocal swapped
+                result = real_read(parent_fd, name)
+                if not swapped:
+                    swapped = True
+                    state.rename(moved)
+                    state.mkdir()
+                    (state / "receipt.json").write_bytes(result)
+                return result
+
+            with mock.patch.object(
+                durable_json_module,
+                "_read_regular_file_at",
+                side_effect=read_then_swap,
+            ):
+                with self.assertRaisesRegex(
+                    CanonicalContractError,
+                    "WRITE_ONCE_(?:DIRECTORY_IDENTITY_CHANGED|POST_PUBLISH_VERIFY_FAILED)",
+                ):
+                    write_once_json(target, payload)
+
+    def test_v32_confirm_existing_never_creates_and_durably_checks_exact_bytes(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            target = Path(raw).resolve() / "receipt.json"
+            with self.assertRaisesRegex(
+                CanonicalContractError, "WRITE_ONCE_TARGET_MISSING"
+            ):
+                confirm_existing_json(target, {"value": "missing"})
+            self.assertFalse(target.exists())
+
+            write_once_json(target, {"value": "sealed"})
+            confirm_existing_json(target, {"value": "sealed"})
+            with self.assertRaisesRegex(
+                CanonicalContractError, "WRITE_ONCE_CONFLICT"
+            ):
+                confirm_existing_json(target, {"value": "different"})
+
+    def test_v32_exclusive_lock_rejects_leaf_and_ancestor_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw).resolve()
+            external = root / "external.lock"
+            external.write_bytes(b"unchanged")
+            leaf = root / "store.lock"
+            leaf.symlink_to(external)
+            with self.assertRaisesRegex(
+                CanonicalContractError, "V32_LOCK_TARGET_UNSAFE"
+            ):
+                with exclusive_lock_file(leaf):
+                    self.fail("symlink lock must never be acquired")
+            self.assertEqual(b"unchanged", external.read_bytes())
+
+            real = root / "real"
+            real.mkdir()
+            alias = root / "alias"
+            alias.symlink_to(real, target_is_directory=True)
+            with self.assertRaisesRegex(
+                CanonicalContractError, "WRITE_ONCE_DIRECTORY_UNSAFE"
+            ):
+                with exclusive_lock_file(alias / "store.lock"):
+                    self.fail("symlink ancestor lock must never be acquired")
+            self.assertFalse((real / "store.lock").exists())
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw).resolve()
+            lock = root / "store.lock"
+            moved = root / "store-original.lock"
+            real_flock = durable_json_module.fcntl.flock
+            swapped = False
+
+            def flock_then_swap(descriptor: int, operation: int) -> None:
+                nonlocal swapped
+                real_flock(descriptor, operation)
+                if operation == durable_json_module.fcntl.LOCK_EX and not swapped:
+                    swapped = True
+                    lock.rename(moved)
+                    lock.write_bytes(b"replacement")
+
+            with mock.patch.object(
+                durable_json_module.fcntl,
+                "flock",
+                side_effect=flock_then_swap,
+            ):
+                with self.assertRaisesRegex(
+                    CanonicalContractError, "V32_LOCK_POST_OPEN_VERIFY_FAILED"
+                ):
+                    with exclusive_lock_file(lock):
+                        self.fail("replaced lock must never guard the critical section")
+
+    def test_v32_atomic_replace_rejects_parent_swap_after_replace(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw).resolve()
+            state = root / "state"
+            durable_json_module.ensure_directory_tree(state)
+            target = state / "checkpoint.json"
+            atomic_replace_json(target, {"revision": 0})
+            self.assertEqual(
+                canonical_bytes({"revision": 0}) + b"\n", target.read_bytes()
+            )
+
+            moved = root / "state-moved"
+            real_replace = durable_json_module.os.replace
+
+            def replace_then_swap(*args: object, **kwargs: object) -> None:
+                real_replace(*args, **kwargs)
+                state.rename(moved)
+                state.mkdir()
+
+            with mock.patch.object(
+                durable_json_module.os,
+                "replace",
+                side_effect=replace_then_swap,
+            ):
+                with self.assertRaisesRegex(
+                    CanonicalContractError,
+                    "WRITE_ONCE_(?:DIRECTORY_IDENTITY_CHANGED|POST_PUBLISH_VERIFY_FAILED)",
+                ):
+                    atomic_replace_json(target, {"revision": 1})
+            self.assertFalse(target.exists())
+            self.assertEqual(
+                canonical_bytes({"revision": 1}) + b"\n",
+                (moved / "checkpoint.json").read_bytes(),
+            )
+
+    def test_v32_write_once_directory_is_exact_and_rejects_parent_swap(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw).resolve()
+            state = root / "state"
+            durable_json_module.ensure_directory_tree(state)
+            target = state / "bundle"
+            files = {"capture.json": b"{}\n", "raw.bin": b"raw"}
+            self.assertEqual("CREATED", write_once_directory(target, files))
+            self.assertEqual(
+                "EXISTING_IDENTICAL", write_once_directory(target, files)
+            )
+            with self.assertRaisesRegex(
+                CanonicalContractError, "WRITE_ONCE_DIRECTORY_CONFLICT"
+            ):
+                write_once_directory(
+                    target, {"capture.json": b"{}\n", "raw.bin": b"drift"}
+                )
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw).resolve()
+            state = root / "state"
+            durable_json_module.ensure_directory_tree(state)
+            target = state / "bundle"
+            moved = root / "state-moved"
+            real_activate = durable_json_module.rename_directory_noreplace_at
+            real_rename = durable_json_module.os.rename
+
+            def rename_then_swap(**kwargs: object) -> None:
+                real_activate(**kwargs)
+                real_rename(state, moved)
+                state.mkdir()
+
+            with mock.patch.object(
+                durable_json_module,
+                "rename_directory_noreplace_at",
+                side_effect=rename_then_swap,
+            ):
+                with self.assertRaisesRegex(
+                    CanonicalContractError,
+                    "WRITE_ONCE_DIRECTORY_(?:IDENTITY_CHANGED|POST_PUBLISH_VERIFY_FAILED|TARGET_UNSAFE)",
+                ):
+                    write_once_directory(target, {"raw.bin": b"sealed"})
+            self.assertFalse(target.exists())
+            self.assertEqual(b"sealed", (moved / "bundle/raw.bin").read_bytes())
+
+    def test_v32_write_once_directory_does_not_replace_raced_empty_final(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw).resolve()
+            target = root / "state/bundle"
+            real_activate = durable_json_module.rename_directory_noreplace_at
+
+            def install_empty_final_then_activate(**kwargs: object) -> None:
+                durable_json_module.os.mkdir(
+                    str(kwargs["destination_name"]),
+                    dir_fd=int(kwargs["destination_parent_fd"]),
+                )
+                real_activate(**kwargs)
+
+            with mock.patch.object(
+                durable_json_module,
+                "rename_directory_noreplace_at",
+                side_effect=install_empty_final_then_activate,
+            ), self.assertRaisesRegex(
+                CanonicalContractError, "WRITE_ONCE_DIRECTORY_CONFLICT"
+            ):
+                write_once_directory(target, {"raw.bin": b"must-not-overwrite"})
+
+            self.assertTrue(target.is_dir())
+            self.assertEqual([], list(target.iterdir()))
+            self.assertEqual(
+                [],
+                list(target.parent.glob(".v32-write-once-directory-*.tmp")),
+            )
+
+    def test_v32_directory_noreplace_unavailable_platform_fails_closed(self) -> None:
+        with mock.patch.object(
+            durable_json_module, "_RENAMEATX_NP", None
+        ), mock.patch.object(
+            durable_json_module.sys, "platform", "unsupported-test-platform"
+        ), self.assertRaisesRegex(
+            CanonicalContractError,
+            "V32_DIRECTORY_NOREPLACE_RENAME_UNAVAILABLE",
+        ):
+            durable_json_module.rename_directory_noreplace_at(
+                source_parent_fd=0,
+                source_name="private-stage",
+                destination_parent_fd=0,
+                destination_name="final",
+            )
+
+    def test_v32_write_once_directory_serializes_concurrent_writers(self) -> None:
+        def run_pair(
+            target: Path,
+            left: dict[str, bytes],
+            right: dict[str, bytes],
+        ) -> list[object]:
+            barrier = threading.Barrier(2)
+
+            def invoke(files: dict[str, bytes]) -> object:
+                barrier.wait(timeout=5)
+                try:
+                    return write_once_directory(target, files)
+                except Exception as exc:  # Result is asserted below.
+                    return exc
+
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                futures = (
+                    executor.submit(invoke, left),
+                    executor.submit(invoke, right),
+                )
+                return [future.result(timeout=5) for future in futures]
+
+        with tempfile.TemporaryDirectory() as raw:
+            target = Path(raw) / "same"
+            files = {"raw.bin": b"same"}
+            self.assertEqual(
+                ["CREATED", "EXISTING_IDENTICAL"],
+                sorted(run_pair(target, files, files)),
+            )
+
+        with tempfile.TemporaryDirectory() as raw:
+            target = Path(raw) / "different"
+            results = run_pair(
+                target,
+                {"raw.bin": b"left"},
+                {"raw.bin": b"right"},
+            )
+            successes = [row for row in results if isinstance(row, str)]
+            failures = [row for row in results if isinstance(row, Exception)]
+            self.assertEqual(["CREATED"], successes)
+            self.assertEqual(1, len(failures))
+            self.assertIsInstance(failures[0], CanonicalContractError)
+            self.assertIn(
+                (target / "raw.bin").read_bytes(),
+                {b"left", b"right"},
+            )
+
     def test_frozen_manifest_matches_bootstrap_catalog_exactly(self) -> None:
         frozen = load_and_verify_frozen_manifest(MANIFEST_PATH)
         bootstrap = build_canonical_manifest()

@@ -9,18 +9,23 @@ is a separate completion projection.
 from __future__ import annotations
 
 from contextlib import contextmanager
-import fcntl
 import hashlib
-import os
 from pathlib import Path, PurePosixPath
-import tempfile
 import threading
 from typing import Any, Mapping, Sequence
 
 from ..domain.contracts.canonical import (
+    CanonicalContractError,
     canonical_bytes,
     load_json_strict,
     verify_self_digest,
+)
+from ..v32_durable_json import (
+    confirm_existing_bytes,
+    confirm_existing_json,
+    ensure_directory_tree,
+    exclusive_lock_file,
+    write_once_json,
 )
 from ..domain.v32_cycle_audit_narrative import (
     DIRECTORY_DIGEST_FIELD,
@@ -75,7 +80,7 @@ class LocalV32TerminalSealStore:
             raise V32TerminalSealStoreError(
                 "V32_TERMINAL_STORE_RUN_ROOT_SYMLINK_FORBIDDEN"
             )
-        supplied.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(supplied)
         if supplied.is_symlink() or not supplied.is_dir():
             raise V32TerminalSealStoreError("V32_TERMINAL_STORE_RUN_ROOT_INVALID")
         if supplied.parent.name != "runs":
@@ -135,21 +140,13 @@ class LocalV32TerminalSealStore:
     @contextmanager
     def _lock(self):
         path = self._safe(self.control_root, ".locks/terminal-seal.lock")
-        path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(path.parent)
         key = str(path)
         with _THREAD_LOCKS_GUARD:
             thread_lock = _THREAD_LOCKS.setdefault(key, threading.RLock())
         with thread_lock:
-            with path.open("a+b") as handle:
-                if path.is_symlink():
-                    raise V32TerminalSealStoreError(
-                        "V32_TERMINAL_STORE_SYMLINK_FORBIDDEN"
-                    )
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            with exclusive_lock_file(path):
+                yield
 
     @staticmethod
     def _payload(document: Mapping[str, Any]) -> bytes:
@@ -169,46 +166,26 @@ class LocalV32TerminalSealStore:
             raise V32TerminalSealStoreError(
                 "V32_TERMINAL_STORE_DOCUMENT_NONCANONICAL"
             )
+        try:
+            confirm_existing_json(path, document)
+        except (CanonicalContractError, OSError, TypeError, ValueError) as exc:
+            raise V32TerminalSealStoreError(
+                "V32_TERMINAL_STORE_DOCUMENT_INVALID"
+            ) from exc
         return document
 
     def _write_once(
         self, root: Path, relative_ref: str, document: Mapping[str, Any]
     ) -> str:
-        payload = self._payload(document)
         target = self._safe(root, relative_ref)
-        target.parent.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(target.parent)
         target = self._safe(root, relative_ref)
-        if target.exists():
-            if target.is_symlink() or not target.is_file() or target.read_bytes() != payload:
-                raise V32TerminalSealStoreError(
-                    "V32_TERMINAL_STORE_WRITE_ONCE_CONFLICT"
-                )
-            return "EXISTING_IDENTICAL"
-        descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{target.name}.", suffix=".complete", dir=target.parent
-        )
-        temporary = Path(temporary_name)
         try:
-            with os.fdopen(descriptor, "wb") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            try:
-                os.link(temporary, target)
-            except FileExistsError as exc:
-                if target.is_file() and not target.is_symlink() and target.read_bytes() == payload:
-                    return "EXISTING_IDENTICAL"
-                raise V32TerminalSealStoreError(
-                    "V32_TERMINAL_STORE_WRITE_ONCE_RACE"
-                ) from exc
-            directory_fd = os.open(target.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
-            return "CREATED"
-        finally:
-            temporary.unlink(missing_ok=True)
+            return write_once_json(target, document)
+        except (CanonicalContractError, OSError, TypeError, ValueError) as exc:
+            raise V32TerminalSealStoreError(
+                "V32_TERMINAL_STORE_WRITE_ONCE_CONFLICT"
+            ) from exc
 
     @staticmethod
     def _binding(
@@ -532,13 +509,15 @@ class LocalV32TerminalSealStore:
                 raise V32TerminalSealStoreError(
                     "V32_TERMINAL_STORE_POINTER_INVALID"
                 ) from exc
-            active_payload_after = self._safe(
-                self.control_root, ACTIVE_POINTER_REF
-            ).read_bytes()
-            if active_payload_after != active_payload_before:
+            try:
+                confirm_existing_bytes(
+                    self._safe(self.control_root, ACTIVE_POINTER_REF),
+                    active_payload_before,
+                )
+            except (CanonicalContractError, OSError, TypeError, ValueError) as exc:
                 raise V32TerminalSealStoreError(
                     "V32_TERMINAL_STORE_ACTIVE_POINTER_MUTATED"
-                )
+                ) from exc
             return {
                 "status": "TERMINAL_SEALED",
                 "terminal_receipt_digest": receipt[

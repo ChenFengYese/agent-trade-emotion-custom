@@ -18,7 +18,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import UTC, datetime
-import fcntl
 import hashlib
 from pathlib import Path, PurePosixPath
 import re
@@ -71,6 +70,11 @@ from ..domain.contracts.canonical import (
     loads_json_strict,
     self_digest,
     verify_self_digest,
+)
+from ..v32_durable_json import (
+    confirm_existing_json,
+    ensure_directory_tree,
+    exclusive_lock_file,
     write_once_json,
 )
 from ..domain.v32_agent_lifecycle import (
@@ -131,6 +135,7 @@ from ..domain.v32_timeframe_cache import (
 )
 from .v32_current_root_agent_mailbox import (
     LocalV32CurrentRootAgentMailbox,
+    V32CurrentRootAgentMailboxStoreError,
 )
 from .v32_cycle_source_admission_store import LocalV32CycleSourceAdmissionStore
 from .v32_dynamic_store import (
@@ -773,21 +778,13 @@ class LocalV32AnalysisLane:
     @contextmanager
     def _lock(self):
         path = self._safe_path(f"{STORE_ROOT}/.locks/lane.lock")
-        path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(path.parent)
         key = str(path)
         with _THREAD_LOCKS_GUARD:
             thread_lock = _THREAD_LOCKS.setdefault(key, threading.RLock())
         with thread_lock:
-            with path.open("a+b") as handle:
-                if path.is_symlink():
-                    raise V32LocalAnalysisLaneError(
-                        "V32_LOCAL_ANALYSIS_SYMLINK_FORBIDDEN"
-                    )
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            with exclusive_lock_file(path):
+                yield
 
     def _timestamp(self, boundary: str, permit: Mapping[str, Any]) -> str:
         try:
@@ -1051,11 +1048,35 @@ class LocalV32AnalysisLane:
         return documents, bindings
 
     def _mailbox_documents(
-        self, *, run_id: str, cycle: int, stage: str
+        self,
+        *,
+        run_id: str,
+        cycle: int,
+        stage: str,
+        allow_recovery_tail: bool = False,
     ) -> Mapping[str, Any]:
         loader = getattr(self._mailbox, "load_stage_chain", None)
         if callable(loader):
-            return loader(run_id=run_id, cycle_index=cycle, stage=stage)
+            try:
+                return loader(run_id=run_id, cycle_index=cycle, stage=stage)
+            except V32CurrentRootAgentMailboxStoreError as exc:
+                if not allow_recovery_tail or str(exc) not in {
+                    "V32_MAILBOX_STORE_DELIVERY_CHAIN_INCOMPLETE",
+                    "V32_MAILBOX_STORE_CONSUMPTION_CHAIN_INCOMPLETE",
+                }:
+                    raise
+                recovery_loader = getattr(
+                    self._mailbox,
+                    "load_verified_recovery_stage_view",
+                    None,
+                )
+                if callable(recovery_loader):
+                    return recovery_loader(
+                        run_id=run_id,
+                        cycle_index=cycle,
+                        stage=stage,
+                    )
+                raise
         # Compatibility bridge for the pre-read-port mailbox.  This calls its
         # owning full-chain replay routine; it does not parse mailbox files or
         # weaken any verifier.  Remove when all supported stores expose the
@@ -1194,6 +1215,50 @@ class LocalV32AnalysisLane:
             if dynamic.get("status") != "OPEN" or dynamic.get("open_cycle_index") != cycle:
                 raise V32LocalAnalysisLaneError(
                     "V32_LOCAL_ANALYSIS_RESEARCH_SEQUENCE_INVALID"
+                )
+
+            # A process can stop after an immutable role file is fsynced but
+            # before its checkpoint binding is replaced.  Recover that exact
+            # one-file tail before source, clock, mailbox, or Agent work.  The
+            # store verifies role order and cross-document contracts and uses
+            # the predecessor checkpoint time, so this wake performs only the
+            # missing CAS and cannot invent a replacement artifact.
+            recovered_orphan = (
+                self._artifact_writer.recover_next_verified_orphan_artifact(
+                    run_id=run_id,
+                    cycle_index=cycle,
+                    expected_checkpoint_digest=dynamic[
+                        RESEARCH_CHECKPOINT_DIGEST_FIELD
+                    ],
+                )
+            )
+            if recovered_orphan is not None:
+                return self._advance(
+                    "PENDING",
+                    recovered_orphan["checkpoint"][
+                        RESEARCH_CHECKPOINT_DIGEST_FIELD
+                    ],
+                )
+
+            # If the acceptance file was attached on the preceding wake, its
+            # own accepted_at is the sealed transition time.  Finish the
+            # deterministic commit tail immediately, before replay code asks
+            # clocks to rebuild already-bound compiler artifacts.
+            acceptance_binding = self._binding_for(
+                dynamic, cycle=cycle, role="analysis_acceptance"
+            )
+            if acceptance_binding is not None:
+                acceptance = self._dynamic.load_artifact(acceptance_binding)
+                accepted = self._dynamic.recover_persisted_commit_tail(
+                    run_id=run_id,
+                    cycle_index=cycle,
+                    expected_checkpoint_digest=dynamic[
+                        RESEARCH_CHECKPOINT_DIGEST_FIELD
+                    ],
+                    recovered_at=acceptance["accepted_at"],
+                )
+                return self._advance(
+                    "PENDING", accepted[RESEARCH_CHECKPOINT_DIGEST_FIELD]
                 )
 
         # The Supervisor provenance is persisted before any external source call.
@@ -1571,7 +1636,10 @@ class LocalV32AnalysisLane:
             )
         if proposal_status == "DELIVERED":
             documents = self._mailbox_documents(
-                run_id=run_id, cycle=cycle, stage="PROPOSAL"
+                run_id=run_id,
+                cycle=cycle,
+                stage="PROPOSAL",
+                allow_recovery_tail=True,
             )
             result = self._mailbox.consume_delivery(
                 run_id=run_id,
@@ -1789,7 +1857,10 @@ class LocalV32AnalysisLane:
             )
         if selection_status == "DELIVERED":
             documents = self._mailbox_documents(
-                run_id=run_id, cycle=cycle, stage="SELECTION"
+                run_id=run_id,
+                cycle=cycle,
+                stage="SELECTION",
+                allow_recovery_tail=True,
             )
             result = self._mailbox.consume_delivery(
                 run_id=run_id,
@@ -2057,13 +2128,21 @@ class LocalV32AnalysisLane:
 
         dynamic = self._dynamic.load_checkpoint(run_id=run_id)
         if dynamic.get("accepted_analysis_cycles", 0) < cycle:
+            acceptance_binding = self._binding_for(
+                dynamic, cycle=cycle, role="analysis_acceptance"
+            )
+            recovered_at = (
+                self._dynamic.load_artifact(acceptance_binding)["accepted_at"]
+                if acceptance_binding is not None
+                else self._timestamp("RESEARCH_CYCLE_ACCEPTED", permit)
+            )
             accepted = self._dynamic.recover_persisted_commit_tail(
                 run_id=run_id,
                 cycle_index=cycle,
                 expected_checkpoint_digest=dynamic[
                     RESEARCH_CHECKPOINT_DIGEST_FIELD
                 ],
-                recovered_at=self._timestamp("RESEARCH_CYCLE_ACCEPTED", permit),
+                recovered_at=recovered_at,
             )
             return self._advance(
                 "PENDING", accepted[RESEARCH_CHECKPOINT_DIGEST_FIELD]
@@ -2109,6 +2188,12 @@ class LocalV32AnalysisLane:
             raise V32LocalAnalysisLaneError(
                 "V32_LOCAL_ANALYSIS_DURABLE_FILE_NONCANONICAL"
             )
+        try:
+            confirm_existing_json(path, document)
+        except (OSError, TypeError, ValueError) as exc:
+            raise V32LocalAnalysisLaneError(
+                "V32_LOCAL_ANALYSIS_DURABLE_FILE_INVALID"
+            ) from exc
         return document
 
     def _load_terminal(

@@ -10,19 +10,23 @@ checkpoint, and genesis receipt has been read back and replayed.
 from __future__ import annotations
 
 from contextlib import contextmanager
-import fcntl
 import hashlib
-import os
 from pathlib import Path, PurePosixPath
-import tempfile
 import threading
 from typing import Any, Mapping
 
 from ..domain.contracts.canonical import (
+    CanonicalContractError,
     canonical_bytes,
     load_json_strict,
     loads_json_strict,
     verify_self_digest,
+)
+from ..v32_durable_json import (
+    confirm_existing_bytes,
+    ensure_directory_tree,
+    exclusive_lock_file,
+    write_once_bytes,
 )
 from ..domain.v32_run_genesis import (
     GENESIS_SOURCE_SPECS,
@@ -92,7 +96,7 @@ class LocalV32RunControlStore:
         self.control_root = project / CONTROL_ROOT_RELATIVE
         if self.control_root.exists() and self.control_root.is_symlink():
             raise V32RunControlStoreError("V32_RUN_CONTROL_ROOT_SYMLINK_FORBIDDEN")
-        self.control_root.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(self.control_root)
         if self.control_root.is_symlink() or not self.control_root.is_dir():
             raise V32RunControlStoreError("V32_RUN_CONTROL_ROOT_INVALID")
         self._control_physical = self.control_root.resolve(strict=True)
@@ -157,7 +161,7 @@ class LocalV32RunControlStore:
         path = self._safe_control_path(
             f"{RUNS_ROOT_RELATIVE.as_posix()}/{run}"
         )
-        path.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(path)
         if path.is_symlink() or not path.is_dir():
             raise V32RunControlStoreError("V32_RUN_CONTROL_RUN_ROOT_INVALID")
         return path
@@ -167,21 +171,13 @@ class LocalV32RunControlStore:
         """Serialize all target-run initialization and pointer publication."""
 
         lock_path = self._safe_control_path(".locks/run-genesis.lock")
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(lock_path.parent)
         key = str(lock_path)
         with _THREAD_LOCKS_GUARD:
             thread_lock = _THREAD_LOCKS.setdefault(key, threading.RLock())
         with thread_lock:
-            with lock_path.open("a+b") as handle:
-                if lock_path.is_symlink():
-                    raise V32RunControlStoreError(
-                        "V32_RUN_CONTROL_LOCK_SYMLINK_FORBIDDEN"
-                    )
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            with exclusive_lock_file(lock_path):
+                yield
 
     @contextmanager
     def run_composition_guard(self, *, run_id: str):
@@ -198,21 +194,13 @@ class LocalV32RunControlStore:
         lock_path = self._safe_control_path(
             f".locks/run-composition/{run}.lock"
         )
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(lock_path.parent)
         key = str(lock_path)
         with _THREAD_LOCKS_GUARD:
             thread_lock = _THREAD_LOCKS.setdefault(key, threading.RLock())
         with thread_lock:
-            with lock_path.open("a+b") as handle:
-                if lock_path.is_symlink():
-                    raise V32RunControlStoreError(
-                        "V32_RUN_CONTROL_LOCK_SYMLINK_FORBIDDEN"
-                    )
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            with exclusive_lock_file(lock_path):
+                yield
 
     def _run_relative(self, run_id: str, local_ref: str) -> str:
         run = self._run_id(run_id)
@@ -222,42 +210,14 @@ class LocalV32RunControlStore:
         if not isinstance(payload, bytes):
             raise V32RunControlStoreError("V32_RUN_CONTROL_BYTES_INVALID")
         target = self._safe_control_path(relative_ref)
-        target.parent.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(target.parent)
         target = self._safe_control_path(relative_ref)
-        if target.exists():
-            if target.is_symlink() or not target.is_file() or target.read_bytes() != payload:
-                raise V32RunControlStoreError(
-                    f"V32_RUN_CONTROL_WRITE_ONCE_CONFLICT:{relative_ref}"
-                )
-            return "EXISTING_IDENTICAL"
-        descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{target.name}.", suffix=".complete", dir=target.parent
-        )
-        temporary = Path(temporary_name)
         try:
-            with os.fdopen(descriptor, "wb") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            try:
-                os.link(temporary, target)
-            except FileExistsError as exc:
-                if target.is_file() and not target.is_symlink() and target.read_bytes() == payload:
-                    return "EXISTING_IDENTICAL"
-                raise V32RunControlStoreError(
-                    f"V32_RUN_CONTROL_WRITE_ONCE_RACE:{relative_ref}"
-                ) from exc
-            directory_fd = os.open(target.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
-            return "CREATED"
-        finally:
-            try:
-                temporary.unlink()
-            except FileNotFoundError:
-                pass
+            return write_once_bytes(target, payload)
+        except (CanonicalContractError, OSError, TypeError, ValueError) as exc:
+            raise V32RunControlStoreError(
+                f"V32_RUN_CONTROL_WRITE_ONCE_CONFLICT:{relative_ref}"
+            ) from exc
 
     def _after_immutable_write(self, *, role: str, relative_ref: str) -> None:
         """Private no-op seam used only for crash-injection verification."""
@@ -273,6 +233,12 @@ class LocalV32RunControlStore:
             raise V32RunControlStoreError(
                 f"V32_RUN_CONTROL_READBACK_DRIFT:{relative_ref}"
             )
+        try:
+            confirm_existing_bytes(path, expected)
+        except (CanonicalContractError, OSError, TypeError, ValueError) as exc:
+            raise V32RunControlStoreError(
+                f"V32_RUN_CONTROL_READBACK_DRIFT:{relative_ref}"
+            ) from exc
         return payload
 
     @staticmethod
@@ -304,6 +270,12 @@ class LocalV32RunControlStore:
             verify_v32_current_run_pointer_v1(pointer)
         except (TypeError, ValueError) as exc:
             raise V32RunControlStoreError("V32_RUN_CONTROL_POINTER_INVALID") from exc
+        try:
+            confirm_existing_bytes(path, canonical_bytes(pointer) + b"\n")
+        except (CanonicalContractError, OSError, TypeError, ValueError) as exc:
+            raise V32RunControlStoreError(
+                "V32_RUN_CONTROL_POINTER_INVALID"
+            ) from exc
         return pointer
 
     def assert_pointer_available(self, *, expected_run_id: str) -> Mapping[str, Any] | None:
@@ -344,6 +316,12 @@ class LocalV32RunControlStore:
                 raise V32RunControlStoreError(
                     f"V32_RUN_CONTROL_PARTIAL_CHECKPOINT_INVALID:{role}"
                 )
+            try:
+                confirm_existing_bytes(path, canonical_bytes(document) + b"\n")
+            except (CanonicalContractError, OSError, TypeError, ValueError) as exc:
+                raise V32RunControlStoreError(
+                    f"V32_RUN_CONTROL_PARTIAL_CHECKPOINT_INVALID:{role}"
+                ) from exc
             timestamps.add(str(document["created_at"]))
         receipt_path = self._safe_control_path(
             self._run_relative(run, RUN_GENESIS_REF)
@@ -364,6 +342,14 @@ class LocalV32RunControlStore:
                 raise V32RunControlStoreError(
                     "V32_RUN_CONTROL_PARTIAL_RECEIPT_INVALID"
                 )
+            try:
+                confirm_existing_bytes(
+                    receipt_path, canonical_bytes(receipt) + b"\n"
+                )
+            except (CanonicalContractError, OSError, TypeError, ValueError) as exc:
+                raise V32RunControlStoreError(
+                    "V32_RUN_CONTROL_PARTIAL_RECEIPT_INVALID"
+                ) from exc
             timestamps.add(str(receipt["created_at"]))
         if len(timestamps) > 1:
             raise V32RunControlStoreError(
@@ -405,18 +391,19 @@ class LocalV32RunControlStore:
         run = self._run_id(run_id)
         authority_copies: dict[str, Mapping[str, Any]] = {}
         for spec in GENESIS_SOURCE_SPECS:
-            authority_copies[spec.role] = load_json_strict(
-                self._safe_control_path(self._run_relative(run, spec.local_ref))
-            )
-        timeframe = load_json_strict(
-            self._safe_control_path(self._run_relative(run, INITIAL_TIMEFRAME_REF))
-        )
-        checkpoints = {
-            role: load_json_strict(
-                self._safe_control_path(self._run_relative(run, spec[0]))
-            )
-            for role, spec in REVISION_ZERO_SPECS.items()
-        }
+            relative_ref = self._run_relative(run, spec.local_ref)
+            document = load_json_strict(self._safe_control_path(relative_ref))
+            self._read_exact(relative_ref, canonical_bytes(document) + b"\n")
+            authority_copies[spec.role] = document
+        timeframe_ref = self._run_relative(run, INITIAL_TIMEFRAME_REF)
+        timeframe = load_json_strict(self._safe_control_path(timeframe_ref))
+        self._read_exact(timeframe_ref, canonical_bytes(timeframe) + b"\n")
+        checkpoints: dict[str, Mapping[str, Any]] = {}
+        for role, spec in REVISION_ZERO_SPECS.items():
+            relative_ref = self._run_relative(run, spec[0])
+            document = load_json_strict(self._safe_control_path(relative_ref))
+            self._read_exact(relative_ref, canonical_bytes(document) + b"\n")
+            checkpoints[role] = document
         return authority_copies, timeframe, checkpoints
 
     def replay_published_genesis(
@@ -457,7 +444,10 @@ class LocalV32RunControlStore:
             )
             if (
                 local_path.is_symlink()
-                or local_path.read_bytes() != source_payload
+                or self._read_exact(
+                    self._run_relative(run, spec.local_ref), source_payload
+                )
+                != source_payload
                 or authority_copies[spec.role] != dict(projection[spec.role])
             ):
                 raise V32RunControlStoreError(
@@ -478,7 +468,8 @@ class LocalV32RunControlStore:
             raise V32RunControlStoreError(
                 "V32_RUN_CONTROL_GENESIS_REPLAY_INVALID"
             ) from exc
-        receipt_payload = receipt_path.read_bytes()
+        self._read_exact(receipt_ref, canonical_bytes(receipt) + b"\n")
+        receipt_payload = canonical_bytes(receipt) + b"\n"
         receipt_binding = self._binding(
             relative_ref=receipt_ref,
             document=receipt,

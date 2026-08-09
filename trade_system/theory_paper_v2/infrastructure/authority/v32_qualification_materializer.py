@@ -22,6 +22,10 @@ from ...domain.contracts.canonical import (
     load_json_strict,
     loads_json_strict,
     verify_self_digest,
+)
+from ...v32_durable_json import (
+    confirm_existing_json,
+    ensure_directory_tree,
     write_once_json,
 )
 from ...domain.governance.v32_authorization import (
@@ -40,7 +44,9 @@ from ...domain.v32_agent_lifecycle import (
     build_v32_agent_input_context_v1,
     build_v32_selection_canonical_packet_v1,
 )
-from ...domain.v32_current_root_agent_mailbox import CHECKPOINT_DIGEST_FIELD as MAILBOX_DIGEST_FIELD
+from ...domain.v32_current_root_agent_mailbox import (
+    CHECKPOINT_DIGEST_FIELD as MAILBOX_DIGEST_FIELD,
+)
 from ...domain.v32_cycle_source_admission import (
     ACTIVE_AUTHORITY_PROJECTION_DIGEST_FIELD,
     GOVERNING_AUTHORITY_DIGEST_FIELD,
@@ -53,6 +59,7 @@ from ...domain.v32_qualification_monitor_probe import build_v32_qualification_mo
 from ...infrastructure.v32_analysis_material_adapter import LocalV32AnalysisMaterialAdapter
 from ...infrastructure.v32_current_root_agent_mailbox import (
     LocalV32CurrentRootAgentMailbox,
+    V32CurrentRootAgentMailboxStoreError,
 )
 from ...infrastructure.v32_cycle_source_admission_store import LocalV32CycleSourceAdmissionStore
 from ...infrastructure.v32_public_evidence_verifier import V32InfrastructurePublicEvidenceVerifier
@@ -141,11 +148,11 @@ class LocalV32QualificationMaterialStore:
             raise V32QualificationMaterializerError("V32_QUALIFICATION_MATERIAL_ROOT_INVALID")
         self.root_relative_ref = relative.as_posix()
         self.root = self.project_root.joinpath(*relative.parts)
-        self.root.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(self.root)
         if self.root.is_symlink():
             raise V32QualificationMaterializerError("V32_QUALIFICATION_MATERIAL_ROOT_INVALID")
         self.roles = self.root / STORE_ROOT / "roles"
-        self.roles.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(self.roles)
 
     def _path(self, role: str) -> Path:
         if not isinstance(role, str) or not role or any(char not in "abcdefghijklmnopqrstuvwxyz0123456789_-" for char in role):
@@ -164,6 +171,12 @@ class LocalV32QualificationMaterialStore:
         if path.read_bytes() != canonical_bytes(document) + b"\n":
             raise V32QualificationMaterializerError("V32_QUALIFICATION_MATERIAL_BYTES_INVALID")
         verify_self_digest(document, field)
+        try:
+            confirm_existing_json(path, document)
+        except (OSError, TypeError, ValueError) as exc:
+            raise V32QualificationMaterializerError(
+                "V32_QUALIFICATION_MATERIAL_BYTES_INVALID"
+            ) from exc
         return document
 
     def binding(self, role: str) -> Mapping[str, str]:
@@ -177,7 +190,9 @@ class LocalV32QualificationMaterialStore:
             "schema_id": str(document["schema_id"]),
             "digest_field": field,
             "semantic_digest": str(document[field]),
-            "physical_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "physical_sha256": hashlib.sha256(
+                canonical_bytes(dict(document)) + b"\n"
+            ).hexdigest(),
         }
 
     def persist(self, role: str, document: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -187,6 +202,7 @@ class LocalV32QualificationMaterialStore:
             existing = self.load(role)
             if existing != dict(document):
                 raise V32QualificationMaterializerError("V32_QUALIFICATION_MATERIAL_CONFLICT")
+            confirm_existing_json(path, document)
             return {"state_changed": False, "role": role, "binding": self.binding(role)}
         write_once_json(path, document)
         return {"state_changed": True, "role": role, "binding": self.binding(role)}
@@ -527,7 +543,19 @@ class LocalV32QualificationMaterializer:
             return {"status": "PENDING", "boundary_kind": "QUALIFICATION_PROPOSAL_ENQUEUED", "state_changed": True, "observed_state_digest": result["checkpoint"][MAILBOX_DIGEST_FIELD]}
         if proposal_status in {"REQUESTED", "CLAIMED"}:
             return {"status": "AWAITING_AGENT", "boundary_kind": "NO_ADVANCE_AWAITING_PROPOSAL", "state_changed": False, "observed_state_digest": mailbox_checkpoint[MAILBOX_DIGEST_FIELD]}
-        proposal_chain = self.mailbox.load_stage_chain(run_id=run_id, cycle_index=1, stage="PROPOSAL")
+        try:
+            proposal_chain = self.mailbox.load_stage_chain(
+                run_id=run_id, cycle_index=1, stage="PROPOSAL"
+            )
+        except V32CurrentRootAgentMailboxStoreError as exc:
+            if proposal_status != "DELIVERED" or str(exc) not in {
+                "V32_MAILBOX_STORE_DELIVERY_CHAIN_INCOMPLETE",
+                "V32_MAILBOX_STORE_CONSUMPTION_CHAIN_INCOMPLETE",
+            }:
+                raise
+            proposal_chain = self.mailbox.load_verified_recovery_stage_view(
+                run_id=run_id, cycle_index=1, stage="PROPOSAL"
+            )
         if proposal_status == "DELIVERED":
             self._phase("MAILBOX_WRITE:PROPOSAL_CONSUME")
             result = self.mailbox.consume_delivery(
@@ -608,7 +636,19 @@ class LocalV32QualificationMaterializer:
             return {"status": "PENDING", "boundary_kind": "QUALIFICATION_SELECTION_ENQUEUED", "state_changed": True, "observed_state_digest": result["checkpoint"][MAILBOX_DIGEST_FIELD]}
         if selection_status in {"REQUESTED", "CLAIMED"}:
             return {"status": "AWAITING_AGENT", "boundary_kind": "NO_ADVANCE_AWAITING_SELECTION", "state_changed": False, "observed_state_digest": mailbox_checkpoint[MAILBOX_DIGEST_FIELD]}
-        selection_chain = self.mailbox.load_stage_chain(run_id=run_id, cycle_index=1, stage="SELECTION")
+        try:
+            selection_chain = self.mailbox.load_stage_chain(
+                run_id=run_id, cycle_index=1, stage="SELECTION"
+            )
+        except V32CurrentRootAgentMailboxStoreError as exc:
+            if selection_status != "DELIVERED" or str(exc) not in {
+                "V32_MAILBOX_STORE_DELIVERY_CHAIN_INCOMPLETE",
+                "V32_MAILBOX_STORE_CONSUMPTION_CHAIN_INCOMPLETE",
+            }:
+                raise
+            selection_chain = self.mailbox.load_verified_recovery_stage_view(
+                run_id=run_id, cycle_index=1, stage="SELECTION"
+            )
         if selection_status == "DELIVERED":
             self._phase("MAILBOX_WRITE:SELECTION_CONSUME")
             result = self.mailbox.consume_delivery(

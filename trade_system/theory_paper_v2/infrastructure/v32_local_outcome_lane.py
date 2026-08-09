@@ -17,7 +17,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import UTC, datetime
-import fcntl
 import hashlib
 from pathlib import Path, PurePosixPath
 import re
@@ -31,6 +30,11 @@ from ..domain.contracts.canonical import (
     load_json_strict,
     self_digest,
     verify_self_digest,
+)
+from ..v32_durable_json import (
+    confirm_existing_json,
+    ensure_directory_tree,
+    exclusive_lock_file,
     write_once_json,
 )
 from ..domain.v32_outcome_tick import (
@@ -219,22 +223,14 @@ class LocalV32OutcomeLane:
     @contextmanager
     def _lock(self):
         path = self._safe_path(f"{STORE_ROOT}/.locks/lane.lock")
-        path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_directory_tree(path.parent)
         path = self._safe_path(f"{STORE_ROOT}/.locks/lane.lock")
         key = str(path)
         with _THREAD_LOCKS_GUARD:
             thread_lock = _THREAD_LOCKS.setdefault(key, threading.RLock())
         with thread_lock:
-            with path.open("a+b") as handle:
-                if path.is_symlink():
-                    raise V32LocalOutcomeLaneError(
-                        "V32_LOCAL_OUTCOME_SYMLINK_FORBIDDEN"
-                    )
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            with exclusive_lock_file(path):
+                yield
 
     @staticmethod
     def _permit_identity(permit: Mapping[str, Any]) -> tuple[str, str, int]:
@@ -348,6 +344,7 @@ class LocalV32OutcomeLane:
                 raise V32LocalOutcomeLaneError(
                     "V32_LOCAL_OUTCOME_DURABLE_FILE_NONCANONICAL"
                 )
+            confirm_existing_json(path, document)
         except (OSError, TypeError, ValueError) as exc:
             if isinstance(exc, V32LocalOutcomeLaneError):
                 raise

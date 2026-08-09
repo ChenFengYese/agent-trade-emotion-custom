@@ -8,6 +8,9 @@ from unittest import mock
 
 from tests import test_theory_paper_v2_v32_agent_lifecycle as lifecycle_fixture
 from trade_system.theory_paper_v2.domain import v32_agent_lifecycle as lifecycle
+from trade_system.theory_paper_v2.domain import (
+    v32_current_root_agent_mailbox as presentation,
+)
 from trade_system.theory_paper_v2.domain.contracts.canonical import (
     canonical_bytes,
     self_digest,
@@ -33,6 +36,12 @@ from trade_system.theory_paper_v2.domain.v32_context_compaction import (
 )
 from trade_system.theory_paper_v2.domain.v32_current_root_agent_mailbox import (
     CHECKPOINT_DIGEST_FIELD,
+    build_v32_current_codex_presentation_envelope_v1,
+    build_v32_current_root_agent_mailbox_claim_v1,
+    build_v32_current_root_agent_mailbox_request_v1,
+    claim_v32_current_root_agent_mailbox_request_v1,
+    open_v32_current_root_agent_mailbox_request_v1,
+    verify_v32_current_codex_presentation_envelope_v1,
 )
 from trade_system.theory_paper_v2.infrastructure.v32_current_root_agent_mailbox import (
     LocalV32CurrentRootAgentMailbox,
@@ -116,7 +125,7 @@ class V32LosslessAgentDeliveryTests(unittest.TestCase):
         if len(cls.package["shards"]) < 2:
             raise AssertionError("fixture must exercise ordered multi-shard delivery")
         with mock.patch.object(
-            lifecycle, "MAX_PROPOSAL_CANONICAL_PACKET_BYTES", 2_048
+            lifecycle, "MAX_AGENT_INPUT_CONTEXT_CANONICAL_BYTES", 300 * 1024
         ):
             cls.context = build_v32_agent_input_context_v1(
                 agent_stage="PROPOSAL",
@@ -156,6 +165,100 @@ class V32LosslessAgentDeliveryTests(unittest.TestCase):
             self.packet,
         )
 
+    def test_production_presentation_cap_rejects_before_mailbox_write(self) -> None:
+        with TemporaryDirectory() as temporary:
+            mailbox = LocalV32CurrentRootAgentMailbox(Path(temporary))
+            checkpoint = mailbox.initialize_checkpoint(
+                mailbox_id=f"mailbox::{self.packet['run_id']}::0001",
+                run_id=self.packet["run_id"],
+                cycle_index=1,
+                created_at=NOW,
+            )
+            with self.assertRaisesRegex(
+                ValueError, "V32_MAILBOX_STORE_INLINE_ONLY"
+            ):
+                mailbox.enqueue_request(
+                    run_id=self.packet["run_id"],
+                    cycle_index=1,
+                    expected_checkpoint_digest=checkpoint[
+                        CHECKPOINT_DIGEST_FIELD
+                    ],
+                    agent_input_context=self.context,
+                    agent_input_context_binding=self.context_binding,
+                    reserved_at="2026-08-07T00:16:05Z",
+                    lossless_context_package=self.package,
+                )
+            after = mailbox.load_checkpoint(
+                run_id=self.packet["run_id"], cycle_index=1
+            )
+            self.assertEqual(after, checkpoint)
+            self.assertFalse(any(Path(temporary).rglob("request.json")))
+            self.assertFalse(any(Path(temporary).rglob("input-material")))
+
+    def test_owning_verifier_requires_the_complete_sharded_package(self) -> None:
+        with self.assertRaisesRegex(
+            ValueError, "V32_AGENT_INPUT_DURABLE_ORIGINAL_REQUIRED"
+        ):
+            verify_v32_agent_input_context_v1(self.context)
+
+    def test_unqualified_sharded_domain_presentation_is_mechanically_lossless(self) -> None:
+        with TemporaryDirectory() as temporary:
+            mailbox = LocalV32CurrentRootAgentMailbox(Path(temporary))
+            checkpoint = mailbox.initialize_checkpoint(
+                mailbox_id=f"mailbox::{self.packet['run_id']}::0001",
+                run_id=self.packet["run_id"],
+                cycle_index=1,
+                created_at=NOW,
+            )
+            request = build_v32_current_root_agent_mailbox_request_v1(
+                mailbox_id=checkpoint["mailbox_id"],
+                agent_input_context=self.context,
+                agent_input_context_binding=self.context_binding,
+                reserved_at="2026-08-07T00:16:05Z",
+            )
+            opened_checkpoint = open_v32_current_root_agent_mailbox_request_v1(
+                checkpoint=checkpoint,
+                request=request,
+            )
+            claim = build_v32_current_root_agent_mailbox_claim_v1(
+                request=request,
+                claimed_at="2026-08-07T00:16:10Z",
+            )
+            claimed_checkpoint = claim_v32_current_root_agent_mailbox_request_v1(
+                checkpoint=opened_checkpoint,
+                request=request,
+                claim=claim,
+            )
+            # This deliberately raises the cap only around a pure domain
+            # mechanics check.  The production mailbox above remains
+            # INLINE_ONLY and never accepts this object.
+            with mock.patch.object(
+                presentation,
+                "MAX_CURRENT_CODEX_PRESENTATION_CANONICAL_BYTES",
+                32 * 1024 * 1024,
+            ):
+                envelope = build_v32_current_codex_presentation_envelope_v1(
+                    mailbox_checkpoint=claimed_checkpoint,
+                    request=request,
+                    claim=claim,
+                    lossless_context_package=self.package,
+                    control_context={
+                        "presentation_kind": "MAILBOX_AGENT_CLAIM",
+                        "stage": "PROPOSAL",
+                        "stage_status": "CLAIMED",
+                        "next_action": "CURRENT_ROOT_CODEX_SUBMIT_DELIVERY",
+                    },
+                )
+                verify_v32_current_codex_presentation_envelope_v1(envelope)
+            self.assertEqual(
+                envelope["input_document_representation"],
+                "SHARDED_PACKAGE_DOCUMENTS_ONCE",
+            )
+            self.assertEqual(
+                canonical_bytes(envelope).count(canonical_bytes(self.packet)),
+                1,
+            )
+
     def test_omitted_reordered_or_tampered_shards_fail_closed(self) -> None:
         omitted = deepcopy(self.package)
         omitted["shards"].pop()
@@ -190,91 +293,6 @@ class V32LosslessAgentDeliveryTests(unittest.TestCase):
             verify_v32_agent_input_context_v1(
                 self.context, lossless_context_package=tampered
             )
-
-    def test_mailbox_persists_and_replays_one_exact_ordered_attempt(self) -> None:
-        with TemporaryDirectory() as temporary:
-            mailbox = LocalV32CurrentRootAgentMailbox(Path(temporary))
-            checkpoint = mailbox.initialize_checkpoint(
-                mailbox_id=f"mailbox::{self.packet['run_id']}::0001",
-                run_id=self.packet["run_id"],
-                cycle_index=1,
-                created_at=NOW,
-            )
-            opened = mailbox.enqueue_request(
-                run_id=self.packet["run_id"],
-                cycle_index=1,
-                expected_checkpoint_digest=checkpoint[CHECKPOINT_DIGEST_FIELD],
-                agent_input_context=self.context,
-                agent_input_context_binding=self.context_binding,
-                reserved_at="2026-08-07T00:16:05Z",
-                lossless_context_package=self.package,
-            )
-            pending = mailbox.next_pending_request(
-                run_id=self.packet["run_id"], cycle_index=1
-            )
-            self.assertEqual(
-                pending["ordered_agent_input_delivery_units"],
-                opened["ordered_agent_input_delivery_units"],
-            )
-            self.assertEqual(
-                len(pending["ordered_agent_input_delivery_units"]),
-                2 + len(self.package["shards"]),
-            )
-            claimed = mailbox.claim_request(
-                run_id=self.packet["run_id"],
-                cycle_index=1,
-                stage="PROPOSAL",
-                expected_checkpoint_digest=opened["checkpoint"][
-                    CHECKPOINT_DIGEST_FIELD
-                ],
-                claimed_at="2026-08-07T00:16:10Z",
-            )
-            delivered = mailbox.submit_delivery(
-                run_id=self.packet["run_id"],
-                cycle_index=1,
-                stage="PROPOSAL",
-                expected_checkpoint_digest=claimed["checkpoint"][
-                    CHECKPOINT_DIGEST_FIELD
-                ],
-                delivered_at="2026-08-07T00:16:20Z",
-                payload_utf8='{"stage":"PROPOSAL","result":"complete"}',
-            )
-            consumed = mailbox.consume_delivery(
-                run_id=self.packet["run_id"],
-                cycle_index=1,
-                stage="PROPOSAL",
-                expected_checkpoint_digest=delivered["checkpoint"][
-                    CHECKPOINT_DIGEST_FIELD
-                ],
-                consumed_at="2026-08-07T00:16:30Z",
-            )
-            replay = mailbox.load_stage_chain(
-                run_id=self.packet["run_id"],
-                cycle_index=1,
-                stage="PROPOSAL",
-            )
-            self.assertEqual(replay["stage_status"], "CONSUMED")
-            self.assertEqual(
-                replay["canonical_packet_original"], self.packet
-            )
-            self.assertEqual(replay["lossless_context_package"], self.package)
-            self.assertEqual(
-                replay["ordered_agent_input_delivery_units"],
-                pending["ordered_agent_input_delivery_units"],
-            )
-            self.assertEqual(
-                replay["agent_consumption"], consumed["agent_consumption"]
-            )
-            self.assertTrue(
-                replay["agent_consumption"]["complete_ordered_input_consumed"]
-            )
-            self.assertEqual(
-                consumed["checkpoint"]["stage_states"]["PROPOSAL"][
-                    "attempt_count"
-                ],
-                1,
-            )
-
 
 if __name__ == "__main__":
     unittest.main()
