@@ -19,10 +19,11 @@ import urllib.parse
 import urllib.request
 
 from ..application.v32_public_evidence_port import OKX_PUBLIC_HOST
-
-
-V32_PUBLIC_HTTPS_ROUTE_POLICY_ID = (
-    "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_NON_CREDENTIAL_NO_REDIRECT_V2"
+from ..domain.v32_runtime_support_contracts import (
+    V32_PUBLIC_HTTPS_ROUTE_POLICY_ID,
+    V32_PUBLIC_REQUEST_HEADER_POLICY_ID,
+    V32_PUBLIC_REQUEST_HEADERS,
+    V32_PUBLIC_REQUEST_HEADERS_DIGEST,
 )
 
 _FORBIDDEN_REQUEST_HEADERS = frozenset(
@@ -108,6 +109,30 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class _FrozenHttpsProxyHandler(urllib.request.ProxyHandler):
+    """Apply one validated proxy in the protocol chain without re-bypass."""
+
+    def __init__(self, *, scheme: str, authority: str) -> None:
+        self._frozen_scheme = scheme
+        self._frozen_authority = authority
+        super().__init__({"https": f"{scheme}://{authority}"})
+
+    def proxy_open(self, request, proxy, proxy_type):  # noqa: ANN001
+        if (
+            proxy_type != "https"
+            or request.type != "https"
+            or request.host != OKX_PUBLIC_HOST
+            or getattr(request, "_tunnel_host", None) is not None
+            or proxy
+            != f"{self._frozen_scheme}://{self._frozen_authority}"
+        ):
+            raise V32PublicHttpsRouteError(
+                "V32_PUBLIC_HTTPS_ROUTE_CONFIGURATION_INVALID"
+            )
+        request.set_proxy(self._frozen_authority, self._frozen_scheme)
+        return None
+
+
 ProxySupplier = Callable[[], Mapping[str, str]]
 BypassChecker = Callable[[str], bool]
 
@@ -121,7 +146,12 @@ def _public_okx_request(request: urllib.request.Request) -> None:
         raise V32PublicHttpsRouteError(
             "V32_PUBLIC_HTTPS_TARGET_INVALID"
         ) from None
-    headers = {name.casefold() for name, _ in request.header_items()}
+    header_rows = tuple(
+        sorted(
+            (name.casefold(), value)
+            for name, value in request.header_items()
+        )
+    )
     if (
         request.get_method() != "GET"
         or parsed.scheme != "https"
@@ -131,11 +161,28 @@ def _public_okx_request(request: urllib.request.Request) -> None:
         or parsed.password is not None
         or parsed.fragment
         or parsed.path not in _ALLOWED_OKX_PUBLIC_PATHS
-        or headers & _FORBIDDEN_REQUEST_HEADERS
+        or len(header_rows) != len(V32_PUBLIC_REQUEST_HEADERS)
+        or header_rows != V32_PUBLIC_REQUEST_HEADERS
+        or {name for name, _ in header_rows} & _FORBIDDEN_REQUEST_HEADERS
         or request.host != parsed.netloc
         or getattr(request, "_tunnel_host", None) is not None
     ):
         raise V32PublicHttpsRouteError("V32_PUBLIC_HTTPS_TARGET_INVALID")
+
+
+def build_v32_public_get_request_v1(url: str) -> urllib.request.Request:
+    """Build the only V3.2 public GET shape; no caller headers are accepted."""
+
+    request = urllib.request.Request(
+        url,
+        method="GET",
+        headers={
+            "Accept": "application/json",
+            "User-Agent": "agent-trade-emotion-v3.2-public-research/1.0",
+        },
+    )
+    _public_okx_request(request)
+    return request
 
 
 def _validated_https_proxy(
@@ -227,12 +274,16 @@ class V32SystemPublicHttpsOpener:
             proxy_target = _validated_https_proxy(
                 proxies, bypass_checker=self._bypass_checker
             )
-            # ProxyHandler normally re-reads the process-wide no_proxy state
-            # on every request and can silently fall back to direct.  Resolve
-            # that policy exactly once above, then use an empty handler and
-            # apply the already-validated CONNECT target explicitly in open().
+            proxy_handler: urllib.request.ProxyHandler
+            if proxy_target is None:
+                proxy_handler = urllib.request.ProxyHandler({})
+            else:
+                scheme, authority = proxy_target
+                proxy_handler = _FrozenHttpsProxyHandler(
+                    scheme=scheme, authority=authority
+                )
             self._opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({}),
+                proxy_handler,
                 _NoRedirect(),
                 urllib.request.HTTPSHandler(),
             )
@@ -255,15 +306,16 @@ class V32SystemPublicHttpsOpener:
         ):
             raise V32PublicHttpsRouteError("V32_PUBLIC_HTTPS_TIMEOUT_INVALID")
         opener = self._resolve()
-        if self._proxy_target is not None:
-            scheme, authority = self._proxy_target
-            request.set_proxy(authority, scheme)
         return opener.open(request, timeout=float(timeout))
 
 
 __all__ = [
     "V32_PUBLIC_HTTPS_ROUTE_POLICY_ID",
+    "V32_PUBLIC_REQUEST_HEADER_POLICY_ID",
+    "V32_PUBLIC_REQUEST_HEADERS",
+    "V32_PUBLIC_REQUEST_HEADERS_DIGEST",
     "V32PublicHttpsRouteError",
     "V32SystemPublicHttpsOpener",
+    "build_v32_public_get_request_v1",
     "classify_v32_public_https_failure_v1",
 ]

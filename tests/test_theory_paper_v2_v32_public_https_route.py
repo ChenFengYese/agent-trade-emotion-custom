@@ -8,8 +8,12 @@ import urllib.request
 
 from trade_system.theory_paper_v2.infrastructure.v32_public_https_route import (
     V32_PUBLIC_HTTPS_ROUTE_POLICY_ID,
+    V32_PUBLIC_REQUEST_HEADER_POLICY_ID,
+    V32_PUBLIC_REQUEST_HEADERS_DIGEST,
     V32PublicHttpsRouteError,
     V32SystemPublicHttpsOpener,
+    _FrozenHttpsProxyHandler,
+    build_v32_public_get_request_v1,
     classify_v32_public_https_failure_v1,
 )
 
@@ -33,12 +37,15 @@ class V32PublicHttpsRouteTests(unittest.TestCase):
         return urllib.request.Request(
             url,
             method="GET",
-            headers=headers or {"Accept": "application/json"},
+            headers=headers or {
+                "Accept": "application/json",
+                "User-Agent": "agent-trade-emotion-v3.2-public-research/1.0",
+            },
         )
 
     def test_direct_and_noncredential_system_proxy_are_single_frozen_routes(self):
         self.assertEqual(
-            "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_NON_CREDENTIAL_NO_REDIRECT_V2",
+            "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_FIXED_HEADERS_NON_CREDENTIAL_NO_REDIRECT_V3",
             V32_PUBLIC_HTTPS_ROUTE_POLICY_ID,
         )
         cases = (
@@ -66,19 +73,25 @@ class V32PublicHttpsRouteTests(unittest.TestCase):
                         V32_PUBLIC_HTTPS_ROUTE_POLICY_ID,
                         route.route_policy_id,
                     )
+                    handlers = build.call_args.args
                     if proxies:
-                        self.assertEqual(
-                            "openapi.okx.com", underlying.requests[0]._tunnel_host
+                        self.assertIsInstance(
+                            handlers[0], _FrozenHttpsProxyHandler
                         )
-                        self.assertEqual(
-                            "127.0.0.1:8080", underlying.requests[0].host
-                        )
+                        chained = self.request()
+                        handlers[0].https_open(chained)
+                        self.assertEqual("openapi.okx.com", chained._tunnel_host)
+                        self.assertEqual("127.0.0.1:8080", chained.host)
                     else:
-                        self.assertIsNone(underlying.requests[0]._tunnel_host)
+                        self.assertIsInstance(
+                            handlers[0], urllib.request.ProxyHandler
+                        )
 
     def test_proxy_route_does_not_recheck_global_bypass_after_resolution(self):
         underlying = _Underlying()
-        with patch("urllib.request.build_opener", return_value=underlying), patch(
+        with patch(
+            "urllib.request.build_opener", return_value=underlying
+        ) as build, patch(
             "urllib.request.proxy_bypass",
             side_effect=AssertionError("global bypass must not be consulted"),
         ):
@@ -88,7 +101,55 @@ class V32PublicHttpsRouteTests(unittest.TestCase):
             )
             route.open(self.request(), timeout=10)
         self.assertEqual(1, underlying.calls)
-        self.assertEqual("openapi.okx.com", underlying.requests[0]._tunnel_host)
+        handler = build.call_args.args[0]
+        chained = self.request()
+        handler.https_open(chained)
+        self.assertEqual("openapi.okx.com", chained._tunnel_host)
+
+    def test_fixed_headers_and_caller_injection_fail_before_network(self):
+        request = build_v32_public_get_request_v1(URL)
+        self.assertEqual(
+            {
+                "accept": "application/json",
+                "user-agent": "agent-trade-emotion-v3.2-public-research/1.0",
+            },
+            {name.casefold(): value for name, value in request.header_items()},
+        )
+        self.assertEqual(
+            "V32_FIXED_PUBLIC_RESEARCH_JSON_REQUEST_HEADERS_V1",
+            V32_PUBLIC_REQUEST_HEADER_POLICY_ID,
+        )
+        self.assertRegex(V32_PUBLIC_REQUEST_HEADERS_DIGEST, r"^[0-9a-f]{64}$")
+        invalid_headers = (
+            {"Accept": "application/json"},
+            {
+                "Accept": "application/json",
+                "User-Agent": "rotating-identity/9.9",
+            },
+            {
+                "Accept": "application/json",
+                "User-Agent": "agent-trade-emotion-v3.2-public-research/1.0",
+                "Cookie": "forbidden",
+            },
+            {
+                "Accept": "application/json",
+                "User-Agent": "agent-trade-emotion-v3.2-public-research/1.0",
+                "OK-ACCESS-KEY": "forbidden",
+            },
+        )
+        for headers in invalid_headers:
+            with self.subTest(headers=tuple(headers)), patch(
+                "urllib.request.build_opener"
+            ) as build:
+                route = V32SystemPublicHttpsOpener(
+                    proxy_supplier=lambda: {},
+                    bypass_checker=lambda _host: False,
+                )
+                with self.assertRaisesRegex(
+                    V32PublicHttpsRouteError, "TARGET_INVALID"
+                ):
+                    route.open(self.request(headers=headers), timeout=10)
+                self.assertEqual(0, build.call_count)
 
     def test_plain_and_percent_encoded_proxy_userinfo_fail_before_network(self):
         secrets = (

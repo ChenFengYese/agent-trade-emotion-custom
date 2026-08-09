@@ -15,6 +15,7 @@ from typing import Any, Mapping
 
 from ..contracts.canonical import self_digest, verify_self_digest
 from .v32_qualification_identity import (
+    FAILED_V32_OPENAPI_ROUTE_QUALIFICATION_RUN_ID,
     FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID,
     TOMBSTONED_V32_RUN_IDS,
     V32QualificationIdentityError,
@@ -152,6 +153,17 @@ FAILED_PUBLIC_SOURCE_SUBJECT_DIGESTS = {
     "Q7": "0c83a7d87074b98a84c8d35c21f08be92a7f236960987dce145ec8c743f205ff",
     "Q8": "b20ee91ccedef5ec4261f7ccbe84eeaccbd2ab37cca816fcd23b830648c92ea6",
 }
+FAILED_OPENAPI_ROUTE_SUBJECT_DIGESTS = {
+    "Q0": "08260604940763f0fd48e5166dee11681eebc3d94f338982d4b0ac2cf98395a9",
+    "Q1": "777c2578dde311752bc71eff9104fd07e1369a976b5d5c60cd682b1e2d22ceab",
+    "Q2": "8efbf49206c22d091e5797eddc0d00b3c7c5c79b3dcde83d04a370b1133f9134",
+    "Q3": "a1a9416a44af9f9c064476aa8bed5506f2d9341beea21cfee028e5c3dfe6e661",
+    "Q4": "717851d39f8f1d81858676fb0a58cd6c3615506a736e8c563f4db47870a4c66e",
+    "Q5": "e6bc642a0fbaadaf923dacdaf851aa164a9bdf07763359dadd609ed75bfdda27",
+    "Q6": "cf871f85837cb5ff7f9ade030511327df1038c65401804c97fc671347e87e50a",
+    "Q7": "6b48c69a27934500132b60d46cdcc703ccbdba81c52f0442d61025aee87f6531",
+    "Q8": "d28b834294ec10bf9d459904e56840f8e1b7b4980e3f48fe29a2b334252f5eda",
+}
 _FAILED_SUBJECT_DIGESTS_BY_QUALIFICATION_RUN_ID = {
     # The first failed qualification used the earlier pre-network closure.
     # The second reached its sole public request and is frozen separately.
@@ -160,6 +172,9 @@ _FAILED_SUBJECT_DIGESTS_BY_QUALIFICATION_RUN_ID = {
     ),
     FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID: (
         FAILED_PUBLIC_SOURCE_SUBJECT_DIGESTS
+    ),
+    FAILED_V32_OPENAPI_ROUTE_QUALIFICATION_RUN_ID: (
+        FAILED_OPENAPI_ROUTE_SUBJECT_DIGESTS
     ),
 }
 
@@ -463,6 +478,7 @@ __all__ = [
     "GATE_ANCHOR_ROLES",
     "GATE_IDS",
     "GATE_IMPLEMENTATION_PATHS",
+    "FAILED_OPENAPI_ROUTE_SUBJECT_DIGESTS",
     "FAILED_PUBLIC_SOURCE_SUBJECT_DIGESTS",
     "FAILED_PRE_NETWORK_SUBJECT_DIGESTS",
     "PRODUCTION_ROOT_PATHS",

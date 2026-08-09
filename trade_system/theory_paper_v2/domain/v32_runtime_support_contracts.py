@@ -10,8 +10,9 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any, Mapping
 
-from .contracts.canonical import self_digest, verify_self_digest
+from .contracts.canonical import canonical_digest, self_digest, verify_self_digest
 from .governance.v32_qualification_identity import (
+    FAILED_V32_OPENAPI_ROUTE_TARGET_RUN_ID,
     FAILED_V32_PUBLIC_SOURCE_TARGET_RUN_ID,
     FAILED_V32_TARGET_RUN_ID,
 )
@@ -22,8 +23,9 @@ CLOCK_SCHEMA_ID = "theory_paper_v32_clock_and_tick_policy_v1"
 CLOCK_DIGEST_FIELD = "clock_policy_digest"
 OUTCOME_ADAPTER_SCHEMA_ID = "theory_paper_v32_public_outcome_adapter_contract_v1"
 OUTCOME_ADAPTER_DIGEST_FIELD = "outcome_adapter_contract_digest"
-OUTCOME_ADAPTER_ID = "V32_OKX_PUBLIC_MARK_RAW_CAPTURE_OPENAPI_V2"
+OUTCOME_ADAPTER_ID = "V32_OKX_PUBLIC_MARK_RAW_CAPTURE_OPENAPI_V3"
 _LEGACY_OUTCOME_ADAPTER_ID = "V32_OKX_PUBLIC_MARK_RAW_CAPTURE_V1"
+_LEGACY_OPENAPI_OUTCOME_ADAPTER_ID = "V32_OKX_PUBLIC_MARK_RAW_CAPTURE_OPENAPI_V2"
 _LEGACY_FAILED_OUTCOME_ADAPTER_DIGESTS = {
     FAILED_V32_TARGET_RUN_ID: (
         "02901f1890e9a0d767dee0c2e617e6e043141a3c395d74461ea8dc8281850280"
@@ -32,6 +34,27 @@ _LEGACY_FAILED_OUTCOME_ADAPTER_DIGESTS = {
         "263617002199443eaa02a2f3ea744c121a4df0423c8fd086a5c2f8e701db81e1"
     ),
 }
+_LEGACY_FAILED_OPENAPI_OUTCOME_ADAPTER_DIGESTS = {
+    FAILED_V32_OPENAPI_ROUTE_TARGET_RUN_ID: (
+        "5043c16dcc9bd6147aaa35fd60579b5fe80069120f22e8f9358d10ac848657e5"
+    ),
+}
+V32_PUBLIC_HTTPS_ROUTE_POLICY_ID = (
+    "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_FIXED_HEADERS_NON_CREDENTIAL_NO_REDIRECT_V3"
+)
+V32_PUBLIC_REQUEST_HEADER_POLICY_ID = (
+    "V32_FIXED_PUBLIC_RESEARCH_JSON_REQUEST_HEADERS_V1"
+)
+V32_PUBLIC_REQUEST_HEADERS = (
+    ("accept", "application/json"),
+    ("user-agent", "agent-trade-emotion-v3.2-public-research/1.0"),
+)
+V32_PUBLIC_REQUEST_HEADERS_DIGEST = canonical_digest(
+    {
+        "schema_id": "theory_paper_v32_public_request_headers_v1",
+        "headers": [list(row) for row in V32_PUBLIC_REQUEST_HEADERS],
+    }
+)
 MAX_PROVIDER_CLOCK_AHEAD_MILLISECONDS = 5000
 ANALYSIS_INTERVAL_SECONDS = 900
 MAX_ANALYSIS_SUBSTAGES_PER_WAKE = 64
@@ -215,6 +238,16 @@ def build_v32_public_outcome_adapter_contract_v1(
                 "redirect_allowed": False,
                 "alternate_host_or_venue_fallback": False,
                 "timeout_seconds": 15,
+                "route_policy_id": V32_PUBLIC_HTTPS_ROUTE_POLICY_ID,
+                "header_policy_id": V32_PUBLIC_REQUEST_HEADER_POLICY_ID,
+                "normalized_headers": {
+                    key: value for key, value in V32_PUBLIC_REQUEST_HEADERS
+                },
+                "normalized_headers_digest": (
+                    V32_PUBLIC_REQUEST_HEADERS_DIGEST
+                ),
+                "caller_header_injection_allowed": False,
+                "proxy_identity_rotation_allowed": False,
             },
             "response": {
                 "maximum_bytes": 1048576,
@@ -253,17 +286,27 @@ def verify_v32_public_outcome_adapter_contract_v1(
         raise V32RuntimeSupportContractError("V32_ADAPTER_DOCUMENT_INVALID")
     try:
         supplied = verify_self_digest(document, OUTCOME_ADAPTER_DIGEST_FIELD)
-        if document.get("adapter_id") == _LEGACY_OUTCOME_ADAPTER_ID:
+        if document.get("adapter_id") in {
+            _LEGACY_OUTCOME_ADAPTER_ID,
+            _LEGACY_OPENAPI_OUTCOME_ADAPTER_ID,
+        }:
             request = document.get("request")
-            expected_digest = _LEGACY_FAILED_OUTCOME_ADAPTER_DIGESTS.get(
-                document.get("run_scope_id")
+            legacy_openapi = (
+                document.get("adapter_id")
+                == _LEGACY_OPENAPI_OUTCOME_ADAPTER_ID
             )
+            expected_digest = (
+                _LEGACY_FAILED_OPENAPI_OUTCOME_ADAPTER_DIGESTS
+                if legacy_openapi
+                else _LEGACY_FAILED_OUTCOME_ADAPTER_DIGESTS
+            ).get(document.get("run_scope_id"))
             if (
                 document.get("schema_id") != OUTCOME_ADAPTER_SCHEMA_ID
                 or document.get("schema_version") != SCHEMA_VERSION
                 or expected_digest is None
                 or not isinstance(request, Mapping)
-                or request.get("host") != "www.okx.com"
+                or request.get("host")
+                != ("openapi.okx.com" if legacy_openapi else "www.okx.com")
                 or supplied != expected_digest
             ):
                 raise V32RuntimeSupportContractError(
@@ -300,6 +343,10 @@ __all__ = [
     "OUTCOME_ADAPTER_DIGEST_FIELD",
     "OUTCOME_ADAPTER_ID",
     "OUTCOME_ADAPTER_SCHEMA_ID",
+    "V32_PUBLIC_HTTPS_ROUTE_POLICY_ID",
+    "V32_PUBLIC_REQUEST_HEADER_POLICY_ID",
+    "V32_PUBLIC_REQUEST_HEADERS",
+    "V32_PUBLIC_REQUEST_HEADERS_DIGEST",
     "MAX_PROVIDER_CLOCK_AHEAD_MILLISECONDS",
     "MIDDLE_PHASE_BUDGET_SECONDS",
     "PRE_PROPOSAL_PHASE_BUDGET_SECONDS",

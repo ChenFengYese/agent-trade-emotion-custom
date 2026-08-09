@@ -11,7 +11,6 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any, Callable, Mapping
 import urllib.error
-import urllib.request
 
 from ..domain.v32_outcome_tick import (
     V32PublicTransportUnavailableError,
@@ -24,6 +23,7 @@ from ..domain.v32_qualification_monitor_probe import (
 from .fresh_market.binance_usdm import HttpCapture, PublicHttpTransport
 from .v32_public_https_route import (
     V32SystemPublicHttpsOpener,
+    build_v32_public_get_request_v1,
     classify_v32_public_https_failure_v1,
 )
 
@@ -68,14 +68,7 @@ class _V32OpenApiPublicHttpTransport:
             raise V32OkxPublicOutcomeAdapterError(
                 "V32_OKX_CAPTURE_TRANSPORT_CONTRACT_INVALID"
             )
-        request = urllib.request.Request(
-            url,
-            method="GET",
-            headers={
-                "Accept": "application/json",
-                "User-Agent": "agent-trade-emotion-v32-public-research/2.0",
-            },
-        )
+        request = build_v32_public_get_request_v1(url)
 
         def capture(response: Any) -> HttpCapture:
             body = response.read(self._max_response_bytes + 1)

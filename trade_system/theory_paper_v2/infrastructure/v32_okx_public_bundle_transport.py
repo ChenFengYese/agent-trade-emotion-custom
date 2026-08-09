@@ -31,7 +31,9 @@ from .v32_public_source_collector import (
     V32PublicComponentRawSinkError,
 )
 from .v32_public_https_route import (
+    V32_PUBLIC_HTTPS_ROUTE_POLICY_ID,
     V32SystemPublicHttpsOpener,
+    build_v32_public_get_request_v1,
     classify_v32_public_https_failure_v1,
 )
 
@@ -274,14 +276,7 @@ class V32OkxPublicBundleTransport:
             raise V32OkxPublicBundleTransportError(
                 "V32_OKX_TRANSPORT_ENDPOINT_INVALID"
             )
-        request = urllib.request.Request(
-            url,
-            method="GET",
-            headers={
-                "Accept": "application/json",
-                "User-Agent": "agent-trade-emotion-v32-public-research/1.0",
-            },
-        )
+        request = build_v32_public_get_request_v1(url)
         response_present = False
         response_body: bytes | None = None
         http_status: int | None = None
@@ -296,6 +291,13 @@ class V32OkxPublicBundleTransport:
                 "INJECTED_PUBLIC_OPENER_NO_ROUTE_CLAIM",
             )
         )
+        if route_policy_id not in {
+            V32_PUBLIC_HTTPS_ROUTE_POLICY_ID,
+            "INJECTED_PUBLIC_OPENER_NO_ROUTE_CLAIM",
+        }:
+            raise V32OkxPublicBundleTransportError(
+                "V32_OKX_TRANSPORT_ROUTE_POLICY_INVALID"
+            )
         try:
             with self._opener.open(request, timeout=self._timeout) as response:
                 response_present = True

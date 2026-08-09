@@ -81,7 +81,7 @@ class ResponseFailureBundleTransport:
                     response_received_at=component["response_received_at"],
                     capture_completed_at=component["response_received_at"],
                     route_policy_id=(
-                        "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_NON_CREDENTIAL_NO_REDIRECT_V2"
+                        "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_FIXED_HEADERS_NON_CREDENTIAL_NO_REDIRECT_V3"
                     ),
                 )
             )

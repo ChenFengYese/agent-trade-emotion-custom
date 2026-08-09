@@ -19,6 +19,10 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import (
 from trade_system.theory_paper_v2.domain.v32_cycle_source_admission import (
     build_v32_active_authority_projection,
 )
+from trade_system.theory_paper_v2.domain.v32_runtime_support_contracts import (
+    V32_PUBLIC_REQUEST_HEADER_POLICY_ID,
+    V32_PUBLIC_REQUEST_HEADERS_DIGEST,
+)
 from trade_system.theory_paper_v2.domain.v31_sentiment_native_projection_v2 import (
     build_v31_native_sentiment_source_registry,
     verify_v31_native_sentiment_source_registry,
@@ -377,7 +381,7 @@ class BundleTransport:
                             component["error_code"],
                         ],
                         route_policy_id=(
-                            "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_NON_CREDENTIAL_NO_REDIRECT_V2"
+                            "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_FIXED_HEADERS_NON_CREDENTIAL_NO_REDIRECT_V3"
                         ),
                         attempt_number=1,
                         retry_allowed=False,
@@ -397,7 +401,7 @@ class BundleTransport:
                     response_received_at=component["response_received_at"],
                     capture_completed_at=component["response_received_at"],
                     route_policy_id=(
-                        "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_NON_CREDENTIAL_NO_REDIRECT_V2"
+                        "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_FIXED_HEADERS_NON_CREDENTIAL_NO_REDIRECT_V3"
                     ),
                 )
             )
@@ -425,7 +429,7 @@ class TypedBodyFailureTransport:
             response_received_at=ts(BASE + timedelta(seconds=3)),
             capture_completed_at=ts(BASE + timedelta(seconds=3)),
             route_policy_id=(
-                "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_NON_CREDENTIAL_NO_REDIRECT_V2"
+                "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_FIXED_HEADERS_NON_CREDENTIAL_NO_REDIRECT_V3"
             ),
         )
         error = OSError("V32_OKX_TRANSPORT_SERVER_TIME_RESPONSE_INVALID")
@@ -445,7 +449,7 @@ class TypedBodyFailureTransport:
             "body_present": True,
             "http_status": 503,
             "route_policy_id": (
-                "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_NON_CREDENTIAL_NO_REDIRECT_V2"
+                "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_FIXED_HEADERS_NON_CREDENTIAL_NO_REDIRECT_V3"
             ),
             "failure_codes": [
                 "V32_OKX_TRANSPORT_SERVER_TIME_RESPONSE_INVALID",
@@ -551,7 +555,7 @@ class RaisingReader:
 
 class OneOutcomeOpener:
     route_policy_id = (
-        "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_NON_CREDENTIAL_NO_REDIRECT_V2"
+        "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_FIXED_HEADERS_NON_CREDENTIAL_NO_REDIRECT_V3"
     )
 
     def __init__(self, outcome) -> None:
@@ -705,6 +709,14 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
             self.assertEqual(1, sealed_capture["attempt_number"])
             self.assertFalse(sealed_capture["retry_allowed"])
             self.assertFalse(sealed_capture["executable"])
+            self.assertEqual(
+                V32_PUBLIC_REQUEST_HEADER_POLICY_ID,
+                sealed_capture["request_header_policy_id"],
+            )
+            self.assertEqual(
+                V32_PUBLIC_REQUEST_HEADERS_DIGEST,
+                sealed_capture["request_headers_digest"],
+            )
         self.assertLess(raw_index, capture_index)
         replay = verify_durable_v32_public_source_qualification(
             store=store,
@@ -786,6 +798,14 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
             self.assertFalse(receipt["body_present"])
             self.assertIsNone(receipt["http_status"])
             self.assertIsNone(receipt["response_final_url"])
+            self.assertEqual(
+                V32_PUBLIC_REQUEST_HEADER_POLICY_ID,
+                receipt["request_header_policy_id"],
+            )
+            self.assertEqual(
+                V32_PUBLIC_REQUEST_HEADERS_DIGEST,
+                receipt["request_headers_digest"],
+            )
         verify_durable_v32_public_source_qualification(
             store=store,
             qualification_id="q-unknown-optional",
@@ -1165,6 +1185,25 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
         self.assertIsNone(receipt["failure_raw_binding"])
         self.assertIsNone(receipt["response_final_url"])
         self.assertFalse(receipt["credential_data_accessed"])
+        self.assertEqual(
+            V32_PUBLIC_REQUEST_HEADER_POLICY_ID,
+            receipt["request_header_policy_id"],
+        )
+        self.assertEqual(
+            V32_PUBLIC_REQUEST_HEADERS_DIGEST,
+            receipt["request_headers_digest"],
+        )
+        for field, forged_value in (
+            ("request_header_policy_id", "V32_FORGED_HEADER_POLICY"),
+            ("request_headers_digest", "f" * 64),
+        ):
+            forged = deepcopy(receipt)
+            forged[field] = forged_value
+            forged = self_digest(forged, TRANSPORT_FAILURE_DIGEST_FIELD)
+            with self.subTest(field=field), self.assertRaises(
+                V32PublicSourceCollectorError
+            ):
+                verify_v32_public_source_transport_failure_v1(forged)
         self.assertLess(
             store.writes.index(
                 "qualifications/q-transport-failure/attempt-reservation.json"
@@ -1626,7 +1665,7 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
                     response_received_at=ts(BASE + timedelta(seconds=3)),
                     capture_completed_at=ts(BASE + timedelta(seconds=2)),
                     route_policy_id=(
-                        "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_NON_CREDENTIAL_NO_REDIRECT_V2"
+                        "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_FIXED_HEADERS_NON_CREDENTIAL_NO_REDIRECT_V3"
                     ),
                 )
                 raise AssertionError("unreachable")

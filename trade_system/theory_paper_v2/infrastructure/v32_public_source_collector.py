@@ -38,7 +38,12 @@ from ..domain.v31_sentiment_native_projection_v2 import (
     build_v31_native_sentiment_source_registry,
     verify_v31_native_sentiment_source_registry,
 )
+from ..domain.v32_runtime_support_contracts import (
+    V32_PUBLIC_REQUEST_HEADER_POLICY_ID,
+    V32_PUBLIC_REQUEST_HEADERS_DIGEST,
+)
 from ..domain.governance.v32_qualification_identity import (
+    FAILED_V32_OPENAPI_ROUTE_QUALIFICATION_RUN_ID,
     FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID,
 )
 from ..domain.v32_cycle_source_admission import (
@@ -169,19 +174,19 @@ TRANSPORT_FAILURE_SCHEMA_ID = (
     "theory_paper_v32_public_source_transport_failure_v1"
 )
 TRANSPORT_FAILURE_DIGEST_FIELD = "public_source_transport_failure_digest"
-TRANSPORT_FAILURE_SCHEMA_VERSION = "1.1.0"
+TRANSPORT_FAILURE_SCHEMA_VERSION = "1.2.0"
 COMPONENT_CAPTURE_SCHEMA_ID = (
     "theory_paper_v32_public_component_capture_v1"
 )
 COMPONENT_CAPTURE_DIGEST_FIELD = "public_component_capture_digest"
-COMPONENT_CAPTURE_SCHEMA_VERSION = "1.1.0"
+COMPONENT_CAPTURE_SCHEMA_VERSION = "1.2.0"
 COMPONENT_NO_RESPONSE_FAILURE_SCHEMA_ID = (
     "theory_paper_v32_public_component_no_response_failure_v1"
 )
 COMPONENT_NO_RESPONSE_FAILURE_DIGEST_FIELD = (
     "public_component_no_response_failure_digest"
 )
-COMPONENT_NO_RESPONSE_FAILURE_SCHEMA_VERSION = "1.1.0"
+COMPONENT_NO_RESPONSE_FAILURE_SCHEMA_VERSION = "1.2.0"
 
 # The only www/V1 evidence that remains readable was sealed by the permanently
 # failed 2026-08-08 public-source qualification.  Active builders never emit
@@ -198,6 +203,18 @@ _LEGACY_COMPONENT_CAPTURE_DIGEST = (
 )
 _LEGACY_TRANSPORT_FAILURE_DIGEST = (
     "9e5ec7cd1902f9d7e51b29556c984144deb0367260ff04ba6ae1475374a7a304"
+)
+_LEGACY_OPENAPI_FAILED_PUBLIC_SOURCE_QUALIFICATION_ID = (
+    f"{FAILED_V32_OPENAPI_ROUTE_QUALIFICATION_RUN_ID}:public-source"
+)
+_LEGACY_OPENAPI_ROUTE_POLICY_ID = (
+    "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_NON_CREDENTIAL_NO_REDIRECT_V2"
+)
+_LEGACY_OPENAPI_COMPONENT_CAPTURE_DIGEST = (
+    "1f9579b30e0083f11f3825d8bf613f63e4013330cfe1c9a7e9fd5d82e71ae6b8"
+)
+_LEGACY_OPENAPI_TRANSPORT_FAILURE_DIGEST = (
+    "20a937621f1c32c0f941cdcb2aec16e652e6bdd14259ba615cb5c7fd0fbc6175"
 )
 
 OKX_INSTRUMENT_ID = "BTC-USDT-SWAP"
@@ -458,6 +475,8 @@ _TRANSPORT_FAILURE_FIELDS = frozenset(
         "response_final_url",
         "failure_codes",
         "route_policy_id",
+        "request_header_policy_id",
+        "request_headers_digest",
         "failure_raw_binding",
         "attempt_number",
         "retry_allowed",
@@ -490,6 +509,8 @@ _COMPONENT_CAPTURE_FIELDS = frozenset(
         "attempt_number",
         "retry_allowed",
         "route_policy_id",
+        "request_header_policy_id",
+        "request_headers_digest",
         "source_scope",
         "external_execution_authority",
         "executable",
@@ -520,6 +541,8 @@ _COMPONENT_NO_RESPONSE_FAILURE_FIELDS = frozenset(
         "attempt_number",
         "retry_allowed",
         "route_policy_id",
+        "request_header_policy_id",
+        "request_headers_digest",
         "source_scope",
         "transport_locality",
         "public_data_only",
@@ -1067,6 +1090,8 @@ def build_v32_public_component_capture_v1(
             "attempt_number": 1,
             "retry_allowed": False,
             "route_policy_id": route_policy_id,
+            "request_header_policy_id": V32_PUBLIC_REQUEST_HEADER_POLICY_ID,
+            "request_headers_digest": V32_PUBLIC_REQUEST_HEADERS_DIGEST,
             "source_scope": SOURCE_SCOPE,
             "external_execution_authority": "NONE_LOCAL_SIMULATION",
             "executable": False,
@@ -1081,6 +1106,34 @@ def build_v32_public_component_capture_v1(
 def verify_v32_public_component_capture_v1(
     document: Mapping[str, Any],
 ) -> str:
+    if isinstance(document, Mapping):
+        try:
+            historical = verify_self_digest(
+                document, COMPONENT_CAPTURE_DIGEST_FIELD
+            )
+        except (TypeError, ValueError):
+            historical = None
+        if historical in {
+            _LEGACY_COMPONENT_CAPTURE_DIGEST,
+            _LEGACY_OPENAPI_COMPONENT_CAPTURE_DIGEST,
+        }:
+            if (
+                document.get("qualification_id")
+                == _LEGACY_FAILED_PUBLIC_SOURCE_QUALIFICATION_ID
+                and document.get("schema_version") == "1.0.0"
+                and document.get("base_url") == _LEGACY_OKX_PUBLIC_BASE_URL
+                and document.get("route_policy_id") == _LEGACY_ROUTE_POLICY_ID
+                and historical == _LEGACY_COMPONENT_CAPTURE_DIGEST
+            ) or (
+                document.get("qualification_id")
+                == _LEGACY_OPENAPI_FAILED_PUBLIC_SOURCE_QUALIFICATION_ID
+                and document.get("schema_version") == "1.1.0"
+                and document.get("base_url") == OKX_PUBLIC_BASE_URL
+                and document.get("route_policy_id")
+                == _LEGACY_OPENAPI_ROUTE_POLICY_ID
+                and historical == _LEGACY_OPENAPI_COMPONENT_CAPTURE_DIGEST
+            ):
+                return historical
     if not isinstance(document, Mapping) or set(document) != _COMPONENT_CAPTURE_FIELDS:
         raise V32PublicSourceCollectorError(
             "V32_PUBLIC_COMPONENT_CAPTURE_INVALID"
@@ -1089,18 +1142,6 @@ def verify_v32_public_component_capture_v1(
         supplied = verify_self_digest(
             document, COMPONENT_CAPTURE_DIGEST_FIELD
         )
-        if document.get("schema_version") == "1.0.0":
-            if (
-                document.get("qualification_id")
-                != _LEGACY_FAILED_PUBLIC_SOURCE_QUALIFICATION_ID
-                or document.get("base_url") != _LEGACY_OKX_PUBLIC_BASE_URL
-                or document.get("route_policy_id") != _LEGACY_ROUTE_POLICY_ID
-                or supplied != _LEGACY_COMPONENT_CAPTURE_DIGEST
-            ):
-                raise V32PublicSourceCollectorError(
-                    "V32_PUBLIC_COMPONENT_CAPTURE_INVALID"
-                )
-            return supplied
         rebuilt = build_v32_public_component_capture_v1(
             qualification_id=document["qualification_id"],
             component_id=document["component_id"],
@@ -1218,6 +1259,8 @@ def build_v32_public_component_no_response_failure_v1(
             "attempt_number": 1,
             "retry_allowed": False,
             "route_policy_id": route_policy_id,
+            "request_header_policy_id": V32_PUBLIC_REQUEST_HEADER_POLICY_ID,
+            "request_headers_digest": V32_PUBLIC_REQUEST_HEADERS_DIGEST,
             "source_scope": SOURCE_SCOPE,
             "transport_locality": "LOCAL_PUBLIC_HTTPS_TRANSPORT",
             "public_data_only": True,
@@ -1654,6 +1697,8 @@ def build_v32_public_source_transport_failure_v1(
             "response_final_url": response_final_url,
             "failure_codes": codes,
             "route_policy_id": route_policy_id,
+            "request_header_policy_id": V32_PUBLIC_REQUEST_HEADER_POLICY_ID,
+            "request_headers_digest": V32_PUBLIC_REQUEST_HEADERS_DIGEST,
             "failure_raw_binding": binding,
             "attempt_number": 1,
             "retry_allowed": False,
@@ -1671,26 +1716,44 @@ def build_v32_public_source_transport_failure_v1(
 def verify_v32_public_source_transport_failure_v1(
     document: Mapping[str, Any],
 ) -> str:
+    if isinstance(document, Mapping):
+        try:
+            historical = verify_self_digest(
+                document, TRANSPORT_FAILURE_DIGEST_FIELD
+            )
+        except (TypeError, ValueError):
+            historical = None
+        if historical in {
+            _LEGACY_TRANSPORT_FAILURE_DIGEST,
+            _LEGACY_OPENAPI_TRANSPORT_FAILURE_DIGEST,
+        }:
+            if (
+                document.get("qualification_id")
+                == _LEGACY_FAILED_PUBLIC_SOURCE_QUALIFICATION_ID
+                and document.get("run_id")
+                == FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID
+                and document.get("schema_version") == "1.0.0"
+                and document.get("base_url") == _LEGACY_OKX_PUBLIC_BASE_URL
+                and document.get("route_policy_id") == _LEGACY_ROUTE_POLICY_ID
+                and historical == _LEGACY_TRANSPORT_FAILURE_DIGEST
+            ) or (
+                document.get("qualification_id")
+                == _LEGACY_OPENAPI_FAILED_PUBLIC_SOURCE_QUALIFICATION_ID
+                and document.get("run_id")
+                == FAILED_V32_OPENAPI_ROUTE_QUALIFICATION_RUN_ID
+                and document.get("schema_version") == "1.1.0"
+                and document.get("base_url") == OKX_PUBLIC_BASE_URL
+                and document.get("route_policy_id")
+                == _LEGACY_OPENAPI_ROUTE_POLICY_ID
+                and historical == _LEGACY_OPENAPI_TRANSPORT_FAILURE_DIGEST
+            ):
+                return historical
     if not isinstance(document, Mapping) or set(document) != _TRANSPORT_FAILURE_FIELDS:
         raise V32PublicSourceCollectorError(
             "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_INVALID"
         )
     try:
         supplied = verify_self_digest(document, TRANSPORT_FAILURE_DIGEST_FIELD)
-        if document.get("schema_version") == "1.0.0":
-            if (
-                document.get("qualification_id")
-                != _LEGACY_FAILED_PUBLIC_SOURCE_QUALIFICATION_ID
-                or document.get("run_id")
-                != FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID
-                or document.get("base_url") != _LEGACY_OKX_PUBLIC_BASE_URL
-                or document.get("route_policy_id") != _LEGACY_ROUTE_POLICY_ID
-                or supplied != _LEGACY_TRANSPORT_FAILURE_DIGEST
-            ):
-                raise V32PublicSourceCollectorError(
-                    "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_INVALID"
-                )
-            return supplied
         rebuilt = build_v32_public_source_transport_failure_v1(
             qualification_id=document["qualification_id"],
             run_id=document["run_id"],
@@ -1788,6 +1851,10 @@ def verify_durable_v32_public_source_transport_failure_v1(
             or capture["request_started_at"]
             != document["request_started_at"]
             or capture["route_policy_id"] != document["route_policy_id"]
+            or capture.get("request_header_policy_id")
+            != document.get("request_header_policy_id")
+            or capture.get("request_headers_digest")
+            != document.get("request_headers_digest")
             or _time(
                 capture["capture_completed_at"],
                 "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_CAPTURE_TIME_INVALID",
