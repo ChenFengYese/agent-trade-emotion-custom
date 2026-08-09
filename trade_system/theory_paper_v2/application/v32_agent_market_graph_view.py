@@ -3,10 +3,11 @@
 The durable store and cycle acceptance retain and replay every full upstream
 artifact.  The Agent receives this non-lossy *decision-facing* projection
 instead of the cumulative multi-megabyte graph: exact closed bars, every
-current non-bar datum, source and axis claim ceilings, every citable evidence
-digest with its complete dependency closure and first-availability time, and a
-summary of the current graph delta.  Nothing is truncated.  A view that cannot
-fit the frozen byte budget fails closed.
+current non-bar datum, source and axis claim ceilings, and every citable
+evidence digest with first availability, full dependency groups, exact owning
+closure digest and counts.  Full closure lists remain in the verified registry
+and are rebuilt by this owning Application verifier.  A view that cannot fit
+the frozen byte budget fails closed.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from ..domain.v32_agent_market_graph_view import (
     SCHEMA_VERSION,
     VIEW_POLICY,
     V32AgentMarketGraphViewError,
+    project_v32_agent_market_graph_closure_record_v1,
     seal_v32_agent_market_graph_view_v1,
     verify_v32_agent_market_graph_view_intrinsic_v1,
 )
@@ -145,28 +147,35 @@ def build_v32_agent_market_graph_view_v1(
                 raise V32AgentMarketGraphViewError(
                     "V32_AGENT_MARKET_GRAPH_VIEW_CLOSURE_MISSING"
                 )
-            evidence_records.append(
-                {
-                    "evidence_digest": evidence_digest,
-                    "available_at": availability[evidence_digest],
-                    "closure_status": "BUNDLE_ROOT_NO_GRAPH_NODE",
-                    "evidence_refs": ["analysis:public-market-bundle"],
-                    "node_ids": [],
-                    "association_ids": [],
-                    "dependency_group_ids": [],
-                }
-            )
-            continue
-        evidence_records.append(
-            {
+            expanded = {
                 "evidence_digest": evidence_digest,
                 "available_at": availability[evidence_digest],
-                "closure_status": "VERIFIED_COMPLETE_GRAPH_CLOSURE",
-                "evidence_refs": list(closure["evidence_refs"]),
-                "node_ids": list(closure["node_ids"]),
-                "association_ids": list(closure["association_ids"]),
-                "dependency_group_ids": list(closure["dependency_group_ids"]),
+                "closure_status": "BUNDLE_ROOT_NO_GRAPH_NODE",
+                "evidence_refs": ["analysis:public-market-bundle"],
+                "node_ids": [],
+                "association_ids": [],
+                "dependency_group_ids": [],
             }
+            evidence_records.append(
+                project_v32_agent_market_graph_closure_record_v1(expanded)
+            )
+            continue
+        expanded = {
+            "evidence_digest": evidence_digest,
+            "available_at": availability[evidence_digest],
+            "closure_status": "VERIFIED_COMPLETE_GRAPH_CLOSURE",
+            "evidence_refs": list(closure["evidence_refs"]),
+            "node_ids": list(closure["node_ids"]),
+            "association_ids": list(closure["association_ids"]),
+            "dependency_group_ids": list(closure["dependency_group_ids"]),
+        }
+        evidence_records.append(
+            project_v32_agent_market_graph_closure_record_v1(
+                expanded,
+                exact_closure_digest=closure[
+                    "evidence_dependency_closure_digest"
+                ],
+            )
         )
 
     events_by_component = {

@@ -9,7 +9,12 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from .contracts.canonical import canonical_bytes, self_digest, verify_self_digest
+from .contracts.canonical import (
+    canonical_bytes,
+    canonical_digest,
+    self_digest,
+    verify_self_digest,
+)
 
 
 class V32AgentMarketGraphViewError(ValueError):
@@ -18,10 +23,13 @@ class V32AgentMarketGraphViewError(ValueError):
 
 SCHEMA_ID = "theory_paper_v32_agent_market_graph_view_v1"
 DIGEST_FIELD = "agent_market_graph_view_digest"
-SCHEMA_VERSION = "1.0.0"
+SCHEMA_VERSION = "1.1.0"
 
-# Measured 2026-08-07 formal fixture: 124,937 canonical bytes for 20 exact
-# bars per timeframe.  256 KiB also fits the frozen 96-bar request ceiling.
+# The inline view remains hard-capped at 256 KiB.  Large decision-irrelevant
+# closure lists remain in the verified owning graph registry; the Agent view
+# carries their exact semantic digest and counts plus every dependency group.
+# Full Application replay rebuilds the index from that registry.  The complete
+# packet still uses lossless shards if its independent ceiling is exceeded.
 MAX_CANONICAL_BYTES = 256 * 1024
 
 VIEW_POLICY = {
@@ -29,7 +37,12 @@ VIEW_POLICY = {
     "non_bar_datums": "EXACT_ALL_CURRENT_NO_TRUNCATION",
     "claim_ceilings": "ALL_CURRENT_SOURCE_EVENTS_AND_AXES",
     "evidence_closure": (
-        "ALL_AGENT_CITABLE_SOURCE_EVENTS_NON_BAR_DATUMS_AXES_AND_BUNDLE_ROOT"
+        "ALL_AGENT_CITABLE_EVIDENCE_DIGESTS_AVAILABILITY_STATUS_FULL_"
+        "DEPENDENCY_GROUPS_EXACT_CLOSURE_DIGEST_AND_COUNTS"
+    ),
+    "owning_closure_lists": (
+        "FULL_EVIDENCE_REFS_NODE_IDS_AND_ASSOCIATION_IDS_RETAINED_IN_"
+        "VERIFIED_GRAPH_REGISTRY_AND_EXACTLY_REBUILT_BY_OWNING_VERIFIER"
     ),
     "bar_citation": (
         "EXACT_BARS_CITE_THEIR_OFFICIAL_CANDLE_RESPONSE_EVENT_NOT_PER_FIELD_NODES"
@@ -76,6 +89,19 @@ _EVIDENCE_RECORD_FIELDS = frozenset(
         "evidence_digest",
         "available_at",
         "closure_status",
+        "dependency_group_ids",
+        "evidence_ref_count",
+        "node_id_count",
+        "association_id_count",
+        "dependency_group_id_count",
+        "exact_closure_digest",
+    }
+)
+_EXPANDED_EVIDENCE_RECORD_FIELDS = frozenset(
+    {
+        "evidence_digest",
+        "available_at",
+        "closure_status",
         "evidence_refs",
         "node_ids",
         "association_ids",
@@ -113,6 +139,93 @@ _UPSTREAM_DIGEST_FIELDS = frozenset(
         "pit_evidence_availability_registry_digest",
     }
 )
+
+
+def project_v32_agent_market_graph_closure_record_v1(
+    expanded_record: Mapping[str, Any],
+    *,
+    exact_closure_digest: str | None = None,
+) -> dict[str, Any]:
+    """Project one full owning closure into a bounded, tamper-evident index."""
+
+    if not isinstance(expanded_record, Mapping) or set(expanded_record) != (
+        _EXPANDED_EVIDENCE_RECORD_FIELDS
+    ):
+        raise V32AgentMarketGraphViewError(
+            "V32_AGENT_MARKET_GRAPH_VIEW_CLOSURE_INVALID"
+        )
+    row = dict(expanded_record)
+    for field in (
+        "evidence_refs",
+        "node_ids",
+        "association_ids",
+        "dependency_group_ids",
+    ):
+        value = row[field]
+        if not isinstance(value, list) or any(
+            not isinstance(item, str) or not item for item in value
+        ):
+            raise V32AgentMarketGraphViewError(
+                "V32_AGENT_MARKET_GRAPH_VIEW_CLOSURE_INVALID"
+            )
+    digest = (
+        canonical_digest(row)
+        if exact_closure_digest is None
+        else exact_closure_digest
+    )
+    if (
+        not isinstance(digest, str)
+        or len(digest) != 64
+        or set(digest) - set("0123456789abcdef")
+    ):
+        raise V32AgentMarketGraphViewError(
+            "V32_AGENT_MARKET_GRAPH_VIEW_CLOSURE_INVALID"
+        )
+    return {
+        "evidence_digest": row["evidence_digest"],
+        "available_at": row["available_at"],
+        "closure_status": row["closure_status"],
+        "dependency_group_ids": list(row["dependency_group_ids"]),
+        "evidence_ref_count": len(row["evidence_refs"]),
+        "node_id_count": len(row["node_ids"]),
+        "association_id_count": len(row["association_ids"]),
+        "dependency_group_id_count": len(row["dependency_group_ids"]),
+        "exact_closure_digest": digest,
+    }
+
+
+def _valid_closure_index_record(value: Any) -> bool:
+    if not isinstance(value, Mapping) or set(value) != _EVIDENCE_RECORD_FIELDS:
+        return False
+    groups = value.get("dependency_group_ids")
+    counts = (
+        value.get("evidence_ref_count"),
+        value.get("node_id_count"),
+        value.get("association_id_count"),
+        value.get("dependency_group_id_count"),
+    )
+    digests = (value.get("evidence_digest"), value.get("exact_closure_digest"))
+    return bool(
+        isinstance(value.get("available_at"), str)
+        and value["available_at"]
+        and value.get("closure_status")
+        in {"VERIFIED_COMPLETE_GRAPH_CLOSURE", "BUNDLE_ROOT_NO_GRAPH_NODE"}
+        and isinstance(groups, list)
+        and all(isinstance(group, str) and group for group in groups)
+        and all(
+            not isinstance(count, bool)
+            and isinstance(count, int)
+            and count >= 0
+            for count in counts
+        )
+        and value.get("dependency_group_id_count") == len(groups)
+        and all(
+            isinstance(digest, str)
+            and len(digest) == 64
+            and set(digest) <= set("0123456789abcdef")
+            for digest in digests
+        )
+    )
 
 
 def seal_v32_agent_market_graph_view_v1(
@@ -168,7 +281,7 @@ def verify_v32_agent_market_graph_view_intrinsic_v1(
         or not isinstance(document.get("canonical_payload_bytes"), int)
         or document["canonical_payload_bytes"] > MAX_CANONICAL_BYTES
         or any(
-            not isinstance(row, Mapping) or set(row) != _EVIDENCE_RECORD_FIELDS
+            not _valid_closure_index_record(row)
             for row in document.get("citable_evidence_records", ())
         )
         or any(
@@ -200,6 +313,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "VIEW_POLICY",
     "V32AgentMarketGraphViewError",
+    "project_v32_agent_market_graph_closure_record_v1",
     "seal_v32_agent_market_graph_view_v1",
     "verify_v32_agent_market_graph_view_intrinsic_v1",
 ]

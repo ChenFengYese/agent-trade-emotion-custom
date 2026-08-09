@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -21,11 +22,21 @@ from trade_system.theory_paper_v2.application.v32_actual_capability_qualificatio
     V32ActualCapabilityQualificationControllerError,
     advance_v32_actual_capability_qualification_controller_once,
     build_v32_actual_capability_controller_genesis_v1,
+    stable_v32_materialization_failure_codes_v1,
 )
 from trade_system.theory_paper_v2.application.v32_outcome_tick_composition import (
     initialize_v32_outcome_tick_runtime,
 )
-from trade_system.theory_paper_v2.domain.contracts.canonical import canonical_digest
+from trade_system.theory_paper_v2.domain.contracts.canonical import (
+    canonical_bytes,
+    canonical_digest,
+    self_digest,
+)
+from trade_system.theory_paper_v2.domain.v32_context_compaction import (
+    MAX_MEMBERS,
+    V32ContextCompactionError,
+    build_v32_context_compaction_bundle_v1,
+)
 from trade_system.theory_paper_v2.domain.v32_actual_capability_attempt_progress import (
     V32ActualCapabilityAttemptProgressError,
     verify_v32_actual_capability_attempt_progress_v1,
@@ -77,6 +88,9 @@ from trade_system.theory_paper_v2.infrastructure.v32_tick_supervisor_store impor
 )
 from trade_system.theory_paper_v2.infrastructure.authority.v32_qualification_monitor_probe_store import (
     LocalV32QualificationMonitorProbeStore,
+)
+from trade_system.theory_paper_v2.infrastructure.authority.v32_qualification_materializer import (
+    LocalV32QualificationMaterialStore,
 )
 
 
@@ -259,6 +273,113 @@ class V32ActualCapabilityQualificationControllerTests(unittest.TestCase):
             clock=clock,
         )
 
+    def _current_codex_pending_controller(self, root: str):
+        controller = LocalV32ActualCapabilityQualificationControllerStore(
+            self.project, root
+        )
+        genesis = build_v32_actual_capability_controller_genesis_v1(
+            controller_id=f"controller::{root}",
+            qualification_id=f"qualification::{root}",
+            qualification_authority=self.authority,
+            qualification_authority_binding=self.authority_binding,
+            evidence_store_root=self.evidence.root_relative_ref,
+            created_at="2026-08-07T00:13:30Z",
+        )
+        controller.append(genesis)
+        public = self.reserve("PUBLIC_SOURCE", "2026-08-07T00:13:31Z")
+        states = {
+            name: dict(genesis["capability_states"][name])
+            for name in ("PUBLIC_SOURCE", "CURRENT_CODEX", "OUTCOME_MONITOR")
+        }
+        states["PUBLIC_SOURCE"] = {
+            **states["PUBLIC_SOURCE"],
+            "status": "PENDING",
+            "reservation_binding": public["reservation_binding"],
+            "pending_reason": "ATTEMPT_RESERVED_NOT_STARTED",
+        }
+        reserved = controller_module._next_checkpoint(
+            genesis,
+            updated_at="2026-08-07T00:13:31Z",
+            states=states,
+            boundary="ATTEMPT_RESERVED:PUBLIC_SOURCE",
+        )
+        controller.append(reserved)
+        states = {
+            name: dict(reserved["capability_states"][name])
+            for name in ("PUBLIC_SOURCE", "CURRENT_CODEX", "OUTCOME_MONITOR")
+        }
+        states["PUBLIC_SOURCE"] = {
+            **states["PUBLIC_SOURCE"],
+            "status": "COMPLETE",
+            "evidence_root_binding": {
+                "path": "qualification-evidence/roots/public-source.json",
+                "schema_id": "public-source-root",
+                "digest_field": "public_source_root_digest",
+                "semantic_digest": "1" * 64,
+                "physical_sha256": "2" * 64,
+            },
+            "pending_reason": None,
+            "observed_state_digest": "1" * 64,
+            "adapter_advances": 1,
+        }
+        completed = controller_module._next_checkpoint(
+            reserved,
+            updated_at="2026-08-07T00:13:32Z",
+            states=states,
+            boundary="ATTEMPT_COMPLETED:PUBLIC_SOURCE",
+        )
+        controller.append(completed)
+        current = self.reserve("CURRENT_CODEX", "2026-08-07T00:13:33Z")
+        states = {
+            name: dict(completed["capability_states"][name])
+            for name in ("PUBLIC_SOURCE", "CURRENT_CODEX", "OUTCOME_MONITOR")
+        }
+        states["CURRENT_CODEX"] = {
+            **states["CURRENT_CODEX"],
+            "status": "PENDING",
+            "reservation_binding": current["reservation_binding"],
+            "pending_reason": "ATTEMPT_RESERVED_NOT_STARTED",
+        }
+        pending = controller_module._next_checkpoint(
+            completed,
+            updated_at="2026-08-07T00:13:33Z",
+            states=states,
+            boundary="ATTEMPT_RESERVED:CURRENT_CODEX",
+        )
+        controller.append(pending)
+        return controller, current
+
+    def _material_prefix(self, root: str):
+        store = LocalV32QualificationMaterialStore(self.project, root)
+        document = self_digest(
+            {
+                "schema_id": "test_v32_material_predecessor_v1",
+                "role": "source_capture",
+            },
+            "test_material_predecessor_digest",
+        )
+        store.persist("source_capture", document)
+        return store, store.predecessor_bindings()
+
+    def _write_bound_document(
+        self, relative_ref: str, *, schema_id: str, digest_field: str
+    ) -> dict[str, str]:
+        document = self_digest(
+            {"schema_id": schema_id, "state": "POST_WRITE_DURABLE"},
+            digest_field,
+        )
+        payload = canonical_bytes(document) + b"\n"
+        path = self.project / relative_ref
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+        return {
+            "path": relative_ref,
+            "schema_id": schema_id,
+            "digest_field": digest_field,
+            "semantic_digest": document[digest_field],
+            "physical_sha256": hashlib.sha256(payload).hexdigest(),
+        }
+
     def test_malformed_complete_binding_fails_closed_without_adapter_retry(self):
         controller = LocalV32ActualCapabilityQualificationControllerStore(
             self.project, "malformed-progress-controller"
@@ -304,6 +425,255 @@ class V32ActualCapabilityQualificationControllerTests(unittest.TestCase):
         self.assertEqual("FAILED_CLOSED", failed["checkpoint"]["status"])
         self.assertEqual("NO_ADVANCE_TERMINAL", terminal["boundary_kind"])
         self.assertEqual(failed["checkpoint"], terminal["checkpoint"])
+
+    def test_real_context_capacity_failure_seals_exact_material_prefix_and_never_retries(self):
+        controller, current = self._current_codex_pending_controller(
+            "material-capacity-controller"
+        )
+        material, predecessors = self._material_prefix("material-capacity")
+        oversized = self_digest(
+            {
+                "schema_id": "test_oversized_context_packet_v1",
+                "values": list(range(MAX_MEMBERS + 1)),
+            },
+            "test_oversized_context_packet_digest",
+        )
+        packet_bytes = canonical_bytes(oversized)
+        with self.assertRaises(V32ContextCompactionError) as raised:
+            build_v32_context_compaction_bundle_v1(
+                run_id=self.authority["run_id"],
+                cycle_index=1,
+                created_at="2026-08-07T00:13:34Z",
+                source_artifacts=[
+                    {
+                        "artifact_binding": {
+                            "relative_ref": "fixtures/oversized-packet.json",
+                            "schema_id": oversized["schema_id"],
+                            "digest_field": "test_oversized_context_packet_digest",
+                            "semantic_digest": oversized[
+                                "test_oversized_context_packet_digest"
+                            ],
+                            "physical_sha256": hashlib.sha256(
+                                packet_bytes + b"\n"
+                            ).hexdigest(),
+                        },
+                        "canonical_bytes": len(packet_bytes),
+                    }
+                ],
+                original_documents=[oversized],
+        )
+        self.assertEqual("CONTEXT_CAPACITY_UNRESOLVED", str(raised.exception))
+        mailbox_root = "material-capacity-mailbox"
+        mailbox_binding = self._write_bound_document(
+            f"{mailbox_root}/v32-current-root-agent-mailbox-v1/"
+            "cycles/0001/checkpoint.json",
+            schema_id="test_mailbox_checkpoint_v1",
+            digest_field="test_mailbox_checkpoint_digest",
+        )
+        orphan_request_binding = self._write_bound_document(
+            f"{mailbox_root}/v32-current-root-agent-mailbox-v1/"
+            "cycles/0001/proposal/request.json",
+            schema_id="test_orphan_request_v1",
+            digest_field="test_orphan_request_digest",
+        )
+        probe_root = "material-capacity-probe"
+        probe_binding = self._write_bound_document(
+            f"{probe_root}/v32-qualification-monitor-probe-v1/schedule.json",
+            schema_id="test_probe_schedule_v1",
+            digest_field="test_probe_schedule_digest",
+        )
+        failed = controller.seal_materialization_failure(
+            materialization_stage="PERSIST:PROPOSAL_INPUT",
+            failure_codes=stable_v32_materialization_failure_codes_v1(
+                raised.exception
+            ),
+            failure_time_status="OBSERVED",
+            failed_at="2026-08-07T00:13:35Z",
+            last_known_at="2026-08-07T00:13:35Z",
+            qualification_authority_binding=self.authority_binding,
+            attempt_reservation_binding=current["reservation_binding"],
+            material_store_root=material.root_relative_ref,
+            material_prefix_status="VERIFIED_EXACT",
+            material_scan_failure_codes=(),
+            material_predecessor_bindings=predecessors,
+            mailbox_store_root=mailbox_root,
+            mailbox_prefix_status="VERIFIED_EXACT",
+            mailbox_scan_failure_codes=(),
+            mailbox_prefix_bindings=[mailbox_binding, orphan_request_binding],
+            probe_store_root=probe_root,
+            probe_prefix_status="VERIFIED_EXACT",
+            probe_scan_failure_codes=(),
+            probe_schedule_binding=probe_binding,
+        )
+        self.assertEqual("FAILED_CLOSED", failed["runtime_status"])
+        self.assertEqual(
+            "CONTEXT_CAPACITY_UNRESOLVED",
+            failed["failure_receipt"]["failure_codes"][0],
+        )
+        self.assertEqual(
+            predecessors,
+            failed["failure_receipt"]["material_predecessor_bindings"],
+        )
+        self.assertEqual(
+            current["reservation_binding"],
+            failed["failure_receipt"]["attempt_reservation_binding"],
+        )
+        self.assertEqual(
+            [mailbox_binding, orphan_request_binding],
+            failed["failure_receipt"]["mailbox_prefix_bindings"],
+        )
+        self.assertEqual(
+            probe_binding,
+            failed["failure_receipt"]["probe_schedule_binding"],
+        )
+        ports = {
+            capability: PendingPort()
+            for capability in ("PUBLIC_SOURCE", "CURRENT_CODEX", "OUTCOME_MONITOR")
+        }
+        terminal = self._advance_controller(
+            controller=controller,
+            ports=ports,
+            clock=SequenceClock([]),
+            controller_id="controller::material-capacity-controller",
+            qualification_id="qualification::material-capacity-controller",
+        )
+        self.assertEqual("NO_ADVANCE_TERMINAL", terminal["boundary_kind"])
+        self.assertEqual(0, sum(port.calls for port in ports.values()))
+        altered = dict(failed["failure_evidence_binding"])
+        altered["physical_sha256"] = "f" * 64
+        with self.assertRaisesRegex(
+            V32ActualCapabilityQualificationControllerError,
+            "MATERIAL_FAILURE_BINDING_INVALID",
+        ):
+            controller.verify_materialization_failure_binding(
+                failed_checkpoint=failed["checkpoint"],
+                binding_value=altered,
+            )
+        self._write_bound_document(
+            f"{mailbox_root}/v32-current-root-agent-mailbox-v1/"
+            "cycles/0001/proposal/late-orphan.json",
+            schema_id="test_late_orphan_v1",
+            digest_field="test_late_orphan_digest",
+        )
+        with self.assertRaisesRegex(
+            V32ActualCapabilityQualificationControllerError,
+            "MATERIAL_FAILURE_MAILBOX_INVALID",
+        ):
+            controller.verify_materialization_failure_binding(
+                failed_checkpoint=failed["checkpoint"],
+                binding_value=failed["failure_evidence_binding"],
+            )
+
+    def test_arbitrary_materializer_exception_is_permanent_and_typed_by_class(self):
+        controller, current = self._current_codex_pending_controller(
+            "material-arbitrary-controller"
+        )
+        material, predecessors = self._material_prefix("material-arbitrary")
+        exc = RuntimeError("arbitrary prose must not enter durable state")
+        failed = controller.seal_materialization_failure(
+            materialization_stage="PERSIST:AGENT_MARKET_GRAPH_VIEW",
+            failure_codes=stable_v32_materialization_failure_codes_v1(exc),
+            failure_time_status="UNKNOWN_CLOCK_UNAVAILABLE",
+            failed_at=None,
+            last_known_at="2026-08-07T00:13:33Z",
+            qualification_authority_binding=self.authority_binding,
+            attempt_reservation_binding=current["reservation_binding"],
+            material_store_root=material.root_relative_ref,
+            material_prefix_status="VERIFIED_EXACT",
+            material_scan_failure_codes=(),
+            material_predecessor_bindings=predecessors,
+            mailbox_store_root="material-arbitrary-mailbox",
+            mailbox_prefix_status="UNKNOWN_REPLAY_FAILED",
+            mailbox_scan_failure_codes=("MAILBOX_PREFIX_REPLAY_FAILED",),
+            mailbox_prefix_bindings=[],
+            probe_store_root="material-arbitrary-probe",
+            probe_prefix_status="VERIFIED_EXACT",
+            probe_scan_failure_codes=(),
+            probe_schedule_binding=None,
+        )
+        replay = controller.seal_materialization_failure(
+            materialization_stage="PERSIST:AGENT_MARKET_GRAPH_VIEW",
+            failure_codes=("SHOULD_NOT_REPLACE_DURABLE_FAILURE",),
+            failure_time_status="OBSERVED",
+            failed_at="2026-08-07T00:13:36Z",
+            last_known_at="2026-08-07T00:13:36Z",
+            qualification_authority_binding=self.authority_binding,
+            attempt_reservation_binding=current["reservation_binding"],
+            material_store_root=material.root_relative_ref,
+            material_prefix_status="VERIFIED_EXACT",
+            material_scan_failure_codes=(),
+            material_predecessor_bindings=predecessors,
+            mailbox_store_root="material-arbitrary-mailbox",
+            mailbox_prefix_status="VERIFIED_EXACT",
+            mailbox_scan_failure_codes=(),
+            mailbox_prefix_bindings=[],
+            probe_store_root="material-arbitrary-probe",
+            probe_prefix_status="VERIFIED_EXACT",
+            probe_scan_failure_codes=(),
+            probe_schedule_binding=None,
+        )
+        self.assertEqual(
+            ["UNCLASSIFIED_RUNTIMEERROR"],
+            failed["failure_receipt"]["failure_codes"],
+        )
+        self.assertEqual(
+            "UNKNOWN_CLOCK_UNAVAILABLE",
+            failed["failure_receipt"]["failure_time_status"],
+        )
+        self.assertIsNone(failed["failure_receipt"]["failed_at"])
+        self.assertEqual(
+            "UNKNOWN_REPLAY_FAILED",
+            failed["failure_receipt"]["mailbox_prefix_status"],
+        )
+        self.assertEqual(
+            ["MAILBOX_PREFIX_REPLAY_FAILED"],
+            failed["failure_receipt"]["mailbox_scan_failure_codes"],
+        )
+        self.assertEqual(
+            "2026-08-07T00:13:33Z", failed["checkpoint"]["updated_at"]
+        )
+        self.assertNotIn("arbitrary prose", json.dumps(failed))
+        self.assertEqual("NO_ADVANCE_TERMINAL", replay["boundary_kind"])
+        self.assertEqual(failed["checkpoint"], replay["checkpoint"])
+
+    def test_failed_closed_transition_accepts_only_owned_failure_boundaries(self):
+        controller, _ = self._current_codex_pending_controller(
+            "illegal-failed-transition-controller"
+        )
+        before = controller.load()
+        assert before is not None
+        cases = (
+            controller_module._next_checkpoint(
+                before,
+                updated_at="2026-08-07T00:13:34Z",
+                status="FAILED_CLOSED",
+                boundary="UNOWNED_FAILED_CLOSED",
+                failure_code="UNOWNED_FAILURE",
+            ),
+            controller_module._next_checkpoint(
+                before,
+                updated_at="2026-08-07T00:13:34Z",
+                status="FAILED_CLOSED",
+                boundary="ATTEMPT_FAILED_CLOSED:OUTCOME_MONITOR",
+                failure_code="ATTEMPT_FAILED:OUTCOME_MONITOR:INJECTED",
+            ),
+            controller_module._next_checkpoint(
+                before,
+                updated_at="2026-08-07T00:13:34Z",
+                status="FAILED_CLOSED",
+                boundary="MATERIALIZATION_FAILED_CLOSED:CURRENT_CODEX",
+                failure_code="MATERIALIZATION_FAILED:CURRENT_CODEX:INJECTED",
+                failure_evidence_binding=None,
+            ),
+        )
+        for candidate in cases:
+            with self.subTest(
+                boundary=candidate["last_boundary_kind"]
+            ), self.assertRaisesRegex(
+                V32ActualCapabilityQualificationControllerError,
+                "FAILURE_TRANSITION_INVALID",
+            ):
+                controller_module._verify_transition(before, candidate)
 
     def test_typed_failure_chain_is_stable_and_terminal_without_exception_prose(self):
         controller = LocalV32ActualCapabilityQualificationControllerStore(

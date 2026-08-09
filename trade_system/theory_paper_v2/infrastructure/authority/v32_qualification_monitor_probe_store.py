@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import UTC, datetime
 import fcntl
+import hashlib
 from pathlib import Path
 import threading
 from typing import Any, Callable, Mapping
@@ -235,6 +236,28 @@ class LocalV32QualificationMonitorProbeStore:
     def load_prefix(self) -> dict[str, Any]:
         with self._lock():
             return self._load_prefix_unlocked()
+
+    def schedule_binding_v1(self) -> Mapping[str, str] | None:
+        """Replay and bind the sole schedule without advancing the probe."""
+
+        with self._lock():
+            schedule = self._read("schedule")
+            if schedule is None:
+                return None
+            verify_v32_qualification_monitor_probe_v1(schedule)
+            path = self._path("schedule")
+            payload = canonical_bytes(schedule) + b"\n"
+            if path.read_bytes() != payload:
+                raise V32QualificationMonitorProbeStoreError(
+                    "V32_PROBE_BYTES_INVALID"
+                )
+            return {
+                "relative_ref": f"{STORE_ROOT}/schedule.json",
+                "schema_id": str(schedule["schema_id"]),
+                "digest_field": SCHEDULE_DIGEST_FIELD,
+                "semantic_digest": str(schedule[SCHEDULE_DIGEST_FIELD]),
+                "physical_sha256": hashlib.sha256(payload).hexdigest(),
+            }
 
     def advance_once(self) -> Mapping[str, Any]:
         """Advance at most one write-once probe boundary."""

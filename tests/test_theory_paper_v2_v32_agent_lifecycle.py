@@ -21,6 +21,7 @@ from trade_system.theory_paper_v2.application.v32_dynamic_state_continuity impor
 )
 from trade_system.theory_paper_v2.application.v32_agent_market_graph_view import (
     build_v32_agent_market_graph_view_v1,
+    verify_v32_agent_market_graph_view_v1,
 )
 from trade_system.theory_paper_v2.application.v32_authorized_revision_orchestration import (
     build_v32_authorized_revision_support_bundle_v1,
@@ -76,8 +77,11 @@ from trade_system.theory_paper_v2.domain.v32_cycle_source_admission import (
 )
 from trade_system.theory_paper_v2.domain.v32_agent_market_graph_view import (
     MAX_CANONICAL_BYTES as AGENT_MARKET_VIEW_MAX_BYTES,
+    SCHEMA_VERSION as AGENT_MARKET_VIEW_SCHEMA_VERSION,
     VIEW_POLICY as AGENT_MARKET_VIEW_POLICY,
+    project_v32_agent_market_graph_closure_record_v1,
     seal_v32_agent_market_graph_view_v1,
+    verify_v32_agent_market_graph_view_intrinsic_v1,
 )
 from trade_system.theory_paper_v2.domain.v32_context_compaction import (
     build_v32_context_compaction_policy_v1,
@@ -445,7 +449,7 @@ def _agent_market_graph_view(*, run_id: str, cycle: int, as_of: str) -> dict:
     return seal_v32_agent_market_graph_view_v1(
         {
             "schema_id": "theory_paper_v32_agent_market_graph_view_v1",
-            "schema_version": "1.0.0",
+            "schema_version": AGENT_MARKET_VIEW_SCHEMA_VERSION,
             "run_id": run_id,
             "cycle_index": cycle,
             "as_of": as_of,
@@ -1403,6 +1407,112 @@ class V32AgentLifecycleTests(unittest.TestCase):
         drifted = self_digest(drifted, THEORY_DOCUMENT_DIGEST_FIELD)
         with self.assertRaisesRegex(ValueError, "THEORY_BYTES_MISMATCH"):
             verify_v32_theory_semantic_document_v1(drifted)
+
+    def test_market_view_closure_index_is_exact_and_tamper_evident(self) -> None:
+        expanded = [
+            {
+                "evidence_digest": "a" * 64,
+                "available_at": "2026-08-07T00:15:00Z",
+                "closure_status": "VERIFIED_COMPLETE_GRAPH_CLOSURE",
+                "evidence_refs": ["analysis:information-event:candles"],
+                "node_ids": ["node:candles"],
+                "association_ids": [
+                    "provenance:event-to-datum:bar-15m-1786174200000-close",
+                    "provenance:event-to-datum:bar-15m-1786174200000-return-pct",
+                    "provenance:event-to-axis:CLOSED_CANDLES_15M:OTHER",
+                ],
+                "dependency_group_ids": [
+                    "BAR:15M:1786174200000",
+                    "AXIS:OTHER",
+                    "UNKNOWN:LIQUIDATIONS",
+                ],
+            },
+            {
+                "evidence_digest": "b" * 64,
+                "available_at": "2026-08-07T00:15:00Z",
+                "closure_status": "VERIFIED_COMPLETE_GRAPH_CLOSURE",
+                "evidence_refs": ["analysis:datum:open-interest"],
+                "node_ids": ["node:open-interest"],
+                "association_ids": [
+                    "provenance:event-to-datum:open-interest-btc"
+                ],
+                "dependency_group_ids": [
+                    "AXIS:OTHER",
+                    "UNKNOWN:LIQUIDATIONS",
+                ],
+            },
+        ]
+        closure_index = [
+            project_v32_agent_market_graph_closure_record_v1(row)
+            for row in expanded
+        ]
+        view = _agent_market_graph_view(
+            run_id=RUN_ID, cycle=1, as_of="2026-08-07T00:15:00Z"
+        )
+        candidate = dict(view)
+        candidate.pop("agent_market_graph_view_digest")
+        candidate["citable_evidence_records"] = closure_index
+        candidate["content_counts"] = {
+            **candidate["content_counts"],
+            "citable_evidence_count": len(expanded),
+        }
+        view = seal_v32_agent_market_graph_view_v1(candidate)
+        self.assertEqual(
+            view["citable_evidence_records"], closure_index
+        )
+        self.assertEqual(
+            view["citable_evidence_records"][0]["dependency_group_ids"],
+            expanded[0]["dependency_group_ids"],
+        )
+        self.assertEqual(
+            view["citable_evidence_records"][0]["exact_closure_digest"],
+            canonical_digest(expanded[0]),
+        )
+        self.assertTrue(view["unknown_retained"])
+        self.assertTrue(view["other_retained"])
+        tampered = deepcopy(view)
+        tampered["citable_evidence_records"][0][
+            "dependency_group_id_count"
+        ] += 1
+        tampered = self_digest(tampered, "agent_market_graph_view_digest")
+        with self.assertRaisesRegex(
+            ValueError, "MARKET_GRAPH_VIEW_INVALID"
+        ):
+            verify_v32_agent_market_graph_view_intrinsic_v1(tampered)
+
+    def test_market_view_owning_replay_rejects_closure_digest_forgery(
+        self,
+    ) -> None:
+        packet = _proposal_packet()
+        chain = _formal_market_chain(
+            run_id=packet["run_id"],
+            cycle=1,
+            decision_time=packet["decision_time"],
+            authority_projection=packet["support_documents"][
+                "active_authority_projection"
+            ],
+        )
+        forged = deepcopy(chain["market_view"])
+        forged["citable_evidence_records"][0]["exact_closure_digest"] = (
+            "f" * 64
+        )
+        forged = self_digest(forged, "agent_market_graph_view_digest")
+        verify_v32_agent_market_graph_view_intrinsic_v1(forged)
+        with self.assertRaisesRegex(
+            ValueError, "RECONSTRUCTION_MISMATCH"
+        ):
+            verify_v32_agent_market_graph_view_v1(
+                forged,
+                public_evidence_verifier=V32InfrastructurePublicEvidenceVerifier(),
+                public_market_analysis_bundle=chain["analysis_bundle"],
+                public_market_graph_projection=chain["graph_projection"],
+                pit_evidence_registry=chain["pit_registry"],
+                graph_dependency_registry=chain["graph_registry"],
+                pit_evidence_availability_registry=chain[
+                    "availability_registry"
+                ],
+                previous_public_market_graph_projection=None,
+            )
 
     def test_proposal_packet_has_exact_predecision_support_and_no_current_outputs(self) -> None:
         packet = _proposal_packet()

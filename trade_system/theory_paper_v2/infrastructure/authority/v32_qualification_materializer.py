@@ -70,6 +70,10 @@ from .v32_actual_capability_attempt_ports import (
 class V32QualificationMaterializerError(ValueError):
     """The isolated qualification material chain failed closed."""
 
+    def __init__(self, failure_code: str) -> None:
+        super().__init__(failure_code)
+        self.failure_code = failure_code
+
 
 STORE_ROOT = "v32-qualification-material-v1"
 _HEX = set("0123456789abcdef")
@@ -187,6 +191,26 @@ class LocalV32QualificationMaterialStore:
         write_once_json(path, document)
         return {"state_changed": True, "role": role, "binding": self.binding(role)}
 
+    def predecessor_bindings(self) -> dict[str, dict[str, str]]:
+        """Replay and bind the exact material set present at call time."""
+
+        result: dict[str, dict[str, str]] = {}
+        for path in sorted(self.roles.glob("*.json")):
+            if path.is_symlink():
+                raise V32QualificationMaterializerError(
+                    "V32_QUALIFICATION_MATERIAL_PATH_INVALID"
+                )
+            role = path.stem
+            binding = self.binding(role)
+            result[role] = {
+                "path": binding["relative_ref"],
+                "schema_id": binding["schema_id"],
+                "digest_field": binding["digest_field"],
+                "semantic_digest": binding["semantic_digest"],
+                "physical_sha256": binding["physical_sha256"],
+            }
+        return result
+
 
 class LocalV32QualificationMaterializer:
     """Advance one real qualification material or mailbox boundary per call."""
@@ -259,6 +283,7 @@ class LocalV32QualificationMaterializer:
         )
 
     def _persist(self, role: str, document: Mapping[str, Any]) -> Mapping[str, Any]:
+        self._phase(f"MATERIAL_PERSIST:{role.upper()}")
         result = self.store.persist(role, document)
         return {
             "status": "PENDING",
@@ -275,14 +300,33 @@ class LocalV32QualificationMaterializer:
             observed_at=observed_at,
         )
 
+    def _phase(self, value: str) -> None:
+        self._active_materialization_phase = value
+
     def advance_once(self) -> Mapping[str, Any]:
+        """Advance one boundary and attach its actual entered phase on failure."""
+
+        self._phase("MATERIALIZATION:ENTRY")
+        try:
+            return self._advance_once_impl()
+        except Exception as exc:
+            failure = V32QualificationMaterializerError(
+                "V32_QUALIFICATION_MATERIALIZATION_PHASE_FAILED"
+            )
+            failure.materialization_phase = self._active_materialization_phase
+            raise failure from exc
+
+    def _advance_once_impl(self) -> Mapping[str, Any]:
+        self._phase("TIME:CURRENT_CODEX_WINDOW")
         self._current_codex_time()
         run_id = str(self.authority["run_id"])
+        self._phase("SOURCE_REPLAY:QUALIFICATION")
         qualification = verify_durable_v32_public_source_qualification(
             store=self.source,
             qualification_id=self.qualification_id,
             active_authority=self.projection,
         )
+        self._phase("SOURCE_REPLAY:ADMISSION")
         admission = verify_durable_v32_cycle_source_admission(
             run_store=self.admitted,
             run_id=run_id,
@@ -291,6 +335,7 @@ class LocalV32QualificationMaterializer:
             expected_governing_authority_digest=self.projection[GOVERNING_AUTHORITY_DIGEST_FIELD],
             expected_experiment_contract_digest=self.projection["experiment_contract_digest"],
         )
+        self._phase("SOURCE_REPLAY:DURABLE_RECEIPT")
         replay = verify_durable_v32_source_replay_receipt(
             public_evidence_verifier=self.public,
             source_store=self.source,
@@ -311,9 +356,11 @@ class LocalV32QualificationMaterializer:
             ("durable_source_replay", replay["durable_source_replay_receipt"]),
         )
         for role, document in source_roles:
+            self._phase(f"MATERIAL_REPLAY:{role.upper()}")
             if self.store.load(role) is None:
                 return self._persist(role, document)
 
+        self._phase("MATERIAL_REPLAY:PUBLIC_MARKET_ANALYSIS_BUNDLE")
         bundle = self.store.load("public_market_analysis_bundle")
         pit = self.store.load("support_pit_registry")
         admission_document = self.store.load("cycle_source_admission")
@@ -330,14 +377,17 @@ class LocalV32QualificationMaterializer:
             "account_access": False,
             "order_submission": False,
         }
+        self._phase("MATERIAL_REPLAY:PUBLIC_MARKET_GRAPH_PROJECTION")
         projection = self.store.load("public_market_graph_projection")
         if projection is None:
+            self._phase("MATERIAL_BUILD:PUBLIC_MARKET_GRAPH_PROJECTION")
             return self._persist(
                 "public_market_graph_projection",
                 build_v32_public_market_graph_projection_v1(bundle, previous_projection=None),
             )
         graph_registry = self.store.load("support_graph_registry")
         if graph_registry is None:
+            self._phase("MATERIAL_BUILD:SUPPORT_GRAPH_REGISTRY")
             return self._persist(
                 "support_graph_registry",
                 build_v32_verified_graph_dependency_registry_v1(
@@ -349,6 +399,9 @@ class LocalV32QualificationMaterializer:
             )
         availability = self.store.load("verified_pit_evidence_availability_registry")
         if availability is None:
+            self._phase(
+                "MATERIAL_BUILD:VERIFIED_PIT_EVIDENCE_AVAILABILITY_REGISTRY"
+            )
             return self._persist(
                 "verified_pit_evidence_availability_registry",
                 build_v32_verified_pit_evidence_availability_registry_v1(
@@ -359,6 +412,7 @@ class LocalV32QualificationMaterializer:
             )
         market_view = self.store.load("agent_market_graph_view")
         if market_view is None:
+            self._phase("MATERIAL_BUILD:AGENT_MARKET_GRAPH_VIEW")
             return self._persist(
                 "agent_market_graph_view",
                 build_v32_agent_market_graph_view_v1(
@@ -371,9 +425,11 @@ class LocalV32QualificationMaterializer:
                     previous_public_market_graph_projection=None,
                 ),
             )
+        self._phase("FIXED_SUPPORT_REPLAY:ANALYSIS_ADAPTER")
         adapter = self._adapter()
         timeframe = self.store.load("timeframe_context")
         if timeframe is None:
+            self._phase("MATERIAL_BUILD:TIMEFRAME_CONTEXT")
             return self._persist(
                 "timeframe_context",
                 adapter.build_timeframe_context(
@@ -384,6 +440,7 @@ class LocalV32QualificationMaterializer:
             )
         proposal_packet = self.store.load("proposal_packet")
         if proposal_packet is None:
+            self._phase("MATERIAL_BUILD:PROPOSAL_PACKET")
             current = {
                 "active_authority_projection": self.projection,
                 "cycle_source_admission": admission_document,
@@ -423,6 +480,7 @@ class LocalV32QualificationMaterializer:
                 matured_outcome_receipt_bindings=[],
             )
             return self._persist("proposal_packet", proposal_packet)
+        self._phase("CONTEXT_PACKAGE:PROPOSAL")
         proposal_package = adapter.lossless_context_package(
             stage="PROPOSAL",
             canonical_packet=proposal_packet,
@@ -430,6 +488,7 @@ class LocalV32QualificationMaterializer:
         )
         proposal_input = self.store.load("proposal_input")
         if proposal_input is None:
+            self._phase("MATERIAL_BUILD:PROPOSAL_INPUT")
             return self._persist(
                 "proposal_input",
                 build_v32_agent_input_context_v1(
@@ -440,7 +499,9 @@ class LocalV32QualificationMaterializer:
                     **({"lossless_context_package": proposal_package} if proposal_package else {}),
                 ),
             )
+        self._phase("MAILBOX_REPLAY:CHECKPOINT")
         if not self.mailbox.checkpoint_exists(cycle_index=1):
+            self._phase("MAILBOX_WRITE:INITIALIZE")
             checkpoint = self.mailbox.initialize_checkpoint(
                 mailbox_id=f"qualification::{run_id}",
                 run_id=run_id,
@@ -454,6 +515,7 @@ class LocalV32QualificationMaterializer:
         mailbox_checkpoint = self.mailbox.load_checkpoint(run_id=run_id, cycle_index=1)
         proposal_status = mailbox_checkpoint["stage_states"]["PROPOSAL"]["status"]
         if proposal_status == "READY":
+            self._phase("MAILBOX_WRITE:PROPOSAL_ENQUEUE")
             result = self.mailbox.enqueue_request(
                 run_id=run_id, cycle_index=1,
                 expected_checkpoint_digest=mailbox_checkpoint[MAILBOX_DIGEST_FIELD],
@@ -467,6 +529,7 @@ class LocalV32QualificationMaterializer:
             return {"status": "AWAITING_AGENT", "boundary_kind": "NO_ADVANCE_AWAITING_PROPOSAL", "state_changed": False, "observed_state_digest": mailbox_checkpoint[MAILBOX_DIGEST_FIELD]}
         proposal_chain = self.mailbox.load_stage_chain(run_id=run_id, cycle_index=1, stage="PROPOSAL")
         if proposal_status == "DELIVERED":
+            self._phase("MAILBOX_WRITE:PROPOSAL_CONSUME")
             result = self.mailbox.consume_delivery(
                 run_id=run_id, cycle_index=1, stage="PROPOSAL",
                 expected_checkpoint_digest=mailbox_checkpoint[MAILBOX_DIGEST_FIELD],
@@ -477,6 +540,7 @@ class LocalV32QualificationMaterializer:
             raise V32QualificationMaterializerError("V32_QUALIFICATION_PROPOSAL_STATE_INVALID")
         proposal_receipt = self.store.load("proposal_compile_receipt")
         if proposal_receipt is None:
+            self._phase("MATERIAL_BUILD:PROPOSAL_COMPILE_RECEIPT")
             proposal_receipt = compile_v32_proposal_delivery_v1(
                 proposal_input_context=proposal_input,
                 proposal_delivery=proposal_chain["agent_delivery"],
@@ -489,6 +553,7 @@ class LocalV32QualificationMaterializer:
             ("dynamic_state", proposal_receipt["compiled_dynamic_research_state"]),
             ("action_evaluation", proposal_receipt["sealed_action_evaluation"]),
         ):
+            self._phase(f"MATERIAL_REPLAY:{role.upper()}")
             if self.store.load(role) is None:
                 return self._persist(role, document)
         state = self.store.load("dynamic_state")
@@ -496,6 +561,7 @@ class LocalV32QualificationMaterializer:
         assert state is not None and evaluation is not None
         selection_packet = self.store.load("selection_packet")
         if selection_packet is None:
+            self._phase("MATERIAL_BUILD:SELECTION_PACKET")
             selection_packet = build_v32_selection_canonical_packet_v1(
                 proposal_input_context=proposal_input,
                 proposal_input_context_binding=self.store.binding("proposal_input"),
@@ -510,12 +576,14 @@ class LocalV32QualificationMaterializer:
                 prepared_at=self._current_codex_time(),
             )
             return self._persist("selection_packet", selection_packet)
+        self._phase("CONTEXT_PACKAGE:SELECTION")
         selection_package = adapter.lossless_context_package(
             stage="SELECTION", canonical_packet=selection_packet,
             canonical_packet_binding=self.store.binding("selection_packet"),
         )
         selection_input = self.store.load("selection_input")
         if selection_input is None:
+            self._phase("MATERIAL_BUILD:SELECTION_INPUT")
             return self._persist(
                 "selection_input",
                 build_v32_agent_input_context_v1(
@@ -528,6 +596,7 @@ class LocalV32QualificationMaterializer:
         mailbox_checkpoint = self.mailbox.load_checkpoint(run_id=run_id, cycle_index=1)
         selection_status = mailbox_checkpoint["stage_states"]["SELECTION"]["status"]
         if selection_status == "READY":
+            self._phase("MAILBOX_WRITE:SELECTION_ENQUEUE")
             result = self.mailbox.enqueue_request(
                 run_id=run_id, cycle_index=1,
                 expected_checkpoint_digest=mailbox_checkpoint[MAILBOX_DIGEST_FIELD],
@@ -541,6 +610,7 @@ class LocalV32QualificationMaterializer:
             return {"status": "AWAITING_AGENT", "boundary_kind": "NO_ADVANCE_AWAITING_SELECTION", "state_changed": False, "observed_state_digest": mailbox_checkpoint[MAILBOX_DIGEST_FIELD]}
         selection_chain = self.mailbox.load_stage_chain(run_id=run_id, cycle_index=1, stage="SELECTION")
         if selection_status == "DELIVERED":
+            self._phase("MAILBOX_WRITE:SELECTION_CONSUME")
             result = self.mailbox.consume_delivery(
                 run_id=run_id, cycle_index=1, stage="SELECTION",
                 expected_checkpoint_digest=mailbox_checkpoint[MAILBOX_DIGEST_FIELD],
@@ -551,6 +621,7 @@ class LocalV32QualificationMaterializer:
             raise V32QualificationMaterializerError("V32_QUALIFICATION_SELECTION_STATE_INVALID")
         selection_receipt = self.store.load("selection_compile_receipt")
         if selection_receipt is None:
+            self._phase("MATERIAL_BUILD:SELECTION_COMPILE_RECEIPT")
             selection_receipt = compile_v32_selection_delivery_v1(
                 proposal_compile_receipt=proposal_receipt,
                 selection_input_context=selection_input,
@@ -564,8 +635,10 @@ class LocalV32QualificationMaterializer:
         plan = self.store.load("action_plan")
         if plan is None:
             return self._persist("action_plan", selection_receipt["final_dynamic_action_plan"])
+        self._phase("PROBE_REPLAY:SCHEDULE")
         prefix = self.probe.load_prefix() if (self.probe.store / "schedule.json").exists() else None
         if prefix is None:
+            self._phase("PROBE_WRITE:SCHEDULE")
             self._current_codex_time()
             result = self.probe.initialize(
                 build_v32_qualification_monitor_probe_v1(

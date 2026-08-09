@@ -352,3 +352,19 @@ price_impact_tier              这些行为在当前流动性下推动价格的�
 | API 异常立即市价全平 | 修正后仅用于未来 | 独立应急执行舱、预置保护、对账、幂等 fallback；永不保证成交 |
 
 本节不证明这些修订能够盈利。它们修复的是风险分配的伪精确、混沌误分类、重复磨损、关键路径超时和执行责任空洞；市场预测增量、成本后收益、概率校准及跨 regime 泛化仍为 `UNKNOWN_NOT_EVALUATED`。
+
+## 14. 第五资格对“删复杂度”建议的实践复核（2026-08-09）
+
+第五资格首次让修正后的固定 `12` 组件公开 OKX bundle 进入正式 Agent 材料化。它确认用户对“精密系统会在真实容量和异常处碎裂”的担忧成立，但根因不是三档、混沌或 churn 规则本身，而是两个更具体的实现错误：把完整 graph association ID 列表重复内联到每条 Agent evidence，以及让 materializer 特殊分支处于 controller 失败边界之外。
+
+裁决如下：
+
+- 不删除 dependency closure。删除会恢复同一新闻、同一价格变化和同一公共来源被多个故事重复计风险的漏洞；但 Agent 不需要逐字阅读所有 verifier-only node/association IDs。
+- Agent view 改为 bounded proof index：全部 evidence、availability、status、dependency groups、exact closure digest/counts、bars、UNKNOWN 与 OTHER 保留；完整 closure rows 只在 write-once graph registry 保存，由 owning verifier重建。真实 view 从约 `352 KiB` 降至 `187,892` bytes，固定 `256 KiB` cap 不上调。
+- proposal/selection 的完整 canonical packet 仍直接进入同一 current Codex。真实 input 分别约 `475/593 KiB`，低于独立 `1 MiB` input hard cap；只有触及各自硬门才走可逆分片，不为了形式上的“压缩”增加无用阶段。
+- materializer exception 必须消费已经预留的唯一 CURRENT_CODEX 资格尝试：先封存 exact authority/reservation/controller predecessor/material prefix/stage/time/typed error，再由 controller 进入 `FAILED_CLOSED`。重复 wake 只能重放，不得偷偷再构造一次。
+- 异常后若物理 prefix 可以完整重扫，receipt 才写 `VERIFIED_EXACT`；重扫本身失败则写 `UNKNOWN_REPLAY_FAILED`，保留稳定失败码并永久终止同一尝试，但明确承认现场清单未知，不能拿空列表包装成“审计完整”。
+- `187,895` bytes 的 Cycle-16 结果只是同一真实形态的编号/修订压力测试，并非 16 轮累计图演练；真实累计节拍仍由后续前瞻实验逐轮验证。
+- 历史第五树没有新 failure receipt，不能事后补写洗成“当时已正确失败”。其 qualification/target exact pair 只能永久 tombstone；successor 必须来自新提交和新 ID。
+
+这项修正体现的原则是：删掉重复传输和无决策价值的表示，不删去 provenance、UNKNOWN、反证和同源去重；简化热路径，同时让异常只有一个明确终态。它仍不证明预测增量、成本后收益、概率校准、跨 regime 泛化或盈利。

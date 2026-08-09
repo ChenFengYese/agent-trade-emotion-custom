@@ -1,14 +1,14 @@
 # 当前研究理论 V3.2：动态进攻与可撤销风险
 
-版本：`3.2.3-candidate`
+版本：`3.2.4-candidate`
 
-状态：`3.2.3_PUBLIC_TIME_AND_FAILURE_REPLAY_REVISION_PRECOMMIT / FOUR_QUALIFICATIONS_FAILED_CLOSED / NO_TARGET_AUTHORITY / NO_TARGET_RUN / NO_OUTCOME`
+状态：`FIFTH_QUALIFICATION_CAPACITY_FAILURE_FROZEN / 3.2.4_BOUNDED_AGENT_VIEW_AND_MATERIALIZATION_FAILURE_ATOMICITY_CANDIDATE / NO_TARGET_AUTHORITY / NO_TARGET_RUN / NO_OUTCOME`
 
-日期：2026-08-07（2026-08-09 第四资格后修订）
+日期：2026-08-07（2026-08-09 第五资格后修订）
 
 继承：`CORE_TRADING_THEORY_v2_1.md`、`CURRENT_RESEARCH_THEORY_v3_1_DRAFT_FOR_REVIEW.md` 与 V3.1.1 的 raw-first、Supervisor、十二轴、关联预注册和资格修复。
 
-候选 V3.2 计划权限边界：`PUBLIC_NON_ACCOUNT_ONLY / LOCAL / NONE_LOCAL_SIMULATION / executable=false`。2026-08-08 修订取消 0–100 主观分值的风险映射，增加显式混沌状态、耐久全方向重入预算、增量依赖投影和 future-only 执行逃生舱边界；这些语义已经进入本地实验合同、28 组件正式接纳、runtime closure 和 full loader。四份资格 `v32-qualification-btcusdt-20260808t150343z`、`v32-qualification-btcusdt-20260808t220933z`、`v32-qualification-btcusdt-20260809t010844z`、`v32-qualification-btcusdt-20260809t030358z` 均在各自唯一 PUBLIC_SOURCE attempt 永久 `FAILED_CLOSED`，不得重试、删除、改写或用当前代码重签。第四资格取得 `12/12` 份 HTTP 200 原始响应，但旧 collector 把 OKX `fundingTime` 误作 observation time 并纳入 PIT `as_of`，形成实现假阳性的 `V32_PUBLIC_SOURCE_PROVIDER_TIME_TRAVEL`；这不表示未来数据真的进入决策。当前 `3.2.3-candidate` 只版本化修正资金费四时钟与历史失败事实/当前代码复现分层；尚未产生本轮最终测试数、commit、第五资格、CURRENT_CODEX、固定 monitor、target authority/genesis/cycle 或 outcome。既有测试与 commit 只保留各自历史证据边界，本地 PASS 不等于实际 Codex、公开来源或 monitor 已资格化。
+候选 V3.2 计划权限边界：`PUBLIC_NON_ACCOUNT_ONLY / LOCAL / NONE_LOCAL_SIMULATION / executable=false`。2026-08-08 修订取消 0–100 主观分值的风险映射，增加显式混沌状态、耐久全方向重入预算、增量依赖投影和 future-only 执行逃生舱边界；这些语义已进入本地实验合同、28 组件正式接纳、runtime closure 和 full loader。前四份失败资格继续永久封存。提交 `093b4e79d43ef523e0926aa1e8495ba13feb4145` 修正资金费四时钟后，第五资格 `v32-qualification-btcusdt-20260809t074253z` 的唯一 PUBLIC_SOURCE aggregate attempt 取得固定 `12/12` 份 OKX public HTTP 200；但真实的 `414` 根闭合 bar 与 `55` 条可引用证据使旧 Agent 市场图视图达到约 `352 KiB`，超过错误估算的 `256 KiB` 上限。材料化在 Agent view、mailbox 和 CURRENT_CODEX claim 之前停止；无 Agent delivery、monitor、target authority/genesis/cycle 或 outcome。旧 composition 又没有把该异常变成 controller 终态，因此第五 qualification/target exact pair 必须永久 tombstone，不得重试、推进、删除、改写或用修复后代码重签。当前 `3.2.4-candidate` 只修正有界决策视图与材料化失败原子性；新的提交、同字节回归和 successor 资格完成前，本地 PASS 仍不等于实际 Codex 或 monitor 已资格化。
 
 明确不授权：paper/live、真实账户、订单发送、凭据、资金、真实组合写回。本文的仓位、限价、止损和执行讨论在当前阶段均为条件行为规划；只有未来独立权限和执行合同才能转为订单。
 
@@ -662,9 +662,9 @@ RSI_PLUS_STRUCTURE_AND_FLOW
 
 Proposal 阶段必须为所有合法动作给出理由，禁止 selected。中间层封存：事实、序数支持档位、预计算 dependency cluster 身份、动作风险和机会成本。Selection 阶段只能从已封存候选选择。
 
-V3.2 新增强制项：如果至少一个 probe 通过硬门，Agent 选择 WAIT 时必须逐项解释为什么该 probe 被机会价值、成本或风险支配；“不确定”本身不是理由。但当 typed regime 为 `CHOPPY/VOLATILITY_WITHOUT_DIRECTION` 时，方向风险为零是合法结论，不能被 WAIT 机会成本条款反向强迫开仓。完整来源工件和累计图继续耐久保存；Agent 接收由这些原件确定性构造的有界市场图视图，正常 delta 轮复用已验证 cluster/closure 缓存，只传播依赖变化。任何必需对象数或 UTF-8/canonical 字节超限都在调用前失败关闭，禁止任意截断、摘要补写或依赖聊天记忆。
+V3.2 新增强制项：如果至少一个 probe 通过硬门，Agent 选择 WAIT 时必须逐项解释为什么该 probe 被机会价值、成本或风险支配；“不确定”本身不是理由。但当 typed regime 为 `CHOPPY/VOLATILITY_WITHOUT_DIRECTION` 时，方向风险为零是合法结论，不能被 WAIT 机会成本条款反向强迫开仓。完整来源工件和累计图继续耐久保存；Agent 接收由这些原件确定性构造的有界市场图视图，正常 delta 轮复用已验证 cluster/closure 缓存，只传播依赖变化。视图必须逐条保留全部可引用 evidence digest、可得时间、closure status、完整 dependency-group IDs、exact owning-closure digest 和四类计数；只把供确定性重放、但不构成 Agent 市场判断语义的完整 evidence-ref/node/association ID 列表留在 verified graph registry。Application owning verifier 必须从该 registry 重建每一条视图记录并精确比较，调用者不得自报摘要或计数。任何必需对象数或 UTF-8/canonical 字节超限都在调用前失败关闭，禁止 top-k、漏 evidence、静默截断、摘要补写或依赖聊天记忆。
 
-具体对象上限、authority 双重绑定和跨周期 PIT availability 规则以 `V3_2_SYSTEM_AND_EXPERIMENT_DESIGN_2026-08-07.md` 为规范：市场图视图、proposal、selection、完整 Agent input 和单次 UTF-8 delivery 均有独立硬上限；Cycle 1 必须重放当前 availability registry，Cycle 2+ 还必须重放前一 registry。容量上限不再直接导出“对象过大即拒绝”，而是先执行下述可逆传输压缩和强制依赖闭包分片；只有完整路径仍无法交付时才失败关闭。普通 delta 轮只在构造路径传播变化；owning verification 仍对当前完整 closure 重建一次，并由同一作用域/阶段的后续步骤复用。旧 V3.1 Q0–Q8/74 路径的只读通过只证明旧冻结链未漂移，不能代替 V3.2 authority。
+具体对象上限、authority 双重绑定和跨周期 PIT availability 规则以 `V3_2_SYSTEM_AND_EXPERIMENT_DESIGN_2026-08-07.md` 为规范：市场图视图、proposal、selection、完整 Agent input、顺序分片 delivery unit 和单次 UTF-8 delivery 均有独立硬上限；Cycle 1 必须重放当前 availability registry，Cycle 2+ 还必须重放前一 registry。真实第五资格形态在新投影下为 `187,892` canonical bytes，保留 `414` 根 bars、全部 `55` 条可引用 evidence、全部 `815` 次 dependency-group occurrence、UNKNOWN 与 OTHER；它仍受固定 `256 KiB` view hard cap，不能靠无限抬高上限通过。将该冻结形态的 cycle index/revision 改到 Cycle 16 后为 `187,895` bytes，只证明同形态字段不会因轮次编号越界；它没有构造 16 轮累计 registry，因此不能证明真实 Cycle 16 的累计重放耗时或容量。真实 proposal/input 为 `472,441/475,433` bytes、selection/input 为 `589,786/592,787` bytes，分别低于 `512/768 KiB` packet 与 `1 MiB` input hard cap，因此合法使用单个 `CANONICAL_PACKET` inline unit；compaction policy 的 `262,144` bytes 只约束需要分片时的最大顺序 delivery unit，不是另一个与 `1 MiB` 冲突的 inline 上限。达到相应硬上限时先执行下述可逆传输压缩和强制依赖闭包分片；只有完整路径仍无法交付时才失败关闭。普通 delta 轮只在构造路径传播变化；owning verification 仍对当前完整 closure 重建一次，并由同一作用域/阶段的后续步骤复用。旧 V3.1 Q0–Q8/74 路径的只读通过只证明旧冻结链未漂移，不能代替 V3.2 authority。
 
 ### 18.4 可逆传输压缩：容量不是删证据的许可证
 
@@ -768,7 +768,13 @@ authority 只能在明确提交边界后生成。资格工作树必须绑定 bra
 2. proposal/selection compaction manifest、shard set、required-root plan、replay receipt，ObjectiveUnknown/SubjectiveAssessment/DataGap/ManualAdmission registries，EnvironmentConformanceReceipt 与 RecoveryTraceRegistry 必须进入正式 cycle acceptance closure，零项也显式登记；
 3. `CycleAuditNarrative`、人工操作说明渲染、环境说明报告和 `SupervisorAlert` 只能是派生非授权视图。
 
-截至当前工作树，这些对象已经进入本地 production composition、28 组件 acceptance、实验合同、authority builder/runtime closure 与 full loader；actual-capability 路径也已按 Domain 纯合同、Application Protocol、Infrastructure 固定实现完成分层，并在 `COMPLETE` 前物理重开 evidence binding。先前“一份/两份失败资格、等待第二次提交”的状态已被后续资格历史 superseded：当前四份资格均永久 `FAILED_CLOSED`，没有 target authority、target run 或 outcome。当前修订只完成资金费四时钟与失败证据分层的候选语义，仍须按需求记录完成一致化、验证、显式提交和 exact post-commit replay；不能仅凭局部修复启动实验，也不得预写第五资格结果。
+截至当前工作树，这些对象已经进入本地 production composition、28 组件 acceptance、实验合同、authority builder/runtime closure 与 full loader；actual-capability 路径也已按 Domain 纯合同、Application Protocol、Infrastructure 固定实现完成分层，并在 `COMPLETE` 前物理重开 evidence binding。前四份资格永久 `FAILED_CLOSED`；第五份在 Agent 调用前因容量故障停止且旧 controller 没有形成机器终态，但其原树与 exact identity 同样永久冻结。没有 target authority、target run 或 outcome。当前 `3.2.4-candidate` 已完成文档一致化、独立 `P0=0/P1=0` 复核、提交前 V3.2 `657/657` 与全 Theory Paper `1411/1411` 回归；仍须显式提交和 exact post-commit replay，不能仅凭未提交工作树启动 successor 资格。
+
+### 18.11 Agent 前材料化失败必须是单尝试终态
+
+PUBLIC_SOURCE 已完成且 CURRENT_CODEX reservation 已创建后，任何 authority/material replay、市场图视图、timeframe、proposal/input、mailbox 或编译材料边界的异常，都属于这一次 CURRENT_CODEX 资格尝试，不能掉出 controller 形成可再次进入的 `RUNNING/PENDING` 悬空状态。新版本必须在同一状态变更边界写入一次 `qualification-materialization-failure`：绑定 exact qualification/target identity、authority、CURRENT_CODEX reservation、controller predecessor、稳定 typed error chain、失败阶段、时间状态以及当时完整 material role 的语义与物理 binding；随后 controller 只能追加 `FAILED_CLOSED`。若进程在 receipt 与 checkpoint 之间中断，下一次 wake 只允许完成同一 receipt 的 terminal CAS；终态后只读重放 receipt、authority、reservation、material prefix 与 checkpoint，禁止再次 materialize、调用 Agent、建立 monitor 或创建 target。旧第五树没有该新 receipt，因此只能由 exact-ID tombstone 封禁，绝不能事后补写来伪造当时已经 failure-atomic。
+
+异常后的物理现场重扫必须逐 prefix 标注认识边界。只有成功列举并物理重开全部对象时，prefix status 才能是 `VERIFIED_EXACT`，并绑定 exact inventory；若 material、mailbox 或 probe 的重扫本身失败，则对应 status 必须是 `UNKNOWN_REPLAY_FAILED`，记录稳定的 `*_PREFIX_REPLAY_FAILED` 代码，且不得用空清单冒充“现场为空”或“已完整核验”。这类 UNKNOWN receipt 仍绑定原始异常、authority、reservation 与 controller predecessor，并消费同一尝试进入永久 `FAILED_CLOSED`；它证明的是禁止重试和已知控制前驱，不证明故障时刻的物理 prefix 完整性。若连 failure receipt/terminal CAS 的存储都不可写，只能报告 storage failure，任何软件合同都不能伪称已耐久封存。
 
 ---
 
@@ -945,11 +951,13 @@ V3.2 只有在以下全部完成后才能成为新实验 authority 的理论输�
 - hypothesis expiry/renewal 防时间戳洗白和 inactivity review 有确定性合同；
 - stop-not-fill、API/venue unavailable 只作为压力分支且不冒充真实成交；未来 `EmergencyExecutionCapsule` 与当前不可执行 runtime 物理隔离；
 - 当前 Codex 直接收到完整 V3.2 正文、有界 canonical packet、当前市场图视图和 exact support bindings；完整来源/图原件由接受链全量重放，不在窗口中重复复制；
+- Agent 市场图视图保留全部可引用 evidence、availability、dependency groups、UNKNOWN/OTHER 与 exact closure proof index；完整 verifier-only closure lists 留在 write-once registry 并由 owning verifier 重建，真实 414-bar 资格形态在固定 view cap 内；
 - 可逆 compaction 从正式原件确定性生成全部 typed members，强制 roots 与完整 closure 不可由调用者裁剪；原件、compact view、shard selection 和实际 Agent delivery 可双重重放；
 - ObjectiveUnknown 与 UnknownSubjectiveAssessment 双轨、引用解析、PIT chronology、相反假说、expiry 和零客观贡献通过对抗验证；
 - DataGapEscalation 与 MANUAL_PUBLIC_EVIDENCE 只进入未来周期，旧 accepted/outcome/failure 不可回填；
 - EnvironmentCapabilityProfile、EnvironmentConformanceReceipt、只读 Supervisor projection、独立 alert store 和精确 recovery whitelist 已进入合同与 full loader；
 - bundle/probe/outcome 复用冻结的无凭据、无重定向、无 fallback/retry 公开 HTTPS 路由；物理失败 raw-first 封存稳定原因，旧失败资格保持不可变且 successor 使用独立 runtime root；
+- CURRENT_CODEX reservation 后的任一材料化异常形成 write-once failure receipt 与 controller `FAILED_CLOSED`，重复 wake 零材料化、零 Agent、零 monitor；历史第五 exact identity 在所有公开入口访问 runtime 前永久拒绝；
 - CycleAuditNarrative 在各自对应 typed boundary 封存后确定性生成；acceptance narrative 与 AuditCompletionReceipt 均不形成 acceptance 自引用；
 - exact commit/tree、clean qualification worktree、runtime closure、敏感信息检查与 post-commit test receipts 由 WorkspaceFreezeReceipt 绑定；
 - 所有 V3.1.1 已知 P0 修复、全链回归和非破坏性清理完成；

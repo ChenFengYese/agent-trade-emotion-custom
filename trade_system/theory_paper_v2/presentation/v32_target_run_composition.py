@@ -31,6 +31,11 @@ from ..domain.governance.v32_authorization import (
     verify_v32_authority_v1,
     verify_v32_qualification_retirement_receipt_v1,
 )
+from ..domain.governance.v32_qualification_identity import (
+    TOMBSTONED_V32_RUN_IDS,
+    V32QualificationIdentityError,
+    validate_v32_run_id_syntax_v1,
+)
 from ..domain.v32_cycle_audit_narrative import (
     POLICY_DIGEST_FIELD as CYCLE_AUDIT_POLICY_DIGEST_FIELD,
     POLICY_SCHEMA_ID as CYCLE_AUDIT_POLICY_SCHEMA_ID,
@@ -75,6 +80,18 @@ from ..infrastructure.v32_tick_supervisor_store import (
 
 class V32TargetRunCompositionError(ValueError):
     """Production target-run genesis could not be proven and published."""
+
+
+def _active_target_run_id(value: Any) -> str:
+    try:
+        run_id = validate_v32_run_id_syntax_v1(value)
+    except V32QualificationIdentityError as exc:
+        raise V32TargetRunCompositionError(str(exc)) from exc
+    if run_id in TOMBSTONED_V32_RUN_IDS:
+        raise V32TargetRunCompositionError(
+            "V32_QUALIFICATION_RUN_ID_TOMBSTONED"
+        )
+    return run_id
 
 
 _GLOBAL_BINDING_FIELDS = frozenset(
@@ -320,6 +337,7 @@ def replay_v32_target_run_from_current_authority_v1(
 ) -> Mapping[str, Any]:
     """Read-only full-authority replay of the sole already published genesis."""
 
+    expected_run_id = _active_target_run_id(expected_run_id)
     project = Path(project_root).absolute()
     if project.is_symlink() or not project.is_dir():
         raise V32TargetRunCompositionError(
@@ -413,6 +431,7 @@ def seal_v32_cycle_zero_qualification_audit_v1(
     bindings already sealed into the published run genesis.
     """
 
+    expected_run_id = _active_target_run_id(expected_run_id)
     project = Path(project_root).absolute()
     if project.is_symlink() or not project.is_dir():
         raise V32TargetRunCompositionError(
@@ -627,6 +646,7 @@ def initialize_v32_target_run_from_current_authority_v1(
     still blocked pending the independent cycle-0 qualification audit.
     """
 
+    expected_run_id = _active_target_run_id(expected_run_id)
     project = Path(project_root).absolute()
     if project.is_symlink() or not project.is_dir():
         raise V32TargetRunCompositionError(

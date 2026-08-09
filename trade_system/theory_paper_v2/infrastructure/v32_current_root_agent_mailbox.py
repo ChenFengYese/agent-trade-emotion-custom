@@ -569,6 +569,60 @@ class LocalV32CurrentRootAgentMailbox:
         with self._lock():
             return load()
 
+    def json_prefix_inventory_v1(
+        self, *, run_id: str, cycle_index: int
+    ) -> list[Mapping[str, str]]:
+        """Bind every extant self-digested JSON in one mailbox cycle prefix."""
+
+        with self._lock():
+            if self._checkpoint_path(cycle_index).is_file():
+                self.load_checkpoint(
+                    run_id=run_id,
+                    cycle_index=cycle_index,
+                    _already_locked=True,
+                )
+            base = self._safe_path(self._base(cycle_index))
+            if not base.exists():
+                return []
+            rows: list[Mapping[str, str]] = []
+            for path in sorted(base.rglob("*.json")):
+                if path.is_symlink() or not path.is_file():
+                    raise V32CurrentRootAgentMailboxStoreError(
+                        "V32_MAILBOX_STORE_PREFIX_INVENTORY_INVALID"
+                    )
+                relative_ref = path.relative_to(self.run_root).as_posix()
+                document = self._load_canonical(path)
+                fields: list[str] = []
+                for key, value in document.items():
+                    if not (
+                        isinstance(key, str)
+                        and key.endswith("_digest")
+                        and isinstance(value, str)
+                        and len(value) == 64
+                    ):
+                        continue
+                    try:
+                        verify_self_digest(document, key)
+                    except (TypeError, ValueError):
+                        continue
+                    fields.append(key)
+                if (
+                    len(fields) != 1
+                    or not isinstance(document.get("schema_id"), str)
+                ):
+                    raise V32CurrentRootAgentMailboxStoreError(
+                        "V32_MAILBOX_STORE_PREFIX_INVENTORY_INVALID"
+                    )
+                rows.append(
+                    self._binding(
+                        relative_ref=relative_ref,
+                        document=document,
+                        schema_id=str(document["schema_id"]),
+                        digest_field=fields[0],
+                    )
+                )
+            return rows
+
     def _current(
         self, *, run_id: str, cycle_index: int, expected_checkpoint_digest: str
     ) -> Mapping[str, Any]:

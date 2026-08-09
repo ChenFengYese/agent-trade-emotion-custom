@@ -10,6 +10,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import UTC, datetime
 import fcntl
+import hashlib
 from pathlib import Path, PurePosixPath
 import re
 import threading
@@ -51,6 +52,13 @@ class V32ActualCapabilityQualificationControllerError(ValueError):
 SCHEMA_ID = "theory_paper_v32_actual_capability_controller_checkpoint_v1"
 DIGEST_FIELD = "actual_capability_controller_checkpoint_digest"
 SCHEMA_VERSION = "1.1.0"
+MATERIALIZATION_FAILURE_SCHEMA_ID = (
+    "theory_paper_v32_qualification_materialization_failure_v1"
+)
+MATERIALIZATION_FAILURE_DIGEST_FIELD = (
+    "qualification_materialization_failure_digest"
+)
+MATERIALIZATION_FAILURE_SCHEMA_VERSION = "1.1.0"
 _HEX_64 = re.compile(r"^[0-9a-f]{64}$")
 _STABLE_FAILURE_CODE = re.compile(r"^[A-Z][A-Z0-9_:.-]{0,159}$")
 _BINDING_FIELDS = frozenset(
@@ -97,6 +105,43 @@ _CHECKPOINT_FIELDS = frozenset(
 )
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, threading.RLock] = {}
+_MATERIALIZATION_FAILURE_FIELDS = frozenset(
+    {
+        "schema_id",
+        "schema_version",
+        "controller_id",
+        "qualification_id",
+        "qualification_run_id",
+        "target_run_id",
+        "capability",
+        "materialization_stage",
+        "failure_codes",
+        "failure_time_status",
+        "failed_at",
+        "last_known_at",
+        "predecessor_checkpoint_digest",
+        "qualification_authority_binding",
+        "attempt_reservation_binding",
+        "material_store_root",
+        "material_prefix_status",
+        "material_scan_failure_codes",
+        "material_predecessor_bindings",
+        "material_predecessor_count",
+        "mailbox_store_root",
+        "mailbox_prefix_status",
+        "mailbox_scan_failure_codes",
+        "mailbox_prefix_bindings",
+        "probe_store_root",
+        "probe_prefix_status",
+        "probe_scan_failure_codes",
+        "probe_schedule_binding",
+        "retry_allowed",
+        "source_scope",
+        "external_execution_authority",
+        "executable",
+        MATERIALIZATION_FAILURE_DIGEST_FIELD,
+    }
+)
 
 
 def _text(value: Any, code: str) -> str:
@@ -127,7 +172,7 @@ def _time(value: Any, code: str) -> str:
     return text
 
 
-def _stable_exception_failure_chain(exc: BaseException) -> str:
+def _stable_exception_failure_codes(exc: BaseException) -> list[str]:
     """Return only typed stable codes; never persist exception prose."""
 
     codes: list[str] = []
@@ -136,6 +181,13 @@ def _stable_exception_failure_chain(exc: BaseException) -> str:
     while current is not None and id(current) not in seen and len(codes) < 8:
         seen.add(id(current))
         candidate = getattr(current, "failure_code", None)
+        if candidate is None:
+            # Typed V3.2 validators conventionally expose their stable code as
+            # the sole exception argument.  Persist it only when it passes the
+            # same closed token grammar; arbitrary prose remains excluded.
+            rendered = str(current)
+            if _STABLE_FAILURE_CODE.fullmatch(rendered) is not None:
+                candidate = rendered
         if (
             isinstance(candidate, str)
             and _STABLE_FAILURE_CODE.fullmatch(candidate) is not None
@@ -157,8 +209,25 @@ def _stable_exception_failure_chain(exc: BaseException) -> str:
                     codes.append(code)
         current = current.__cause__ or current.__context__
     if not codes:
-        return "UNCLASSIFIED_STRUCTURAL_FAILURE"
-    return ":".join(codes)
+        return ["UNCLASSIFIED_STRUCTURAL_FAILURE"]
+    return codes
+
+
+def _stable_exception_failure_chain(exc: BaseException) -> str:
+    return ":".join(_stable_exception_failure_codes(exc))
+
+
+def stable_v32_materialization_failure_codes_v1(
+    exc: BaseException,
+) -> tuple[str, ...]:
+    """Extract the ordered, prose-free typed error chain for one failure."""
+
+    codes = _stable_exception_failure_codes(exc)
+    if codes == ["UNCLASSIFIED_STRUCTURAL_FAILURE"]:
+        fallback = f"UNCLASSIFIED_{type(exc).__name__.upper()}"
+        if _STABLE_FAILURE_CODE.fullmatch(fallback) is not None:
+            codes = [fallback]
+    return tuple(codes)
 
 
 def _moment(value: Any, code: str) -> datetime:
@@ -188,6 +257,396 @@ def _binding(value: Any, code: str) -> dict[str, str]:
         "semantic_digest": str(_digest(value.get("semantic_digest"), code)),
         "physical_sha256": str(_digest(value.get("physical_sha256"), code)),
     }
+
+
+def _material_predecessor_bindings(
+    value: Any, code: str
+) -> dict[str, dict[str, str]]:
+    if not isinstance(value, Mapping):
+        raise V32ActualCapabilityQualificationControllerError(code)
+    result: dict[str, dict[str, str]] = {}
+    for role, supplied in sorted(value.items()):
+        if (
+            not isinstance(role, str)
+            or not role
+            or any(
+                char not in "abcdefghijklmnopqrstuvwxyz0123456789_-"
+                for char in role
+            )
+        ):
+            raise V32ActualCapabilityQualificationControllerError(code)
+        result[role] = _binding(supplied, code)
+    return result
+
+
+def _optional_binding(value: Any, code: str) -> dict[str, str] | None:
+    return None if value is None else _binding(value, code)
+
+
+def _binding_inventory(value: Any, code: str) -> list[dict[str, str]]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise V32ActualCapabilityQualificationControllerError(code)
+    rows = [_binding(row, code) for row in value]
+    if len({row["path"] for row in rows}) != len(rows):
+        raise V32ActualCapabilityQualificationControllerError(code)
+    ordered = sorted(rows, key=lambda row: row["path"])
+    if rows != ordered:
+        raise V32ActualCapabilityQualificationControllerError(code)
+    return rows
+
+
+def _prefix_replay_state(
+    *, status: Any, failure_codes: Any, code: str
+) -> tuple[str, list[str]]:
+    if isinstance(failure_codes, (str, bytes)) or not isinstance(
+        failure_codes, (list, tuple)
+    ):
+        raise V32ActualCapabilityQualificationControllerError(code)
+    codes = list(failure_codes)
+    if (
+        len(codes) > 8
+        or len(codes) != len(set(codes))
+        or any(
+            not isinstance(item, str)
+            or _STABLE_FAILURE_CODE.fullmatch(item) is None
+            for item in codes
+        )
+    ):
+        raise V32ActualCapabilityQualificationControllerError(code)
+    if status == "VERIFIED_EXACT":
+        if codes:
+            raise V32ActualCapabilityQualificationControllerError(code)
+    elif status == "UNKNOWN_REPLAY_FAILED":
+        if not codes:
+            raise V32ActualCapabilityQualificationControllerError(code)
+    else:
+        raise V32ActualCapabilityQualificationControllerError(code)
+    return str(status), codes
+
+
+def build_v32_qualification_materialization_failure_v1(
+    *,
+    controller_checkpoint: Mapping[str, Any],
+    materialization_stage: str,
+    failure_codes: tuple[str, ...],
+    failure_time_status: str,
+    failed_at: str | None,
+    last_known_at: str,
+    qualification_authority_binding: Mapping[str, Any],
+    attempt_reservation_binding: Mapping[str, Any],
+    material_store_root: str,
+    material_prefix_status: str,
+    material_scan_failure_codes: tuple[str, ...],
+    material_predecessor_bindings: Mapping[str, Any],
+    mailbox_store_root: str,
+    mailbox_prefix_status: str,
+    mailbox_scan_failure_codes: tuple[str, ...],
+    mailbox_prefix_bindings: list[Mapping[str, Any]],
+    probe_store_root: str,
+    probe_prefix_status: str,
+    probe_scan_failure_codes: tuple[str, ...],
+    probe_schedule_binding: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Build the write-once terminal receipt for the CURRENT_CODEX prefix."""
+
+    verify_v32_actual_capability_controller_checkpoint_v1(controller_checkpoint)
+    if (
+        controller_checkpoint.get("status") == "FAILED_CLOSED"
+        or controller_checkpoint.get("capability_states", {})
+        .get("CURRENT_CODEX", {})
+        .get("status")
+        != "PENDING"
+        or controller_checkpoint["capability_states"]["CURRENT_CODEX"].get(
+            "reservation_binding"
+        )
+        != dict(attempt_reservation_binding)
+        or controller_checkpoint.get("qualification_authority_binding")
+        != dict(qualification_authority_binding)
+    ):
+        raise V32ActualCapabilityQualificationControllerError(
+            "V32_ACTUAL_MATERIAL_FAILURE_PREFIX_INVALID"
+        )
+    stage = _text(
+        materialization_stage,
+        "V32_ACTUAL_MATERIAL_FAILURE_STAGE_INVALID",
+    )
+    if _STABLE_FAILURE_CODE.fullmatch(stage) is None:
+        raise V32ActualCapabilityQualificationControllerError(
+            "V32_ACTUAL_MATERIAL_FAILURE_STAGE_INVALID"
+        )
+    if (
+        not isinstance(failure_codes, tuple)
+        or not failure_codes
+        or len(failure_codes) > 8
+        or len(set(failure_codes)) != len(failure_codes)
+        or any(
+            not isinstance(code, str)
+            or _STABLE_FAILURE_CODE.fullmatch(code) is None
+            for code in failure_codes
+        )
+    ):
+        raise V32ActualCapabilityQualificationControllerError(
+            "V32_ACTUAL_MATERIAL_FAILURE_CODE_INVALID"
+        )
+    predecessors = _material_predecessor_bindings(
+        material_predecessor_bindings,
+        "V32_ACTUAL_MATERIAL_FAILURE_PREDECESSORS_INVALID",
+    )
+    material_status, material_scan_codes = _prefix_replay_state(
+        status=material_prefix_status,
+        failure_codes=material_scan_failure_codes,
+        code="V32_ACTUAL_MATERIAL_FAILURE_PREDECESSORS_INVALID",
+    )
+    mailbox_status, mailbox_scan_codes = _prefix_replay_state(
+        status=mailbox_prefix_status,
+        failure_codes=mailbox_scan_failure_codes,
+        code="V32_ACTUAL_MATERIAL_FAILURE_MAILBOX_INVALID",
+    )
+    probe_status, probe_scan_codes = _prefix_replay_state(
+        status=probe_prefix_status,
+        failure_codes=probe_scan_failure_codes,
+        code="V32_ACTUAL_MATERIAL_FAILURE_PROBE_INVALID",
+    )
+    mailbox_bindings = _binding_inventory(
+        mailbox_prefix_bindings,
+        "V32_ACTUAL_MATERIAL_FAILURE_MAILBOX_INVALID",
+    )
+    probe_binding = _optional_binding(
+        probe_schedule_binding,
+        "V32_ACTUAL_MATERIAL_FAILURE_PROBE_INVALID",
+    )
+    if (
+        (material_status == "UNKNOWN_REPLAY_FAILED" and predecessors)
+        or (mailbox_status == "UNKNOWN_REPLAY_FAILED" and mailbox_bindings)
+        or (probe_status == "UNKNOWN_REPLAY_FAILED" and probe_binding is not None)
+    ):
+        raise V32ActualCapabilityQualificationControllerError(
+            "V32_ACTUAL_MATERIAL_FAILURE_UNKNOWN_PREFIX_INVALID"
+        )
+    last_known = _time(
+        last_known_at, "V32_ACTUAL_MATERIAL_FAILURE_TIME_INVALID"
+    )
+    if failure_time_status == "OBSERVED":
+        failed = _time(failed_at, "V32_ACTUAL_MATERIAL_FAILURE_TIME_INVALID")
+        time_valid = (
+            _moment(failed, "V32_ACTUAL_MATERIAL_FAILURE_TIME_INVALID")
+            >= _moment(
+                controller_checkpoint["updated_at"],
+                "V32_ACTUAL_MATERIAL_FAILURE_TIME_INVALID",
+            )
+            and last_known == failed
+        )
+    elif failure_time_status == "UNKNOWN_CLOCK_UNAVAILABLE":
+        failed = None
+        time_valid = (
+            failed_at is None
+            and last_known == controller_checkpoint["updated_at"]
+        )
+    else:
+        time_valid = False
+        failed = None
+    if not time_valid:
+        raise V32ActualCapabilityQualificationControllerError(
+            "V32_ACTUAL_MATERIAL_FAILURE_TIME_INVALID"
+        )
+    return self_digest(
+        {
+            "schema_id": MATERIALIZATION_FAILURE_SCHEMA_ID,
+            "schema_version": MATERIALIZATION_FAILURE_SCHEMA_VERSION,
+            "controller_id": controller_checkpoint["controller_id"],
+            "qualification_id": controller_checkpoint["qualification_id"],
+            "qualification_run_id": controller_checkpoint[
+                "qualification_run_id"
+            ],
+            "target_run_id": controller_checkpoint["target_run_id"],
+            "capability": "CURRENT_CODEX",
+            "materialization_stage": stage,
+            "failure_codes": list(failure_codes),
+            "failure_time_status": failure_time_status,
+            "failed_at": failed,
+            "last_known_at": last_known,
+            "predecessor_checkpoint_digest": controller_checkpoint[DIGEST_FIELD],
+            "qualification_authority_binding": _binding(
+                qualification_authority_binding,
+                "V32_ACTUAL_MATERIAL_FAILURE_AUTHORITY_INVALID",
+            ),
+            "attempt_reservation_binding": _binding(
+                attempt_reservation_binding,
+                "V32_ACTUAL_MATERIAL_FAILURE_ATTEMPT_INVALID",
+            ),
+            "material_store_root": _relative(
+                material_store_root,
+                "V32_ACTUAL_MATERIAL_FAILURE_ROOT_INVALID",
+            ),
+            "material_prefix_status": material_status,
+            "material_scan_failure_codes": material_scan_codes,
+            "material_predecessor_bindings": predecessors,
+            "material_predecessor_count": len(predecessors),
+            "mailbox_store_root": _relative(
+                mailbox_store_root,
+                "V32_ACTUAL_MATERIAL_FAILURE_ROOT_INVALID",
+            ),
+            "mailbox_prefix_status": mailbox_status,
+            "mailbox_scan_failure_codes": mailbox_scan_codes,
+            "mailbox_prefix_bindings": mailbox_bindings,
+            "probe_store_root": _relative(
+                probe_store_root,
+                "V32_ACTUAL_MATERIAL_FAILURE_ROOT_INVALID",
+            ),
+            "probe_prefix_status": probe_status,
+            "probe_scan_failure_codes": probe_scan_codes,
+            "probe_schedule_binding": probe_binding,
+            "retry_allowed": False,
+            "source_scope": "PUBLIC_NON_ACCOUNT_ONLY",
+            "external_execution_authority": "NONE_LOCAL_SIMULATION",
+            "executable": False,
+        },
+        MATERIALIZATION_FAILURE_DIGEST_FIELD,
+    )
+
+
+def verify_v32_qualification_materialization_failure_v1(
+    document: Mapping[str, Any],
+) -> str:
+    if (
+        not isinstance(document, Mapping)
+        or set(document) != _MATERIALIZATION_FAILURE_FIELDS
+    ):
+        raise V32ActualCapabilityQualificationControllerError(
+            "V32_ACTUAL_MATERIAL_FAILURE_INVALID"
+        )
+    try:
+        supplied = verify_self_digest(
+            document, MATERIALIZATION_FAILURE_DIGEST_FIELD
+        )
+        stage = _text(
+            document["materialization_stage"],
+            "V32_ACTUAL_MATERIAL_FAILURE_INVALID",
+        )
+        codes = document["failure_codes"]
+        predecessors = _material_predecessor_bindings(
+            document["material_predecessor_bindings"],
+            "V32_ACTUAL_MATERIAL_FAILURE_INVALID",
+        )
+        material_status, _ = _prefix_replay_state(
+            status=document["material_prefix_status"],
+            failure_codes=document["material_scan_failure_codes"],
+            code="V32_ACTUAL_MATERIAL_FAILURE_INVALID",
+        )
+        mailbox_status, _ = _prefix_replay_state(
+            status=document["mailbox_prefix_status"],
+            failure_codes=document["mailbox_scan_failure_codes"],
+            code="V32_ACTUAL_MATERIAL_FAILURE_INVALID",
+        )
+        probe_status, _ = _prefix_replay_state(
+            status=document["probe_prefix_status"],
+            failure_codes=document["probe_scan_failure_codes"],
+            code="V32_ACTUAL_MATERIAL_FAILURE_INVALID",
+        )
+        mailbox_bindings = _binding_inventory(
+            document["mailbox_prefix_bindings"],
+            "V32_ACTUAL_MATERIAL_FAILURE_INVALID",
+        )
+        probe_binding = _optional_binding(
+            document["probe_schedule_binding"],
+            "V32_ACTUAL_MATERIAL_FAILURE_INVALID",
+        )
+        if (
+            document["schema_id"] != MATERIALIZATION_FAILURE_SCHEMA_ID
+            or document["schema_version"]
+            != MATERIALIZATION_FAILURE_SCHEMA_VERSION
+            or document["capability"] != "CURRENT_CODEX"
+            or _STABLE_FAILURE_CODE.fullmatch(stage) is None
+            or not isinstance(codes, list)
+            or not codes
+            or len(codes) > 8
+            or len(codes) != len(set(codes))
+            or any(
+                not isinstance(code, str)
+                or _STABLE_FAILURE_CODE.fullmatch(code) is None
+                for code in codes
+            )
+            or document["material_predecessor_count"] != len(predecessors)
+            or isinstance(document["material_predecessor_count"], bool)
+            or (material_status == "UNKNOWN_REPLAY_FAILED" and predecessors)
+            or (
+                mailbox_status == "UNKNOWN_REPLAY_FAILED"
+                and mailbox_bindings
+            )
+            or (
+                probe_status == "UNKNOWN_REPLAY_FAILED"
+                and probe_binding is not None
+            )
+            or document["retry_allowed"] is not False
+            or document["source_scope"] != "PUBLIC_NON_ACCOUNT_ONLY"
+            or document["external_execution_authority"]
+            != "NONE_LOCAL_SIMULATION"
+            or document["executable"] is not False
+        ):
+            raise V32ActualCapabilityQualificationControllerError(
+                "V32_ACTUAL_MATERIAL_FAILURE_INVALID"
+            )
+        for field in (
+            "controller_id",
+            "qualification_id",
+            "qualification_run_id",
+            "target_run_id",
+        ):
+            _text(document[field], "V32_ACTUAL_MATERIAL_FAILURE_INVALID")
+        time_status = document["failure_time_status"]
+        last_known = _time(
+            document["last_known_at"],
+            "V32_ACTUAL_MATERIAL_FAILURE_INVALID",
+        )
+        if time_status == "OBSERVED":
+            failed = _time(
+                document["failed_at"],
+                "V32_ACTUAL_MATERIAL_FAILURE_INVALID",
+            )
+            if last_known != failed:
+                raise V32ActualCapabilityQualificationControllerError(
+                    "V32_ACTUAL_MATERIAL_FAILURE_INVALID"
+                )
+        elif time_status == "UNKNOWN_CLOCK_UNAVAILABLE":
+            if document["failed_at"] is not None:
+                raise V32ActualCapabilityQualificationControllerError(
+                    "V32_ACTUAL_MATERIAL_FAILURE_INVALID"
+                )
+        else:
+            raise V32ActualCapabilityQualificationControllerError(
+                "V32_ACTUAL_MATERIAL_FAILURE_INVALID"
+            )
+        _digest(
+            document["predecessor_checkpoint_digest"],
+            "V32_ACTUAL_MATERIAL_FAILURE_INVALID",
+        )
+        _binding(
+            document["qualification_authority_binding"],
+            "V32_ACTUAL_MATERIAL_FAILURE_INVALID",
+        )
+        _binding(
+            document["attempt_reservation_binding"],
+            "V32_ACTUAL_MATERIAL_FAILURE_INVALID",
+        )
+        _relative(
+            document["material_store_root"],
+            "V32_ACTUAL_MATERIAL_FAILURE_INVALID",
+        )
+        _relative(
+            document["mailbox_store_root"],
+            "V32_ACTUAL_MATERIAL_FAILURE_INVALID",
+        )
+        _relative(
+            document["probe_store_root"],
+            "V32_ACTUAL_MATERIAL_FAILURE_INVALID",
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        if isinstance(exc, V32ActualCapabilityQualificationControllerError):
+            raise
+        raise V32ActualCapabilityQualificationControllerError(
+            "V32_ACTUAL_MATERIAL_FAILURE_INVALID"
+        ) from exc
+    return supplied
 
 
 def _replay_failure_evidence_binding(
@@ -510,6 +969,58 @@ def _verify_transition(before: Mapping[str, Any], after: Mapping[str, Any]) -> N
             "V32_ACTUAL_CONTROLLER_TRANSITION_INVALID"
         )
     if after["status"] == "FAILED_CLOSED":
+        if (
+            after["capability_states"] != before["capability_states"]
+            or after["qualification_receipt_binding"] is not None
+        ):
+            raise V32ActualCapabilityQualificationControllerError(
+                "V32_ACTUAL_CONTROLLER_FAILURE_TRANSITION_INVALID"
+            )
+        boundary = str(after["last_boundary_kind"])
+        failure_code = str(after["failure_code"])
+        failure_binding = after["failure_evidence_binding"]
+        if boundary == "QUALIFICATION_SEAL_FAILED_CLOSED":
+            legal = (
+                before["status"] == "READY_TO_SEAL"
+                and failure_binding is None
+                and failure_code.startswith("QUALIFICATION_SEAL_FAILED:")
+            )
+        elif boundary == "MATERIALIZATION_FAILED_CLOSED:CURRENT_CODEX":
+            states = before["capability_states"]
+            legal = (
+                before["status"] == "RUNNING"
+                and states["PUBLIC_SOURCE"]["status"] == "COMPLETE"
+                and states["CURRENT_CODEX"]["status"] == "PENDING"
+                and states["OUTCOME_MONITOR"]["status"] == "READY"
+                and failure_binding is not None
+                and failure_code.startswith(
+                    "MATERIALIZATION_FAILED:CURRENT_CODEX:"
+                )
+            )
+        elif boundary.startswith("ATTEMPT_FAILED_CLOSED:"):
+            capability = boundary.removeprefix("ATTEMPT_FAILED_CLOSED:")
+            incomplete = next(
+                (
+                    name
+                    for name in ATTEMPT_ORDER
+                    if before["capability_states"][name]["status"]
+                    != "COMPLETE"
+                ),
+                None,
+            )
+            legal = (
+                capability in ATTEMPT_ORDER
+                and capability == incomplete
+                and before["capability_states"][capability]["status"]
+                == "PENDING"
+                and failure_code.startswith(f"ATTEMPT_FAILED:{capability}:")
+            )
+        else:
+            legal = False
+        if not legal:
+            raise V32ActualCapabilityQualificationControllerError(
+                "V32_ACTUAL_CONTROLLER_FAILURE_TRANSITION_INVALID"
+            )
         return
     changed = [
         capability
@@ -577,6 +1088,10 @@ class LocalV32ActualCapabilityQualificationControllerStore:
         self.events.mkdir(parents=True, exist_ok=True)
         self.lock_path = self._safe_path(f"{self.root_relative_ref}/store.lock")
 
+    @property
+    def materialization_failure_ref(self) -> str:
+        return f"{self.root_relative_ref}/materialization-failure.json"
+
     def _safe_path(self, relative_ref: str) -> Path:
         target = self.project_root
         for part in PurePosixPath(
@@ -635,6 +1150,247 @@ class LocalV32ActualCapabilityQualificationControllerStore:
                 _verify_transition(rows[index - 1], document)
         return rows
 
+    def _read_bound_document(
+        self, binding_value: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        binding = _binding(
+            binding_value,
+            "V32_ACTUAL_MATERIAL_FAILURE_BINDING_INVALID",
+        )
+        path = self._safe_path(binding["path"])
+        if not path.is_file() or path.is_symlink():
+            raise V32ActualCapabilityQualificationControllerError(
+                "V32_ACTUAL_MATERIAL_FAILURE_BINDING_INVALID"
+            )
+        try:
+            raw = path.read_bytes()
+            document = load_json_strict(path)
+            semantic = verify_self_digest(document, binding["digest_field"])
+        except (OSError, TypeError, ValueError) as exc:
+            raise V32ActualCapabilityQualificationControllerError(
+                "V32_ACTUAL_MATERIAL_FAILURE_BINDING_INVALID"
+            ) from exc
+        if (
+            document.get("schema_id") != binding["schema_id"]
+            or semantic != binding["semantic_digest"]
+            or hashlib.sha256(raw).hexdigest() != binding["physical_sha256"]
+            or raw != canonical_bytes(document) + b"\n"
+        ):
+            raise V32ActualCapabilityQualificationControllerError(
+                "V32_ACTUAL_MATERIAL_FAILURE_BINDING_INVALID"
+            )
+        return dict(document)
+
+    def _load_materialization_failure_unlocked(
+        self,
+    ) -> tuple[dict[str, Any], dict[str, str]] | None:
+        path = self._safe_path(self.materialization_failure_ref)
+        if not path.exists():
+            return None
+        if path.is_symlink() or not path.is_file():
+            raise V32ActualCapabilityQualificationControllerError(
+                "V32_ACTUAL_MATERIAL_FAILURE_STORE_INVALID"
+            )
+        try:
+            raw = path.read_bytes()
+            document = load_json_strict(path)
+            semantic = verify_v32_qualification_materialization_failure_v1(
+                document
+            )
+        except (OSError, TypeError, ValueError) as exc:
+            if isinstance(
+                exc, V32ActualCapabilityQualificationControllerError
+            ):
+                raise
+            raise V32ActualCapabilityQualificationControllerError(
+                "V32_ACTUAL_MATERIAL_FAILURE_STORE_INVALID"
+            ) from exc
+        if raw != canonical_bytes(document) + b"\n":
+            raise V32ActualCapabilityQualificationControllerError(
+                "V32_ACTUAL_MATERIAL_FAILURE_STORE_INVALID"
+            )
+        return dict(document), {
+            "path": self.materialization_failure_ref,
+            "schema_id": MATERIALIZATION_FAILURE_SCHEMA_ID,
+            "digest_field": MATERIALIZATION_FAILURE_DIGEST_FIELD,
+            "semantic_digest": semantic,
+            "physical_sha256": hashlib.sha256(raw).hexdigest(),
+        }
+
+    def load_materialization_failure(
+        self,
+    ) -> tuple[dict[str, Any], dict[str, str]] | None:
+        with self._lock():
+            return self._load_materialization_failure_unlocked()
+
+    def _verify_materialization_failure_prefix(
+        self,
+        *,
+        failed_checkpoint: Mapping[str, Any],
+        receipt: Mapping[str, Any],
+        binding: Mapping[str, Any],
+    ) -> None:
+        verify_v32_actual_capability_controller_checkpoint_v1(failed_checkpoint)
+        verify_v32_qualification_materialization_failure_v1(receipt)
+        expected_code = (
+            "MATERIALIZATION_FAILED:CURRENT_CODEX:"
+            + ":".join(receipt["failure_codes"])
+        )
+        current_state = failed_checkpoint["capability_states"]["CURRENT_CODEX"]
+        if (
+            failed_checkpoint.get("status") != "FAILED_CLOSED"
+            or failed_checkpoint.get("last_boundary_kind")
+            != "MATERIALIZATION_FAILED_CLOSED:CURRENT_CODEX"
+            or failed_checkpoint.get("failure_evidence_binding") != dict(binding)
+            or failed_checkpoint.get("failure_code") != expected_code
+            or receipt.get("controller_id")
+            != failed_checkpoint.get("controller_id")
+            or receipt.get("qualification_id")
+            != failed_checkpoint.get("qualification_id")
+            or receipt.get("qualification_run_id")
+            != failed_checkpoint.get("qualification_run_id")
+            or receipt.get("target_run_id")
+            != failed_checkpoint.get("target_run_id")
+            or receipt.get("predecessor_checkpoint_digest")
+            != failed_checkpoint.get("predecessor_checkpoint_digest")
+            or receipt.get("last_known_at")
+            != failed_checkpoint.get("updated_at")
+            or receipt.get("qualification_authority_binding")
+            != failed_checkpoint.get("qualification_authority_binding")
+            or receipt.get("attempt_reservation_binding")
+            != current_state.get("reservation_binding")
+        ):
+            raise V32ActualCapabilityQualificationControllerError(
+                "V32_ACTUAL_MATERIAL_FAILURE_PREFIX_INVALID"
+            )
+        # Reopen the exact authority, attempt and material prefix.  The roles
+        # directory must contain exactly the bound files: additions, deletion,
+        # substitution and post-seal self-resigning are all rejected.
+        self._read_bound_document(receipt["qualification_authority_binding"])
+        self._read_bound_document(receipt["attempt_reservation_binding"])
+        predecessors = _material_predecessor_bindings(
+            receipt["material_predecessor_bindings"],
+            "V32_ACTUAL_MATERIAL_FAILURE_PREDECESSORS_INVALID",
+        )
+        if receipt["material_prefix_status"] == "VERIFIED_EXACT":
+            for predecessor in predecessors.values():
+                self._read_bound_document(predecessor)
+            roles_root = self._safe_path(
+                f"{receipt['material_store_root']}/"
+                "v32-qualification-material-v1/roles"
+            )
+            actual_refs = set()
+            if roles_root.exists():
+                if roles_root.is_symlink() or not roles_root.is_dir():
+                    raise V32ActualCapabilityQualificationControllerError(
+                        "V32_ACTUAL_MATERIAL_FAILURE_PREDECESSORS_INVALID"
+                    )
+                for path in roles_root.iterdir():
+                    if (
+                        path.is_symlink()
+                        or not path.is_file()
+                        or path.suffix != ".json"
+                    ):
+                        raise V32ActualCapabilityQualificationControllerError(
+                            "V32_ACTUAL_MATERIAL_FAILURE_PREDECESSORS_INVALID"
+                        )
+                    actual_refs.add(
+                        path.relative_to(self.project_root).as_posix()
+                    )
+            expected_refs = {row["path"] for row in predecessors.values()}
+            if actual_refs != expected_refs:
+                raise V32ActualCapabilityQualificationControllerError(
+                    "V32_ACTUAL_MATERIAL_FAILURE_PREDECESSORS_INVALID"
+                )
+        mailbox_rows = _binding_inventory(
+            receipt["mailbox_prefix_bindings"],
+            "V32_ACTUAL_MATERIAL_FAILURE_MAILBOX_INVALID",
+        )
+        if receipt["mailbox_prefix_status"] == "VERIFIED_EXACT":
+            mailbox_root = self._safe_path(
+                f"{receipt['mailbox_store_root']}/"
+                "v32-current-root-agent-mailbox-v1/cycles/0001"
+            )
+            expected_mailbox_refs = {row["path"] for row in mailbox_rows}
+            actual_mailbox_refs: set[str] = set()
+            if mailbox_root.exists():
+                if mailbox_root.is_symlink() or not mailbox_root.is_dir():
+                    raise V32ActualCapabilityQualificationControllerError(
+                        "V32_ACTUAL_MATERIAL_FAILURE_MAILBOX_INVALID"
+                    )
+                for path in mailbox_root.rglob("*.json"):
+                    if path.is_symlink() or not path.is_file():
+                        raise V32ActualCapabilityQualificationControllerError(
+                            "V32_ACTUAL_MATERIAL_FAILURE_MAILBOX_INVALID"
+                        )
+                    actual_mailbox_refs.add(
+                        path.relative_to(self.project_root).as_posix()
+                    )
+            if actual_mailbox_refs != expected_mailbox_refs:
+                raise V32ActualCapabilityQualificationControllerError(
+                    "V32_ACTUAL_MATERIAL_FAILURE_MAILBOX_INVALID"
+                )
+            mailbox_prefix = (
+                f"{receipt['mailbox_store_root']}/"
+                "v32-current-root-agent-mailbox-v1/cycles/0001/"
+            )
+            for binding in mailbox_rows:
+                if not binding["path"].startswith(mailbox_prefix):
+                    raise V32ActualCapabilityQualificationControllerError(
+                        "V32_ACTUAL_MATERIAL_FAILURE_MAILBOX_INVALID"
+                    )
+                self._read_bound_document(binding)
+
+        if receipt["probe_prefix_status"] == "VERIFIED_EXACT":
+            expected_ref = (
+                f"{receipt['probe_store_root']}/"
+                "v32-qualification-monitor-probe-v1/schedule.json"
+            )
+            supplied = receipt["probe_schedule_binding"]
+            path = self._safe_path(expected_ref)
+            if supplied is None:
+                if path.exists() or path.is_symlink():
+                    raise V32ActualCapabilityQualificationControllerError(
+                        "V32_ACTUAL_MATERIAL_FAILURE_PROBE_INVALID"
+                    )
+            else:
+                binding = _binding(
+                    supplied, "V32_ACTUAL_MATERIAL_FAILURE_PROBE_INVALID"
+                )
+                if binding["path"] != expected_ref:
+                    raise V32ActualCapabilityQualificationControllerError(
+                        "V32_ACTUAL_MATERIAL_FAILURE_PROBE_INVALID"
+                    )
+                self._read_bound_document(binding)
+
+    def verify_materialization_failure_binding(
+        self,
+        *,
+        failed_checkpoint: Mapping[str, Any],
+        binding_value: Mapping[str, Any],
+    ) -> dict[str, str]:
+        with self._lock():
+            recovered = self._load_materialization_failure_unlocked()
+            if recovered is None:
+                raise V32ActualCapabilityQualificationControllerError(
+                    "V32_ACTUAL_MATERIAL_FAILURE_MISSING"
+                )
+            receipt, expected = recovered
+            supplied = _binding(
+                binding_value,
+                "V32_ACTUAL_MATERIAL_FAILURE_BINDING_INVALID",
+            )
+            if supplied != expected:
+                raise V32ActualCapabilityQualificationControllerError(
+                    "V32_ACTUAL_MATERIAL_FAILURE_BINDING_INVALID"
+                )
+            self._verify_materialization_failure_prefix(
+                failed_checkpoint=failed_checkpoint,
+                receipt=receipt,
+                binding=expected,
+            )
+            return expected
+
     def load(self) -> dict[str, Any] | None:
         with self._lock():
             rows = self._documents()
@@ -658,6 +1414,127 @@ class LocalV32ActualCapabilityQualificationControllerStore:
                     "V32_ACTUAL_CONTROLLER_STORE_WRITE_CONFLICT"
                 ) from exc
             return dict(document)
+
+    def seal_materialization_failure(
+        self,
+        *,
+        materialization_stage: str,
+        failure_codes: tuple[str, ...],
+        failure_time_status: str,
+        failed_at: str | None,
+        last_known_at: str,
+        qualification_authority_binding: Mapping[str, Any],
+        attempt_reservation_binding: Mapping[str, Any],
+        material_store_root: str,
+        material_prefix_status: str,
+        material_scan_failure_codes: tuple[str, ...],
+        material_predecessor_bindings: Mapping[str, Any],
+        mailbox_store_root: str,
+        mailbox_prefix_status: str,
+        mailbox_scan_failure_codes: tuple[str, ...],
+        mailbox_prefix_bindings: list[Mapping[str, Any]],
+        probe_store_root: str,
+        probe_prefix_status: str,
+        probe_scan_failure_codes: tuple[str, ...],
+        probe_schedule_binding: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Write one failure receipt and its permanent controller boundary."""
+
+        with self._lock():
+            rows = self._documents()
+            if not rows:
+                raise V32ActualCapabilityQualificationControllerError(
+                    "V32_ACTUAL_MATERIAL_FAILURE_CONTROLLER_MISSING"
+                )
+            before = rows[-1]
+            if before["status"] == "FAILED_CLOSED":
+                recovered = self._load_materialization_failure_unlocked()
+                if recovered is None:
+                    raise V32ActualCapabilityQualificationControllerError(
+                        "V32_ACTUAL_MATERIAL_FAILURE_MISSING"
+                    )
+                receipt, binding = recovered
+                self._verify_materialization_failure_prefix(
+                    failed_checkpoint=before,
+                    receipt=receipt,
+                    binding=binding,
+                )
+                return {
+                    "runtime_status": "FAILED_CLOSED",
+                    "boundary_kind": "NO_ADVANCE_TERMINAL",
+                    "checkpoint": dict(before),
+                    "failure_receipt": receipt,
+                    "failure_evidence_binding": binding,
+                }
+            receipt = build_v32_qualification_materialization_failure_v1(
+                controller_checkpoint=before,
+                materialization_stage=materialization_stage,
+                failure_codes=failure_codes,
+                failure_time_status=failure_time_status,
+                failed_at=failed_at,
+                last_known_at=last_known_at,
+                qualification_authority_binding=qualification_authority_binding,
+                attempt_reservation_binding=attempt_reservation_binding,
+                material_store_root=material_store_root,
+                material_prefix_status=material_prefix_status,
+                material_scan_failure_codes=material_scan_failure_codes,
+                material_predecessor_bindings=material_predecessor_bindings,
+                mailbox_store_root=mailbox_store_root,
+                mailbox_prefix_status=mailbox_prefix_status,
+                mailbox_scan_failure_codes=mailbox_scan_failure_codes,
+                mailbox_prefix_bindings=mailbox_prefix_bindings,
+                probe_store_root=probe_store_root,
+                probe_prefix_status=probe_prefix_status,
+                probe_scan_failure_codes=probe_scan_failure_codes,
+                probe_schedule_binding=probe_schedule_binding,
+            )
+            recovered = self._load_materialization_failure_unlocked()
+            path = self._safe_path(self.materialization_failure_ref)
+            if recovered is None:
+                try:
+                    write_once_json(path, receipt)
+                except (OSError, TypeError, ValueError) as exc:
+                    raise V32ActualCapabilityQualificationControllerError(
+                        "V32_ACTUAL_MATERIAL_FAILURE_STORE_WRITE_CONFLICT"
+                    ) from exc
+                recovered = self._load_materialization_failure_unlocked()
+            if recovered is None or recovered[0] != receipt:
+                raise V32ActualCapabilityQualificationControllerError(
+                    "V32_ACTUAL_MATERIAL_FAILURE_STORE_WRITE_CONFLICT"
+                )
+            durable_receipt, binding = recovered
+            after = _next_checkpoint(
+                before,
+                updated_at=str(durable_receipt["last_known_at"]),
+                status="FAILED_CLOSED",
+                boundary="MATERIALIZATION_FAILED_CLOSED:CURRENT_CODEX",
+                failure_evidence_binding=binding,
+                failure_code=(
+                    "MATERIALIZATION_FAILED:CURRENT_CODEX:"
+                    + ":".join(failure_codes)
+                ),
+            )
+            _verify_transition(before, after)
+            digest = verify_v32_actual_capability_controller_checkpoint_v1(after)
+            event = self.events / f"{int(after['revision']):06d}-{digest}.json"
+            try:
+                write_once_json(event, after)
+            except (OSError, TypeError, ValueError) as exc:
+                raise V32ActualCapabilityQualificationControllerError(
+                    "V32_ACTUAL_CONTROLLER_STORE_WRITE_CONFLICT"
+                ) from exc
+            self._verify_materialization_failure_prefix(
+                failed_checkpoint=after,
+                receipt=durable_receipt,
+                binding=binding,
+            )
+            return {
+                "runtime_status": "FAILED_CLOSED",
+                "boundary_kind": "MATERIALIZATION_FAILED_CLOSED:CURRENT_CODEX",
+                "checkpoint": after,
+                "failure_receipt": durable_receipt,
+                "failure_evidence_binding": binding,
+            }
 
 
 def _next_checkpoint(
@@ -706,6 +1583,84 @@ def _clock(clock: Callable[[], str]) -> str:
             "V32_ACTUAL_CONTROLLER_CLOCK_FAILED"
         ) from exc
     return _time(value, "V32_ACTUAL_CONTROLLER_CLOCK_INVALID")
+
+
+def replay_v32_actual_capability_qualification_controller_v1(
+    *,
+    controller_store: LocalV32ActualCapabilityQualificationControllerStore,
+    evidence_store: V32ActualCapabilityEvidenceStorePort,
+    controller_id: str,
+    qualification_id: str,
+    qualification_authority: Mapping[str, Any],
+    qualification_authority_binding: Mapping[str, Any],
+    attempt_ports: Mapping[str, V32DurableQualificationAttemptPort],
+) -> Mapping[str, Any] | None:
+    """Read-only replay of controller identity and any terminal failure owner."""
+
+    if (
+        controller_store.project_root != evidence_store.project_root
+        or not isinstance(attempt_ports, Mapping)
+        or set(attempt_ports) != set(CAPABILITY_KEYS)
+    ):
+        raise V32ActualCapabilityQualificationControllerError(
+            "V32_ACTUAL_CONTROLLER_PORTS_INVALID"
+        )
+    authority_digest = verify_v32_authority_v1(qualification_authority)
+    durable_authority = evidence_store.load_binding(
+        qualification_authority_binding, verifier=verify_v32_authority_v1
+    )
+    if durable_authority != dict(qualification_authority):
+        raise V32ActualCapabilityQualificationControllerError(
+            "V32_ACTUAL_CONTROLLER_AUTHORITY_INVALID"
+        )
+    checkpoint = controller_store.load()
+    if checkpoint is None:
+        return None
+    if (
+        checkpoint.get("controller_id") != controller_id
+        or checkpoint.get("qualification_id") != qualification_id
+        or checkpoint.get("qualification_run_id")
+        != qualification_authority.get("run_id")
+        or checkpoint.get("target_run_id")
+        != qualification_authority.get("target_run_id")
+        or checkpoint.get("qualification_authority_digest") != authority_digest
+        or checkpoint.get("qualification_authority_binding")
+        != dict(qualification_authority_binding)
+        or checkpoint.get("evidence_store_root")
+        != evidence_store.root_relative_ref
+    ):
+        raise V32ActualCapabilityQualificationControllerError(
+            "V32_ACTUAL_CONTROLLER_IDENTITY_DRIFT"
+        )
+    if checkpoint["status"] != "FAILED_CLOSED":
+        return checkpoint
+    failure_binding = checkpoint.get("failure_evidence_binding")
+    boundary = str(checkpoint.get("last_boundary_kind"))
+    if boundary == "MATERIALIZATION_FAILED_CLOSED:CURRENT_CODEX":
+        if failure_binding is None:
+            raise V32ActualCapabilityQualificationControllerError(
+                "V32_ACTUAL_MATERIAL_FAILURE_MISSING"
+            )
+        controller_store.verify_materialization_failure_binding(
+            failed_checkpoint=checkpoint,
+            binding_value=failure_binding,
+        )
+    elif boundary.startswith("ATTEMPT_FAILED_CLOSED:"):
+        if failure_binding is not None:
+            capability = boundary.removeprefix("ATTEMPT_FAILED_CLOSED:")
+            if capability not in attempt_ports:
+                raise V32ActualCapabilityQualificationControllerError(
+                    "V32_ACTUAL_CONTROLLER_FAILURE_EVIDENCE_OWNER_INVALID"
+                )
+            _replay_failure_evidence_binding(
+                attempt_port=attempt_ports[capability],
+                binding_value=failure_binding,
+            )
+    elif boundary != "QUALIFICATION_SEAL_FAILED_CLOSED":
+        raise V32ActualCapabilityQualificationControllerError(
+            "V32_ACTUAL_CONTROLLER_FAILURE_EVIDENCE_OWNER_INVALID"
+        )
+    return checkpoint
 
 
 def advance_v32_actual_capability_qualification_controller_once(
@@ -770,6 +1725,19 @@ def advance_v32_actual_capability_qualification_controller_once(
     if checkpoint["status"] == "FAILED_CLOSED":
         failure_binding = checkpoint.get("failure_evidence_binding")
         if failure_binding is not None:
+            if (
+                checkpoint.get("last_boundary_kind")
+                == "MATERIALIZATION_FAILED_CLOSED:CURRENT_CODEX"
+            ):
+                controller_store.verify_materialization_failure_binding(
+                    failed_checkpoint=checkpoint,
+                    binding_value=failure_binding,
+                )
+                return {
+                    "runtime_status": "FAILED_CLOSED",
+                    "boundary_kind": "NO_ADVANCE_TERMINAL",
+                    "checkpoint": checkpoint,
+                }
             prefix = "ATTEMPT_FAILED_CLOSED:"
             boundary = str(checkpoint.get("last_boundary_kind"))
             if not boundary.startswith(prefix):
@@ -998,10 +1966,16 @@ def advance_v32_actual_capability_qualification_controller_once(
 __all__ = [
     "DIGEST_FIELD",
     "LocalV32ActualCapabilityQualificationControllerStore",
+    "MATERIALIZATION_FAILURE_DIGEST_FIELD",
+    "MATERIALIZATION_FAILURE_SCHEMA_ID",
     "SCHEMA_ID",
     "V32ActualCapabilityQualificationControllerError",
     "V32DurableQualificationAttemptPort",
     "advance_v32_actual_capability_qualification_controller_once",
+    "build_v32_qualification_materialization_failure_v1",
     "build_v32_actual_capability_controller_genesis_v1",
+    "replay_v32_actual_capability_qualification_controller_v1",
+    "stable_v32_materialization_failure_codes_v1",
+    "verify_v32_qualification_materialization_failure_v1",
     "verify_v32_actual_capability_controller_checkpoint_v1",
 ]

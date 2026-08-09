@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -22,12 +23,17 @@ from trade_system.theory_paper_v2.application.v32_agent_semantic_compiler import
     build_v32_selection_semantic_output_v1,
     canonical_v32_agent_semantic_json_v1,
 )
+from trade_system.theory_paper_v2.domain.contracts.canonical import (
+    canonical_bytes,
+)
 from trade_system.theory_paper_v2.domain.governance.v32_authorization import (
     AUTHORITY_DIGEST_FIELD,
 )
 from trade_system.theory_paper_v2.domain.governance.v32_qualification_identity import (
     FAILED_V32_FUNDING_TIME_QUALIFICATION_RUN_ID,
     FAILED_V32_FUNDING_TIME_TARGET_RUN_ID,
+    FAILED_V32_MATERIALIZATION_QUALIFICATION_RUN_ID,
+    FAILED_V32_MATERIALIZATION_TARGET_RUN_ID,
     FAILED_V32_OPENAPI_ROUTE_QUALIFICATION_RUN_ID,
     FAILED_V32_OPENAPI_ROUTE_TARGET_RUN_ID,
     FAILED_V32_QUALIFICATION_RUN_ID,
@@ -37,10 +43,21 @@ from trade_system.theory_paper_v2.domain.governance.v32_qualification_identity i
 )
 from trade_system.theory_paper_v2.domain.v32_agent_lifecycle import (
     AGENT_INPUT_CONTEXT_DIGEST_FIELD,
+    MAX_AGENT_INPUT_CONTEXT_CANONICAL_BYTES,
+    MAX_PROPOSAL_CANONICAL_PACKET_BYTES,
+    MAX_SELECTION_CANONICAL_PACKET_BYTES,
     V32_QUALIFICATION_CONTEXT_PROFILE,
+    resolve_v32_agent_canonical_packet_v1,
+)
+from trade_system.theory_paper_v2.domain.v32_agent_market_graph_view import (
+    MAX_CANONICAL_BYTES as MAX_AGENT_MARKET_GRAPH_VIEW_CANONICAL_BYTES,
+    seal_v32_agent_market_graph_view_v1,
 )
 from trade_system.theory_paper_v2.domain.v32_current_root_agent_mailbox import (
     REQUEST_DIGEST_FIELD,
+)
+from trade_system.theory_paper_v2.domain.v32_context_compaction import (
+    V32ContextCompactionError,
 )
 from trade_system.theory_paper_v2.domain.v32_cycle_source_admission import (
     build_v32_active_authority_projection,
@@ -56,6 +73,7 @@ from trade_system.theory_paper_v2.infrastructure.authority.v32_actual_capability
 from trade_system.theory_paper_v2.infrastructure.authority.v32_qualification_materializer import (
     LocalV32QualificationMaterialStore,
     LocalV32QualificationMaterializer,
+    V32QualificationMaterializerError,
 )
 from trade_system.theory_paper_v2.infrastructure.authority.v32_qualification_monitor_probe_store import (
     LocalV32QualificationMonitorProbeStore,
@@ -71,6 +89,9 @@ from trade_system.theory_paper_v2.infrastructure.v32_cycle_source_admission_stor
 )
 from trade_system.theory_paper_v2.presentation import (
     v32_qualification_composition as qualification_composition,
+)
+from trade_system.theory_paper_v2.presentation import (
+    v32_target_run_composition as target_run_composition,
 )
 
 
@@ -135,6 +156,37 @@ def normalized_binding(binding: dict) -> dict:
         "semantic_digest": binding["semantic_digest"],
         "physical_sha256": binding["physical_sha256"],
     }
+
+
+def capacity_regression_candle_rows(interval_ms: int) -> list[list[str]]:
+    """Fixed sanitized shape matching the sealed 96/168/90/60-bar failure."""
+
+    counts = {
+        900_000: 96,
+        3_600_000: 168,
+        14_400_000: 90,
+        86_400_000: 60,
+    }
+    count = counts[interval_ms]
+    bucket = (source_fixture.SERVER_MS // interval_ms) * interval_ms
+    rows: list[list[str]] = []
+    for index in range(count):
+        opened = bucket - ((count - index) * interval_ms)
+        close = 60_000 + index
+        rows.append(
+            [
+                str(opened),
+                str(close - 1),
+                str(close + 3),
+                str(close - 4),
+                str(close),
+                str(100 + index),
+                str(100 + index),
+                str((100 + index) * close),
+                "1",
+            ]
+        )
+    return rows
 
 
 LEGACY_FAILED_RUNTIME_ROOT = ".runtime/v32/qualification"
@@ -279,6 +331,18 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                 FAILED_V32_FUNDING_TIME_QUALIFICATION_RUN_ID,
                 "v32-new-qualification",
             ),
+            (
+                FAILED_V32_MATERIALIZATION_TARGET_RUN_ID,
+                "v32-new-qualification",
+            ),
+            (
+                "v32-new-target",
+                FAILED_V32_MATERIALIZATION_QUALIFICATION_RUN_ID,
+            ),
+            (
+                FAILED_V32_MATERIALIZATION_QUALIFICATION_RUN_ID,
+                "v32-new-qualification",
+            ),
         ):
             with self.subTest(
                 target=target, qualification=qualification
@@ -287,6 +351,73 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                 "RUN_ID_TOMBSTONED",
             ):
                 qualification_composition._ids(target, qualification)
+
+    def test_moved_fifth_failure_identity_is_rejected_before_every_fixed_api_access(self):
+        with TemporaryDirectory() as folder:
+            project = Path(folder)
+            moved = project / ".runtime/v32/moved-failed-materialization"
+            moved.mkdir(parents=True)
+            (moved / "historical.json").write_text(
+                '{"status":"FAILED_CLOSED"}\n', encoding="utf-8"
+            )
+            before = tree_fingerprint(moved)
+            calls = (
+                lambda: qualification_composition.prepare_v32_qualification_from_committed_workspace_v1(
+                    target_run_id=FAILED_V32_MATERIALIZATION_TARGET_RUN_ID,
+                    qualification_run_id=FAILED_V32_MATERIALIZATION_QUALIFICATION_RUN_ID,
+                ),
+                lambda: qualification_composition.advance_v32_qualification_once_v1(
+                    target_run_id=FAILED_V32_MATERIALIZATION_TARGET_RUN_ID,
+                    qualification_run_id=FAILED_V32_MATERIALIZATION_QUALIFICATION_RUN_ID,
+                ),
+                lambda: qualification_composition.read_and_claim_v32_qualification_agent_request_v1(
+                    target_run_id=FAILED_V32_MATERIALIZATION_TARGET_RUN_ID,
+                    qualification_run_id=FAILED_V32_MATERIALIZATION_QUALIFICATION_RUN_ID,
+                ),
+                lambda: qualification_composition.submit_v32_qualification_agent_delivery_v1(
+                    target_run_id=FAILED_V32_MATERIALIZATION_TARGET_RUN_ID,
+                    qualification_run_id=FAILED_V32_MATERIALIZATION_QUALIFICATION_RUN_ID,
+                    stage="PROPOSAL",
+                    expected_request_digest="a" * 64,
+                    payload_utf8="{}",
+                ),
+                lambda: qualification_composition.finalize_v32_target_authority_from_completed_qualification_v1(
+                    target_run_id=FAILED_V32_MATERIALIZATION_TARGET_RUN_ID,
+                    qualification_run_id=FAILED_V32_MATERIALIZATION_QUALIFICATION_RUN_ID,
+                ),
+            )
+            with patch.object(
+                qualification_composition, "PROJECT_ROOT", project
+            ), patch.object(
+                qualification_composition,
+                "_runtime_paths",
+                side_effect=AssertionError("tombstone must precede runtime access"),
+            ):
+                for call in calls:
+                    with self.subTest(call=call), self.assertRaisesRegex(
+                        qualification_composition.V32QualificationCompositionError,
+                        "RUN_ID_TOMBSTONED",
+                    ):
+                        call()
+            with patch.object(
+                target_run_composition,
+                "load_v32_current_research_authority",
+                side_effect=AssertionError("tombstone must precede authority access"),
+            ):
+                for call in (
+                    target_run_composition.replay_v32_target_run_from_current_authority_v1,
+                    target_run_composition.seal_v32_cycle_zero_qualification_audit_v1,
+                    target_run_composition.initialize_v32_target_run_from_current_authority_v1,
+                ):
+                    with self.subTest(target_call=call), self.assertRaisesRegex(
+                        target_run_composition.V32TargetRunCompositionError,
+                        "RUN_ID_TOMBSTONED",
+                    ):
+                        call(
+                            project_root=project,
+                            expected_run_id=FAILED_V32_MATERIALIZATION_TARGET_RUN_ID,
+                        )
+            self.assertEqual(before, tree_fingerprint(moved))
 
     def test_finalize_reentry_reuses_sealed_phase_times_without_new_clock(self):
         target = "v32-target-reentry"
@@ -387,6 +518,495 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
             ):
                 materializer._current_codex_time()
 
+    def test_materializer_failure_uses_entered_phase_and_hint_includes_action_evaluation(self):
+        materializer = object.__new__(LocalV32QualificationMaterializer)
+        materializer.authority = {"run_id": "qualification-phase-test"}
+        materializer._current_codex_time = Mock(
+            side_effect=V32ContextCompactionError(
+                "CONTEXT_CAPACITY_UNRESOLVED"
+            )
+        )
+        with self.assertRaises(V32QualificationMaterializerError) as raised:
+            materializer.advance_once()
+        self.assertEqual(
+            "TIME:CURRENT_CODEX_WINDOW",
+            raised.exception.materialization_phase,
+        )
+    def _assert_composition_seals_materializer_failure(
+        self, *, scan_failure: str | None
+    ) -> None:
+        packet = semantic_fixture.lifecycle_fixture._proposal_packet(
+            profile=V32_QUALIFICATION_CONTEXT_PROFILE
+        )
+        authority = packet["authority_document"]
+        authority_binding = {
+            "path": packet["authority_binding"]["relative_ref"],
+            **{
+                key: packet["authority_binding"][key]
+                for key in (
+                    "schema_id",
+                    "digest_field",
+                    "semantic_digest",
+                    "physical_sha256",
+                )
+            },
+        }
+        target = authority["target_run_id"]
+        qualification = authority["run_id"]
+        paths = {
+            key: f"runtime/{key}"
+            for key in (
+                "root",
+                "evidence",
+                "controller",
+                "probe",
+                "source",
+                "run_source",
+                "mailbox",
+                "material",
+            )
+        }
+        checkpoint = {
+            "revision": 3,
+            "updated_at": "2026-08-07T00:14:00Z",
+            "capability_states": {
+                "PUBLIC_SOURCE": {"status": "COMPLETE"},
+                "CURRENT_CODEX": {"status": "PENDING"},
+                "OUTCOME_MONITOR": {"status": "READY"},
+            },
+        }
+        reservation_binding = {
+            "path": "runtime/evidence/attempts/current-codex.json",
+            "schema_id": "attempt",
+            "digest_field": "attempt_digest",
+            "semantic_digest": "a" * 64,
+            "physical_sha256": "b" * 64,
+        }
+        current_attempt = {
+            "reservation": {
+                "reserved_at": "2026-08-07T00:14:00Z",
+                "capability": "CURRENT_CODEX",
+                "qualification_run_id": qualification,
+                "target_run_id": target,
+                "qualification_authority_digest": authority[
+                    AUTHORITY_DIGEST_FIELD
+                ],
+                "attempt_number": 1,
+                "retry_allowed": False,
+            },
+            "reservation_binding": reservation_binding,
+        }
+        failure_receipt = {
+            "materialization_stage": "PERSIST:PROPOSAL_INPUT",
+            "failure_codes": ["CONTEXT_CAPACITY_UNRESOLVED"],
+            "failure_time_status": "OBSERVED",
+            "failed_at": "2026-08-07T00:14:01Z",
+            "last_known_at": "2026-08-07T00:14:01Z",
+            "attempt_reservation_binding": reservation_binding,
+            "material_store_root": paths["material"],
+            "material_prefix_status": (
+                "UNKNOWN_REPLAY_FAILED"
+                if scan_failure == "material"
+                else "VERIFIED_EXACT"
+            ),
+            "material_scan_failure_codes": (
+                ["MATERIAL_PREFIX_REPLAY_FAILED"]
+                if scan_failure == "material"
+                else []
+            ),
+            "material_predecessor_bindings": {},
+            "mailbox_store_root": paths["mailbox"],
+            "mailbox_prefix_status": (
+                "UNKNOWN_REPLAY_FAILED"
+                if scan_failure == "mailbox"
+                else "VERIFIED_EXACT"
+            ),
+            "mailbox_scan_failure_codes": (
+                ["MAILBOX_PREFIX_REPLAY_FAILED"]
+                if scan_failure == "mailbox"
+                else []
+            ),
+            "mailbox_prefix_bindings": [],
+            "probe_store_root": paths["probe"],
+            "probe_prefix_status": (
+                "UNKNOWN_REPLAY_FAILED"
+                if scan_failure == "probe"
+                else "VERIFIED_EXACT"
+            ),
+            "probe_scan_failure_codes": (
+                ["PROBE_PREFIX_REPLAY_FAILED"]
+                if scan_failure == "probe"
+                else []
+            ),
+            "probe_schedule_binding": None,
+        }
+        failure_binding = {"semantic_digest": "c" * 64}
+        failed = {
+            "runtime_status": "FAILED_CLOSED",
+            "boundary_kind": "MATERIALIZATION_FAILED_CLOSED:CURRENT_CODEX",
+            "checkpoint": {**checkpoint, "status": "FAILED_CLOSED"},
+        }
+        terminal = {
+            **failed,
+            "boundary_kind": "NO_ADVANCE_TERMINAL",
+        }
+        evidence = Mock()
+        evidence.load_attempt_reservation.return_value = current_attempt
+        controller = Mock()
+        controller.load.return_value = checkpoint
+        controller.load_materialization_failure.side_effect = [
+            None,
+            (failure_receipt, failure_binding),
+        ]
+        controller.seal_materialization_failure.side_effect = [failed, terminal]
+        material_store = Mock()
+        post_material_binding = {
+            "path": "runtime/material/v32-qualification-material-v1/roles/agent_market_graph_view.json",
+            "schema_id": "market-view",
+            "digest_field": "market_view_digest",
+            "semantic_digest": "1" * 64,
+            "physical_sha256": "2" * 64,
+        }
+        material_store.predecessor_bindings.side_effect = [
+            {},
+            (
+                RuntimeError("recovery scan failed")
+                if scan_failure == "material"
+                else {"agent_market_graph_view": post_material_binding}
+            ),
+        ]
+        materializer = Mock()
+        capacity = V32ContextCompactionError("CONTEXT_CAPACITY_UNRESOLVED")
+        capacity.materialization_phase = "CONTEXT_PACKAGE:PROPOSAL"
+        materializer.advance_once.side_effect = capacity
+        mailbox_binding = {
+            "relative_ref": "v32-current-root-agent-mailbox-v1/cycles/0001/checkpoint.json",
+            "schema_id": "mailbox-checkpoint",
+            "digest_field": "mailbox_checkpoint_digest",
+            "semantic_digest": "3" * 64,
+            "physical_sha256": "4" * 64,
+        }
+        mailbox = Mock()
+        if scan_failure == "mailbox":
+            mailbox.json_prefix_inventory_v1.side_effect = RuntimeError(
+                "recovery scan failed"
+            )
+        else:
+            mailbox.json_prefix_inventory_v1.return_value = [mailbox_binding]
+        probe_binding = {
+            "relative_ref": "v32-qualification-monitor-probe-v1/schedule.json",
+            "schema_id": "probe-schedule",
+            "digest_field": "probe_schedule_digest",
+            "semantic_digest": "5" * 64,
+            "physical_sha256": "6" * 64,
+        }
+        probe = Mock()
+        if scan_failure == "probe":
+            probe.schedule_binding_v1.side_effect = RuntimeError(
+                "recovery scan failed"
+            )
+        else:
+            probe.schedule_binding_v1.return_value = probe_binding
+        clock = StepClock(datetime(2026, 8, 7, 0, 14, 1, tzinfo=UTC))
+        with patch.object(
+            qualification_composition,
+            "_load_authority",
+            return_value=(
+                authority,
+                authority_binding,
+                {"v32_experiment_contract_digest": "d" * 64},
+                paths,
+            ),
+        ), patch.object(
+            qualification_composition,
+            "_assert_namespace",
+            return_value=paths,
+        ), patch.object(
+            qualification_composition,
+            "build_v32_system_clock_v1",
+            return_value=clock,
+        ), patch.object(
+            qualification_composition,
+            "LocalV32ActualCapabilityEvidenceStore",
+            return_value=evidence,
+        ), patch.object(
+            qualification_composition,
+            "LocalV32ActualCapabilityQualificationControllerStore",
+            return_value=controller,
+        ), patch.object(
+            qualification_composition,
+            "LocalV32QualificationMaterialStore",
+            return_value=material_store,
+        ), patch.object(
+            qualification_composition,
+            "LocalV32QualificationMaterializer",
+            return_value=materializer,
+        ) as materializer_type, patch.object(
+            qualification_composition,
+            "V32OkxPublicMarkCaptureAdapter",
+            return_value=Mock(),
+        ) as capture_type, patch.object(
+            qualification_composition,
+            "LocalV32QualificationMonitorProbeStore",
+            return_value=probe,
+        ) as monitor_type, patch.object(
+            qualification_composition,
+            "V32PublicSourceQualificationAttemptPort",
+            return_value=Mock(),
+        ), patch.object(
+            qualification_composition,
+            "V32CurrentCodexQualificationAttemptPort",
+            return_value=Mock(),
+        ), patch.object(
+            qualification_composition,
+            "V32OutcomeMonitorQualificationAttemptPort",
+            return_value=Mock(),
+        ), patch.object(
+            qualification_composition,
+            "LocalV32CycleSourceAdmissionStore",
+            return_value=Mock(),
+        ), patch.object(
+            qualification_composition,
+            "LocalV32CurrentRootAgentMailbox",
+            return_value=mailbox,
+        ), patch.object(
+            qualification_composition,
+            "advance_v32_actual_capability_qualification_controller_once",
+            side_effect=AssertionError("controller attempt lane must not advance"),
+        ):
+            first = qualification_composition.advance_v32_qualification_once_v1(
+                target_run_id=target,
+                qualification_run_id=qualification,
+            )
+            self.assertEqual("FAILED_CLOSED", first["runtime_status"])
+            self.assertEqual(1, materializer.advance_once.call_count)
+            capture_type.reset_mock()
+            monitor_type.reset_mock()
+            materializer_type.reset_mock()
+            second = qualification_composition.advance_v32_qualification_once_v1(
+                target_run_id=target,
+                qualification_run_id=qualification,
+            )
+            self.assertEqual("NO_ADVANCE_TERMINAL", second["boundary_kind"])
+            capture_type.assert_not_called()
+            monitor_type.assert_not_called()
+            materializer_type.assert_not_called()
+        first_seal = controller.seal_materialization_failure.call_args_list[0].kwargs
+        self.assertEqual(
+            ("CONTEXT_CAPACITY_UNRESOLVED",), first_seal["failure_codes"]
+        )
+        self.assertEqual(
+            "CONTEXT_PACKAGE:PROPOSAL", first_seal["materialization_stage"]
+        )
+        prefix_expectations = {
+            "material": (
+                first_seal["material_prefix_status"],
+                first_seal["material_scan_failure_codes"],
+                first_seal["material_predecessor_bindings"],
+            ),
+            "mailbox": (
+                first_seal["mailbox_prefix_status"],
+                first_seal["mailbox_scan_failure_codes"],
+                first_seal["mailbox_prefix_bindings"],
+            ),
+            "probe": (
+                first_seal["probe_prefix_status"],
+                first_seal["probe_scan_failure_codes"],
+                first_seal["probe_schedule_binding"],
+            ),
+        }
+        for prefix, (status, codes, inventory) in prefix_expectations.items():
+            if scan_failure == prefix:
+                self.assertEqual("UNKNOWN_REPLAY_FAILED", status)
+                self.assertEqual(
+                    f"{prefix.upper()}_PREFIX_REPLAY_FAILED", codes[0]
+                )
+                self.assertEqual(1, len(codes))
+                self.assertIn(inventory, ({}, [], None))
+            else:
+                self.assertEqual("VERIFIED_EXACT", status)
+                self.assertEqual((), codes)
+
+    def test_composition_seals_any_materializer_exception_and_terminal_wake_skips_all_lanes(self):
+        self._assert_composition_seals_materializer_failure(scan_failure=None)
+
+    def test_recovery_scan_failures_each_seal_once_and_terminal_wake_skips_materializer(self):
+        for scan_failure in ("material", "mailbox", "probe"):
+            with self.subTest(scan_failure=scan_failure):
+                self._assert_composition_seals_materializer_failure(
+                    scan_failure=scan_failure
+                )
+
+    def test_agent_fixed_apis_replay_failed_controller_before_mailbox_access(self):
+        packet = semantic_fixture.lifecycle_fixture._proposal_packet(
+            profile=V32_QUALIFICATION_CONTEXT_PROFILE
+        )
+        authority = packet["authority_document"]
+        authority_binding = {
+            "path": packet["authority_binding"]["relative_ref"],
+            **{
+                key: packet["authority_binding"][key]
+                for key in (
+                    "schema_id",
+                    "digest_field",
+                    "semantic_digest",
+                    "physical_sha256",
+                )
+            },
+        }
+        paths = {"mailbox": "runtime/mailbox"}
+        terminal = qualification_composition.V32QualificationCompositionError(
+            "V32_QUALIFICATION_CONTROLLER_FAILED_CLOSED"
+        )
+        with patch.object(
+            qualification_composition,
+            "_load_authority",
+            return_value=(
+                authority,
+                authority_binding,
+                {"v32_experiment_contract_digest": "d" * 64},
+                paths,
+            ),
+        ), patch.object(
+            qualification_composition,
+            "_replay_controller_before_agent_v1",
+            side_effect=terminal,
+        ) as replay, patch.object(
+            qualification_composition,
+            "LocalV32CurrentRootAgentMailbox",
+            side_effect=AssertionError("mailbox must remain untouched"),
+        ):
+            with self.assertRaisesRegex(
+                qualification_composition.V32QualificationCompositionError,
+                "CONTROLLER_FAILED_CLOSED",
+            ):
+                qualification_composition.read_and_claim_v32_qualification_agent_request_v1(
+                    target_run_id=authority["target_run_id"],
+                    qualification_run_id=authority["run_id"],
+                )
+            with self.assertRaisesRegex(
+                qualification_composition.V32QualificationCompositionError,
+                "CONTROLLER_FAILED_CLOSED",
+            ):
+                qualification_composition.submit_v32_qualification_agent_delivery_v1(
+                    target_run_id=authority["target_run_id"],
+                    qualification_run_id=authority["run_id"],
+                    stage="PROPOSAL",
+                    expected_request_digest="a" * 64,
+                    payload_utf8="{}",
+                )
+        self.assertEqual(2, replay.call_count)
+
+    def test_agent_fixed_api_rejects_non_running_controller_before_mailbox_access(self):
+        packet = semantic_fixture.lifecycle_fixture._proposal_packet(
+            profile=V32_QUALIFICATION_CONTEXT_PROFILE
+        )
+        authority = packet["authority_document"]
+        authority_binding = {
+            "path": packet["authority_binding"]["relative_ref"],
+            **{
+                key: packet["authority_binding"][key]
+                for key in (
+                    "schema_id",
+                    "digest_field",
+                    "semantic_digest",
+                    "physical_sha256",
+                )
+            },
+        }
+        paths = {
+            "evidence": "runtime/evidence",
+            "probe": "runtime/probe",
+            "source": "runtime/source",
+            "run_source": "runtime/run-source",
+            "mailbox": "runtime/mailbox",
+            "controller": "runtime/controller",
+        }
+        reservation_binding = {
+            "path": "runtime/evidence/current-codex-attempt.json",
+            "schema_id": "test_attempt_v1",
+            "digest_field": "test_attempt_digest",
+            "semantic_digest": "a" * 64,
+            "physical_sha256": "b" * 64,
+        }
+        non_running = {
+            "status": "COMPLETE",
+            "capability_states": {
+                "PUBLIC_SOURCE": {"status": "COMPLETE"},
+                "CURRENT_CODEX": {
+                    "status": "PENDING",
+                    "reservation_binding": reservation_binding,
+                },
+                "OUTCOME_MONITOR": {"status": "READY"},
+            },
+        }
+        with patch.object(
+            qualification_composition,
+            "_load_authority",
+            return_value=(
+                authority,
+                authority_binding,
+                {"v32_experiment_contract_digest": "d" * 64},
+                paths,
+            ),
+        ), patch.object(
+            qualification_composition,
+            "build_v32_system_clock_v1",
+            return_value=lambda: "2026-08-07T00:14:00Z",
+        ), patch.object(
+            qualification_composition,
+            "build_v32_active_authority_projection",
+            return_value={},
+        ), patch.object(
+            qualification_composition,
+            "LocalV32ActualCapabilityEvidenceStore",
+            return_value=Mock(),
+        ), patch.object(
+            qualification_composition,
+            "V32OkxPublicMarkCaptureAdapter",
+            return_value=Mock(),
+        ), patch.object(
+            qualification_composition,
+            "LocalV32QualificationMonitorProbeStore",
+            return_value=Mock(),
+        ), patch.object(
+            qualification_composition,
+            "V32OkxPublicBundleTransport",
+            return_value=Mock(),
+        ), patch.object(
+            qualification_composition,
+            "V32PublicSourceQualificationAttemptPort",
+            return_value=Mock(),
+        ), patch.object(
+            qualification_composition,
+            "V32CurrentCodexQualificationAttemptPort",
+            return_value=Mock(),
+        ), patch.object(
+            qualification_composition,
+            "V32OutcomeMonitorQualificationAttemptPort",
+            return_value=Mock(),
+        ), patch.object(
+            qualification_composition,
+            "LocalV32ActualCapabilityQualificationControllerStore",
+            return_value=Mock(),
+        ), patch.object(
+            qualification_composition,
+            "replay_v32_actual_capability_qualification_controller_v1",
+            return_value=non_running,
+        ), patch.object(
+            qualification_composition,
+            "LocalV32CurrentRootAgentMailbox",
+            side_effect=AssertionError("mailbox must remain untouched"),
+        ):
+            with self.assertRaisesRegex(
+                qualification_composition.V32QualificationCompositionError,
+                "AGENT_CONTROLLER_STATE_INVALID",
+            ):
+                qualification_composition.read_and_claim_v32_qualification_agent_request_v1(
+                    target_run_id=authority["target_run_id"],
+                    qualification_run_id=authority["run_id"],
+                )
+
     def test_public_replay_two_external_agent_stages_final_plan_and_dedicated_probe(self):
         with TemporaryDirectory() as folder:
             project = Path(folder)
@@ -422,6 +1042,10 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                 source_fixture,
                 "SERVER_MS",
                 int((base + timedelta(seconds=3)).timestamp() * 1000),
+            ), patch.object(
+                source_fixture,
+                "candle_rows",
+                side_effect=capacity_regression_candle_rows,
             ):
                 transport = source_fixture.BundleTransport(source_fixture.raw_bundle())
                 public = V32PublicSourceQualificationAttemptPort(
@@ -508,8 +1132,124 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
             )
             proposal_context = claim["request"]["agent_input_context"]
             proposal_packet = proposal_chain["canonical_packet_original"]
+            market_view = material_store.load("agent_market_graph_view")
+            self.assertLessEqual(
+                len(canonical_bytes(market_view)),
+                MAX_AGENT_MARKET_GRAPH_VIEW_CANONICAL_BYTES,
+            )
+            self.assertEqual(
+                market_view["canonical_payload_bytes"],
+                len(canonical_bytes(market_view)),
+            )
+            self.assertEqual(
+                {
+                    "15M": 96,
+                    "1H": 168,
+                    "4H": 90,
+                    "1D": 60,
+                },
+                {
+                    timeframe: len(rows)
+                    for timeframe, rows in market_view[
+                        "closed_bar_series"
+                    ].items()
+                },
+            )
+            cycle_sixteen_capacity_shape = deepcopy(market_view)
+            cycle_sixteen_capacity_shape.pop(
+                "agent_market_graph_view_digest"
+            )
+            cycle_sixteen_capacity_shape["cycle_index"] = 16
+            cycle_sixteen_capacity_shape["graph_delta_summary"] = {
+                **cycle_sixteen_capacity_shape["graph_delta_summary"],
+                "base_graph_revision": 15,
+                "base_graph_digest": "f" * 64,
+                "revision": 16,
+            }
+            cycle_sixteen_capacity_shape = (
+                seal_v32_agent_market_graph_view_v1(
+                    cycle_sixteen_capacity_shape
+                )
+            )
+            self.assertLessEqual(
+                len(canonical_bytes(cycle_sixteen_capacity_shape)),
+                192 * 1024,
+            )
+            graph_registry = material_store.load("support_graph_registry")
+            owning_closures = {
+                row["evidence_digest"]: row
+                for row in graph_registry["evidence_dependency_closure"]
+            }
+            for row in market_view["citable_evidence_records"]:
+                owning = owning_closures.get(row["evidence_digest"])
+                if owning is None:
+                    self.assertEqual(
+                        row["closure_status"], "BUNDLE_ROOT_NO_GRAPH_NODE"
+                    )
+                    continue
+                self.assertEqual(
+                    row["dependency_group_ids"],
+                    owning["dependency_group_ids"],
+                )
+                self.assertEqual(
+                    row["exact_closure_digest"],
+                    owning["evidence_dependency_closure_digest"],
+                )
+                self.assertEqual(
+                    {
+                        "evidence_ref_count": len(owning["evidence_refs"]),
+                        "node_id_count": len(owning["node_ids"]),
+                        "association_id_count": len(owning["association_ids"]),
+                        "dependency_group_id_count": len(
+                            owning["dependency_group_ids"]
+                        ),
+                    },
+                    {
+                        field: row[field]
+                        for field in (
+                            "evidence_ref_count",
+                            "node_id_count",
+                            "association_id_count",
+                            "dependency_group_id_count",
+                        )
+                    },
+                )
+            self.assertTrue(market_view["unknown_retained"])
+            self.assertTrue(market_view["other_retained"])
+            self.assertLessEqual(
+                len(canonical_bytes(proposal_packet)),
+                MAX_PROPOSAL_CANONICAL_PACKET_BYTES,
+            )
+            self.assertLessEqual(
+                len(canonical_bytes(proposal_context)),
+                MAX_AGENT_INPUT_CONTEXT_CANONICAL_BYTES,
+            )
+            lossless = proposal_chain["lossless_context_package"]
+            self.assertEqual(proposal_context["context_delivery_mode"], "INLINE")
+            self.assertIsNone(lossless)
+            self.assertEqual(
+                resolve_v32_agent_canonical_packet_v1(proposal_context),
+                proposal_packet,
+            )
+            self.assertEqual(
+                [
+                    row["unit_kind"]
+                    for row in proposal_context[
+                        "ordered_input_delivery_units"
+                    ]
+                ],
+                ["CANONICAL_PACKET"],
+            )
+            # The frozen 256 KiB compaction-policy value constrains each
+            # sharded delivery unit; it is not the direct-inline input cap.
+            self.assertGreater(
+                len(canonical_bytes(proposal_context)),
+                proposal_packet["support_documents"][
+                    "context_compaction_policy"
+                ]["max_agent_context_canonical_bytes"],
+            )
             actual_chain = {
-                "graph_registry": material_store.load("support_graph_registry"),
+                "graph_registry": graph_registry,
                 "pit_registry": material_store.load("support_pit_registry"),
                 "analysis_bundle": material_store.load(
                     "public_market_analysis_bundle"
@@ -581,8 +1321,43 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
             selection_chain = mailbox.load_stage_chain(
                 run_id=authority["run_id"], cycle_index=1, stage="SELECTION"
             )
+            selection_context = claim["request"]["agent_input_context"]
+            selection_packet = selection_chain["canonical_packet_original"]
+            self.assertLessEqual(
+                len(canonical_bytes(selection_packet)),
+                MAX_SELECTION_CANONICAL_PACKET_BYTES,
+            )
+            self.assertLessEqual(
+                len(canonical_bytes(selection_context)),
+                MAX_AGENT_INPUT_CONTEXT_CANONICAL_BYTES,
+            )
+            self.assertEqual(
+                selection_context["context_delivery_mode"], "INLINE"
+            )
+            self.assertIsNone(
+                selection_chain["lossless_context_package"]
+            )
+            self.assertEqual(
+                resolve_v32_agent_canonical_packet_v1(selection_context),
+                selection_packet,
+            )
+            self.assertEqual(
+                [
+                    row["unit_kind"]
+                    for row in selection_context[
+                        "ordered_input_delivery_units"
+                    ]
+                ],
+                ["CANONICAL_PACKET"],
+            )
+            self.assertGreater(
+                len(canonical_bytes(selection_context)),
+                proposal_packet["support_documents"][
+                    "context_compaction_policy"
+                ]["max_agent_context_canonical_bytes"],
+            )
             selection_output = build_v32_selection_semantic_output_v1(
-                selection_input_context=claim["request"]["agent_input_context"],
+                selection_input_context=selection_context,
                 selected_candidate_id="open-short",
                 selection_lossless_context_package=selection_chain[
                     "lossless_context_package"

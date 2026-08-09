@@ -13,6 +13,8 @@ from typing import Any, Mapping
 from ..application.v32_actual_capability_qualification_controller import (
     LocalV32ActualCapabilityQualificationControllerStore,
     advance_v32_actual_capability_qualification_controller_once,
+    replay_v32_actual_capability_qualification_controller_v1,
+    stable_v32_materialization_failure_codes_v1,
 )
 from ..domain.governance.v32_authorization import (
     AUTHORITY_DIGEST_FIELD,
@@ -155,6 +157,40 @@ def _binding(path: Path, document: Mapping[str, Any], digest_field: str) -> dict
     }
 
 
+def _project_store_binding(
+    *, store_root: str, binding: Mapping[str, Any] | None
+) -> dict[str, str] | None:
+    if binding is None:
+        return None
+    return {
+        "path": f"{store_root}/{binding['relative_ref']}",
+        "schema_id": str(binding["schema_id"]),
+        "digest_field": str(binding["digest_field"]),
+        "semantic_digest": str(binding["semantic_digest"]),
+        "physical_sha256": str(binding["physical_sha256"]),
+    }
+
+
+def _project_store_inventory(
+    *, store_root: str, bindings: list[Mapping[str, Any]]
+) -> list[dict[str, str]]:
+    return [
+        dict(_project_store_binding(store_root=store_root, binding=binding))
+        for binding in bindings
+    ]
+
+
+def _prefix_scan_failure_codes(
+    prefix: str, exc: BaseException
+) -> tuple[str, ...]:
+    # The scan exception is raised while handling the original materializer
+    # exception, so Python links the latter as ``__context__``.  Persist only
+    # the owning scan marker here; the original typed chain is already bound in
+    # ``failure_codes`` and must not masquerade as the scan's own cause.
+    del exc
+    return (f"{prefix}_PREFIX_REPLAY_FAILED",)
+
+
 def _load_authority(
     *, target_run_id: str, qualification_run_id: str
 ) -> tuple[dict[str, Any], dict[str, str], dict[str, Any], dict[str, str]]:
@@ -173,6 +209,105 @@ def _load_authority(
     contract_path = PROJECT_ROOT / paths["root"] / "experiment-contract.json"
     contract = load_json_strict(contract_path)
     return authority, authority_binding, contract, paths
+
+
+def _replay_controller_before_agent_v1(
+    *,
+    authority: Mapping[str, Any],
+    authority_binding: Mapping[str, Any],
+    contract: Mapping[str, Any],
+    paths: Mapping[str, str],
+) -> tuple[Mapping[str, Any], LocalV32ActualCapabilityEvidenceStore]:
+    clock = build_v32_system_clock_v1()
+    evidence = LocalV32ActualCapabilityEvidenceStore(
+        PROJECT_ROOT, paths["evidence"]
+    )
+    projection = build_v32_active_authority_projection(
+        run_id=str(authority["run_id"]),
+        recorded_at=str(authority["recorded_at"]),
+        experiment_contract_digest=str(contract[CONTRACT_DIGEST_FIELD]),
+        governing_authority_binding={
+            "relative_ref": authority_binding["path"],
+            **{
+                key: authority_binding[key]
+                for key in (
+                    "schema_id",
+                    "digest_field",
+                    "semantic_digest",
+                    "physical_sha256",
+                )
+            },
+        },
+    )
+    capture = V32OkxPublicMarkCaptureAdapter()
+    probe_store = LocalV32QualificationMonitorProbeStore(
+        PROJECT_ROOT / paths["probe"], capture_port=capture, clock=clock
+    )
+    ports = {
+        "PUBLIC_SOURCE": V32PublicSourceQualificationAttemptPort(
+            project_root=PROJECT_ROOT,
+            evidence_store=evidence,
+            source_store_root=paths["source"],
+            run_store_root=paths["run_source"],
+            source_qualification_id=f"{authority['run_id']}:public-source",
+            active_authority_projection=projection,
+            transport=V32OkxPublicBundleTransport(),
+            clock=clock,
+        ),
+        "CURRENT_CODEX": V32CurrentCodexQualificationAttemptPort(
+            project_root=PROJECT_ROOT,
+            evidence_store=evidence,
+            mailbox_store_root=paths["mailbox"],
+            clock=clock,
+        ),
+        "OUTCOME_MONITOR": V32OutcomeMonitorQualificationAttemptPort(
+            project_root=PROJECT_ROOT,
+            evidence_store=evidence,
+            probe_store_root=paths["probe"],
+            capture_port=capture,
+            clock=clock,
+        ),
+    }
+    checkpoint = replay_v32_actual_capability_qualification_controller_v1(
+        controller_store=LocalV32ActualCapabilityQualificationControllerStore(
+            PROJECT_ROOT, paths["controller"]
+        ),
+        evidence_store=evidence,
+        controller_id=f"qualification-controller::{authority['run_id']}",
+        qualification_id=f"qualification::{authority['run_id']}",
+        qualification_authority=authority,
+        qualification_authority_binding=authority_binding,
+        attempt_ports=ports,
+    )
+    if checkpoint is None:
+        raise V32QualificationCompositionError(
+            "V32_QUALIFICATION_CONTROLLER_MISSING"
+        )
+    if checkpoint.get("status") == "FAILED_CLOSED":
+        raise V32QualificationCompositionError(
+            "V32_QUALIFICATION_CONTROLLER_FAILED_CLOSED"
+        )
+    states = checkpoint.get("capability_states")
+    if (
+        checkpoint.get("status") != "RUNNING"
+        or not isinstance(states, Mapping)
+        or states.get("PUBLIC_SOURCE", {}).get("status") != "COMPLETE"
+        or states.get("CURRENT_CODEX", {}).get("status") != "PENDING"
+        or states.get("OUTCOME_MONITOR", {}).get("status") != "READY"
+    ):
+        raise V32QualificationCompositionError(
+            "V32_QUALIFICATION_AGENT_CONTROLLER_STATE_INVALID"
+        )
+    reservation = evidence.load_attempt_reservation("CURRENT_CODEX")
+    if (
+        reservation is None
+        or reservation.get("reservation_binding")
+        != states["CURRENT_CODEX"].get("reservation_binding")
+    ):
+        raise V32QualificationCompositionError(
+            "V32_QUALIFICATION_CURRENT_CODEX_RESERVATION_DRIFT"
+        )
+    return checkpoint, evidence
 
 
 def prepare_v32_qualification_from_committed_workspace_v1(
@@ -231,6 +366,44 @@ def advance_v32_qualification_once_v1(
             )},
         },
     )
+    controller_store = LocalV32ActualCapabilityQualificationControllerStore(
+        PROJECT_ROOT, paths["controller"]
+    )
+    checkpoint = controller_store.load()
+    recovered_material_failure = controller_store.load_materialization_failure()
+    if recovered_material_failure is not None:
+        receipt, _ = recovered_material_failure
+        result = controller_store.seal_materialization_failure(
+            materialization_stage=str(receipt["materialization_stage"]),
+            failure_codes=tuple(receipt["failure_codes"]),
+            failure_time_status=str(receipt["failure_time_status"]),
+            failed_at=receipt["failed_at"],
+            last_known_at=str(receipt["last_known_at"]),
+            qualification_authority_binding=authority_binding,
+            attempt_reservation_binding=receipt["attempt_reservation_binding"],
+            material_store_root=str(receipt["material_store_root"]),
+            material_prefix_status=str(receipt["material_prefix_status"]),
+            material_scan_failure_codes=tuple(
+                receipt["material_scan_failure_codes"]
+            ),
+            material_predecessor_bindings=receipt[
+                "material_predecessor_bindings"
+            ],
+            mailbox_store_root=str(receipt["mailbox_store_root"]),
+            mailbox_prefix_status=str(receipt["mailbox_prefix_status"]),
+            mailbox_scan_failure_codes=tuple(
+                receipt["mailbox_scan_failure_codes"]
+            ),
+            mailbox_prefix_bindings=receipt["mailbox_prefix_bindings"],
+            probe_store_root=str(receipt["probe_store_root"]),
+            probe_prefix_status=str(receipt["probe_prefix_status"]),
+            probe_scan_failure_codes=tuple(
+                receipt["probe_scan_failure_codes"]
+            ),
+            probe_schedule_binding=receipt["probe_schedule_binding"],
+        )
+        _assert_namespace(qualification_run_id)
+        return result
     capture = V32OkxPublicMarkCaptureAdapter()
     probe_store = LocalV32QualificationMonitorProbeStore(
         PROJECT_ROOT / paths["probe"], capture_port=capture, clock=clock
@@ -260,10 +433,6 @@ def advance_v32_qualification_once_v1(
             clock=clock,
         ),
     }
-    controller_store = LocalV32ActualCapabilityQualificationControllerStore(
-        PROJECT_ROOT, paths["controller"]
-    )
-    checkpoint = controller_store.load()
     if (
         checkpoint is not None
         and checkpoint["capability_states"]["PUBLIC_SOURCE"]["status"] == "COMPLETE"
@@ -275,29 +444,137 @@ def advance_v32_qualification_once_v1(
             raise V32QualificationCompositionError(
                 "V32_QUALIFICATION_CURRENT_CODEX_RESERVATION_MISSING"
             )
-        material = LocalV32QualificationMaterializer(
-            project_root=PROJECT_ROOT,
-            authority_root_relative_ref=paths["root"],
-            material_store=LocalV32QualificationMaterialStore(
+        material_stage = "MATERIAL_STORE:OPEN"
+        material_predecessors: dict[str, dict[str, str]] = {}
+        try:
+            material_store = LocalV32QualificationMaterialStore(
                 PROJECT_ROOT, paths["material"]
-            ),
-            source_store=LocalV32CycleSourceAdmissionStore(
-                PROJECT_ROOT / paths["source"]
-            ),
-            admitted_source_store=LocalV32CycleSourceAdmissionStore(
-                PROJECT_ROOT / paths["run_source"]
-            ),
-            mailbox=LocalV32CurrentRootAgentMailbox(
+            )
+            material_stage = "MATERIAL_PREFIX:REPLAY"
+            material_predecessors = material_store.predecessor_bindings()
+            material_stage = "MATERIALIZER:CONSTRUCT"
+            mailbox = LocalV32CurrentRootAgentMailbox(
                 PROJECT_ROOT / paths["mailbox"]
-            ),
-            probe_store=probe_store,
-            qualification_authority=authority,
-            qualification_authority_binding=authority_binding,
-            current_codex_attempt_reservation=current_attempt["reservation"],
-            active_authority_projection=projection,
-            source_qualification_id=f"{qualification_run_id}:public-source",
-            clock=clock,
-        ).advance_once()
+            )
+            materializer = LocalV32QualificationMaterializer(
+                project_root=PROJECT_ROOT,
+                authority_root_relative_ref=paths["root"],
+                material_store=material_store,
+                source_store=LocalV32CycleSourceAdmissionStore(
+                    PROJECT_ROOT / paths["source"]
+                ),
+                admitted_source_store=LocalV32CycleSourceAdmissionStore(
+                    PROJECT_ROOT / paths["run_source"]
+                ),
+                mailbox=mailbox,
+                probe_store=probe_store,
+                qualification_authority=authority,
+                qualification_authority_binding=authority_binding,
+                current_codex_attempt_reservation=current_attempt["reservation"],
+                active_authority_projection=projection,
+                source_qualification_id=f"{qualification_run_id}:public-source",
+                clock=clock,
+            )
+            material_stage = "MATERIALIZER:ADVANCE"
+            material = materializer.advance_once()
+        except Exception as exc:
+            material_stage = str(
+                getattr(
+                    exc,
+                    "materialization_phase",
+                    material_stage,
+                )
+            )
+            # The failed operation may have published a write-once child before
+            # raising.  Each recovery scan is isolated: a broken scan is itself
+            # durable failure evidence and cannot reopen the same attempt.
+            material_predecessors = {}
+            material_prefix_status = "UNKNOWN_REPLAY_FAILED"
+            material_scan_failure_codes = (
+                "MATERIAL_PREFIX_REPLAY_UNAVAILABLE",
+            )
+            if "material_store" in locals():
+                try:
+                    material_predecessors = (
+                        material_store.predecessor_bindings()
+                    )
+                    material_prefix_status = "VERIFIED_EXACT"
+                    material_scan_failure_codes = ()
+                except Exception as scan_exc:
+                    material_scan_failure_codes = _prefix_scan_failure_codes(
+                        "MATERIAL", scan_exc
+                    )
+
+            mailbox_prefix_bindings = []
+            mailbox_prefix_status = "UNKNOWN_REPLAY_FAILED"
+            mailbox_scan_failure_codes = (
+                "MAILBOX_PREFIX_REPLAY_UNAVAILABLE",
+            )
+            if "mailbox" in locals():
+                try:
+                    mailbox_prefix_bindings = _project_store_inventory(
+                        store_root=paths["mailbox"],
+                        bindings=mailbox.json_prefix_inventory_v1(
+                            run_id=qualification_run_id, cycle_index=1
+                        ),
+                    )
+                    mailbox_prefix_status = "VERIFIED_EXACT"
+                    mailbox_scan_failure_codes = ()
+                except Exception as scan_exc:
+                    mailbox_scan_failure_codes = _prefix_scan_failure_codes(
+                        "MAILBOX", scan_exc
+                    )
+
+            probe_schedule_binding = None
+            probe_prefix_status = "UNKNOWN_REPLAY_FAILED"
+            probe_scan_failure_codes = (
+                "PROBE_PREFIX_REPLAY_UNAVAILABLE",
+            )
+            if "probe_store" in locals():
+                try:
+                    probe_schedule_binding = _project_store_binding(
+                        store_root=paths["probe"],
+                        binding=probe_store.schedule_binding_v1(),
+                    )
+                    probe_prefix_status = "VERIFIED_EXACT"
+                    probe_scan_failure_codes = ()
+                except Exception as scan_exc:
+                    probe_scan_failure_codes = _prefix_scan_failure_codes(
+                        "PROBE", scan_exc
+                    )
+            try:
+                failed_at = clock()
+                failure_time_status = "OBSERVED"
+                last_known_at = failed_at
+            except Exception:
+                failure_time_status = "UNKNOWN_CLOCK_UNAVAILABLE"
+                failed_at = None
+                last_known_at = str(checkpoint["updated_at"])
+            result = controller_store.seal_materialization_failure(
+                materialization_stage=material_stage,
+                failure_codes=stable_v32_materialization_failure_codes_v1(exc),
+                failure_time_status=failure_time_status,
+                failed_at=failed_at,
+                last_known_at=last_known_at,
+                qualification_authority_binding=authority_binding,
+                attempt_reservation_binding=current_attempt[
+                    "reservation_binding"
+                ],
+                material_store_root=paths["material"],
+                material_prefix_status=material_prefix_status,
+                material_scan_failure_codes=material_scan_failure_codes,
+                material_predecessor_bindings=material_predecessors,
+                mailbox_store_root=paths["mailbox"],
+                mailbox_prefix_status=mailbox_prefix_status,
+                mailbox_scan_failure_codes=mailbox_scan_failure_codes,
+                mailbox_prefix_bindings=mailbox_prefix_bindings,
+                probe_store_root=paths["probe"],
+                probe_prefix_status=probe_prefix_status,
+                probe_scan_failure_codes=probe_scan_failure_codes,
+                probe_schedule_binding=probe_schedule_binding,
+            )
+            _assert_namespace(qualification_run_id)
+            return result
         if material["state_changed"] or material["status"] == "AWAITING_AGENT":
             result = {
                 "runtime_status": "PENDING",
@@ -326,16 +603,25 @@ def read_and_claim_v32_qualification_agent_request_v1(
 ) -> Mapping[str, Any]:
     """Claim the sole currently queued canonical packet for current Codex."""
 
-    authority, _, _, paths = _load_authority(
+    authority, authority_binding, contract, paths = _load_authority(
         target_run_id=target_run_id, qualification_run_id=qualification_run_id
     )
-    evidence = LocalV32ActualCapabilityEvidenceStore(
-        PROJECT_ROOT, paths["evidence"]
+    controller_checkpoint, evidence = _replay_controller_before_agent_v1(
+        authority=authority,
+        authority_binding=authority_binding,
+        contract=contract,
+        paths=paths,
     )
     current_attempt = evidence.load_attempt_reservation("CURRENT_CODEX")
-    if current_attempt is None:
+    if (
+        current_attempt is None
+        or current_attempt.get("reservation_binding")
+        != controller_checkpoint["capability_states"]["CURRENT_CODEX"][
+            "reservation_binding"
+        ]
+    ):
         raise V32QualificationCompositionError(
-            "V32_QUALIFICATION_CURRENT_CODEX_RESERVATION_MISSING"
+            "V32_QUALIFICATION_CURRENT_CODEX_RESERVATION_DRIFT"
         )
     boundary_at = build_v32_system_clock_v1()()
     verify_v32_current_codex_attempt_time_v1(
@@ -397,18 +683,27 @@ def submit_v32_qualification_agent_delivery_v1(
 ) -> Mapping[str, Any]:
     """Submit one current-Codex UTF-8 delivery to the already claimed request."""
 
-    authority, _, _, paths = _load_authority(
+    authority, authority_binding, contract, paths = _load_authority(
         target_run_id=target_run_id, qualification_run_id=qualification_run_id
+    )
+    controller_checkpoint, evidence = _replay_controller_before_agent_v1(
+        authority=authority,
+        authority_binding=authority_binding,
+        contract=contract,
+        paths=paths,
     )
     if stage not in {"PROPOSAL", "SELECTION"}:
         raise V32QualificationCompositionError("V32_QUALIFICATION_AGENT_STAGE_INVALID")
-    evidence = LocalV32ActualCapabilityEvidenceStore(
-        PROJECT_ROOT, paths["evidence"]
-    )
     current_attempt = evidence.load_attempt_reservation("CURRENT_CODEX")
-    if current_attempt is None:
+    if (
+        current_attempt is None
+        or current_attempt.get("reservation_binding")
+        != controller_checkpoint["capability_states"]["CURRENT_CODEX"][
+            "reservation_binding"
+        ]
+    ):
         raise V32QualificationCompositionError(
-            "V32_QUALIFICATION_CURRENT_CODEX_RESERVATION_MISSING"
+            "V32_QUALIFICATION_CURRENT_CODEX_RESERVATION_DRIFT"
         )
     boundary_at = build_v32_system_clock_v1()()
     verify_v32_current_codex_attempt_time_v1(
