@@ -20,6 +20,7 @@ import urllib.parse
 import urllib.request
 
 from ..domain.contracts.canonical import canonical_bytes
+from ..application.v32_public_evidence_port import OKX_PUBLIC_HOST
 from .v32_public_source_collector import (
     OKX_INSTRUMENT_ID,
     OKX_PUBLIC_BASE_URL,
@@ -266,7 +267,7 @@ class V32OkxPublicBundleTransport:
         parsed = urllib.parse.urlsplit(url)
         if (
             parsed.scheme != "https"
-            or parsed.hostname != "www.okx.com"
+            or parsed.hostname != OKX_PUBLIC_HOST
             or parsed.port not in {None, 443}
             or not parsed.path.startswith("/api/v5/")
         ):

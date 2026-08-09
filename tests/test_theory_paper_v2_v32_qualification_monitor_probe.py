@@ -340,7 +340,7 @@ class V32QualificationMonitorProbeTests(unittest.TestCase):
             ),
             (
                 "redirect",
-                {"final_url": "https://www.okx.com/api/v5/public/time"},
+                {"final_url": "https://openapi.okx.com/api/v5/public/time"},
                 "QUALIFICATION_MONITOR_PROBE_RESPONSE_IDENTITY_INVALID",
             ),
             (

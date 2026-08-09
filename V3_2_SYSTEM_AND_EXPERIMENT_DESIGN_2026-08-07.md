@@ -1,6 +1,6 @@
 # V3.2 动态进攻系统与实验设计
 
-状态：`V3_2_1_SUCCESSOR_NETWORK_REVISION_PRECOMMIT / FIRST_QUALIFICATION_FAILED_CLOSED / NO_TARGET_AUTHORITY / NO_EXPERIMENT`
+状态：`V3_2_2_OPENAPI_AND_RECOVERY_REVISION_PRECOMMIT / TWO_QUALIFICATIONS_FAILED_CLOSED / NO_TARGET_AUTHORITY / NO_EXPERIMENT`
 
 日期：2026-08-07（2026-08-08 两次授权修订）
 
@@ -22,7 +22,7 @@
 2. flat 三动作实验改为完整动态行为规划，并原生记录 hypothesis→risk tranche→reentry；
 3. “每个 1H outcome 完成后才能下一轮”改为 15 分钟 AnalysisClock 与独立 OutcomeClock，未到期结果不阻塞新轮。
 
-2026-08-08 的两次授权修订又增加治理和运行收敛合同：容量走可逆 typed compaction；客观 UNKNOWN 与有依据主观评估并存；人工公开证据只进未来 revision；环境 profile、派生审计、只读监督、same-run recovery 白名单和 exact Git commit 进入正式授权链。同时删除 0–100 主观风险映射，增加 typed 混沌 regime、耐久 reentry 预算、依赖投影缓存和未来执行逃生舱边界。第一版已经提交为 `d5478d9463961a65d7167642c0c67e6c275f6ebf`，post-commit V3.2 `502/502 PASS / 984.937s`、Theory Paper V2 `1187/1187 PASS / 1256.535s`；但其唯一资格 `v32-qualification-btcusdt-20260808t150343z` 在 `PUBLIC_SOURCE` 唯一请求中永久 `FAILED_CLOSED`。失败资格没有产生 target authority/genesis、正式 cycle 或 outcome，也不得重试。当前只允许把根因修复为第二个提交后，用全新 qualification ID 重新资格；旧本地 PASS 不能替代实际网络、Codex 或 monitor 能力。
+2026-08-08 的两次授权修订又增加治理和运行收敛合同：容量走可逆 typed compaction；客观 UNKNOWN 与有依据主观评估并存；人工公开证据只进未来 revision；环境 profile、派生审计、只读监督、same-run recovery 白名单和 exact Git commit 进入正式授权链。同时删除 0–100 主观风险映射，增加 typed 混沌 regime、耐久 reentry 预算、依赖投影缓存和未来执行逃生舱边界。第一版已经提交为 `d5478d9463961a65d7167642c0c67e6c275f6ebf`，post-commit V3.2 `502/502 PASS / 984.937s`、Theory Paper V2 `1187/1187 PASS / 1256.535s`。其后两份资格 `v32-qualification-btcusdt-20260808t150343z` 与 `v32-qualification-btcusdt-20260808t220933z` 均在各自唯一 PUBLIC_SOURCE attempt 永久失败，未产生 target authority/genesis、正式 cycle 或 outcome，也不得重试。第二份失败证明旧 `www.okx.com` 在当前出口返回 Cloudflare 403；活动 successor 因而只版本化迁移到官方 Global REST `openapi.okx.com`，并冻结新 source/route/adapter identity，不做同 attempt host fallback。Phase B 以 retirement 前 write-once finalization intent 支持确定性中断恢复；target wake/claim/submit 共用 per-run guard，Agent 请求还必须逐字绑定当前 permit 与 Dynamic owning artifacts。只有这些修复形成新 commit 后，才可用全新 qualification ID 重新资格；旧本地 PASS 不能替代实际网络、Codex 或 monitor 能力。
 
 因此不能把 V3.1.1 的 `8 accepted + 8 outcome` authority 换个理论文件继续使用。V3.2 必须有新 schema、runtime closure、qualification、authority 和目标 run；旧失败 run 和 V3.1.1 未启动设计保留，不回写。
 

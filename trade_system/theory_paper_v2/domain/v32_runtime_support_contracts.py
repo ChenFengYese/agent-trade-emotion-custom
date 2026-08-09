@@ -11,6 +11,10 @@ from datetime import UTC, datetime
 from typing import Any, Mapping
 
 from .contracts.canonical import self_digest, verify_self_digest
+from .governance.v32_qualification_identity import (
+    FAILED_V32_PUBLIC_SOURCE_TARGET_RUN_ID,
+    FAILED_V32_TARGET_RUN_ID,
+)
 
 
 SCHEMA_VERSION = "1.0.0"
@@ -18,6 +22,16 @@ CLOCK_SCHEMA_ID = "theory_paper_v32_clock_and_tick_policy_v1"
 CLOCK_DIGEST_FIELD = "clock_policy_digest"
 OUTCOME_ADAPTER_SCHEMA_ID = "theory_paper_v32_public_outcome_adapter_contract_v1"
 OUTCOME_ADAPTER_DIGEST_FIELD = "outcome_adapter_contract_digest"
+OUTCOME_ADAPTER_ID = "V32_OKX_PUBLIC_MARK_RAW_CAPTURE_OPENAPI_V2"
+_LEGACY_OUTCOME_ADAPTER_ID = "V32_OKX_PUBLIC_MARK_RAW_CAPTURE_V1"
+_LEGACY_FAILED_OUTCOME_ADAPTER_DIGESTS = {
+    FAILED_V32_TARGET_RUN_ID: (
+        "02901f1890e9a0d767dee0c2e617e6e043141a3c395d74461ea8dc8281850280"
+    ),
+    FAILED_V32_PUBLIC_SOURCE_TARGET_RUN_ID: (
+        "263617002199443eaa02a2f3ea744c121a4df0423c8fd086a5c2f8e701db81e1"
+    ),
+}
 MAX_PROVIDER_CLOCK_AHEAD_MILLISECONDS = 5000
 ANALYSIS_INTERVAL_SECONDS = 900
 MAX_ANALYSIS_SUBSTAGES_PER_WAKE = 64
@@ -182,18 +196,18 @@ def build_v32_public_outcome_adapter_contract_v1(
             "schema_version": SCHEMA_VERSION,
             "run_scope_id": _text(run_scope_id, "V32_ADAPTER_SCOPE_INVALID"),
             "frozen_at": _time(frozen_at, "V32_ADAPTER_TIME_INVALID"),
-            "adapter_id": "V32_OKX_PUBLIC_MARK_RAW_CAPTURE_V1",
+            "adapter_id": OUTCOME_ADAPTER_ID,
             "request": {
                 "method": "GET",
                 "scheme": "https",
-                "host": "www.okx.com",
+                "host": "openapi.okx.com",
                 "path": "/api/v5/public/mark-price",
                 "query": {
                     "instType": "SWAP",
                     "instId": "BTC-USDT-SWAP",
                 },
                 "exact_url": (
-                    "https://www.okx.com/api/v5/public/mark-price"
+                    "https://openapi.okx.com/api/v5/public/mark-price"
                     "?instType=SWAP&instId=BTC-USDT-SWAP"
                 ),
                 "requests_per_tick": 1,
@@ -239,6 +253,23 @@ def verify_v32_public_outcome_adapter_contract_v1(
         raise V32RuntimeSupportContractError("V32_ADAPTER_DOCUMENT_INVALID")
     try:
         supplied = verify_self_digest(document, OUTCOME_ADAPTER_DIGEST_FIELD)
+        if document.get("adapter_id") == _LEGACY_OUTCOME_ADAPTER_ID:
+            request = document.get("request")
+            expected_digest = _LEGACY_FAILED_OUTCOME_ADAPTER_DIGESTS.get(
+                document.get("run_scope_id")
+            )
+            if (
+                document.get("schema_id") != OUTCOME_ADAPTER_SCHEMA_ID
+                or document.get("schema_version") != SCHEMA_VERSION
+                or expected_digest is None
+                or not isinstance(request, Mapping)
+                or request.get("host") != "www.okx.com"
+                or supplied != expected_digest
+            ):
+                raise V32RuntimeSupportContractError(
+                    "V32_ADAPTER_RECONSTRUCTION_MISMATCH"
+                )
+            return supplied
         rebuilt = build_v32_public_outcome_adapter_contract_v1(
             run_scope_id=document["run_scope_id"],
             frozen_at=document["frozen_at"],
@@ -267,6 +298,7 @@ __all__ = [
     "FINALIZE_PHASE_BUDGET_SECONDS",
     "MAX_ANALYSIS_SUBSTAGES_PER_WAKE",
     "OUTCOME_ADAPTER_DIGEST_FIELD",
+    "OUTCOME_ADAPTER_ID",
     "OUTCOME_ADAPTER_SCHEMA_ID",
     "MAX_PROVIDER_CLOCK_AHEAD_MILLISECONDS",
     "MIDDLE_PHASE_BUDGET_SECONDS",

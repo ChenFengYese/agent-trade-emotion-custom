@@ -5,13 +5,16 @@ from datetime import UTC, datetime, timedelta
 import hashlib
 import unittest
 
+from tests import test_theory_paper_v2_v32_tick_supervisor as supervisor_fixture
 from trade_system.theory_paper_v2.application.v32_cycle_acceptance import (
     DIGEST_FIELD as ACCEPTANCE_DIGEST_FIELD,
 )
 from trade_system.theory_paper_v2.application.v32_prospective_runtime import (
     _outcome_audit_or_next,
     initialize_v32_prospective_runtime_v1,
+    resolve_v32_active_analysis_agent_window_v1,
     route_v32_prospective_wake_v1,
+    verify_v32_active_analysis_agent_window_v1,
 )
 from trade_system.theory_paper_v2.domain.contracts.canonical import (
     canonical_bytes,
@@ -417,6 +420,123 @@ def common_ports(*, checkpoint, permit=None, schedules=None, acceptance=None):
 
 
 class V32ProspectiveRuntimeTests(unittest.TestCase):
+    def test_agent_window_accepts_one_microsecond_before_and_rejects_deadline(self) -> None:
+        checkpoint, permit = active_analysis()
+        deadline = datetime.fromisoformat(
+            permit["analysis_decision_at"].replace("Z", "+00:00")
+        ) + timedelta(seconds=TOTAL_ANALYSIS_PHASE_BUDGET_SECONDS)
+        before = ts(deadline - timedelta(microseconds=1))
+        resolved = verify_v32_active_analysis_agent_window_v1(
+            run_id=RUN_ID,
+            supervisor_checkpoint=checkpoint,
+            active_permit=permit,
+            predecessor_checkpoint=genesis(),
+            schedule_sets=[],
+            observed_at=before,
+        )
+        self.assertTrue(resolved["strictly_before_deadline"])
+        self.assertEqual(ts(deadline), resolved["permit_deadline_at"])
+        with self.assertRaisesRegex(
+            ValueError,
+            "V32_RUNTIME_ACTIVE_ANALYSIS_AGENT_WINDOW_EXPIRED",
+        ):
+            verify_v32_active_analysis_agent_window_v1(
+                run_id=RUN_ID,
+                supervisor_checkpoint=checkpoint,
+                active_permit=permit,
+                predecessor_checkpoint=genesis(),
+                schedule_sets=[],
+                observed_at=ts(deadline),
+            )
+
+    def test_agent_window_uses_earliest_bound_due_schedule_minus_reserve(self) -> None:
+        start = datetime(2026, 8, 7, tzinfo=UTC)
+        checkpoint = supervisor_fixture.bootstrap()
+        checkpoint, _, first = supervisor_fixture.analysis_cycle(
+            checkpoint, [], decision_at=start
+        )
+        schedules = [first]
+        checkpoint, _, _, _, _ = supervisor_fixture.outcome_tick(
+            checkpoint,
+            schedules,
+            [],
+            planned_at=start + timedelta(minutes=15),
+        )
+        predecessor = deepcopy(checkpoint)
+        decision = start + timedelta(minutes=55)
+        permit = build_v32_analysis_tick_permit(
+            checkpoint=predecessor,
+            schedule_sets=schedules,
+            analysis_decision_at=ts(decision),
+            issued_at=ts(decision + timedelta(seconds=1)),
+            research_checkpoint_digest=predecessor[
+                "current_research_checkpoint_digest"
+            ],
+            outcome_checkpoint_digest=predecessor[
+                "current_outcome_checkpoint_digest"
+            ],
+            timeframe_cache_digest=predecessor[
+                "current_timeframe_cache_digest"
+            ],
+            prior_dynamic_state_digest=predecessor[
+                "current_dynamic_state_digest"
+            ],
+        )
+        opened = open_v32_tick_supervisor_permit(
+            checkpoint=predecessor,
+            permit=permit,
+            schedule_sets=schedules,
+            updated_at=permit["issued_at"],
+        )
+        result = resolve_v32_active_analysis_agent_window_v1(
+            run_id=supervisor_fixture.RUN_ID,
+            supervisor_checkpoint=opened,
+            active_permit=permit,
+            predecessor_checkpoint=predecessor,
+            schedule_sets=schedules,
+            observed_at=ts(decision + timedelta(seconds=30)),
+        )
+        self.assertEqual(ts(start + timedelta(hours=1)), result["next_due_at"])
+        self.assertEqual(
+            ts(
+                start
+                + timedelta(
+                    hours=1,
+                    seconds=-EARLIEST_OUTCOME_GRACE_RESERVE_SECONDS,
+                )
+            ),
+            result["permit_deadline_at"],
+        )
+        self.assertTrue(result["strictly_before_deadline"])
+
+    def test_agent_window_fails_on_missing_schedule_or_predecessor(self) -> None:
+        checkpoint, permit = active_analysis()
+        observed_at = ts(BASE + timedelta(minutes=1))
+        missing_schedule = deepcopy(permit)
+        missing_schedule["outcome_schedule_set_digests"] = ["f" * 64]
+        with self.assertRaisesRegex(
+            ValueError, "V32_RUNTIME_BOUND_SCHEDULE_SET_MISSING"
+        ):
+            resolve_v32_active_analysis_agent_window_v1(
+                run_id=RUN_ID,
+                supervisor_checkpoint=checkpoint,
+                active_permit=missing_schedule,
+                predecessor_checkpoint=genesis(),
+                schedule_sets=[],
+                observed_at=observed_at,
+            )
+        with self.assertRaisesRegex(
+            ValueError, "V32_RUNTIME_ACTIVE_ANALYSIS_WINDOW_INVALID"
+        ):
+            resolve_v32_active_analysis_agent_window_v1(
+                run_id=RUN_ID,
+                supervisor_checkpoint=checkpoint,
+                active_permit=permit,
+                predecessor_checkpoint={},
+                schedule_sets=[],
+                observed_at=observed_at,
+            )
+
     def test_first_analysis_is_blocked_without_sealed_qualification_audit(self) -> None:
         ports = common_ports(checkpoint=genesis())
         ports["revision_store"].bundles.pop("QUALIFICATION")

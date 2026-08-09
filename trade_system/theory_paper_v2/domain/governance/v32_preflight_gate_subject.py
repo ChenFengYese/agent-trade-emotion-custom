@@ -15,6 +15,7 @@ from typing import Any, Mapping
 
 from ..contracts.canonical import self_digest, verify_self_digest
 from .v32_qualification_identity import (
+    FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID,
     TOMBSTONED_V32_RUN_IDS,
     V32QualificationIdentityError,
     is_exact_failed_v32_qualification_preflight_identity_v1,
@@ -49,6 +50,8 @@ GATE_IMPLEMENTATION_PATHS = {
     ),
     "Q2": (
         "trade_system/theory_paper_v2/application/v32_actual_capability_qualification_controller.py",
+        "trade_system/theory_paper_v2/application/v32_durable_source_replay.py",
+        "trade_system/theory_paper_v2/application/v32_public_evidence_port.py",
         "trade_system/theory_paper_v2/domain/governance/v32_qualification_identity.py",
         "trade_system/theory_paper_v2/infrastructure/authority/v32_actual_capability_attempt_ports.py",
         "trade_system/theory_paper_v2/infrastructure/authority/v32_qualification_runtime_namespace.py",
@@ -88,8 +91,13 @@ GATE_IMPLEMENTATION_PATHS = {
     ),
     "Q6": (
         "trade_system/theory_paper_v2/application/v32_actual_capability_qualification_controller.py",
+        "trade_system/theory_paper_v2/application/v32_outcome_tick_composition.py",
+        "trade_system/theory_paper_v2/application/v32_public_evidence_port.py",
         "trade_system/theory_paper_v2/domain/governance/v32_qualification_identity.py",
+        "trade_system/theory_paper_v2/domain/v32_qualification_monitor_probe.py",
+        "trade_system/theory_paper_v2/domain/v32_runtime_support_contracts.py",
         "trade_system/theory_paper_v2/infrastructure/authority/v32_actual_capability_attempt_ports.py",
+        "trade_system/theory_paper_v2/infrastructure/authority/v32_qualification_monitor_probe_store.py",
         "trade_system/theory_paper_v2/infrastructure/authority/v32_qualification_runtime_namespace.py",
         "trade_system/theory_paper_v2/infrastructure/authority/v32_secure_write_once_store.py",
         "trade_system/theory_paper_v2/infrastructure/v32_local_outcome_lane.py",
@@ -119,9 +127,9 @@ GATE_IMPLEMENTATION_PATHS = {
         "trade_system/theory_paper_v2/infrastructure/authority/v32_current_research.py",
     ),
 }
-# Exact semantic identities of the one permanently FAILED_CLOSED pre-network
-# qualification.  Historical replay is digest-bound below; these values are
-# never an alternate path policy for a new run.
+# Exact semantic identities of the permanently FAILED_CLOSED qualifications.
+# Historical replay is digest-bound below; these values are never an alternate
+# path policy for a new run.
 FAILED_PRE_NETWORK_SUBJECT_DIGESTS = {
     "Q0": "e8332544d0e879dedd910c415ddacf86769b401c5d8fb5772e90fe72d3555b61",
     "Q1": "05f5540d7fffd5d8b56329cab06e2fb34a2529db6554843f368d6823b78dba1e",
@@ -132,6 +140,27 @@ FAILED_PRE_NETWORK_SUBJECT_DIGESTS = {
     "Q6": "41db47cf86587d8842801ba63c4afac2eb29abfe48dea691982b41f5c974865a",
     "Q7": "da3e942e706c7498c475deac62f07f282251d1083cceb0edb27bb2b6aafdee09",
     "Q8": "24a76ac376d0ec46fae1afb7c312fbf474784305449e519dacc8bf9fb1d7ae58",
+}
+FAILED_PUBLIC_SOURCE_SUBJECT_DIGESTS = {
+    "Q0": "d91ddeadb763248901c7bc869d2fbac5cd10e87dc40e6de2a51ef4ad429ebd80",
+    "Q1": "20e529f00c3b874871f63e25a4490dbc88587254d108fdf51d15860a1cb92f25",
+    "Q2": "ea16fe30277c3f85d76cb8b6972003b1c3eebbbb55fdc91b86e7f27a65d4a9aa",
+    "Q3": "e811495e58696b3255bd9b37c1ab9e78d835f3d401a9b32131b559a86dc854a1",
+    "Q4": "f7d838088355972a1d78eb78ad54c41e8d53ed5aed6e21e4feed42ce2365b73a",
+    "Q5": "88482c4948543d78049456a16a85ae70c766efbea287aa883b18175e56c69541",
+    "Q6": "595b4f8105cd6968aa052a3296bea9da30ce4a4e77ef6a97139ce2d09aa897b9",
+    "Q7": "0c83a7d87074b98a84c8d35c21f08be92a7f236960987dce145ec8c743f205ff",
+    "Q8": "b20ee91ccedef5ec4261f7ccbe84eeaccbd2ab37cca816fcd23b830648c92ea6",
+}
+_FAILED_SUBJECT_DIGESTS_BY_QUALIFICATION_RUN_ID = {
+    # The first failed qualification used the earlier pre-network closure.
+    # The second reached its sole public request and is frozen separately.
+    "v32-qualification-btcusdt-20260808t150343z": (
+        FAILED_PRE_NETWORK_SUBJECT_DIGESTS
+    ),
+    FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID: (
+        FAILED_PUBLIC_SOURCE_SUBJECT_DIGESTS
+    ),
 }
 
 GATE_ANCHOR_ROLES = {
@@ -397,9 +426,13 @@ def verify_v32_typed_preflight_gate_subject_v1(
             target_run_id=document.get("target_run_id"),
         ):
             gate_id = document.get("gate_id")
+            historical_digests = _FAILED_SUBJECT_DIGESTS_BY_QUALIFICATION_RUN_ID.get(
+                document.get("run_id")
+            )
             if (
                 gate_id not in GATE_IDS
-                or supplied != FAILED_PRE_NETWORK_SUBJECT_DIGESTS[gate_id]
+                or historical_digests is None
+                or supplied != historical_digests[gate_id]
             ):
                 raise V32PreflightGateSubjectError(
                     "V32_PREFLIGHT_HISTORICAL_SUBJECT_INVALID"
@@ -430,6 +463,7 @@ __all__ = [
     "GATE_ANCHOR_ROLES",
     "GATE_IDS",
     "GATE_IMPLEMENTATION_PATHS",
+    "FAILED_PUBLIC_SOURCE_SUBJECT_DIGESTS",
     "FAILED_PRE_NETWORK_SUBJECT_DIGESTS",
     "PRODUCTION_ROOT_PATHS",
     "SCHEMA_ID",

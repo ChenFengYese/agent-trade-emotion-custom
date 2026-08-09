@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from typing import Any, Callable, Mapping
+import urllib.error
+import urllib.request
 
 from ..domain.v32_outcome_tick import (
     V32PublicTransportUnavailableError,
@@ -19,11 +21,7 @@ from ..domain.v32_qualification_monitor_probe import (
     ATTEMPT_SCHEMA_ID as QUALIFICATION_PROBE_ATTEMPT_SCHEMA_ID,
     verify_v32_qualification_monitor_probe_attempt_intrinsic_v1,
 )
-from .fresh_market.binance_usdm import PublicHttpTransport
-from .fresh_market.okx_public import (
-    OkxPublicCollectionError,
-    OkxUrllibPublicHttpTransport,
-)
+from .fresh_market.binance_usdm import HttpCapture, PublicHttpTransport
 from .v32_public_https_route import (
     V32SystemPublicHttpsOpener,
     classify_v32_public_https_failure_v1,
@@ -31,7 +29,7 @@ from .v32_public_https_route import (
 
 
 OKX_V32_MARK_PRICE_URL = (
-    "https://www.okx.com/api/v5/public/mark-price"
+    "https://openapi.okx.com/api/v5/public/mark-price"
     "?instType=SWAP&instId=BTC-USDT-SWAP"
 )
 MAX_V32_MARK_RESPONSE_BYTES = 1024 * 1024
@@ -49,6 +47,66 @@ _PHYSICAL_COVERAGE_FAILURES = frozenset(
 
 class V32OkxPublicOutcomeAdapterError(ValueError):
     """The sole V3.2 public mark capture boundary was invalid."""
+
+
+class _V32OpenApiPublicHttpTransport:
+    """Small V3.2-only transport for the official Global REST API host."""
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], datetime],
+        max_response_bytes: int,
+        opener: V32SystemPublicHttpsOpener,
+    ) -> None:
+        self._clock = clock
+        self._max_response_bytes = max_response_bytes
+        self._opener = opener
+
+    def get(self, url: str, timeout: float) -> HttpCapture:
+        if url != OKX_V32_MARK_PRICE_URL or timeout <= 0:
+            raise V32OkxPublicOutcomeAdapterError(
+                "V32_OKX_CAPTURE_TRANSPORT_CONTRACT_INVALID"
+            )
+        request = urllib.request.Request(
+            url,
+            method="GET",
+            headers={
+                "Accept": "application/json",
+                "User-Agent": "agent-trade-emotion-v32-public-research/2.0",
+            },
+        )
+
+        def capture(response: Any) -> HttpCapture:
+            body = response.read(self._max_response_bytes + 1)
+            if len(body) > self._max_response_bytes:
+                raise V32OkxPublicOutcomeAdapterError(
+                    "V32_OKX_CAPTURE_RESPONSE_BYTES_INVALID"
+                )
+            return HttpCapture(
+                status=int(
+                    response.status
+                    if hasattr(response, "status")
+                    else response.code
+                ),
+                headers={
+                    key: value
+                    for key, value in (
+                        response.headers.items()
+                        if response.headers is not None
+                        else ()
+                    )
+                },
+                body=body,
+                received_at=self._clock(),
+                final_url=response.geturl(),
+            )
+
+        try:
+            with self._opener.open(request, timeout=timeout) as response:
+                return capture(response)
+        except urllib.error.HTTPError as exc:
+            return capture(exc)
 
 
 def _moment(value: Any, code: str) -> datetime:
@@ -106,11 +164,10 @@ class V32OkxPublicMarkCaptureAdapter:
                 "V32_OKX_CAPTURE_TIMEOUT_INVALID"
             )
         self._timeout = timeout_seconds
-        self._transport = transport or OkxUrllibPublicHttpTransport(
+        self._transport = transport or _V32OpenApiPublicHttpTransport(
             clock=self._clock,
             max_response_bytes=MAX_V32_MARK_RESPONSE_BYTES,
             opener=V32SystemPublicHttpsOpener(),
-            capture_http_errors=True,
         )
 
     def capture_public_mark(
@@ -149,18 +206,6 @@ class V32OkxPublicMarkCaptureAdapter:
             response = self._transport.get(
                 OKX_V32_MARK_PRICE_URL, float(self._timeout)
             )
-        except OkxPublicCollectionError as exc:
-            if str(exc) != "EVIDENCE_SOURCE_UNAVAILABLE":
-                raise V32OkxPublicOutcomeAdapterError(
-                    "V32_OKX_CAPTURE_TRANSPORT_CONTRACT_INVALID"
-                ) from exc
-            suffix = classify_v32_public_https_failure_v1(
-                exc.__cause__ if exc.__cause__ is not None else exc
-            )
-            failure_at = _timestamp(self._clock())
-            raise _transport_unavailable(
-                suffix, exc, failure_at=failure_at
-            ) from None
         except (TimeoutError, ConnectionError, OSError) as exc:
             # Only typed transport unavailability can become coverage loss.
             # Adapter/schema/identity defects remain structural and propagate.

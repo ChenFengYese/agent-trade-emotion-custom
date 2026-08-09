@@ -14,7 +14,7 @@ from trade_system.theory_paper_v2.infrastructure.v32_public_https_route import (
 )
 
 
-URL = "https://www.okx.com/api/v5/public/time"
+URL = "https://openapi.okx.com/api/v5/public/time"
 
 
 class _Underlying:
@@ -37,6 +37,10 @@ class V32PublicHttpsRouteTests(unittest.TestCase):
         )
 
     def test_direct_and_noncredential_system_proxy_are_single_frozen_routes(self):
+        self.assertEqual(
+            "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_NON_CREDENTIAL_NO_REDIRECT_V2",
+            V32_PUBLIC_HTTPS_ROUTE_POLICY_ID,
+        )
         cases = (
             ({}, "DIRECT_NO_SYSTEM_HTTPS_PROXY"),
             (
@@ -64,7 +68,7 @@ class V32PublicHttpsRouteTests(unittest.TestCase):
                     )
                     if proxies:
                         self.assertEqual(
-                            "www.okx.com", underlying.requests[0]._tunnel_host
+                            "openapi.okx.com", underlying.requests[0]._tunnel_host
                         )
                         self.assertEqual(
                             "127.0.0.1:8080", underlying.requests[0].host
@@ -84,7 +88,7 @@ class V32PublicHttpsRouteTests(unittest.TestCase):
             )
             route.open(self.request(), timeout=10)
         self.assertEqual(1, underlying.calls)
-        self.assertEqual("www.okx.com", underlying.requests[0]._tunnel_host)
+        self.assertEqual("openapi.okx.com", underlying.requests[0]._tunnel_host)
 
     def test_plain_and_percent_encoded_proxy_userinfo_fail_before_network(self):
         secrets = (
@@ -120,7 +124,8 @@ class V32PublicHttpsRouteTests(unittest.TestCase):
             self.assertEqual(0, build.call_count)
 
         invalid_requests = (
-            self.request(url="https://www.okx.com/api/v5/trade/order"),
+            self.request(url="https://www.okx.com/api/v5/public/time"),
+            self.request(url="https://openapi.okx.com/api/v5/trade/order"),
             self.request(headers={"Authorization": "forbidden"}),
             urllib.request.Request(URL, method="POST"),
         )

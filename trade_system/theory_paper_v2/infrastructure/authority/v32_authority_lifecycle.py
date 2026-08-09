@@ -3,9 +3,11 @@
 Phase A may run only on a committed clean workspace.  It creates the frozen
 support/contract/approval/manifest chain and a qualification-only authority.
 Phase B first fully replays the three post-authority capability receipts,
-seals and re-reads retirement, then creates the target chain and publishes the
-one exact ignored current-authority pointer.  This module performs no network,
-Agent, automation, account, order, credential, or funds operation.
+seals one exact target-finalization intent before retirement, then creates the
+bound target tail and publishes the one exact ignored current-authority
+pointer.  Interrupted writes can replay only that sealed plan.  This module
+performs no network, Agent, automation, account, order, credential, or funds
+operation.
 """
 
 from __future__ import annotations
@@ -21,7 +23,11 @@ from ...application.v32_authorized_revision_orchestration import (
     SUPPORT_BUNDLE_DIGEST_FIELD,
     build_v32_authorized_revision_support_bundle_v1,
 )
-from ...domain.contracts.canonical import load_json_strict
+from ...domain.contracts.canonical import (
+    load_json_strict,
+    self_digest,
+    verify_self_digest,
+)
 from ...domain.governance.v32_authorization import (
     AUTHORITY_DIGEST_FIELD,
     AUTHORITY_SCHEMA_ID,
@@ -133,6 +139,7 @@ from .v32_qualification_runtime_namespace import (
 from .v32_secure_write_once_store import (
     secure_binding_for_existing_document,
     secure_preflight_write_once_json,
+    secure_read_bytes,
     secure_write_once_json,
 )
 from .v32_current_research import (
@@ -184,6 +191,10 @@ _PHASE_B_TIME_KEYS = frozenset(
         "target_authority_recorded_at",
     }
 )
+_TARGET_FINALIZATION_INTENT_SCHEMA_ID = (
+    "theory_paper_v32_target_finalization_intent_v1"
+)
+_TARGET_FINALIZATION_INTENT_DIGEST_FIELD = "target_finalization_intent_digest"
 
 
 def _root(value: Path) -> Path:
@@ -284,6 +295,60 @@ def _times(value: Any, expected: frozenset[str]) -> dict[str, str]:
         for key in sorted(expected)
         if _moment(value[key], "V32_LIFECYCLE_TIMES_INVALID")
     }
+
+
+def _build_target_finalization_intent_v1(
+    *,
+    target_run_id: str,
+    qualification_run_id: str,
+    qualification_authority_binding: Mapping[str, Any],
+    qualification_receipt_binding: Mapping[str, Any],
+    phase_times: Mapping[str, Any],
+    qualification_retirement_binding: Mapping[str, Any],
+) -> dict[str, Any]:
+    return self_digest(
+        {
+            "schema_id": _TARGET_FINALIZATION_INTENT_SCHEMA_ID,
+            "schema_version": "1.0.0",
+            "target_run_id": str(target_run_id),
+            "qualification_run_id": str(qualification_run_id),
+            "qualification_authority_binding": dict(
+                qualification_authority_binding
+            ),
+            "qualification_receipt_binding": dict(
+                qualification_receipt_binding
+            ),
+            "phase_times": _times(phase_times, _PHASE_B_TIME_KEYS),
+            "qualification_retirement_binding": dict(
+                qualification_retirement_binding
+            ),
+            "recovery_policy": (
+                "REPLAY_EXACT_SEALED_PLAN_WITHOUT_NETWORK_OR_AGENT_ATTEMPT"
+            ),
+            "network_calls": 0,
+            "authority_boundary": "PUBLIC_LOCAL_NON_EXECUTABLE",
+        },
+        _TARGET_FINALIZATION_INTENT_DIGEST_FIELD,
+    )
+
+
+def _verify_target_finalization_intent_v1(
+    document: Mapping[str, Any],
+) -> str:
+    if not isinstance(document, Mapping) or document.get(
+        "schema_id"
+    ) != _TARGET_FINALIZATION_INTENT_SCHEMA_ID:
+        raise V32AuthorityLifecycleComposerError(
+            "V32_LIFECYCLE_FINALIZATION_INTENT_INVALID"
+        )
+    try:
+        return verify_self_digest(
+            document, _TARGET_FINALIZATION_INTENT_DIGEST_FIELD
+        )
+    except (TypeError, ValueError) as exc:
+        raise V32AuthorityLifecycleComposerError(
+            "V32_LIFECYCLE_FINALIZATION_INTENT_INVALID"
+        ) from exc
 
 
 def _git(root: Path, *args: str, binary: bool = False) -> str | bytes:
@@ -1078,6 +1143,101 @@ def _load_bound(
     return document, recovered
 
 
+def _load_target_finalization_intent(
+    root: Path, intent_path: str
+) -> tuple[dict[str, Any], dict[str, str]] | None:
+    try:
+        if secure_read_bytes(root, intent_path, missing_ok=True) is None:
+            return None
+        binding = secure_binding_for_existing_document(
+            root,
+            intent_path,
+            digest_field=_TARGET_FINALIZATION_INTENT_DIGEST_FIELD,
+        )
+        return _load_bound(
+            root,
+            binding,
+            schema_id=_TARGET_FINALIZATION_INTENT_SCHEMA_ID,
+            digest_field=_TARGET_FINALIZATION_INTENT_DIGEST_FIELD,
+            verifier=_verify_target_finalization_intent_v1,
+        )
+    except (OSError, TypeError, ValueError) as exc:
+        if isinstance(exc, V32AuthorityLifecycleComposerError):
+            raise
+        raise V32AuthorityLifecycleComposerError(
+            "V32_LIFECYCLE_FINALIZATION_INTENT_INVALID"
+        ) from exc
+
+
+def load_v32_target_finalization_phase_times_if_started(
+    *,
+    project_root: Path,
+    runtime_root_relative_ref: str,
+    expected_target_run_id: str,
+    expected_qualification_run_id: str,
+    qualification_authority_binding: Mapping[str, Any],
+    qualification_receipt_binding: Mapping[str, Any],
+) -> dict[str, str] | None:
+    """Return one sealed Phase-B clock plan, or ``None`` before first write.
+
+    This performs local write-once evidence replay only.  In particular it
+    does not call a public source, Agent, monitor, account, or order adapter.
+    """
+
+    root = _root(project_root)
+    target, qualification, runtime_root = _active_runtime_namespace(
+        root,
+        target_run_id=expected_target_run_id,
+        qualification_run_id=expected_qualification_run_id,
+        supplied_runtime_root=runtime_root_relative_ref,
+        require_root=True,
+    )
+    _require_exact_binding_path(
+        qualification_authority_binding,
+        expected_path=_join(runtime_root, "qualification/authority.json"),
+        code="V32_LIFECYCLE_QUALIFICATION_AUTHORITY_BINDING_INVALID",
+    )
+    _require_exact_binding_path(
+        qualification_receipt_binding,
+        expected_path=_join(
+            runtime_root,
+            "evidence/seal-bundle/qualification-receipt.json",
+        ),
+        code="V32_LIFECYCLE_QUALIFICATION_RECEIPT_BINDING_INVALID",
+    )
+    intent_path = _join(runtime_root, "target/finalization-intent.json")
+    loaded = _load_target_finalization_intent(root, intent_path)
+    if loaded is None:
+        try:
+            retirement_exists = secure_read_bytes(
+                root,
+                _join(runtime_root, "qualification/retirement.json"),
+                missing_ok=True,
+            )
+        except (OSError, TypeError, ValueError) as exc:
+            raise V32AuthorityLifecycleComposerError(
+                "V32_LIFECYCLE_FINALIZATION_PREFIX_INVALID"
+            ) from exc
+        if retirement_exists is not None:
+            raise V32AuthorityLifecycleComposerError(
+                "V32_LIFECYCLE_FINALIZATION_INTENT_MISSING"
+            )
+        return None
+    intent, _ = loaded
+    if (
+        intent.get("target_run_id") != target
+        or intent.get("qualification_run_id") != qualification
+        or intent.get("qualification_authority_binding")
+        != dict(qualification_authority_binding)
+        or intent.get("qualification_receipt_binding")
+        != dict(qualification_receipt_binding)
+    ):
+        raise V32AuthorityLifecycleComposerError(
+            "V32_LIFECYCLE_FINALIZATION_INTENT_DRIFT"
+        )
+    return _times(intent.get("phase_times"), _PHASE_B_TIME_KEYS)
+
+
 def finalize_v32_target_authority(
     *,
     project_root: Path,
@@ -1209,27 +1369,6 @@ def finalize_v32_target_authority(
     retirement_binding = _canonical_binding(
         retirement_path, retirement, QUALIFICATION_RETIREMENT_DIGEST_FIELD
     )
-    persisted_retirement = _persist_batch(
-        root,
-        [
-            (
-                retirement_path,
-                retirement,
-                QUALIFICATION_RETIREMENT_DIGEST_FIELD,
-            )
-        ],
-    )[retirement_path]
-    retired_document, persisted_retirement = _load_bound(
-        root,
-        persisted_retirement,
-        schema_id="theory_paper_v32_qualification_retirement_receipt_v1",
-        digest_field=QUALIFICATION_RETIREMENT_DIGEST_FIELD,
-        verifier=verify_v32_qualification_retirement_receipt_v1,
-    )
-    if retired_document != retirement or persisted_retirement != retirement_binding:
-        raise V32AuthorityLifecycleComposerError(
-            "V32_LIFECYCLE_RETIREMENT_REPLAY_INVALID"
-        )
 
     support_bindings = manifest["support_document_bindings"]
     anchors = _preflight_anchor_set(
@@ -1317,6 +1456,80 @@ def finalize_v32_target_authority(
         ),
         (pointer_path, authority, AUTHORITY_DIGEST_FIELD),
     ]
+    intent = _build_target_finalization_intent_v1(
+        target_run_id=target,
+        qualification_run_id=qualification,
+        qualification_authority_binding=qualification_authority_binding,
+        qualification_receipt_binding=qualification_receipt_binding,
+        phase_times=times,
+        qualification_retirement_binding=retirement_binding,
+    )
+    intent_path = _join(runtime_root, "target/finalization-intent.json")
+    intent_binding = _canonical_binding(
+        intent_path,
+        intent,
+        _TARGET_FINALIZATION_INTENT_DIGEST_FIELD,
+    )
+    prior_intent = _load_target_finalization_intent(root, intent_path)
+    try:
+        prior_retirement = secure_read_bytes(
+            root, retirement_path, missing_ok=True
+        )
+    except (OSError, TypeError, ValueError) as exc:
+        raise V32AuthorityLifecycleComposerError(
+            "V32_LIFECYCLE_FINALIZATION_PREFIX_INVALID"
+        ) from exc
+    if prior_retirement is not None and prior_intent is None:
+        # A retirement without its precommitted tail plan cannot be completed
+        # deterministically.  Inventing new post-retirement times would make a
+        # different authority look like recovery of the interrupted one.
+        raise V32AuthorityLifecycleComposerError(
+            "V32_LIFECYCLE_FINALIZATION_INTENT_MISSING"
+        )
+    if prior_intent is not None and prior_intent != (intent, intent_binding):
+        raise V32AuthorityLifecycleComposerError(
+            "V32_LIFECYCLE_FINALIZATION_INTENT_DRIFT"
+        )
+    persisted_prefix = _persist_batch(
+        root,
+        [
+            (
+                intent_path,
+                intent,
+                _TARGET_FINALIZATION_INTENT_DIGEST_FIELD,
+            ),
+            (
+                retirement_path,
+                retirement,
+                QUALIFICATION_RETIREMENT_DIGEST_FIELD,
+            ),
+        ],
+    )
+    persisted_intent_document, persisted_intent_binding = _load_bound(
+        root,
+        persisted_prefix[intent_path],
+        schema_id=_TARGET_FINALIZATION_INTENT_SCHEMA_ID,
+        digest_field=_TARGET_FINALIZATION_INTENT_DIGEST_FIELD,
+        verifier=_verify_target_finalization_intent_v1,
+    )
+    if (
+        persisted_intent_document != intent
+        or persisted_intent_binding != intent_binding
+    ):
+        raise V32AuthorityLifecycleComposerError(
+            "V32_LIFECYCLE_FINALIZATION_INTENT_REPLAY_INVALID"
+        )
+    retired_document, persisted_retirement = _load_bound(
+        root,
+        persisted_prefix[retirement_path],
+        schema_id="theory_paper_v32_qualification_retirement_receipt_v1",
+        digest_field=QUALIFICATION_RETIREMENT_DIGEST_FIELD,
+        verifier=verify_v32_qualification_retirement_receipt_v1,
+    )
+    if retired_document != retirement or persisted_retirement != retirement_binding:
+        raise V32AuthorityLifecycleComposerError(
+            "V32_LIFECYCLE_RETIREMENT_REPLAY_INVALID"
+        )
     persisted = _persist_batch(root, artifacts)
     try:
         assert_v32_qualification_runtime_namespace_v1(
@@ -1346,6 +1559,8 @@ def finalize_v32_target_authority(
         "qualification_replay": replay,
         "qualification_retirement": retirement,
         "qualification_retirement_binding": retirement_binding,
+        "target_finalization_intent": intent,
+        "target_finalization_intent_binding": intent_binding,
         "target_gates": target_gates,
         "target_gate_bindings": target_gate_bindings,
         "target_phase": phase,
@@ -1366,5 +1581,6 @@ __all__ = [
     "PRODUCTION_ROOT_PATHS",
     "V32AuthorityLifecycleComposerError",
     "finalize_v32_target_authority",
+    "load_v32_target_finalization_phase_times_if_started",
     "prepare_v32_qualification_authority",
 ]

@@ -14,9 +14,13 @@ GRAPH_PROJECTION_SCHEMA_ID = "theory_paper_v32_public_market_graph_projection_v1
 GRAPH_PROJECTION_DIGEST_FIELD = "public_market_graph_projection_digest"
 GRAPH_REGISTRY_SCHEMA_ID = "theory_paper_v32_verified_graph_dependency_registry_v1"
 GRAPH_REGISTRY_DIGEST_FIELD = "graph_dependency_registry_digest"
-OKX_PUBLIC_BASE_URL = "https://www.okx.com"
+OKX_PUBLIC_HOST = "openapi.okx.com"
+OKX_PUBLIC_BASE_URL = f"https://{OKX_PUBLIC_HOST}"
 RAW_BUNDLE_SCHEMA_ID = "theory_paper_v32_okx_public_market_bundle_raw_v1"
-RAW_BUNDLE_SCHEMA_VERSION = "1.2.0"
+# 1.3.0 is the first raw aggregate whose semantic identity is the official
+# Global REST hostname ``openapi.okx.com``.  The older 1.2.0/www artifact is
+# historical evidence only and is never admitted by the active collector.
+RAW_BUNDLE_SCHEMA_VERSION = "1.3.0"
 
 
 class V32PublicEvidenceVerificationError(ValueError):
@@ -74,6 +78,7 @@ __all__ = [
     "GRAPH_REGISTRY_SCHEMA_ID",
     "INFORMATION_EVENT_DIGEST_FIELD",
     "OKX_PUBLIC_BASE_URL",
+    "OKX_PUBLIC_HOST",
     "RAW_BUNDLE_SCHEMA_ID",
     "RAW_BUNDLE_SCHEMA_VERSION",
     "SOURCE_ATTEMPT_DIGEST_FIELD",

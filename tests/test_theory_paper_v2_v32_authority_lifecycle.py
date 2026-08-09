@@ -38,6 +38,9 @@ from trade_system.theory_paper_v2.infrastructure.authority.v32_authority_lifecyc
     finalize_v32_target_authority,
     prepare_v32_qualification_authority,
 )
+from trade_system.theory_paper_v2.infrastructure.authority import (
+    v32_authority_lifecycle as authority_lifecycle,
+)
 from trade_system.theory_paper_v2.infrastructure.authority.v32_current_research import (
     V32_CURRENT_RESEARCH_AUTHORITY_PATH,
 )
@@ -264,7 +267,22 @@ class V32AuthorityLifecycleTests(unittest.TestCase):
 
         return {capability: verifier_for(capability) for capability in CAPABILITY_KEYS}
 
-    def phase_b(self, phase_a: dict, qualification_binding: dict):
+    def phase_b_times(self) -> dict[str, str]:
+        return {
+            "retired_at": "2026-08-07T00:09:00Z",
+            "target_gate_evaluated_at": "2026-08-07T00:10:00Z",
+            "target_phase_evaluated_at": "2026-08-07T00:10:00Z",
+            "target_authorization_issued_at": "2026-08-07T00:11:00Z",
+            "target_authority_recorded_at": "2026-08-07T00:12:00Z",
+        }
+
+    def phase_b(
+        self,
+        phase_a: dict,
+        qualification_binding: dict,
+        *,
+        phase_times: dict[str, str] | None = None,
+    ):
         return finalize_v32_target_authority(
             project_root=self.root,
             runtime_root_relative_ref=RUNTIME_ROOT,
@@ -274,13 +292,7 @@ class V32AuthorityLifecycleTests(unittest.TestCase):
                 "qualification_authority_binding"
             ],
             qualification_receipt_binding=qualification_binding,
-            phase_times={
-                "retired_at": "2026-08-07T00:09:00Z",
-                "target_gate_evaluated_at": "2026-08-07T00:10:00Z",
-                "target_phase_evaluated_at": "2026-08-07T00:10:00Z",
-                "target_authorization_issued_at": "2026-08-07T00:11:00Z",
-                "target_authority_recorded_at": "2026-08-07T00:12:00Z",
-            },
+            phase_times=phase_times or self.phase_b_times(),
             capability_verifiers=self.verifiers(),
         )
 
@@ -314,6 +326,357 @@ class V32AuthorityLifecycleTests(unittest.TestCase):
             target["application_projection"]["authority"]["run_id"],
         )
         self.assertEqual("", git(self.root, "status", "--porcelain"))
+
+    def test_phase_b_recovers_after_retirement_before_target_tail(self):
+        with patch(
+            f"{LOADER_MODULE}.load_v31_active_authorization_chain",
+            return_value=self.legacy_chain,
+        ), patch(
+            f"{LOADER_MODULE}.load_v311_legacy_failure_evidence_v2",
+            return_value=self.legacy_failure,
+        ):
+            phase_a = self.phase_a()
+            _, qualification_binding = self.actual_qualification(phase_a)
+            real_persist = authority_lifecycle._persist_batch
+            calls = 0
+
+            def stop_after_prefix(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                result = real_persist(*args, **kwargs)
+                if calls == 1:
+                    raise RuntimeError("simulated process interruption")
+                return result
+
+            with patch.object(
+                authority_lifecycle,
+                "_persist_batch",
+                side_effect=stop_after_prefix,
+            ), self.assertRaisesRegex(RuntimeError, "process interruption"):
+                self.phase_b(phase_a, qualification_binding)
+
+            intent_path = (
+                self.root / RUNTIME_ROOT / "target/finalization-intent.json"
+            )
+            retirement_path = (
+                self.root / RUNTIME_ROOT / "qualification/retirement.json"
+            )
+            self.assertTrue(intent_path.is_file())
+            self.assertTrue(retirement_path.is_file())
+            intent = load_json_strict(intent_path)
+            self.assertEqual(
+                {
+                    "schema_id",
+                    "schema_version",
+                    "target_run_id",
+                    "qualification_run_id",
+                    "qualification_authority_binding",
+                    "qualification_receipt_binding",
+                    "phase_times",
+                    "qualification_retirement_binding",
+                    "recovery_policy",
+                    "network_calls",
+                    "authority_boundary",
+                    "target_finalization_intent_digest",
+                },
+                set(intent),
+            )
+            self.assertNotIn("target_tail_bindings", intent)
+            self.assertFalse(
+                (self.root / V32_CURRENT_RESEARCH_AUTHORITY_PATH).exists()
+            )
+
+            recovered_times = authority_lifecycle.load_v32_target_finalization_phase_times_if_started(
+                project_root=self.root,
+                runtime_root_relative_ref=RUNTIME_ROOT,
+                expected_target_run_id=TARGET_RUN,
+                expected_qualification_run_id=QUALIFICATION_RUN,
+                qualification_authority_binding=phase_a[
+                    "qualification_authority_binding"
+                ],
+                qualification_receipt_binding=qualification_binding,
+            )
+            self.assertEqual(self.phase_b_times(), recovered_times)
+            recovered = self.phase_b(
+                phase_a,
+                qualification_binding,
+                phase_times=recovered_times,
+            )
+        self.assertEqual("TARGET_AUTHORITY_READY", recovered["status"])
+        self.assertEqual(0, recovered["network_calls"])
+        self.assertTrue(recovered["full_loader_verified"])
+
+    def test_phase_b_recovers_when_intent_exists_before_retirement(self):
+        with patch(
+            f"{LOADER_MODULE}.load_v31_active_authorization_chain",
+            return_value=self.legacy_chain,
+        ), patch(
+            f"{LOADER_MODULE}.load_v311_legacy_failure_evidence_v2",
+            return_value=self.legacy_failure,
+        ):
+            phase_a = self.phase_a()
+            _, qualification_binding = self.actual_qualification(phase_a)
+            failed = False
+
+            def stop_at_retirement(root, path, document, *, digest_field):
+                nonlocal failed
+                if not failed and path.endswith(
+                    "/qualification/retirement.json"
+                ):
+                    failed = True
+                    raise OSError("simulated retirement write interruption")
+                return secure_write_once_json(
+                    root,
+                    path,
+                    document,
+                    digest_field=digest_field,
+                )
+
+            with patch.object(
+                authority_lifecycle,
+                "secure_write_once_json",
+                side_effect=stop_at_retirement,
+            ), self.assertRaisesRegex(
+                V32AuthorityLifecycleComposerError,
+                "WRITE_ONCE_FAILED",
+            ):
+                self.phase_b(phase_a, qualification_binding)
+
+            self.assertTrue(
+                (
+                    self.root
+                    / RUNTIME_ROOT
+                    / "target/finalization-intent.json"
+                ).is_file()
+            )
+            self.assertFalse(
+                (
+                    self.root
+                    / RUNTIME_ROOT
+                    / "qualification/retirement.json"
+                ).exists()
+            )
+            self.assertFalse(
+                (self.root / V32_CURRENT_RESEARCH_AUTHORITY_PATH).exists()
+            )
+            recovered = self.phase_b(phase_a, qualification_binding)
+        self.assertEqual("TARGET_AUTHORITY_READY", recovered["status"])
+        self.assertTrue(recovered["full_loader_verified"])
+
+    def test_phase_b_recovers_after_partial_target_tail_write(self):
+        with patch(
+            f"{LOADER_MODULE}.load_v31_active_authorization_chain",
+            return_value=self.legacy_chain,
+        ), patch(
+            f"{LOADER_MODULE}.load_v311_legacy_failure_evidence_v2",
+            return_value=self.legacy_failure,
+        ):
+            phase_a = self.phase_a()
+            _, qualification_binding = self.actual_qualification(phase_a)
+            failed = False
+
+            def stop_at_phase(root, path, document, *, digest_field):
+                nonlocal failed
+                if not failed and path.endswith("/target/phase-a.json"):
+                    failed = True
+                    raise OSError("simulated tail write interruption")
+                return secure_write_once_json(
+                    root,
+                    path,
+                    document,
+                    digest_field=digest_field,
+                )
+
+            with patch.object(
+                authority_lifecycle,
+                "secure_write_once_json",
+                side_effect=stop_at_phase,
+            ), self.assertRaisesRegex(
+                V32AuthorityLifecycleComposerError,
+                "WRITE_ONCE_FAILED",
+            ):
+                self.phase_b(phase_a, qualification_binding)
+
+            target_root = self.root / RUNTIME_ROOT / "target"
+            self.assertTrue(
+                (target_root / "finalization-intent.json").is_file()
+            )
+            self.assertTrue(
+                (self.root / RUNTIME_ROOT / "qualification/retirement.json").is_file()
+            )
+            self.assertTrue(any((target_root / "gates").glob("*.json")))
+            self.assertFalse((target_root / "phase-a.json").exists())
+            self.assertFalse(
+                (self.root / V32_CURRENT_RESEARCH_AUTHORITY_PATH).exists()
+            )
+
+            recovered = self.phase_b(phase_a, qualification_binding)
+        self.assertEqual("TARGET_AUTHORITY_READY", recovered["status"])
+        self.assertTrue(recovered["full_loader_verified"])
+
+    def test_phase_b_recovers_when_pointer_was_written_before_return(self):
+        with patch(
+            f"{LOADER_MODULE}.load_v31_active_authorization_chain",
+            return_value=self.legacy_chain,
+        ), patch(
+            f"{LOADER_MODULE}.load_v311_legacy_failure_evidence_v2",
+            return_value=self.legacy_failure,
+        ):
+            phase_a = self.phase_a()
+            _, qualification_binding = self.actual_qualification(phase_a)
+            real_persist = authority_lifecycle._persist_batch
+            calls = 0
+
+            def stop_after_pointer(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                result = real_persist(*args, **kwargs)
+                if calls == 2:
+                    raise RuntimeError("simulated interruption after pointer")
+                return result
+
+            with patch.object(
+                authority_lifecycle,
+                "_persist_batch",
+                side_effect=stop_after_pointer,
+            ), self.assertRaisesRegex(RuntimeError, "after pointer"):
+                self.phase_b(phase_a, qualification_binding)
+
+            self.assertTrue(
+                (self.root / V32_CURRENT_RESEARCH_AUTHORITY_PATH).is_file()
+            )
+            recovered = self.phase_b(phase_a, qualification_binding)
+        self.assertEqual("TARGET_AUTHORITY_READY", recovered["status"])
+        self.assertTrue(recovered["full_loader_verified"])
+
+    def test_phase_b_reentry_rejects_time_plan_drift_after_retirement(self):
+        with patch(
+            f"{LOADER_MODULE}.load_v31_active_authorization_chain",
+            return_value=self.legacy_chain,
+        ), patch(
+            f"{LOADER_MODULE}.load_v311_legacy_failure_evidence_v2",
+            return_value=self.legacy_failure,
+        ):
+            phase_a = self.phase_a()
+            _, qualification_binding = self.actual_qualification(phase_a)
+            real_persist = authority_lifecycle._persist_batch
+
+            def stop_after_prefix(*args, **kwargs):
+                result = real_persist(*args, **kwargs)
+                raise RuntimeError("simulated process interruption")
+
+            with patch.object(
+                authority_lifecycle,
+                "_persist_batch",
+                side_effect=stop_after_prefix,
+            ), self.assertRaises(RuntimeError):
+                self.phase_b(phase_a, qualification_binding)
+
+            drifted_times = self.phase_b_times()
+            drifted_times["target_authority_recorded_at"] = (
+                "2026-08-07T00:13:00Z"
+            )
+            with self.assertRaisesRegex(
+                V32AuthorityLifecycleComposerError,
+                "FINALIZATION_INTENT_DRIFT",
+            ):
+                self.phase_b(
+                    phase_a,
+                    qualification_binding,
+                    phase_times=drifted_times,
+                )
+            drifted_binding = dict(qualification_binding)
+            drifted_binding["semantic_digest"] = "f" * 64
+            with self.assertRaisesRegex(
+                V32AuthorityLifecycleComposerError,
+                "FINALIZATION_INTENT_DRIFT",
+            ):
+                authority_lifecycle.load_v32_target_finalization_phase_times_if_started(
+                    project_root=self.root,
+                    runtime_root_relative_ref=RUNTIME_ROOT,
+                    expected_target_run_id=TARGET_RUN,
+                    expected_qualification_run_id=QUALIFICATION_RUN,
+                    qualification_authority_binding=phase_a[
+                        "qualification_authority_binding"
+                    ],
+                    qualification_receipt_binding=drifted_binding,
+                )
+        self.assertFalse((self.root / V32_CURRENT_RESEARCH_AUTHORITY_PATH).exists())
+
+    def test_phase_b_retirement_without_intent_fails_before_target_tail(self):
+        with patch(
+            f"{LOADER_MODULE}.load_v31_active_authorization_chain",
+            return_value=self.legacy_chain,
+        ), patch(
+            f"{LOADER_MODULE}.load_v311_legacy_failure_evidence_v2",
+            return_value=self.legacy_failure,
+        ):
+            phase_a = self.phase_a()
+            _, qualification_binding = self.actual_qualification(phase_a)
+            real_persist = authority_lifecycle._persist_batch
+
+            def stop_after_prefix(*args, **kwargs):
+                result = real_persist(*args, **kwargs)
+                raise RuntimeError("simulated process interruption")
+
+            with patch.object(
+                authority_lifecycle,
+                "_persist_batch",
+                side_effect=stop_after_prefix,
+            ), self.assertRaises(RuntimeError):
+                self.phase_b(phase_a, qualification_binding)
+
+            target_root = self.root / RUNTIME_ROOT / "target"
+            (target_root / "finalization-intent.json").unlink()
+            with self.assertRaisesRegex(
+                V32AuthorityLifecycleComposerError,
+                "FINALIZATION_INTENT_MISSING",
+            ):
+                authority_lifecycle.load_v32_target_finalization_phase_times_if_started(
+                    project_root=self.root,
+                    runtime_root_relative_ref=RUNTIME_ROOT,
+                    expected_target_run_id=TARGET_RUN,
+                    expected_qualification_run_id=QUALIFICATION_RUN,
+                    qualification_authority_binding=phase_a[
+                        "qualification_authority_binding"
+                    ],
+                    qualification_receipt_binding=qualification_binding,
+                )
+            with self.assertRaisesRegex(
+                V32AuthorityLifecycleComposerError,
+                "FINALIZATION_INTENT_MISSING",
+            ):
+                self.phase_b(phase_a, qualification_binding)
+
+        self.assertFalse((target_root / "gates").exists())
+        self.assertFalse((target_root / "phase-a.json").exists())
+        self.assertFalse((target_root / "authorization.json").exists())
+        self.assertFalse((self.root / V32_CURRENT_RESEARCH_AUTHORITY_PATH).exists())
+
+    def test_phase_b_completed_reentry_returns_same_sealed_authority(self):
+        with patch(
+            f"{LOADER_MODULE}.load_v31_active_authorization_chain",
+            return_value=self.legacy_chain,
+        ), patch(
+            f"{LOADER_MODULE}.load_v311_legacy_failure_evidence_v2",
+            return_value=self.legacy_failure,
+        ):
+            phase_a = self.phase_a()
+            _, qualification_binding = self.actual_qualification(phase_a)
+            first = self.phase_b(phase_a, qualification_binding)
+            second = self.phase_b(phase_a, qualification_binding)
+        self.assertEqual(
+            first["target_authority"], second["target_authority"]
+        )
+        self.assertEqual(
+            first["current_pointer_binding"],
+            second["current_pointer_binding"],
+        )
+        self.assertEqual(
+            first["target_finalization_intent"],
+            second["target_finalization_intent"],
+        )
+        self.assertEqual(0, second["network_calls"])
 
     def test_target_phase_fails_closed_before_pointer_without_actual_receipt(self):
         with patch(

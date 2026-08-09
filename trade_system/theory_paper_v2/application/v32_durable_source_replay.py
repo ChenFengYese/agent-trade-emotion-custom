@@ -72,7 +72,10 @@ class V32DurableSourceReplayError(ValueError):
 
 RECEIPT_SCHEMA_ID = "theory_paper_v32_durable_source_replay_receipt_v1"
 RECEIPT_DIGEST_FIELD = "durable_source_replay_receipt_digest"
-SCHEMA_VERSION = "1.2.0"
+# 1.3.0 binds replay rows to the openapi.okx.com raw-bundle generation.
+# No successful www generation produced a replay receipt; the failed V1/www
+# qualification is handled only by its exact sealed failure verifiers.
+SCHEMA_VERSION = "1.3.0"
 
 _HEX_64 = re.compile(r"^[0-9a-f]{64}$")
 _COMPONENT_ORDER = (

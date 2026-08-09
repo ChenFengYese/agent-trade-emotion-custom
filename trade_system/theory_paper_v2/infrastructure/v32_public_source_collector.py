@@ -38,6 +38,9 @@ from ..domain.v31_sentiment_native_projection_v2 import (
     build_v31_native_sentiment_source_registry,
     verify_v31_native_sentiment_source_registry,
 )
+from ..domain.governance.v32_qualification_identity import (
+    FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID,
+)
 from ..domain.v32_cycle_source_admission import (
     ACTIVE_AUTHORITY_PROJECTION_DIGEST_FIELD,
     CAPTURE_DIGEST_FIELD,
@@ -61,6 +64,7 @@ from .v32_cycle_source_admission_store import (
     LocalV32CycleSourceAdmissionStore,
     V32CycleSourceAdmissionStoreError,
 )
+from .v32_public_https_route import V32_PUBLIC_HTTPS_ROUTE_POLICY_ID
 
 
 class V32PublicSourceCollectorError(ValueError):
@@ -165,15 +169,35 @@ TRANSPORT_FAILURE_SCHEMA_ID = (
     "theory_paper_v32_public_source_transport_failure_v1"
 )
 TRANSPORT_FAILURE_DIGEST_FIELD = "public_source_transport_failure_digest"
+TRANSPORT_FAILURE_SCHEMA_VERSION = "1.1.0"
 COMPONENT_CAPTURE_SCHEMA_ID = (
     "theory_paper_v32_public_component_capture_v1"
 )
 COMPONENT_CAPTURE_DIGEST_FIELD = "public_component_capture_digest"
+COMPONENT_CAPTURE_SCHEMA_VERSION = "1.1.0"
 COMPONENT_NO_RESPONSE_FAILURE_SCHEMA_ID = (
     "theory_paper_v32_public_component_no_response_failure_v1"
 )
 COMPONENT_NO_RESPONSE_FAILURE_DIGEST_FIELD = (
     "public_component_no_response_failure_digest"
+)
+COMPONENT_NO_RESPONSE_FAILURE_SCHEMA_VERSION = "1.1.0"
+
+# The only www/V1 evidence that remains readable was sealed by the permanently
+# failed 2026-08-08 public-source qualification.  Active builders never emit
+# these identities, and verifiers accept no other legacy digest.
+_LEGACY_FAILED_PUBLIC_SOURCE_QUALIFICATION_ID = (
+    f"{FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID}:public-source"
+)
+_LEGACY_OKX_PUBLIC_BASE_URL = "https://www.okx.com"
+_LEGACY_ROUTE_POLICY_ID = (
+    "V32_SYSTEM_PUBLIC_HTTPS_NON_CREDENTIAL_NO_REDIRECT_V1"
+)
+_LEGACY_COMPONENT_CAPTURE_DIGEST = (
+    "41e51f51df0c9a1e106bf126a4ee42a57e4fb7f9aa659729b8107140ad9308cd"
+)
+_LEGACY_TRANSPORT_FAILURE_DIGEST = (
+    "9e5ec7cd1902f9d7e51b29556c984144deb0367260ff04ba6ae1475374a7a304"
 )
 
 OKX_INSTRUMENT_ID = "BTC-USDT-SWAP"
@@ -1012,10 +1036,10 @@ def build_v32_public_component_capture_v1(
         or parsed_final.password is not None
         or parsed_final.fragment
         or any(ord(character) < 32 for character in final_url)
+        or final_url != _canonical_component_url(path, canonical_query)
         or received < started
         or completed < received
-        or not isinstance(route_policy_id, str)
-        or _REASON_CODE.fullmatch(route_policy_id) is None
+        or route_policy_id != V32_PUBLIC_HTTPS_ROUTE_POLICY_ID
         or isinstance(body_length_bytes, bool)
         or not isinstance(body_length_bytes, int)
         or not 0 <= body_length_bytes <= MAX_PUBLIC_COMPONENT_CAPTURE_BYTES
@@ -1026,7 +1050,7 @@ def build_v32_public_component_capture_v1(
     return self_digest(
         {
             "schema_id": COMPONENT_CAPTURE_SCHEMA_ID,
-            "schema_version": "1.0.0",
+            "schema_version": COMPONENT_CAPTURE_SCHEMA_VERSION,
             "qualification_id": qualification_id,
             "component_id": component_id,
             "method": "GET",
@@ -1065,6 +1089,18 @@ def verify_v32_public_component_capture_v1(
         supplied = verify_self_digest(
             document, COMPONENT_CAPTURE_DIGEST_FIELD
         )
+        if document.get("schema_version") == "1.0.0":
+            if (
+                document.get("qualification_id")
+                != _LEGACY_FAILED_PUBLIC_SOURCE_QUALIFICATION_ID
+                or document.get("base_url") != _LEGACY_OKX_PUBLIC_BASE_URL
+                or document.get("route_policy_id") != _LEGACY_ROUTE_POLICY_ID
+                or supplied != _LEGACY_COMPONENT_CAPTURE_DIGEST
+            ):
+                raise V32PublicSourceCollectorError(
+                    "V32_PUBLIC_COMPONENT_CAPTURE_INVALID"
+                )
+            return supplied
         rebuilt = build_v32_public_component_capture_v1(
             qualification_id=document["qualification_id"],
             component_id=document["component_id"],
@@ -1153,8 +1189,7 @@ def build_v32_public_component_no_response_failure_v1(
             not isinstance(code, str) or _REASON_CODE.fullmatch(code) is None
             for code in codes
         )
-        or not isinstance(route_policy_id, str)
-        or _REASON_CODE.fullmatch(route_policy_id) is None
+        or route_policy_id != V32_PUBLIC_HTTPS_ROUTE_POLICY_ID
         or attempt_number != 1
         or isinstance(attempt_number, bool)
         or retry_allowed is not False
@@ -1165,7 +1200,7 @@ def build_v32_public_component_no_response_failure_v1(
     return self_digest(
         {
             "schema_id": COMPONENT_NO_RESPONSE_FAILURE_SCHEMA_ID,
-            "schema_version": "1.0.0",
+            "schema_version": COMPONENT_NO_RESPONSE_FAILURE_SCHEMA_VERSION,
             "qualification_id": qualification_id,
             "component_id": component_id,
             "method": "GET",
@@ -1538,6 +1573,15 @@ def build_v32_public_source_transport_failure_v1(
         or failed < started
         or not isinstance(route_policy_id, str)
         or _REASON_CODE.fullmatch(route_policy_id) is None
+        or (
+            route_policy_id != V32_PUBLIC_HTTPS_ROUTE_POLICY_ID
+            and not (
+                component_id == "AGGREGATE_PUBLIC_BUNDLE"
+                and response_present is False
+                and route_policy_id
+                == "INJECTED_PUBLIC_TRANSPORT_NO_ROUTE_CLAIM"
+            )
+        )
         or not 2 <= len(codes) <= 8
         or codes[0] != "V32_PUBLIC_SOURCE_TRANSPORT_FAILED"
         or any(
@@ -1591,7 +1635,7 @@ def build_v32_public_source_transport_failure_v1(
     return self_digest(
         {
             "schema_id": TRANSPORT_FAILURE_SCHEMA_ID,
-            "schema_version": "1.0.0",
+            "schema_version": TRANSPORT_FAILURE_SCHEMA_VERSION,
             "qualification_id": qualification_id,
             "run_id": run_id,
             "cycle_index": cycle_index,
@@ -1633,6 +1677,20 @@ def verify_v32_public_source_transport_failure_v1(
         )
     try:
         supplied = verify_self_digest(document, TRANSPORT_FAILURE_DIGEST_FIELD)
+        if document.get("schema_version") == "1.0.0":
+            if (
+                document.get("qualification_id")
+                != _LEGACY_FAILED_PUBLIC_SOURCE_QUALIFICATION_ID
+                or document.get("run_id")
+                != FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID
+                or document.get("base_url") != _LEGACY_OKX_PUBLIC_BASE_URL
+                or document.get("route_policy_id") != _LEGACY_ROUTE_POLICY_ID
+                or supplied != _LEGACY_TRANSPORT_FAILURE_DIGEST
+            ):
+                raise V32PublicSourceCollectorError(
+                    "V32_PUBLIC_SOURCE_TRANSPORT_FAILURE_INVALID"
+                )
+            return supplied
         rebuilt = build_v32_public_source_transport_failure_v1(
             qualification_id=document["qualification_id"],
             run_id=document["run_id"],
@@ -3737,6 +3795,24 @@ class V32RawFirstOkxPublicBundleCollector:
                 # Only physical I/O failures are transport failures.  Adapter
                 # contract bugs and programming errors remain structural and
                 # must not be laundered into ordinary coverage loss.
+                failure_context = getattr(exc, "failure_context", None)
+                failure_codes = (
+                    failure_context.get("failure_codes")
+                    if isinstance(failure_context, Mapping)
+                    else None
+                )
+                if (
+                    isinstance(failure_codes, Sequence)
+                    and not isinstance(failure_codes, (str, bytes))
+                    and "PUBLIC_RAW_SINK_STRUCTURAL_FAILURE" in failure_codes
+                ):
+                    # The raw body may already be durably sealed.  Reclassifying
+                    # a subsequent capture-publication defect as a network
+                    # failure would try to write the same write-once body again
+                    # and hide the original local structural failure.
+                    raise V32PublicSourceCollectorError(
+                        "V32_PUBLIC_SOURCE_QUALIFICATION_FAILED"
+                    ) from exc
                 failure_at = self._clock_time()
                 details, failure_body, supplied_failure_binding = (
                     _transport_failure_details(
@@ -4262,14 +4338,17 @@ __all__ = [
     "ATTEMPT_DIGEST_FIELD",
     "COMPONENT_CAPTURE_DIGEST_FIELD",
     "COMPONENT_CAPTURE_SCHEMA_ID",
+    "COMPONENT_CAPTURE_SCHEMA_VERSION",
     "COMPONENT_NO_RESPONSE_FAILURE_DIGEST_FIELD",
     "COMPONENT_NO_RESPONSE_FAILURE_SCHEMA_ID",
+    "COMPONENT_NO_RESPONSE_FAILURE_SCHEMA_VERSION",
     "MAX_PUBLIC_COMPONENT_CAPTURE_BYTES",
     "OKX_INSTRUMENT_ID",
     "PIT_DATUM_DIGEST_FIELD",
     "RAW_BUNDLE_SCHEMA_ID",
     "TRANSPORT_FAILURE_DIGEST_FIELD",
     "TRANSPORT_FAILURE_SCHEMA_ID",
+    "TRANSPORT_FAILURE_SCHEMA_VERSION",
     "V32PublicComponentRawSink",
     "V32PublicComponentRawSinkError",
     "V32PublicMarketBundleTransport",

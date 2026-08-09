@@ -9,7 +9,7 @@ import json
 import os
 import shutil
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tests import test_theory_paper_v2_v32_agent_semantic_compiler as semantic_fixture
 from tests import test_theory_paper_v2_v32_current_research_authority as authority_fixture
@@ -27,6 +27,8 @@ from trade_system.theory_paper_v2.domain.governance.v32_authorization import (
 )
 from trade_system.theory_paper_v2.domain.governance.v32_qualification_identity import (
     FAILED_V32_QUALIFICATION_RUN_ID,
+    FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID,
+    FAILED_V32_PUBLIC_SOURCE_TARGET_RUN_ID,
     FAILED_V32_TARGET_RUN_ID,
 )
 from trade_system.theory_paper_v2.domain.v32_agent_lifecycle import (
@@ -237,6 +239,18 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
             (FAILED_V32_TARGET_RUN_ID, "v32-new-qualification"),
             ("v32-new-target", FAILED_V32_QUALIFICATION_RUN_ID),
             (FAILED_V32_QUALIFICATION_RUN_ID, "v32-new-qualification"),
+            (
+                FAILED_V32_PUBLIC_SOURCE_TARGET_RUN_ID,
+                "v32-new-qualification",
+            ),
+            (
+                "v32-new-target",
+                FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID,
+            ),
+            (
+                FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID,
+                "v32-new-qualification",
+            ),
         ):
             with self.subTest(
                 target=target, qualification=qualification
@@ -245,6 +259,77 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                 "RUN_ID_TOMBSTONED",
             ):
                 qualification_composition._ids(target, qualification)
+
+    def test_finalize_reentry_reuses_sealed_phase_times_without_new_clock(self):
+        target = "v32-target-reentry"
+        qualification = "v32-qualification-reentry"
+        authority_binding = {
+            "path": "runtime/qualification/authority.json",
+            "schema_id": "authority",
+            "digest_field": "authority_digest",
+            "semantic_digest": "a" * 64,
+            "physical_sha256": "b" * 64,
+        }
+        receipt_binding = {
+            "path": "runtime/qualification-receipt.json",
+            "schema_id": "qualification-receipt",
+            "digest_field": "qualification_receipt_digest",
+            "semantic_digest": "c" * 64,
+            "physical_sha256": "d" * 64,
+        }
+        paths = {"root": "runtime", "controller": "runtime/controller"}
+        controller_document = {
+            "status": "COMPLETE",
+            "qualification_run_id": qualification,
+            "target_run_id": target,
+            "qualification_authority_binding": authority_binding,
+            "qualification_receipt_binding": receipt_binding,
+        }
+        sealed_times = {
+            "retired_at": "2026-08-07T00:09:00Z",
+            "target_gate_evaluated_at": "2026-08-07T00:10:00Z",
+            "target_phase_evaluated_at": "2026-08-07T00:10:00Z",
+            "target_authorization_issued_at": "2026-08-07T00:11:00Z",
+            "target_authority_recorded_at": "2026-08-07T00:12:00Z",
+        }
+        controller = Mock()
+        controller.load.return_value = controller_document
+        expected = {"status": "TARGET_AUTHORITY_READY"}
+        with patch.object(
+            qualification_composition,
+            "_ids",
+            return_value=(target, qualification),
+        ), patch.object(
+            qualification_composition,
+            "_load_authority",
+            return_value=({}, authority_binding, {}, paths),
+        ), patch.object(
+            qualification_composition,
+            "LocalV32ActualCapabilityQualificationControllerStore",
+            return_value=controller,
+        ), patch.object(
+            qualification_composition,
+            "load_v32_target_finalization_phase_times_if_started",
+            return_value=sealed_times,
+        ), patch.object(
+            qualification_composition,
+            "build_v32_system_clock_v1",
+            side_effect=AssertionError("reentry must not allocate a new clock"),
+        ), patch.object(
+            qualification_composition,
+            "finalize_v32_target_authority",
+            return_value=expected,
+        ) as finalize, patch.object(
+            qualification_composition,
+            "_assert_namespace",
+            return_value=paths,
+        ):
+            result = qualification_composition.finalize_v32_target_authority_from_completed_qualification_v1(
+                target_run_id=target,
+                qualification_run_id=qualification,
+            )
+        self.assertEqual(expected, result)
+        self.assertEqual(sealed_times, finalize.call_args.kwargs["phase_times"])
 
     def test_materializer_revalidates_each_generated_time_at_and_after_hard_boundary(self):
         packet = semantic_fixture.lifecycle_fixture._proposal_packet(

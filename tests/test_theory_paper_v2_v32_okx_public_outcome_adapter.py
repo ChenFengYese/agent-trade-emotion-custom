@@ -14,14 +14,11 @@ from trade_system.theory_paper_v2.domain.v32_outcome_tick import (
 from trade_system.theory_paper_v2.infrastructure.fresh_market.binance_usdm import (
     HttpCapture,
 )
-from trade_system.theory_paper_v2.infrastructure.fresh_market.okx_public import (
-    OkxPublicCollectionError,
-    OkxUrllibPublicHttpTransport,
-)
 from trade_system.theory_paper_v2.infrastructure.v32_okx_public_outcome_adapter import (
     OKX_V32_MARK_PRICE_URL,
     V32OkxPublicMarkCaptureAdapter,
     V32OkxPublicOutcomeAdapterError,
+    _V32OpenApiPublicHttpTransport,
 )
 from trade_system.theory_paper_v2.infrastructure.v32_public_https_route import (
     V32PublicHttpsRouteError,
@@ -89,10 +86,10 @@ class V32OkxPublicOutcomeAdapterTests(unittest.TestCase):
             def open(self, request, timeout):
                 raise http_error
 
-        captured = OkxUrllibPublicHttpTransport(
+        captured = _V32OpenApiPublicHttpTransport(
             clock=lambda: datetime(2026, 8, 7, 10, 15, 2, tzinfo=UTC),
             opener=ErrorOpener(),
-            capture_http_errors=True,
+            max_response_bytes=1024 * 1024,
         ).get(OKX_V32_MARK_PRICE_URL, 15.0)
         self.assertEqual(503, captured.status)
         self.assertEqual(raw, captured.body)
@@ -110,7 +107,7 @@ class V32OkxPublicOutcomeAdapterTests(unittest.TestCase):
                 return None
 
             def geturl(self):
-                return "https://www.okx.com/api/v5/public/time"
+                return "https://openapi.okx.com/api/v5/public/time"
 
             def read(self, amount=-1):
                 return raw if amount < 0 else raw[:amount]
@@ -119,14 +116,14 @@ class V32OkxPublicOutcomeAdapterTests(unittest.TestCase):
             def open(self, request, timeout):
                 return RedirectResponse()
 
-        redirected = OkxUrllibPublicHttpTransport(
+        redirected = _V32OpenApiPublicHttpTransport(
             clock=lambda: datetime(2026, 8, 7, 10, 15, 2, tzinfo=UTC),
             opener=RedirectOpener(),
-            capture_http_errors=True,
+            max_response_bytes=1024 * 1024,
         ).get(OKX_V32_MARK_PRICE_URL, 15.0)
         self.assertEqual(raw, redirected.body)
         self.assertEqual(
-            "https://www.okx.com/api/v5/public/time", redirected.final_url
+            "https://openapi.okx.com/api/v5/public/time", redirected.final_url
         )
 
     def test_one_exact_public_get_returns_unparsed_raw_bytes(self) -> None:
@@ -180,24 +177,10 @@ class V32OkxPublicOutcomeAdapterTests(unittest.TestCase):
         self.assertEqual(transport.calls, 1)
 
     def test_default_transport_wrapper_separates_route_defect_from_physical_failure(self) -> None:
-        class WrappedUnavailable:
-            def __init__(self, cause: BaseException) -> None:
-                self.cause = cause
-                self.calls = 0
-
-            def get(self, url: str, timeout: float) -> HttpCapture:
-                self.calls += 1
-                try:
-                    raise self.cause
-                except BaseException as cause:
-                    raise OkxPublicCollectionError(
-                        "EVIDENCE_SOURCE_UNAVAILABLE"
-                    ) from cause
-
-        route = WrappedUnavailable(
-            V32PublicHttpsRouteError(
+        route = _Transport(
+            error=V32PublicHttpsRouteError(
                 "V32_PUBLIC_HTTPS_ROUTE_CONFIGURATION_UNAVAILABLE"
-            )
+            ),
         )
         with self.assertRaisesRegex(
             V32OkxPublicOutcomeAdapterError,
@@ -210,7 +193,7 @@ class V32OkxPublicOutcomeAdapterTests(unittest.TestCase):
             )
         self.assertEqual(1, route.calls)
 
-        physical = WrappedUnavailable(TimeoutError())
+        physical = _Transport(error=TimeoutError())
         failure_time = datetime(2026, 8, 7, 10, 15, 3, tzinfo=UTC)
         with self.assertRaises(V32PublicTransportUnavailableError) as raised:
             V32OkxPublicMarkCaptureAdapter(
@@ -223,10 +206,10 @@ class V32OkxPublicOutcomeAdapterTests(unittest.TestCase):
         self.assertEqual("2026-08-07T10:15:03Z", raised.exception.failure_at)
         self.assertEqual(1, physical.calls)
 
-        wrapped_404 = WrappedUnavailable(
-            urllib.error.HTTPError(
+        wrapped_404 = _Transport(
+            error=urllib.error.HTTPError(
                 OKX_V32_MARK_PRICE_URL, 404, "sanitized", {}, None
-            )
+            ),
         )
         with self.assertRaisesRegex(
             V32OkxPublicOutcomeAdapterError,
@@ -253,7 +236,7 @@ class V32OkxPublicOutcomeAdapterTests(unittest.TestCase):
         redirected = V32OkxPublicMarkCaptureAdapter(
             transport=_Transport(
                 response=_response(
-                    final_url="https://www.okx.com/api/v5/public/time"
+                    final_url="https://openapi.okx.com/api/v5/public/time"
                 )
             )
         )
@@ -261,7 +244,7 @@ class V32OkxPublicOutcomeAdapterTests(unittest.TestCase):
             attempt=_attempt(), requested_at="2026-08-07T10:15:01Z"
         )
         self.assertEqual(
-            "https://www.okx.com/api/v5/public/time",
+            "https://openapi.okx.com/api/v5/public/time",
             redirected_result["final_url"],
         )
         self.assertIsInstance(redirected_result["raw_payload"], bytes)

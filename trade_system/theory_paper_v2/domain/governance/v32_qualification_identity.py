@@ -19,9 +19,26 @@ FAILED_V32_TARGET_RUN_ID = "v32-prospective-btcusdt-20260808t150343z"
 FAILED_V32_QUALIFICATION_RUN_ID = (
     "v32-qualification-btcusdt-20260808t150343z"
 )
+FAILED_V32_PUBLIC_SOURCE_TARGET_RUN_ID = (
+    "v32-prospective-btcusdt-20260808t220933z"
+)
+FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID = (
+    "v32-qualification-btcusdt-20260808t220933z"
+)
 FAILED_V32_QUALIFICATION_PREFLIGHT_PROFILE = "QUALIFICATION_PHASE_A"
+FAILED_V32_QUALIFICATION_IDENTITY_PAIRS = frozenset(
+    {
+        (FAILED_V32_QUALIFICATION_RUN_ID, FAILED_V32_TARGET_RUN_ID),
+        (
+            FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID,
+            FAILED_V32_PUBLIC_SOURCE_TARGET_RUN_ID,
+        ),
+    }
+)
 TOMBSTONED_V32_RUN_IDS = frozenset(
-    {FAILED_V32_TARGET_RUN_ID, FAILED_V32_QUALIFICATION_RUN_ID}
+    run_id
+    for identity_pair in FAILED_V32_QUALIFICATION_IDENTITY_PAIRS
+    for run_id in identity_pair
 )
 
 _RUN_ID = re.compile(r"^[a-z0-9][a-z0-9-]{2,127}$")
@@ -55,14 +72,17 @@ def is_exact_failed_v32_qualification_preflight_identity_v1(
 ) -> bool:
     return (
         profile == FAILED_V32_QUALIFICATION_PREFLIGHT_PROFILE
-        and run_id == FAILED_V32_QUALIFICATION_RUN_ID
-        and target_run_id == FAILED_V32_TARGET_RUN_ID
+        and (run_id, target_run_id)
+        in FAILED_V32_QUALIFICATION_IDENTITY_PAIRS
     )
 
 
 __all__ = [
     "FAILED_V32_QUALIFICATION_PREFLIGHT_PROFILE",
+    "FAILED_V32_QUALIFICATION_IDENTITY_PAIRS",
     "FAILED_V32_QUALIFICATION_RUN_ID",
+    "FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID",
+    "FAILED_V32_PUBLIC_SOURCE_TARGET_RUN_ID",
     "FAILED_V32_TARGET_RUN_ID",
     "TOMBSTONED_V32_RUN_IDS",
     "V32QualificationIdentityError",

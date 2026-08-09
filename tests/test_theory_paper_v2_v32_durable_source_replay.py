@@ -24,6 +24,7 @@ from trade_system.theory_paper_v2.application.v32_cycle_source_admission import 
 from trade_system.theory_paper_v2.application.v32_durable_source_replay import (
     RECEIPT_DIGEST_FIELD,
     RECEIPT_SCHEMA_ID,
+    SCHEMA_VERSION,
     V32DurableSourceReplayError,
     compose_and_persist_v32_durable_source_replay_receipt,
     durable_source_replay_receipt_ref,
@@ -80,7 +81,7 @@ class ResponseFailureBundleTransport:
                     response_received_at=component["response_received_at"],
                     capture_completed_at=component["response_received_at"],
                     route_policy_id=(
-                        "V32_SYSTEM_PUBLIC_HTTPS_NON_CREDENTIAL_NO_REDIRECT_V1"
+                        "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_NON_CREDENTIAL_NO_REDIRECT_V2"
                     ),
                 )
             )
@@ -216,6 +217,8 @@ class V32DurableSourceReplayTests(unittest.TestCase):
             qualification_id="q-v32-replay",
         )
         receipt = result["durable_source_replay_receipt"]
+        self.assertEqual("1.3.0", SCHEMA_VERSION)
+        self.assertEqual(SCHEMA_VERSION, receipt["schema_version"])
 
         self.assertEqual(RECEIPT_SCHEMA_ID, receipt["schema_id"])
         self.assertEqual(

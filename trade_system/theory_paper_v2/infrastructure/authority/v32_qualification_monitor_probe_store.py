@@ -60,7 +60,7 @@ _FILES = {
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, threading.RLock] = {}
 _EXPECTED_OKX_MARK_URL = (
-    "https://www.okx.com/api/v5/public/mark-price"
+    "https://openapi.okx.com/api/v5/public/mark-price"
     "?instType=SWAP&instId=BTC-USDT-SWAP"
 )
 

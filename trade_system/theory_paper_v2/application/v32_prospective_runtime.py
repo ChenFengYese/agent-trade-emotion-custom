@@ -38,6 +38,7 @@ from ..domain.v32_tick_supervisor import (
     build_v32_tick_supervisor_checkpoint,
     verify_v32_tick_supervisor_checkpoint,
     verify_v32_tick_supervisor_permit,
+    verify_v32_tick_supervisor_transition,
 )
 from .v32_cycle_audit_completion import (
     verify_v32_cycle_audit_completion_receipt_v1,
@@ -460,6 +461,144 @@ def _analysis_deadline(
         next_due.isoformat().replace("+00:00", "Z"),
         deadline.isoformat().replace("+00:00", "Z"),
     )
+
+
+def resolve_v32_active_analysis_agent_window_v1(
+    *,
+    run_id: str,
+    supervisor_checkpoint: Mapping[str, Any],
+    active_permit: Mapping[str, Any],
+    predecessor_checkpoint: Mapping[str, Any],
+    schedule_sets: Sequence[Mapping[str, Any]],
+    observed_at: str,
+) -> Mapping[str, Any]:
+    """Replay and resolve the sole active analysis Agent time window.
+
+    This is the Application-owned source of truth for both the production
+    wake and the presentation claim/delivery entries.  It reconstructs the
+    permit from its exact predecessor and bound schedule registry before it
+    computes the frozen deadline.  It reports whether ``observed_at`` is
+    strictly before that deadline but performs no durable state transition.
+    """
+
+    try:
+        supervisor_digest = verify_v32_tick_supervisor_checkpoint(
+            supervisor_checkpoint
+        )
+        predecessor_digest = verify_v32_tick_supervisor_checkpoint(
+            predecessor_checkpoint
+        )
+        verify_v32_tick_supervisor_transition(
+            predecessor_checkpoint, supervisor_checkpoint
+        )
+        by_digest, by_id = _schedule_registry(
+            run_id=run_id, schedule_sets=schedule_sets
+        )
+        bound_schedule_sets = _bound_schedule_sets(
+            checkpoint=supervisor_checkpoint,
+            permit=active_permit,
+            by_digest=by_digest,
+        )
+        permit_digest = verify_v32_tick_supervisor_permit(
+            active_permit,
+            checkpoint=predecessor_checkpoint,
+            schedule_sets=bound_schedule_sets,
+        )
+        next_due_at, permit_deadline_at = _analysis_deadline(
+            permit=active_permit, by_id=by_id
+        )
+        observed = _moment(observed_at, "V32_RUNTIME_CLOCK_INVALID")
+        issued = _moment(
+            active_permit["issued_at"], "V32_RUNTIME_PERMIT_TIME_INVALID"
+        )
+        updated = _moment(
+            supervisor_checkpoint["updated_at"],
+            "V32_RUNTIME_SUPERVISOR_TIME_INVALID",
+        )
+        deadline = _moment(
+            permit_deadline_at, "V32_RUNTIME_DEADLINE_INVALID"
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        if isinstance(exc, V32ProspectiveRuntimeError):
+            raise
+        raise V32ProspectiveRuntimeError(
+            "V32_RUNTIME_ACTIVE_ANALYSIS_WINDOW_INVALID"
+        ) from exc
+    if (
+        supervisor_checkpoint.get("run_id") != run_id
+        or predecessor_checkpoint.get("run_id") != run_id
+        or active_permit.get("run_id") != run_id
+        or supervisor_checkpoint.get("status") != "ANALYSIS_TICK_OPEN"
+        or supervisor_checkpoint.get("active_permit_kind")
+        != "ANALYSIS_TICK"
+        or active_permit.get("permit_kind") != "ANALYSIS_TICK"
+        or supervisor_checkpoint.get("active_permit_digest")
+        != permit_digest
+        or supervisor_checkpoint.get("predecessor_checkpoint_digest")
+        != predecessor_digest
+        or active_permit.get(
+            "supervisor_checkpoint_digest_before_permit"
+        )
+        != predecessor_digest
+        or active_permit.get("analysis_cycle_index")
+        != supervisor_checkpoint.get("next_analysis_cycle_index")
+        or active_permit.get("analysis_cycle_index")
+        != supervisor_checkpoint.get("accepted_analysis_cycles") + 1
+        or observed < issued
+        or observed < updated
+    ):
+        raise V32ProspectiveRuntimeError(
+            "V32_RUNTIME_ACTIVE_ANALYSIS_WINDOW_BINDING_INVALID"
+        )
+    return {
+        "run_id": run_id,
+        "analysis_cycle_index": int(active_permit["analysis_cycle_index"]),
+        "supervisor_checkpoint_digest": supervisor_digest,
+        "predecessor_checkpoint_digest": predecessor_digest,
+        "active_permit_digest": permit_digest,
+        "bound_schedule_set_digests": [
+            verify_v32_outcome_schedule_set(schedule_set)
+            for schedule_set in bound_schedule_sets
+        ],
+        "bound_schedule_sets": [
+            deepcopy(dict(schedule_set)) for schedule_set in bound_schedule_sets
+        ],
+        "next_due_at": next_due_at,
+        "permit_deadline_at": permit_deadline_at,
+        "observed_at": observed_at,
+        "strictly_before_deadline": observed < deadline,
+        "outcome_values_read": False,
+        "network_request_count": 0,
+        "account_access": False,
+        "order_submission": False,
+        "executable": False,
+    }
+
+
+def verify_v32_active_analysis_agent_window_v1(
+    *,
+    run_id: str,
+    supervisor_checkpoint: Mapping[str, Any],
+    active_permit: Mapping[str, Any],
+    predecessor_checkpoint: Mapping[str, Any],
+    schedule_sets: Sequence[Mapping[str, Any]],
+    observed_at: str,
+) -> Mapping[str, Any]:
+    """Require one claim/delivery timestamp to be strictly before deadline."""
+
+    result = resolve_v32_active_analysis_agent_window_v1(
+        run_id=run_id,
+        supervisor_checkpoint=supervisor_checkpoint,
+        active_permit=active_permit,
+        predecessor_checkpoint=predecessor_checkpoint,
+        schedule_sets=schedule_sets,
+        observed_at=observed_at,
+    )
+    if result["strictly_before_deadline"] is not True:
+        raise V32ProspectiveRuntimeError(
+            "V32_RUNTIME_ACTIVE_ANALYSIS_AGENT_WINDOW_EXPIRED"
+        )
+    return result
 
 
 def _public_binding(binding: Mapping[str, Any]) -> dict[str, Any]:
@@ -1018,6 +1157,7 @@ def route_v32_prospective_wake_v1(
         permit=active_permit,
         by_digest=by_digest,
     )
+    active_analysis_window: Mapping[str, Any] | None = None
     if active_permit is not None:
         try:
             predecessor = supervisor_store.load_checkpoint_by_digest(
@@ -1026,8 +1166,21 @@ def route_v32_prospective_wake_v1(
                     "supervisor_checkpoint_digest_before_permit"
                 ],
             )
-            tick_attempt = None
-            if active_permit.get("permit_kind") == "OUTCOME_TICK":
+            if active_permit.get("permit_kind") == "ANALYSIS_TICK":
+                active_analysis_window = (
+                    resolve_v32_active_analysis_agent_window_v1(
+                        run_id=run_id,
+                        supervisor_checkpoint=supervisor,
+                        active_permit=active_permit,
+                        predecessor_checkpoint=predecessor,
+                        schedule_sets=schedule_sets,
+                        observed_at=now,
+                    )
+                )
+                bound_schedule_sets = list(
+                    active_analysis_window["bound_schedule_sets"]
+                )
+            else:
                 tick_attempt = build_v32_outcome_tick_attempt(
                     run_id=run_id,
                     tick_index=active_permit["outcome_tick_index"],
@@ -1036,13 +1189,15 @@ def route_v32_prospective_wake_v1(
                     ],
                     reserved_at=active_permit["issued_at"],
                 )
-            verify_v32_tick_supervisor_permit(
-                active_permit,
-                checkpoint=predecessor,
-                schedule_sets=bound_schedule_sets,
-                tick_attempt=tick_attempt,
-            )
+                verify_v32_tick_supervisor_permit(
+                    active_permit,
+                    checkpoint=predecessor,
+                    schedule_sets=bound_schedule_sets,
+                    tick_attempt=tick_attempt,
+                )
         except (KeyError, TypeError, ValueError) as exc:
+            if isinstance(exc, V32ProspectiveRuntimeError):
+                raise
             raise V32ProspectiveRuntimeError(
                 "V32_RUNTIME_ACTIVE_PERMIT_INVALID"
             ) from exc
@@ -1083,8 +1238,13 @@ def route_v32_prospective_wake_v1(
                 result, run_id=run_id, alert_port=supervisor_alert_port
             )
 
-        next_due_at, permit_deadline_at = _analysis_deadline(
-            permit=active_permit, by_id=by_id
+        if active_analysis_window is None:
+            raise V32ProspectiveRuntimeError(
+                "V32_RUNTIME_ACTIVE_ANALYSIS_WINDOW_MISSING"
+            )
+        next_due_at = str(active_analysis_window["next_due_at"])
+        permit_deadline_at = str(
+            active_analysis_window["permit_deadline_at"]
         )
         completion = analysis_port.load_durable_analysis_completion(
             permit=deepcopy(active_permit)
@@ -1504,5 +1664,7 @@ __all__ = [
     "MAX_ANALYSIS_BURST_STEPS",
     "V32ProspectiveRuntimeError",
     "initialize_v32_prospective_runtime_v1",
+    "resolve_v32_active_analysis_agent_window_v1",
     "route_v32_prospective_wake_v1",
+    "verify_v32_active_analysis_agent_window_v1",
 ]

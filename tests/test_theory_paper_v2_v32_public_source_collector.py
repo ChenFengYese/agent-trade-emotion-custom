@@ -12,6 +12,7 @@ import urllib.parse
 
 from trade_system.theory_paper_v2.domain.contracts.canonical import (
     canonical_bytes,
+    load_json_strict,
     loads_json_strict,
     self_digest,
 )
@@ -34,10 +35,13 @@ from trade_system.theory_paper_v2.infrastructure.v32_public_source_collector imp
     AXIS_EVIDENCE_DIGEST_FIELD,
     AXIS_SOURCE_ASSESSMENT_DIGEST_FIELD,
     COMPONENT_CAPTURE_DIGEST_FIELD,
+    COMPONENT_CAPTURE_SCHEMA_VERSION,
     COMPONENT_NO_RESPONSE_FAILURE_DIGEST_FIELD,
+    COMPONENT_NO_RESPONSE_FAILURE_SCHEMA_VERSION,
     RAW_BUNDLE_SCHEMA_ID,
     RAW_BUNDLE_SCHEMA_VERSION,
     TRANSPORT_FAILURE_DIGEST_FIELD,
+    TRANSPORT_FAILURE_SCHEMA_VERSION,
     PIT_DATUM_DIGEST_FIELD,
     V32PublicSourceCollectorError,
     V32RawFirstOkxPublicBundleCollector,
@@ -315,7 +319,7 @@ def raw_bundle(*, unknown_optional: bool = False) -> dict:
     return {
         "schema_id": RAW_BUNDLE_SCHEMA_ID,
         "schema_version": RAW_BUNDLE_SCHEMA_VERSION,
-        "base_url": "https://www.okx.com",
+        "base_url": "https://openapi.okx.com",
         "venue": "OKX",
         "instrument_id": "BTC-USDT-SWAP",
         "source_scope": "PUBLIC_NON_ACCOUNT_ONLY",
@@ -373,7 +377,7 @@ class BundleTransport:
                             component["error_code"],
                         ],
                         route_policy_id=(
-                            "V32_SYSTEM_PUBLIC_HTTPS_NON_CREDENTIAL_NO_REDIRECT_V1"
+                            "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_NON_CREDENTIAL_NO_REDIRECT_V2"
                         ),
                         attempt_number=1,
                         retry_allowed=False,
@@ -393,7 +397,7 @@ class BundleTransport:
                     response_received_at=component["response_received_at"],
                     capture_completed_at=component["response_received_at"],
                     route_policy_id=(
-                        "V32_SYSTEM_PUBLIC_HTTPS_NON_CREDENTIAL_NO_REDIRECT_V1"
+                        "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_NON_CREDENTIAL_NO_REDIRECT_V2"
                     ),
                 )
             )
@@ -416,12 +420,12 @@ class TypedBodyFailureTransport:
             path="/api/v5/public/time",
             query={},
             http_status=503,
-            final_url="https://www.okx.com/api/v5/public/time",
+            final_url="https://openapi.okx.com/api/v5/public/time",
             request_started_at=ts(BASE + timedelta(seconds=2)),
             response_received_at=ts(BASE + timedelta(seconds=3)),
             capture_completed_at=ts(BASE + timedelta(seconds=3)),
             route_policy_id=(
-                "V32_SYSTEM_PUBLIC_HTTPS_NON_CREDENTIAL_NO_REDIRECT_V1"
+                "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_NON_CREDENTIAL_NO_REDIRECT_V2"
             ),
         )
         error = OSError("V32_OKX_TRANSPORT_SERVER_TIME_RESPONSE_INVALID")
@@ -435,13 +439,13 @@ class TypedBodyFailureTransport:
             "failure_at": ts(BASE + timedelta(seconds=3)),
             "response_received_at": ts(BASE + timedelta(seconds=3)),
             "capture_completed_at": ts(BASE + timedelta(seconds=3)),
-            "final_url": "https://www.okx.com/api/v5/public/time",
+            "final_url": "https://openapi.okx.com/api/v5/public/time",
             "request_dispatched": True,
             "response_present": True,
             "body_present": True,
             "http_status": 503,
             "route_policy_id": (
-                "V32_SYSTEM_PUBLIC_HTTPS_NON_CREDENTIAL_NO_REDIRECT_V1"
+                "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_NON_CREDENTIAL_NO_REDIRECT_V2"
             ),
             "failure_codes": [
                 "V32_OKX_TRANSPORT_SERVER_TIME_RESPONSE_INVALID",
@@ -457,7 +461,7 @@ class TypedBodyFailureTransport:
 
 def component_final_url(component: dict) -> str:
     encoded = urllib.parse.urlencode(sorted(component["query"].items()))
-    base = "https://www.okx.com" + component["path"]
+    base = "https://openapi.okx.com" + component["path"]
     return base if not encoded else f"{base}?{encoded}"
 
 
@@ -546,6 +550,10 @@ class RaisingReader:
 
 
 class OneOutcomeOpener:
+    route_policy_id = (
+        "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_NON_CREDENTIAL_NO_REDIRECT_V2"
+    )
+
     def __init__(self, outcome) -> None:
         self.outcome = outcome
         self.calls = 0
@@ -689,6 +697,10 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
                 verify_v32_public_component_capture_v1(sealed_capture),
             )
             self.assertEqual(component["component_id"], sealed_capture["component_id"])
+            self.assertEqual(
+                COMPONENT_CAPTURE_SCHEMA_VERSION,
+                sealed_capture["schema_version"],
+            )
             self.assertEqual(component_final_url(component), sealed_capture["final_url"])
             self.assertEqual(1, sealed_capture["attempt_number"])
             self.assertFalse(sealed_capture["retry_allowed"])
@@ -765,6 +777,10 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
             self.assertEqual(
                 receipt[COMPONENT_NO_RESPONSE_FAILURE_DIGEST_FIELD],
                 verify_v32_public_component_no_response_failure_v1(receipt),
+            )
+            self.assertEqual(
+                COMPONENT_NO_RESPONSE_FAILURE_SCHEMA_VERSION,
+                receipt["schema_version"],
             )
             self.assertFalse(receipt["response_present"])
             self.assertFalse(receipt["body_present"])
@@ -1048,7 +1064,8 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
         self,
     ) -> None:
         bundle = raw_bundle()
-        bundle["schema_version"] = "1.1.0"
+        bundle["schema_version"] = "1.2.0"
+        bundle["base_url"] = "https://www.okx.com"
         store = RecordingStore(self.root / "legacy-raw-schema")
         transport = BundleTransport(bundle)
         collector = V32RawFirstOkxPublicBundleCollector(
@@ -1068,6 +1085,42 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
                 active_authority=authority(),
             )
         self.assertEqual(1, transport.calls)
+
+    def test_sealed_failed_www_v1_capture_and_failure_are_read_only(self) -> None:
+        project = Path(__file__).resolve().parents[1]
+        qualification_run_id = (
+            "v32-qualification-btcusdt-20260808t220933z"
+        )
+        qualification_id = f"{qualification_run_id}:public-source"
+        source_root = (
+            project
+            / ".runtime/v32/qualifications"
+            / qualification_run_id
+            / "public-source"
+        )
+        base = source_root / "qualifications" / qualification_id
+        capture_path = base / "component-captures/server-time.json"
+        failure_path = base / "transport-failure.json"
+        if not capture_path.is_file() or not failure_path.is_file():
+            self.skipTest("sealed failed qualification is not present")
+        capture = load_json_strict(capture_path)
+        failure = load_json_strict(failure_path)
+        self.assertEqual(
+            capture[COMPONENT_CAPTURE_DIGEST_FIELD],
+            verify_v32_public_component_capture_v1(capture),
+        )
+        store = LocalV32CycleSourceAdmissionStore(source_root)
+        self.assertEqual(
+            failure[TRANSPORT_FAILURE_DIGEST_FIELD],
+            verify_durable_v32_public_source_transport_failure_v1(
+                failure, store=store
+            ),
+        )
+        forged = deepcopy(failure)
+        forged["qualification_id"] = "v32-forged:public-source"
+        forged = self_digest(forged, TRANSPORT_FAILURE_DIGEST_FIELD)
+        with self.assertRaises(V32PublicSourceCollectorError):
+            verify_v32_public_source_transport_failure_v1(forged)
 
     def test_transport_failure_consumes_attempt_without_retry(self) -> None:
         store = RecordingStore(self.root / "transport-failure")
@@ -1099,6 +1152,9 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
         )
         verify_v32_public_source_transport_failure_v1(receipt)
         self.assertEqual(
+            TRANSPORT_FAILURE_SCHEMA_VERSION, receipt["schema_version"]
+        )
+        self.assertEqual(
             ["V32_PUBLIC_SOURCE_TRANSPORT_FAILED", "PUBLIC_TIMEOUT"],
             receipt["failure_codes"],
         )
@@ -1117,7 +1173,7 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
         )
 
     def test_body_read_failures_bind_real_final_url_without_forging_empty_body(self) -> None:
-        expected_url = "https://www.okx.com/api/v5/public/time"
+        expected_url = "https://openapi.okx.com/api/v5/public/time"
         cases = (
             (
                 "http-error-read",
@@ -1223,7 +1279,7 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
 
     def test_post_capture_server_time_parse_failure_binds_final_url_durably(self) -> None:
         qid = "q-server-time-post-capture-parse-failure"
-        expected_url = "https://www.okx.com/api/v5/public/time"
+        expected_url = "https://openapi.okx.com/api/v5/public/time"
         response_body = canonical_bytes(
             {"code": "0", "msg": "", "data": [{"ts": "invalid"}]}
         )
@@ -1301,7 +1357,7 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
         self.assertTrue(receipt["body_present"])
         self.assertEqual(503, receipt["http_status"])
         self.assertEqual(
-            "https://www.okx.com/api/v5/public/time",
+            "https://openapi.okx.com/api/v5/public/time",
             receipt["response_final_url"],
         )
         self.assertEqual(ts(BASE + timedelta(seconds=3)), receipt["failure_at"])
@@ -1510,6 +1566,48 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
             )
         )
 
+    def test_real_adapter_capture_crash_is_not_laundered_as_transport(self) -> None:
+        qid = "q-real-adapter-capture-publish-crash"
+        raw_ref = f"qualifications/{qid}/raw/requests/server-time.body"
+        store = FailingComponentCaptureStore(self.root / qid)
+        opener = OneOutcomeOpener(
+            BodyResponse(
+                "https://openapi.okx.com/api/v5/public/time",
+                okx_body([{"ts": str(SERVER_MS)}]).encode("utf-8"),
+            )
+        )
+        collector = V32RawFirstOkxPublicBundleCollector(
+            transport=V32OkxPublicBundleTransport(
+                clock=ComponentFailureClock(), opener=opener
+            ),
+            clock=SequenceClock(),
+            store=store,
+        )
+
+        with self.assertRaisesRegex(
+            V32PublicSourceCollectorError, "QUALIFICATION_FAILED"
+        ):
+            collector.collect_and_qualify(
+                qualification_id=qid,
+                run_id=RUN_ID,
+                cycle_index=1,
+                active_authority=authority(),
+            )
+
+        self.assertEqual(1, opener.calls)
+        self.assertEqual(1, store.writes.count(raw_ref))
+        self.assertTrue(store.artifact_exists(relative_ref=raw_ref))
+        self.assertFalse(
+            store.artifact_exists(
+                relative_ref=f"qualifications/{qid}/transport-failure.json"
+            )
+        )
+        self.assertFalse(
+            store.artifact_exists(
+                relative_ref=f"qualifications/{qid}/qualification.json"
+            )
+        )
+
     def test_capture_clock_rollback_fails_after_raw_without_qualification(self) -> None:
         class RollbackTransport:
             calls = 0
@@ -1523,12 +1621,12 @@ class V32PublicSourceCollectorTests(unittest.TestCase):
                     path="/api/v5/public/time",
                     query={},
                     http_status=200,
-                    final_url="https://www.okx.com/api/v5/public/time",
+                    final_url="https://openapi.okx.com/api/v5/public/time",
                     request_started_at=ts(BASE + timedelta(seconds=2)),
                     response_received_at=ts(BASE + timedelta(seconds=3)),
                     capture_completed_at=ts(BASE + timedelta(seconds=2)),
                     route_policy_id=(
-                        "V32_SYSTEM_PUBLIC_HTTPS_NON_CREDENTIAL_NO_REDIRECT_V1"
+                        "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_NON_CREDENTIAL_NO_REDIRECT_V2"
                     ),
                 )
                 raise AssertionError("unreachable")

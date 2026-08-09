@@ -42,6 +42,7 @@ from ..infrastructure.authority.v32_actual_capability_replay import (
 from ..infrastructure.authority.v32_authority_lifecycle import (
     PRODUCTION_ROOT_PATHS,
     finalize_v32_target_authority,
+    load_v32_target_finalization_phase_times_if_started,
     prepare_v32_qualification_authority,
 )
 from ..infrastructure.authority.v32_qualification_runtime_namespace import (
@@ -460,7 +461,6 @@ def finalize_v32_target_authority_from_completed_qualification_v1(
         raise V32QualificationCompositionError(
             "V32_QUALIFICATION_COMPLETE_CONTROLLER_REQUIRED"
         )
-    clock = build_v32_system_clock_v1()
     keys = (
         "retired_at",
         "target_gate_evaluated_at",
@@ -468,6 +468,19 @@ def finalize_v32_target_authority_from_completed_qualification_v1(
         "target_authorization_issued_at",
         "target_authority_recorded_at",
     )
+    times = load_v32_target_finalization_phase_times_if_started(
+        project_root=PROJECT_ROOT,
+        runtime_root_relative_ref=paths["root"],
+        expected_target_run_id=target,
+        expected_qualification_run_id=qualification,
+        qualification_authority_binding=authority_binding,
+        qualification_receipt_binding=controller[
+            "qualification_receipt_binding"
+        ],
+    )
+    if times is None:
+        clock = build_v32_system_clock_v1()
+        times = {key: clock() for key in keys}
     result = finalize_v32_target_authority(
         project_root=PROJECT_ROOT,
         runtime_root_relative_ref=paths["root"],
@@ -477,7 +490,7 @@ def finalize_v32_target_authority_from_completed_qualification_v1(
         qualification_receipt_binding=controller[
             "qualification_receipt_binding"
         ],
-        phase_times={key: clock() for key in keys},
+        phase_times=times,
     )
     _assert_namespace(qualification)
     return result

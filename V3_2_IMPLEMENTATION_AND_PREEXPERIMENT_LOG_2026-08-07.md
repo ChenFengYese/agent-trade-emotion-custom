@@ -1,6 +1,6 @@
 # V3.2 实施、故障修复与实验前日志
 
-状态：`V3_2_1_SUCCESSOR_NETWORK_REVISION_PRECOMMIT / FIRST_QUALIFICATION_FAILED_CLOSED / NO_TARGET_AUTHORITY / NO_EXPERIMENT / NO_OUTCOME`
+状态：`V3_2_2_OPENAPI_AND_RECOVERY_REVISION_PRECOMMIT / TWO_QUALIFICATIONS_FAILED_CLOSED / NO_TARGET_AUTHORITY / NO_EXPERIMENT / NO_OUTCOME`
 
 日期：2026-08-07（2026-08-08 授权修订）
 
@@ -16,11 +16,11 @@
 
 ## 1. 结论
 
-2026-08-07 的 27 组件基线只保留为历史快照。2026-08-08 授权修订已经把可逆上下文压缩、UNKNOWN 双轨、人工公开证据、环境能力、对应 typed boundary 后审计、只读监督、恢复白名单、工作树冻结、三档支持、typed 混沌、全局 reentry 防磨损和 actual-capability 持久化完整性接入本地四层主路径；formal acceptance 当前为 28 组件。第一版已提交为 `d5478d9463961a65d7167642c0c67e6c275f6ebf`，其 exact-commit V3.2 `502/502 PASS / 984.937s`、全 Theory Paper V2 `1187/1187 PASS / 1256.535s`。然而首个真实资格在 `PUBLIC_SOURCE` 唯一请求中永久失败，证明第一版尚未满足当前环境的网络资格；不能把已提交和测试通过写成实验能力。
+2026-08-07 的 27 组件基线只保留为历史快照。2026-08-08 授权修订已经把可逆上下文压缩、UNKNOWN 双轨、人工公开证据、环境能力、对应 typed boundary 后审计、只读监督、恢复白名单、工作树冻结、三档支持、typed 混沌、全局 reentry 防磨损和 actual-capability 持久化完整性接入本地四层主路径；formal acceptance 当前为 28 组件。第一版已提交为 `d5478d9463961a65d7167642c0c67e6c275f6ebf`，其 exact-commit V3.2 `502/502 PASS / 984.937s`、全 Theory Paper V2 `1187/1187 PASS / 1256.535s`。随后两份真实资格分别在各自唯一 PUBLIC_SOURCE attempt 永久失败，证明本地提交和测试通过仍不能替代当前环境的网络资格；两份失败证据都保持封存。
 
 旧 V3.1 run `v31-prospective-btcusdt-20260806t183742z` 继续永久 `FAILED_CLOSED`，不重试、不补造、不推进 Cycle 2；旧 Q0–Q8 和 74 个冻结 runtime 路径保持原字节可重放。新修订不得修改这些冻结字节。
 
-当前存在一份只用于资格的 V3.2 authority，但其 run `v32-qualification-btcusdt-20260808t150343z` 已在 controller revision 2 永久 `FAILED_CLOSED`；正式 qualification receipt、target authority、target genesis、target cycle 和 outcome 均不存在。没有账户、paper/live、订单、凭据、资金、fill、position 或 PnL 能力。市场预测增量、概率校准、成本后收益、真实执行可靠性及跨 regime 泛化继续为 `UNKNOWN_NOT_EVALUATED`。
+当前两份 qualification authority 对应的 runs `v32-qualification-btcusdt-20260808t150343z`、`v32-qualification-btcusdt-20260808t220933z` 均永久 `FAILED_CLOSED`；正式 target authority、target genesis、target cycle 和 outcome 均不存在。活动候选已改用 `openapi.okx.com` 且没有 fallback，但尚未生成第三份资格。没有账户、paper/live、订单、凭据、资金、fill、position 或 PnL 能力。市场预测增量、概率校准、成本后收益、真实执行可靠性及跨 regime 泛化继续为 `UNKNOWN_NOT_EVALUATED`。
 
 ## 2. 已知问题、根因与最终处理
 
@@ -35,7 +35,7 @@
 | 长期无动作导致模型休眠 | 单一计数可被普通市场变化或换 ID 重置；强制交易又制造财务风险 | 两只耐久时钟：`risk-plan inactivity` 只由正风险 probe/reentry 重置；`model-adaptation inactivity` 只由新鲜 PIT 绑定的实质变化重置；8 cycles 或 7200 秒触发独立复核 | 不用真实风险购买训练样本；现金机会成本须先冻结基准 |
 | 重入上限与 HIGH 升档仍可被首轮/跨轮注入 | 任意累计 envelope、任意 cooldown、cluster/方向/动作改名，或同源证据升为 HIGH 可绕过防磨损 | 当前 pilot 固定每 instrument 单一 churn breaker：envelope=`1`、window=`24h`、max attempts=`2`；首次 probe 不计，ledger 激活后任一方向最终选中、合格、正风险的 `OPEN_PROBE/REVERSE/REENTER` 都消耗同一预算；同向恢复仍规范化为 `REENTER`，真实换向保留语义但不免费；预算耗尽 cooldown 精确等于原窗口终点，终点前禁止 RESET，终点后仍需三重 reset 门。初始 HIGH/LOW→HIGH 需双 fresh mechanism-distinct evidence 和方向性反证；watchdog 固定 `8/7200s` | 这些是不可执行 research-plan 约束，不是统计独立、fill/position/PnL 证据；未来 executor 另计真实成交 |
 | 假说换名/改时间戳续命 | 生命周期按可变 ID 或文案判断 | stable semantic fingerprint、revision、predecessor、absolute expiry；到期状态为 `EXPIRED`，旧计划失去行动权；续期必须新增证据并重检 regime/zone | `STALE` 只作复核原因；固定降权 50% 仅是未来比较臂 |
-| 假突破止损后永久踏空 | exit 与父 thesis 被错误合并 | exit 后若父 thesis 未失效且 false-break 条件成立，生成新的 `ReentryObligation`，重新计算证据、成本、zone 和风险；禁止回写旧 tranche 或报复性加仓 | 当前无真实持仓或成交 |
+| 假突破止损后永久踏空 | exit 与父 thesis 被错误合并 | exit 后若父 thesis 未失效且 false-break 条件成立，只获得创建有界 `ReentryObligation` 观察对象的资格；对象不强制开仓，仍须重算证据、成本、zone、风险和全局 churn 余额；禁止回写旧 tranche 或报复性加仓 | 当前无真实持仓或成交 |
 | stop 被当作保证成交 | 触发价、委托 ACK、attached protection、排队和成交状态混同 | 明确 `stop trigger != fill`；仅支持原子 attached protection 的 venue 模式可开仓并独立确认，不支持则默认禁开；fill→保护确认间隙进入 `UNPROTECTED_EXPOSURE`，冻结新增并走预授权 reduce-only close/reconciliation | 交易所级故障不能由本地理论消除；仍不保证成交；当前 runtime 只有 future hazard |
 | Agent 使用陈旧/空市场上下文 | 旧 V3.1 十二轴投影可能全 UNKNOWN，完整图又约 5.08 MB | 完整 bundle/图/PIT 原件→typed members→可逆编码→强制 roots/闭包 shards→exact delivery→双重 replay | 本地正式链已接线；真实 Codex 容量仍待 qualification |
 | 大对象拖垮新窗口 | 没有资源预算，可能复制多 MB 图或依赖聊天摘要 | 2026-08-07 的 256 KiB/512 KiB/768 KiB/1 MiB 等上限仅为历史快照；最终由 Environment profile、实验合同和真实 Codex 资格冻结，并在拒绝前执行可逆传输压缩 | 无 top-k、无 lossy summary、无聊天补齐；完整强制 roots 仍超限才 `CONTEXT_CAPACITY_UNRESOLVED` |
@@ -228,6 +228,13 @@ Supervisor permit
 - 任一异常只追加一次永久 `FAILED_CLOSED`；后续 wake 返回 terminal，不再次调用 adapter，也不推进下一 capability。独立复核确认 application 22 个 V3.2 根、48 个递归可达本地模块没有 Infrastructure/Presentation 反向依赖；完整形状无效 binding 场景中 adapter 调用精确为 1，下一 capability 保持 `READY`。最新 controller/layer/production-closure 聚焦回归 `15/15 PASS / 6.665s`，独立复核 `5/5 PASS / 2.894s`。
 - 同次全量回归还暴露一个只属于测试夹具的 chronology 错误：夹具曾以三条任意排序证据宣称 `HIGH`。修复将其降为 `LOW`，没有放宽 production 的 mechanism-distinct evidence 门；formal chronology 与 state/graph 聚焦复核 `39/39 PASS`。
 
+### 10.17 OpenAPI 身份、Phase B 恢复与 Target Agent 入口终审
+
+- 活动 V3.2 公开来源固定为 `https://openapi.okx.com` 与 `V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_NON_CREDENTIAL_NO_REDIRECT_V2`；raw bundle/durable replay 升为 `1.3.0`，逐组件 capture/no-response/transport failure 升为 `1.1.0`，outcome adapter identity 为 `V32_OKX_PUBLIC_MARK_RAW_CAPTURE_OPENAPI_V2`。活动 builder、route、bundle transport 和 outcome adapter 均不接受 `www.okx.com`，也不存在同 attempt fallback。旧 V1/www 只可由两份永久失败资格的 exact run/target 与 sealed semantic digest 历史重放；换 ID、自签或新资格一律拒绝。Q6 gate 现显式冻结 route 间接使用的 `v32_public_evidence_port.py`，不再只依赖 Q2/全局 closure 的隐式覆盖。独立只读复核的 route/source/replay/outcome/Phase-B 联合回归为 `97/97 PASS / 261.174s`，当前差异与 V31 的 74 个冻结 implementation bindings 交集为零。
+- Phase B 在 retirement 前先写 `target/finalization-intent.json`，只冻结 target/qualification identity、两份资格 binding、五个 Phase-B 时刻、retirement binding 与无网络恢复政策。顺序固定为 intent → retirement → target tail → current pointer；intent-only、retirement 后、partial tail、pointer 已写未返回和 complete 重入都复用同一时刻与摘要，不再次调用网络或 Agent。retirement 存在而 intent 缺失时，在创建新时钟前以 `FINALIZATION_INTENT_MISSING` 失败关闭。真实 write-once 中断夹具的 lifecycle `14/14`、full loader `20/20`、materializer `6/6` 与 no-new-clock composition `1/1` 通过。
+- Target Agent 正式 API 只暴露 wake、claim、submit 三个固定入口，三者先完整重放 current authority/genesis，再共享同一 per-run 跨线程/跨进程 guard。Application 唯一计算 active permit deadline：`min(decision+660s, earliest outcome due-240s)`；claim/submit 分别在初始检查、紧邻 mailbox CAS 前及 CAS 后读取同一 System UTC clock。pre-CAS 到期或回拨为零 mailbox 写；post-CAS 确认跨 deadline 时 API 不返回成功，已耐久记录不回滚，下一 guarded wake 在 mailbox 处理前按过期 permit 失败关闭。其他 post-CAS 复核异常只报告 `PERSISTED_POSTCHECK_UNRESOLVED_REPLAY_REQUIRED`，不虚称已耐久隔离，由下一 wake 完整重放后决定。
+- 仅匹配 run/cycle/decision time 仍可接受同周期陈旧包。最终入口还从 `LocalV32DynamicStore` 重放 OPEN cycle 的 exact predecessor supervisor checkpoint、active permit、对应 proposal/selection packet 和 input，并要求 mailbox request/context 与 owning 五字段物理 binding 逐字一致；同周期旧 decision、非 owning binding、缺 role 或材料漂移在 Agent 内容交付前拒绝。三时刻、deadline、回拨、stale packet、owning binding、真实 Supervisor+Outcome+Mailbox+Dynamic 联合路径 focused `16/16 PASS / 24.588s`，相邻回归 `48/48 PASS / 66.661s`。这些仍只是本地不可执行边界证据；全量、exact commit、fresh source、当前 Codex 和 fixed monitor 资格仍待后续完成。
+
 ### 10.7 当前字节全量回归
 
 - 项目 Python：`/opt/homebrew/bin/python3.12`；命令范围为全部 `test_theory_paper_v2_v32_*.py`。
@@ -298,3 +305,14 @@ Supervisor permit
 - `git diff --check`、`compileall`、四份变更 Markdown 围栏、Application/Domain 分层 `2/2` 与 production closure `4/4` 均通过；候选没有变更 JSON。敏感模式只命中 public-HTTPS 负向测试中的虚构 proxy userinfo，测试同时证明该输入在任何网络调用前被拒绝且异常不泄漏；未发现真实凭据、账户、订单或可执行交易权限。精确候选为 `68` 个文件（`63` 个 tracked 修改与 `5` 个新增实现/测试文件），下一边界只允许显式 staging 与 commit，禁止 `git add .`。
 - 上述 `68` 文件提交为 `294bc26` 后立即从零重放：V3.2 `589/589 PASS / 957.157s`（real `957.57s`、user `933.92s`、sys `20.52s`），全 Theory Paper `1274/1274 PASS / 1242.253s`（real `1242.73s`、user `1206.60s`、sys `31.69s`）。两套并行执行造成的资源争用耗时不作为热路径性能证据；它们只证明 `294bc26` 的回归终态。
 - 本日志补入上述收据后将形成最终 qualification HEAD，并再次从零重放两套测试、旧 Q0–Q8/74、失败资格树和静态门。最终重放结果只在外部任务/资格前置收据中报告，不再写回 tracked 文件；否则每次写回都会产生一个尚未被测的新 commit，形成不可终止的自引用。fresh source、当前 Codex 与固定 outcome monitor 在此之前仍为 `UNKNOWN_NOT_QUALIFIED`。
+
+### 10.16 新资格揭示的 OKX Global REST 域名漂移
+
+- 最终 HEAD `08b6dff` 的 exact replay 为 V3.2 `589/589 PASS / 954.307s`、全 Theory Paper `1274/1274 PASS / 1238.500s`；旧 Q0–Q8/74、失败资格树、静态门和用户副本摘要均通过。随后新 authority `v32-qualification-btcusdt-20260808t220933z` 成功封存，但 PUBLIC_SOURCE 唯一 attempt 在首个 `SERVER_TIME` 请求收到 Cloudflare HTTP `403`，资格于 controller revision `2` 永久 `FAILED_CLOSED`。response body=`151` bytes、SHA-256=`eed0b81a2fbdd1c5a9f80705885fc5bbf346ba428a79ff7a13ec8491c6a8e96c`；status、final URL、raw body、component capture 与 no-retry transport-failure receipt 均已耐久保存。CURRENT_CODEX、monitor、target authority/genesis 均未开始，禁止再次 advance 或重试该 ID。
+- 这不是 parser、raw-first 或代理凭据问题，而是 source identity 漂移：OKX 官方变更日志在 2026-05-20 将 Global REST 推荐基址从 `www.okx.com` 更新为 `openapi.okx.com`，旧域名虽声称继续兼容，但当前本地公共出口对旧域名返回 Cloudflare 403；同环境对 `https://openapi.okx.com/api/v5/public/time` 的独立非资格化诊断得到 HTTP `200`、provider code=`0`。因此只迁移 V3.2 的公开 REST host 和 route policy identity，路径、查询、公开 GET 白名单、无凭据、无重定向、单 attempt/no retry、raw-first 和 evaluation 语义全部不变；旧 V31 的 74 个冻结路径及两份失败资格保持原字节。
+
+### 10.18 OpenAPI 集成夹具与 raw/capture 失败原子性
+
+- 最终全量首轮在 `615` 项中得到 `614 PASS / 1 ERROR / 969.118s`。唯一错误来自 formal chronology 的注入 `_Opener` 未声明新的 V2 route policy；严格逐组件 capture 因而拒绝 `INJECTED_PUBLIC_OPENER_NO_ROUTE_CLAIM`。真实 `V32SystemPublicHttpsOpener` 已携带 exact V2 policy，直接故障属于测试夹具迁移遗漏；修复只给该集成入口绑定 production policy，没有允许未知 route、fallback 或重定向。
+- 同一失败暴露出独立生产健壮性问题：组件正文已 write-once 成功、capture 元数据随后失败时，transport 会把 `V32PublicComponentRawSinkError` 包装成 OSError；collector 若把它当普通物理网络失败，会再次写同一路径并把原始结构错误遮蔽成 `TRANSPORT_FAILURE_WRITE_FAILED`。当前 collector 在 durable failure 分支前检查 typed leaf；`PUBLIC_RAW_SINK_STRUCTURAL_FAILURE` 直接形成结构性 `QUALIFICATION_FAILED`，保留单份 raw tail，禁止 transport-failure receipt、重复 raw 写入、资格推进和重试。
+- 新构造性回归使用真实 bundle transport、真实 write-once store 与 capture 发布故障，验证网络只调用一次、raw 路径只写一次、transport-failure/qualification 均不存在。精确失败与 formal chronology `2/2 PASS`，source collector + bundle transport + chronology 联合 `46/46 PASS / 2.511s`。最终 V3.2、全 Theory Paper、旧冻结链、exact commit 与 post-commit replay 仍须从这些最终字节重新执行；本节不把局部 PASS 外推为公开网络或实验资格。

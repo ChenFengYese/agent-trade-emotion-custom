@@ -10,6 +10,9 @@ import urllib.error
 import urllib.parse
 
 from trade_system.theory_paper_v2.domain.contracts.canonical import loads_json_strict
+from trade_system.theory_paper_v2.application.v32_public_evidence_port import (
+    RAW_BUNDLE_SCHEMA_VERSION,
+)
 from trade_system.theory_paper_v2.infrastructure.v32_okx_public_bundle_transport import (
     V32OkxPublicBundleTransport,
     V32OkxPublicBundleTransportError,
@@ -193,6 +196,9 @@ class V32OkxPublicBundleTransportTests(unittest.TestCase):
             instrument_id="BTC-USDT-SWAP", raw_body_sink=self.sink
         )
         document = loads_json_strict(raw)
+        self.assertEqual("1.3.0", RAW_BUNDLE_SCHEMA_VERSION)
+        self.assertEqual(RAW_BUNDLE_SCHEMA_VERSION, document["schema_version"])
+        self.assertEqual("https://openapi.okx.com", document["base_url"])
         self.assertEqual(12, len(document["components"]))
         self.assertEqual(12, len(self.opener.urls))
         self.assertEqual(12, len(self.sink.captures))
@@ -216,7 +222,7 @@ class V32OkxPublicBundleTransportTests(unittest.TestCase):
         )
         self.assertTrue(
             all(
-                url.startswith("https://www.okx.com/api/v5/")
+                url.startswith("https://openapi.okx.com/api/v5/")
                 for url in self.opener.urls
             )
         )
@@ -372,7 +378,7 @@ class V32OkxPublicBundleTransportTests(unittest.TestCase):
             [
                 Response(
                     body([{"ts": "1786147200000"}]),
-                    final_url="https://www.okx.com/api/v5/public/time?redirected=1",
+                    final_url="https://openapi.okx.com/api/v5/public/time?redirected=1",
                 )
             ]
         )
@@ -387,7 +393,7 @@ class V32OkxPublicBundleTransportTests(unittest.TestCase):
             )
         self.assertEqual(1, len(opener.urls))
         self.assertEqual(
-            "https://www.okx.com/api/v5/public/time?redirected=1",
+            "https://openapi.okx.com/api/v5/public/time?redirected=1",
             self.sink.captures["SERVER_TIME"]["final_url"],
         )
 
@@ -398,7 +404,7 @@ class V32OkxPublicBundleTransportTests(unittest.TestCase):
             Response(
                 body([{"ok": "1"}]),
                 final_url=(
-                    "https://www.okx.com/api/v5/public/open-interest?redirected=1"
+                    "https://openapi.okx.com/api/v5/public/open-interest?redirected=1"
                 ),
             )
         )
@@ -505,7 +511,7 @@ class V32OkxPublicBundleTransportTests(unittest.TestCase):
 
     def test_http_error_body_and_status_are_captured_before_classification(self) -> None:
         url = (
-            "https://www.okx.com/api/v5/public/open-interest?"
+            "https://openapi.okx.com/api/v5/public/open-interest?"
             "instId=BTC-USDT-SWAP&instType=SWAP"
         )
         error_body = body([{"error": "temporarily unavailable"}]).encode()
@@ -537,7 +543,7 @@ class V32OkxPublicBundleTransportTests(unittest.TestCase):
 
     def test_http_error_body_read_failure_is_not_forged_as_zero_bytes(self) -> None:
         url = (
-            "https://www.okx.com/api/v5/public/open-interest?"
+            "https://openapi.okx.com/api/v5/public/open-interest?"
             "instId=BTC-USDT-SWAP&instType=SWAP"
         )
         outcomes = [Response(body([{"ts": "1786147200000"}]))]
@@ -641,7 +647,7 @@ class V32OkxPublicBundleTransportTests(unittest.TestCase):
                 self.assertEqual({}, self.sink.payloads)
 
     def test_http_error_incomplete_read_is_typed_without_empty_capture(self) -> None:
-        url = "https://www.okx.com/api/v5/public/time"
+        url = "https://openapi.okx.com/api/v5/public/time"
         opener = Opener(
             [
                 urllib.error.HTTPError(

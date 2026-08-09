@@ -85,7 +85,7 @@ MAX_TICKS = 48
 MAX_RAW_CAPTURE_BYTES = 1_048_576
 SOURCE_SCOPE = "PUBLIC_NON_ACCOUNT_ONLY"
 OKX_PUBLIC_MARK_PRICE_URL = (
-    "https://www.okx.com/api/v5/public/mark-price"
+    "https://openapi.okx.com/api/v5/public/mark-price"
     "?instType=SWAP&instId=BTC-USDT-SWAP"
 )
 EXTERNAL_EXECUTION_AUTHORITY = "NONE_LOCAL_SIMULATION"

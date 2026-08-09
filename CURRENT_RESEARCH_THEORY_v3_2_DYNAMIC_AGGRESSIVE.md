@@ -1,14 +1,14 @@
 # 当前研究理论 V3.2：动态进攻与可撤销风险
 
-版本：`3.2.1-candidate`
+版本：`3.2.2-candidate`
 
-状态：`3.2.1_SUCCESSOR_NETWORK_REVISION_PRECOMMIT / FIRST_QUALIFICATION_FAILED_CLOSED / NO_TARGET_AUTHORITY / NO_EXPERIMENT`
+状态：`3.2.2_OPENAPI_AND_RECOVERY_REVISION_PRECOMMIT / TWO_QUALIFICATIONS_FAILED_CLOSED / NO_TARGET_AUTHORITY / NO_EXPERIMENT`
 
 日期：2026-08-07（2026-08-08 两次授权修订）
 
 继承：`CORE_TRADING_THEORY_v2_1.md`、`CURRENT_RESEARCH_THEORY_v3_1_DRAFT_FOR_REVIEW.md` 与 V3.1.1 的 raw-first、Supervisor、十二轴、关联预注册和资格修复。
 
-候选 V3.2 计划权限边界：`PUBLIC_NON_ACCOUNT_ONLY / LOCAL / NONE_LOCAL_SIMULATION / executable=false`。2026-08-08 第二次修订取消 0–100 主观分值的风险映射，增加显式混沌状态、耐久重入预算、增量依赖投影和未来执行逃生舱边界；这些条款已进入本地实验合同、28 组件正式接纳、runtime closure 和 full loader。第一版已提交为 `d5478d9463961a65d7167642c0c67e6c275f6ebf`，其 post-commit V3.2 `502/502` 与全 Theory Paper V2 `1187/1187` 通过；但随后唯一资格 `v32-qualification-btcusdt-20260808t150343z` 在 `PUBLIC_SOURCE` 的首次且唯一物理请求中永久 `FAILED_CLOSED`。该失败资格、attempt 与 revision 2 checkpoint 永不重试、删除或改写；target authority、target genesis、正式 cycle 和 outcome 均未创建。当前只允许把公开 HTTPS 路由、本地失败凭据和 successor runtime 隔离作为新版本提交，再以全新资格 ID 验证；本地 PASS 不等于实际 Codex、公开来源或 monitor 已资格化。
+候选 V3.2 计划权限边界：`PUBLIC_NON_ACCOUNT_ONLY / LOCAL / NONE_LOCAL_SIMULATION / executable=false`。2026-08-08 第二次修订取消 0–100 主观分值的风险映射，增加显式混沌状态、耐久重入预算、增量依赖投影和未来执行逃生舱边界；这些条款已进入本地实验合同、28 组件正式接纳、runtime closure 和 full loader。第一版已提交为 `d5478d9463961a65d7167642c0c67e6c275f6ebf`，其 post-commit V3.2 `502/502` 与全 Theory Paper V2 `1187/1187` 通过。随后两份资格 `v32-qualification-btcusdt-20260808t150343z` 与 `v32-qualification-btcusdt-20260808t220933z` 分别在各自唯一 PUBLIC_SOURCE 尝试中永久 `FAILED_CLOSED`；后者保存了旧 `www.okx.com` 返回的 Cloudflare HTTP 403 原始证据。两份失败资格、attempt 和 checkpoint 永不重试、删除或改写；target authority、target genesis、正式 cycle 和 outcome 均未创建。当前候选只把活动 V3.2 迁移到 OKX 官方 Global REST `openapi.okx.com` 身份，并补齐 Phase B 中断恢复与 Target Agent 许可/截止/材料 owning binding；旧 V31 和两份失败资格仅按精确摘要历史重放。本地 PASS 不等于实际 Codex、公开来源或 monitor 已资格化。
 
 明确不授权：paper/live、真实账户、订单发送、凭据、资金、真实组合写回。本文的仓位、限价、止损和执行讨论在当前阶段均为条件行为规划；只有未来独立权限和执行合同才能转为订单。
 
@@ -727,7 +727,7 @@ qualification 前冻结 `EnvironmentCapabilityProfile`：操作系统/架构、P
 - 缺少 REQUIRED 能力则资格失败，不能通过缩短 horizon、删候选、降低样本、放宽 freshness、改变 outcome、换非官方来源或扩权来适配；
 - adapter 或 profile 变化必须形成新 runtime revision 并重新 qualification，不能在已封存 run 中热修；
 - 时间语义始终使用 canonical UTC，时区只允许影响展示；
-- V3.2 bundle、qualification probe 与 outcome 只能复用同一无凭据公开 HTTPS 路由政策：精确允许 `https://www.okx.com` 的冻结公开 GET 路径，禁止认证/账户/订单头，禁止重定向、fallback 和 retry；若本地环境要求系统 HTTPS proxy，只读取无 userinfo 的系统声明并在首次请求前冻结为单一路由，不保存代理地址，也不因运行时 `no_proxy` 漂移改走直连；
+- V3.2 bundle、qualification probe 与 outcome 只能复用同一无凭据公开 HTTPS 路由政策：精确允许 OKX Global 官方推荐 REST 基址 `https://openapi.okx.com` 的冻结公开 GET 路径，禁止认证/账户/订单头，禁止重定向、fallback 和 retry；若本地环境要求系统 HTTPS proxy，只读取无 userinfo 的系统声明并在首次请求前冻结为单一路由，不保存代理地址，也不因运行时 `no_proxy` 漂移改走直连。旧 V31 的 `www.okx.com` 绑定继续冻结，只允许历史重放，不得被 V3.2 修改；
 - 明文或百分号编码 userinfo、代理绕过、非法 host/path/header、路由配置异常都在网络前结构性失败关闭，不能降级为普通 coverage UNKNOWN；timeout/DNS/TLS/connection/provider 等真实物理失败则封存稳定枚举码，无自由异常文本、环境值或秘密；
 - qualification 的每次物理失败先保存已有 response body（若有），再保存绑定 attempt/component/path/query/time、response/body presence、route policy、attempt=`1`、retry=`false` 的 write-once failure receipt，最后才推进 terminal checkpoint；outcome/probe 同样保留精确物理叶节点；
 - 每个 qualification 使用 `.runtime/v32/qualifications/<qualification_run_id>` 独立命名空间。旧 `.runtime/v32/qualification` 失败根保持原字节，不能通过清理、迁移或复用来制造 successor；

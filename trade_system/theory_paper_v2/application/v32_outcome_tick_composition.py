@@ -57,7 +57,7 @@ class V32OutcomeTickCompositionError(ValueError):
 
 
 _OKX_PUBLIC_MARK_PRICE_URL = (
-    "https://www.okx.com/api/v5/public/mark-price"
+    "https://openapi.okx.com/api/v5/public/mark-price"
     "?instType=SWAP&instId=BTC-USDT-SWAP"
 )
 

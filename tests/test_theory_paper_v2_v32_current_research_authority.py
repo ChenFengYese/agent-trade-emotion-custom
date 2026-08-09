@@ -56,12 +56,15 @@ from trade_system.theory_paper_v2.domain.governance.v32_preflight_gate_subject i
     FAILED_PRE_NETWORK_SUBJECT_DIGESTS,
     GATE_ANCHOR_ROLES,
     GATE_IMPLEMENTATION_PATHS,
+    FAILED_PUBLIC_SOURCE_SUBJECT_DIGESTS,
     PRODUCTION_ROOT_PATHS,
     build_v32_typed_preflight_gate_subject_v1,
     verify_v32_typed_preflight_gate_subject_v1,
 )
 from trade_system.theory_paper_v2.domain.governance.v32_qualification_identity import (
     FAILED_V32_QUALIFICATION_RUN_ID,
+    FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID,
+    FAILED_V32_PUBLIC_SOURCE_TARGET_RUN_ID,
     FAILED_V32_TARGET_RUN_ID,
 )
 from trade_system.theory_paper_v2.domain.v31_sentiment_native_projection_v2 import (
@@ -1102,6 +1105,38 @@ class V32CurrentResearchAuthorityTests(unittest.TestCase):
                     self.assertEqual(
                         expected_digest,
                         verify_v32_typed_preflight_gate_subject_v1(historical),
+                    )
+
+        failed_public_source_root = (
+            Path(__file__).resolve().parents[1]
+            / ".runtime/v32/qualifications"
+            / FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID
+            / "qualification/subjects"
+        )
+        if failed_public_source_root.is_dir():
+            for historical_gate, expected_digest in (
+                FAILED_PUBLIC_SOURCE_SUBJECT_DIGESTS.items()
+            ):
+                with self.subTest(
+                    failed_public_source_gate=historical_gate
+                ):
+                    historical = load_json_strict(
+                        failed_public_source_root
+                        / f"{historical_gate.lower()}.json"
+                    )
+                    self.assertEqual(
+                        FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID,
+                        historical["run_id"],
+                    )
+                    self.assertEqual(
+                        FAILED_V32_PUBLIC_SOURCE_TARGET_RUN_ID,
+                        historical["target_run_id"],
+                    )
+                    self.assertEqual(
+                        expected_digest,
+                        verify_v32_typed_preflight_gate_subject_v1(
+                            historical
+                        ),
                     )
 
     def test_full_loader_requires_and_invokes_all_owning_replayers(self) -> None:

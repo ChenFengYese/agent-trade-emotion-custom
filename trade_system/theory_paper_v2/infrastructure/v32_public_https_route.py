@@ -18,9 +18,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from ..application.v32_public_evidence_port import OKX_PUBLIC_HOST
+
 
 V32_PUBLIC_HTTPS_ROUTE_POLICY_ID = (
-    "V32_SYSTEM_PUBLIC_HTTPS_NON_CREDENTIAL_NO_REDIRECT_V1"
+    "V32_SYSTEM_PUBLIC_HTTPS_OPENAPI_NON_CREDENTIAL_NO_REDIRECT_V2"
 )
 
 _FORBIDDEN_REQUEST_HEADERS = frozenset(
@@ -123,7 +125,7 @@ def _public_okx_request(request: urllib.request.Request) -> None:
     if (
         request.get_method() != "GET"
         or parsed.scheme != "https"
-        or parsed.hostname != "www.okx.com"
+        or parsed.hostname != OKX_PUBLIC_HOST
         or port not in {None, 443}
         or parsed.username is not None
         or parsed.password is not None
@@ -172,7 +174,7 @@ def _validated_https_proxy(
             "V32_PUBLIC_HTTPS_ROUTE_CONFIGURATION_INVALID"
         )
     try:
-        bypassed = bypass_checker("www.okx.com")
+        bypassed = bypass_checker(OKX_PUBLIC_HOST)
     except Exception:
         raise V32PublicHttpsRouteError(
             "V32_PUBLIC_HTTPS_ROUTE_CONFIGURATION_INVALID"

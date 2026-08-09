@@ -183,6 +183,37 @@ class LocalV32RunControlStore:
                 finally:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
+    @contextmanager
+    def run_composition_guard(self, *, run_id: str):
+        """Serialize one target run's wake and external Agent boundaries.
+
+        This lock is intentionally distinct from ``genesis_guard`` and every
+        outcome-store lock.  A production wake and its current-root Agent
+        claim/delivery therefore cannot interleave a Supervisor close with a
+        mailbox CAS while still allowing genesis and outcome stores to use
+        their own non-nested durability guards.
+        """
+
+        run = self._run_id(run_id)
+        lock_path = self._safe_control_path(
+            f".locks/run-composition/{run}.lock"
+        )
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        key = str(lock_path)
+        with _THREAD_LOCKS_GUARD:
+            thread_lock = _THREAD_LOCKS.setdefault(key, threading.RLock())
+        with thread_lock:
+            with lock_path.open("a+b") as handle:
+                if lock_path.is_symlink():
+                    raise V32RunControlStoreError(
+                        "V32_RUN_CONTROL_LOCK_SYMLINK_FORBIDDEN"
+                    )
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
     def _run_relative(self, run_id: str, local_ref: str) -> str:
         run = self._run_id(run_id)
         return f"{RUNS_ROOT_RELATIVE.as_posix()}/{run}/{local_ref}"

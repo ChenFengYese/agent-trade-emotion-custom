@@ -33,6 +33,9 @@ from trade_system.theory_paper_v2.infrastructure.v32_cycle_source_admission_stor
 from trade_system.theory_paper_v2.infrastructure.v32_okx_public_bundle_transport import (
     V32OkxPublicBundleTransport,
 )
+from trade_system.theory_paper_v2.infrastructure.v32_public_https_route import (
+    V32_PUBLIC_HTTPS_ROUTE_POLICY_ID,
+)
 from trade_system.theory_paper_v2.infrastructure.v32_public_evidence_verifier import (
     V32InfrastructurePublicEvidenceVerifier,
 )
@@ -71,6 +74,8 @@ class _Response:
 
 
 class _Opener:
+    route_policy_id = V32_PUBLIC_HTTPS_ROUTE_POLICY_ID
+
     def __init__(self, bodies: list[str]) -> None:
         self._responses = deque(_Response(body) for body in bodies)
         self.urls: list[str] = []

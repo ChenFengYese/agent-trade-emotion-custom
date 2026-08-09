@@ -3,16 +3,21 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime
 import inspect
+from pathlib import Path
 import unittest
 from unittest import mock
 
-from trade_system.theory_paper_v2.domain.contracts.canonical import self_digest
+from trade_system.theory_paper_v2.domain.contracts.canonical import (
+    load_json_strict,
+    self_digest,
+)
 from trade_system.theory_paper_v2.domain.v32_runtime_support_contracts import (
     ANALYSIS_INTERVAL_SECONDS,
     CLOCK_DIGEST_FIELD,
     EARLIEST_OUTCOME_GRACE_RESERVE_SECONDS,
     MAX_ANALYSIS_SUBSTAGES_PER_WAKE,
     OUTCOME_ADAPTER_DIGEST_FIELD,
+    OUTCOME_ADAPTER_ID,
     TOTAL_ANALYSIS_PHASE_BUDGET_SECONDS,
     V32RuntimeSupportContractError,
     build_v32_clock_and_tick_policy_v1,
@@ -40,6 +45,13 @@ class V32RuntimeSupportContractTests(unittest.TestCase):
         verify_v32_public_outcome_adapter_contract_v1(self.adapter)
         self.assertEqual(self.clock["outcome_clock"]["terminal_schedule_count"], 48)
         self.assertEqual(self.adapter["request"]["requests_per_tick"], 1)
+        self.assertEqual(OUTCOME_ADAPTER_ID, self.adapter["adapter_id"])
+        self.assertEqual("openapi.okx.com", self.adapter["request"]["host"])
+        self.assertTrue(
+            self.adapter["request"]["exact_url"].startswith(
+                "https://openapi.okx.com/"
+            )
+        )
         self.assertFalse(self.adapter["semantic_boundary"]["stop_trigger_is_fill"])
         self.assertFalse(self.adapter["executable"])
         analysis = self.clock["analysis_clock"]
@@ -104,6 +116,30 @@ class V32RuntimeSupportContractTests(unittest.TestCase):
         extra = self_digest(extra, OUTCOME_ADAPTER_DIGEST_FIELD)
         with self.assertRaises(V32RuntimeSupportContractError):
             verify_v32_public_outcome_adapter_contract_v1(extra)
+
+    def test_sealed_failed_www_v1_adapter_is_read_only_legacy_evidence(self) -> None:
+        project = Path(__file__).resolve().parents[1]
+        paths = (
+            project / ".runtime/v32/qualification/support/outcome-adapter.json",
+            project
+            / ".runtime/v32/qualifications/"
+            "v32-qualification-btcusdt-20260808t220933z/"
+            "support/outcome-adapter.json",
+        )
+        if not all(path.is_file() for path in paths):
+            self.skipTest("sealed failed qualification is not present")
+        for path in paths:
+            with self.subTest(path=path):
+                legacy = load_json_strict(path)
+                self.assertEqual(
+                    legacy[OUTCOME_ADAPTER_DIGEST_FIELD],
+                    verify_v32_public_outcome_adapter_contract_v1(legacy),
+                )
+        forged = deepcopy(load_json_strict(paths[-1]))
+        forged["run_scope_id"] = "v32-other-target"
+        forged = self_digest(forged, OUTCOME_ADAPTER_DIGEST_FIELD)
+        with self.assertRaises(V32RuntimeSupportContractError):
+            verify_v32_public_outcome_adapter_contract_v1(forged)
 
     def test_production_clock_factory_has_no_injection_surface(self) -> None:
         self.assertEqual(0, len(inspect.signature(build_v32_system_clock_v1).parameters))

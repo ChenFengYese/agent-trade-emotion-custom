@@ -930,7 +930,7 @@ class V32OutcomeTickRuntimeTests(unittest.TestCase):
             (
                 "redirect",
                 CapturePort(
-                    final_url="https://www.okx.com/api/v5/public/time"
+                    final_url="https://openapi.okx.com/api/v5/public/time"
                 ),
                 "RESPONSE_IDENTITY_STRUCTURAL_FAILURE",
             ),
