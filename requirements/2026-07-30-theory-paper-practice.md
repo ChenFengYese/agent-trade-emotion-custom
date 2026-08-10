@@ -35,8 +35,11 @@
 | 已完成 | 分层本地验证：source partial-prefix 仅一次网络；local-analysis 8/8；Supervisor/cycle 25/25；prospective runtime 28/28；read-status 4/4；非整刻四时钟经真实两阶段 Agent 后到 Supervisor READY；expiry 新实例重载零第二写/网络。 |
 | 已完成 | 提交前静态边界：34 个变更 Python 文件均可解析，`git diff --check` 通过，未发现冲突标记、凭据或正向账户/订单/可执行交易开关；用户副本保持 `63,676` bytes、SHA-256=`91ce66f9a17e98ec8989d16f0a4c8133644001c8d2b500cea6dc88f9eb156b3c` 且不进入 staging。本次提交用于冻结该 release slice。 |
 | 已完成 | 提交 `f881e2ca4f11378f1ce610261aec3117c4a31270` 的正式门在第一套 V3.2 discovery 后失败关闭：`816` tests、`18` errors、`3` failures。21 个表象已归并为三项旧回归漂移并以 4 个测试文件最小修复：source admitted/cutoff 顺序、cycle-zero SOURCE_READY 夹具、closure `194→196` 及两个新增关键路径显式可达。对应聚焦 `25` 项通过；生产代码零改动，原 exact pair 永久不重试。 |
-| 进行中 | 显式提交上述回归治理，并以全新 exact pair 运行一次 write-once 双 suite。 |
-| 未开始 | 非授权 transport smoke、fresh qualification、target Cycle 1。 |
+| 已完成 | 回归治理已提交为 `065d4addd9a2cf6e58cbc1efb1e0db8b9538432e`；全新 exact pair `v32-qualification-btcusdt-20260810t134909z` / `v32-prospective-btcusdt-20260810t134909z` 的 write-once 双 suite 均通过：V3.2 `816/816`、全 Theory `1583/1583`，零网络，aggregate digest=`b8a6da79da8989bfda9c4cbd3eeb9ce7adc1219349811ca55a485e0ee09b6a96`。 |
+| 已完成 | 标准系统网络栈的一次性非授权 transport smoke：`GET https://openapi.okx.com/api/v5/public/time`，单请求、无重试、无凭据、HTTP 200；该结果只证明当时公开路由可达。 |
+| 已完成（失败关闭） | 上述 qualification 完成 Phase-A、唯一 PUBLIC_SOURCE、Proposal 请求/领取/交付和 Selection 请求；Selection 领取时 CURRENT_CODEX 总窗口已过期，controller revision `4 / FAILED_CLOSED`，failure digest=`3e6912a49fa31cd1f92406a78223b2cbcbd33369bf1fadc92c6d2bcf285c69b2`。该 exact pair 永久不重试、不复用；未创建 target authority、genesis、cycle 或 outcome monitor。 |
+| 进行中 | 按真实耗时纠正操作路径而非放宽合同：pre-proposal=`95.010892s <= 120s`、middle=`85.437411s <= 90s`；本次 proposal request→delivery=`433.385141s > 180s`，是主因。下一 fresh pair 必须在 claim 前准备好确定的生成/提交路径，claim 后不得再做仓库探索；Proposal 与 Selection 各自在原阶段预算内单次交付。 |
+| 未开始 | 新 exact pair 的 qualification、target Cycle 1 与固定 outcome monitor。 |
 | 受阻 | 无人工阻塞。人工数据不是 baseline 前置条件；可选 FRED key、Google Trends/CFTC 文件只能在 importer 与 revision reader 完成后接入未来 cycle。 |
 
 ### 需求变更记录
@@ -48,6 +51,7 @@
 - 2026-08-10：提交前静态边界完成；本次只冻结 Phase 1 最小修复及相邻回归，不修改理论，不纳入用户副本，不创建 qualification/target，也不访问网络、账户或订单。提交后的唯一下一门是 write-once 双 suite。
 - 2026-08-10：新 exact pair `v32-qualification-btcusdt-20260810t131414z` / `v32-prospective-btcusdt-20260810t131414z` 只调用一次 post-commit runner；第一套 `V32_FULL_DISCOVERY` 在 `816` tests 后以 `18 errors / 3 failures` 写入永久失败收据，未运行第二套、未 prepare/advance、未联网、未创建 target。该 pair 不重试。修复范围限于把已变更合同同步到遗漏的旧回归夹具与精确 closure 断言；若聚焦复现显示生产错误，再单独扩大，不逐测试打补丁。
 - 2026-08-10：失败收据独立复核确认 21 个表象只有三项共同根因，没有该收据直接证明的生产语义缺陷。最小同步后 source replay `14/14`、cycle-zero `4/4`、closure `5/5`、actual-capability 精确失败方法 `2/2` 通过；closure 同时显式要求 `v32_outcome_window_expiry.py` 与 `v32_read_only_status.py` 可达，避免只更新魔法计数。
+- 2026-08-10：提交 `065d4ad` 的第二个 exact pair 完成两套正式回归和单请求 OKX transport smoke，但 CURRENT_CODEX qualification 在 Selection claim 前永久失败关闭。耐久时序显示 reservation→proposal request=`95.010892s`、proposal request→claim=`60.644029s`、claim→proposal delivery=`372.741112s`、proposal delivery→selection request=`85.437411s`；Selection 入队时总预算只剩 `46.166556s`。本次不修改理论、不扩大 `660s`、不后移 reservation，也不把 qualification PASS 冒充 target；下一批次先消除领取后的人工探索和重复工具往返，以原 `120/180/90/180/90` 阶段预算验证真实快速交付。
 
 完整设计入口：`V3_2_RUNTIME_REPAIR_AND_SIMPLIFICATION_PLAN_2026-08-10.md`。
 
