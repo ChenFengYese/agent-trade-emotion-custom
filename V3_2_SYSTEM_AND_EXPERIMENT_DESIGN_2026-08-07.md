@@ -1,10 +1,12 @@
 # V3.2 动态进攻系统与实验设计
 
-状态：`SEVENTH_QUALIFICATION_EXPIRED_TERMINAL / V3_2_6_FIVE_TRAP_HARDENING_CANDIDATE / NO_TARGET_AUTHORITY / NO_TARGET_RUN / NO_OUTCOME`
+状态：`RUNTIME_REPAIR_DESIGN_FROZEN / IMPLEMENTATION_NOT_STARTED / NO_TARGET_AUTHORITY / NO_TARGET_RUN / NO_OUTCOME`
+
+> 2026-08-10 当前工程裁决：正式实验继续暂停。只读生产链复核发现 source/analysis decision 时序倒置、精确 outcome horizon 与整刻格点冲突、过宽限期 schedule 无耐久终态三个 target P0，以及 strategy revision reader 静默为空的 P1。后续不再扩写本文件的理论/系统范围，统一按 [V3.2 运行时修复、简化与实验恢复计划](V3_2_RUNTIME_REPAIR_AND_SIMPLIFICATION_PLAN_2026-08-10.md) 实施一个窄旁路切片；在非整刻组合测试、单次全量回归、标准网络 smoke 与 fresh qualification 通过前，不得创建 target。
 
 版本语义：正式 authority/schema 兼容字段仍为 `theory_version=3.2.1`；`V3_2_6_FIVE_TRAP_HARDENING_CANDIDATE` 只是该语义族内尚待提交和资格冻结的文档/实现修订状态。
 
-日期：2026-08-10（第七资格过期后修订候选）
+日期：2026-08-10（运行时简化计划冻结）
 
 需求入口：`requirements/2026-07-30-theory-paper-practice.md`
 

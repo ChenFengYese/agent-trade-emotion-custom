@@ -1,5 +1,46 @@
 # 理论演化、系统修复与实验实践需求记录
 
+## 2026-08-10 当前主线：先简化运行时，再恢复 V3.2 实验
+
+### 用户最终需要的交付结果
+
+在不修改 V3.2 理论基线、不扩大交易权限的前提下，先形成一份可执行、低耦合、低重复成本的运行时修复方案；随后只实施能让唯一 `BTC-USDT-SWAP`、公开数据、local、non-executable 前瞻实验真实走通的最小切片。任何外部数据或网络缺口必须及时停止无效尝试，明确告知人工获取方法、免费合法来源和不可替代边界。
+
+### 验收标准
+
+1. 正式实验前关闭三个已证实的 target P0：source/decision 时序倒置、任意秒决策与 outcome 监测格点冲突、过宽限期 schedule 无耐久终态而永久重选。
+2. 生产组合测试必须使用非整刻真实时钟并分离四个时刻：source cutoff、实际 admitted_at、permit_opened_at、由 selection compile receipt 封存的 decision_sealed_at；15m outcome 从 decision_sealed_at 起保留精确 elapsed horizon，过期 outcome 零网络且只封存一次 coverage loss，进程重载后不重复写入或联网。
+3. Presentation 不再拥有业务校验和跨 store 状态机；Application 只通过窄端口调用现有 collector/store/mailbox。第一阶段不新建事件总线、插件 SDK、双存储平台或全仓迁移。
+4. 显式接入 strategy revision reader；无人工/修订输入时写入 typed `NO_REVISION_INPUT/UNKNOWN`，不得以静默空列表冒充“没有缺口”。
+5. 增加只读 status 入口，直接返回当前边界、下一合法动作、Agent 阶段、outcome due/expiry；不得以盲目轮询或重复调用推进状态。
+6. 本地开发验证分层运行，不在每个局部修改后跑全量。为避免本轮再扩大 qualification 协议，修复提交仍只执行一次现有 write-once 双 suite 正式门；测试 ID 分区去重作为 Cycle 1 后的独立严格超集迁移，不与三个 P0 同批实现。
+7. 新代码提交后先做一次非授权、标准系统网络栈的真实 transport smoke；失败即停止并报告。只有本地组合链、transport smoke、fresh qualification 全部通过后才可创建 target run。
+8. 理论继续允许 Agent 动态新增、削弱、替换和到期假说，选择多、空、中性、混沌、WAIT 或条件 probe；硬限制只保留事实时间、权限隔离、单写者/幂等耐久性和研究风险上限。
+9. source 在 Agent attempt 前过旧可终止 prepared source 并重新准备；selection compile 后才发现过旧必须 `SOURCE_STALE_AFTER_AGENT / FAILED_CLOSED`，不得自动重采、重跑或消费第二次 Agent attempt。
+
+### 当前范围与明确不做
+
+- 当前范围：修复/简化计划、三个 P0、一个 P1（显式 revision input）、只读状态、分层本地测试、一次现有正式双 suite 门、一次 fresh qualification 和随后唯一 target Cycle 1。
+- 当前不做：再次修改 V3.2 理论、概率校准结论、成本后收益结论、跨 regime 泛化结论、portfolio/reentry 实际执行、paper/live/账户/订单/凭据/资金、通用事件总线、通用插件平台、全仓一次性迁移。
+- 旧 V3.1、s3、E0/E0B 和八份失败/过期 V3.2 qualification 继续永久封存，不恢复、不修补、不复用身份。
+
+### 当前主要任务与状态
+
+| 状态 | 任务 |
+|---|---|
+| 已完成 | 只读映射 target 主链、三项 P0、P1、巨石模块、冻结闭包和测试重复成本；形成最小 strangler（旁路替换）方案。 |
+| 已完成 | commit `9f5dba41fefd3759810af305b23865998110552a` 的一次性旧门回归：V3.2 `785/785`、全 Theory `1552/1552` PASS、零网络；总历时约 59m53s。该收据只证明旧提交，不得进入新资格。 |
+| 已完成 | 完整修复设计已冻结到 `V3_2_RUNTIME_REPAIR_AND_SIMPLIFICATION_PLAN_2026-08-10.md`，并同步系统入口和实施日志。 |
+| 未开始 | 实施修复、分层测试、新提交、一次现有正式双 suite 门、非授权 transport smoke、fresh qualification、target Cycle 1。 |
+| 受阻 | 无人工阻塞。人工数据不是 baseline 前置条件；可选 FRED key、Google Trends/CFTC 文件只能在 importer 与 revision reader 完成后接入未来 cycle。 |
+
+### 需求变更记录
+
+- 2026-08-10：用户要求停止以资格运行充当调试器，先完整设计；减少层层耦合和重复验证；外部设施连续失败时停止、人工协助或换方向；理论在正式实验前保持宽松和 Agent 自主。
+- 2026-08-10：正式实验继续暂停。已启动但尚未进入 qualification 的 post-commit runner 自然完成后被隔离为旧提交测试事实；没有调用 prepare/advance/finalize，没有创建 target authority、target genesis、cycle 或 outcome monitor。
+
+完整设计入口：`V3_2_RUNTIME_REPAIR_AND_SIMPLIFICATION_PLAN_2026-08-10.md`。
+
 2026-08-10 第八资格并发故障与新增 P0 验收：提交 `cd011ad1aee9c0e3ea995746ce2eec51ddbef3ca` 的固定 post-commit V3.2 `779/779` 与全 Theory Paper `1546/1546` 均 write-once PASS、零网络调用；第八 exact pair `v32-qualification-btcusdt-20260810t063618z` / `v32-prospective-btcusdt-20260810t063618z` 完成 Phase-A、PUBLIC_SOURCE 唯一 attempt 与 CURRENT_CODEX reservation 后，调用端把超过单次工具 yield 的仍在运行 materializer 误判为已完成并发起第二次 `advance`。两个进程缺少 qualification-wide composition owner：后发进程先封存 `V32_QUALIFICATION_MATERIAL_BURST_BOUNDARY_INVALID`，先发进程随后又写入 proposal mailbox，最终使 failure receipt 的 `material_predecessor_count=14` / 空 mailbox inventory 与实际 `proposal_input`、request/checkpoint 前缀不一致，full replay 报 `V32_ACTUAL_MATERIAL_FAILURE_PREDECESSORS_INVALID`。该 pair 永久失败且不得重试、推进、修补、删除或重签；未发生 Agent claim/delivery、monitor、target authority/genesis/cycle/outcome。新增验收：所有 qualification `advance / Agent claim / Agent submit / finalize` 必须共享一个 run-scoped、跨线程且跨进程的 composition guard；并发第二调用只能在同一锁后看到首调用的完整 durable 边界，不能与 material/mailbox/controller CAS 交错，不能生成不自洽 failure evidence。修复后须以并发回归、完整双回归和新提交证明，再使用全新第九 pair；第八 pair加入永久 tombstone。
 
 2026-08-10 第八事故修复候选收口：四个 Phase-A 后公开写入口现共享 qualification identity 级线程锁与 OS 排他锁；锁位于每个运行根之外的既有 ignored sibling namespace，锁前仅验证词法根组件，锁后才完整重放 namespace 与 authority。第八 pair 已成为第七个 `FAILED_CLOSED` identity，连同第七资格的 `EXPIRED_TERMINAL` 共八组永久 tombstone；其 Q0–Q8 原 subject 可逐项只读验证，但完整 runtime replay 必须继续以 `V32_ACTUAL_MATERIAL_FAILURE_PREDECESSORS_INVALID` 拒绝。最终候选回归为 V3.2 `785/785 PASS / 1596.369s`、全 Theory Paper `1552/1552 PASS / 1886.760s`；在显式提交与全新第九 pair 产生前，仍不得声称 Current Codex、monitor 或 target 已资格化。

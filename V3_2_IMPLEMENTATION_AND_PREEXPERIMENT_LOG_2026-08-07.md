@@ -1,10 +1,12 @@
 # V3.2 实施、故障修复与实验前日志
 
-状态：`EIGHTH_QUALIFICATION_FAILED_CLOSED / V3_2_6_COMPOSITION_GUARD_COMMIT_CANDIDATE / NO_TARGET_AUTHORITY / NO_TARGET_RUN / NO_OUTCOME`
+状态：`COMMIT_9F5DBA4_BASELINE / RUNTIME_REPAIR_DESIGN_FROZEN / IMPLEMENTATION_NOT_STARTED / NO_TARGET_AUTHORITY / NO_TARGET_RUN / NO_OUTCOME`
 
-版本语义：正式 authority/schema 兼容字段仍为 `theory_version=3.2.1`；`V3_2_6_COMPOSITION_GUARD_COMMIT_CANDIDATE` 是同一语义族内尚待新提交与资格冻结的修订标签。
+> 2026-08-10 当前续接：composition guard 候选已提交为 `9f5dba41fefd3759810af305b23865998110552a`。该提交的一次性旧门回归已完成：V3.2 `785/785 PASS / 1647.290s`，全 Theory `1552/1552 PASS / 1944.495s`，零网络；由于全量套件包含 V3.2，约 59m53s 的双执行被确认是重复成本。此收据只作为旧提交事实封存，不调用 prepare/advance/finalize，不创建 qualification authority 或 target。三个新发现的 target P0 与简化方案见 [V3.2 运行时修复、简化与实验恢复计划](V3_2_RUNTIME_REPAIR_AND_SIMPLIFICATION_PLAN_2026-08-10.md)。
 
-日期：2026-08-10（第八资格并发失败后的单写者修订候选）
+版本语义：正式 authority/schema 兼容字段仍为 `theory_version=3.2.1`；commit `9f5dba4` 只关闭 qualification composition 并发问题，尚未包含当前 target P0 修复。
+
+日期：2026-08-10（单写者提交后、target P0 修复设计冻结）
 
 需求入口：`requirements/2026-07-30-theory-paper-practice.md`
 
