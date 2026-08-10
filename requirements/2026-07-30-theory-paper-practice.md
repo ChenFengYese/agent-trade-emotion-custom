@@ -38,7 +38,8 @@
 | 已完成 | 回归治理已提交为 `065d4addd9a2cf6e58cbc1efb1e0db8b9538432e`；全新 exact pair `v32-qualification-btcusdt-20260810t134909z` / `v32-prospective-btcusdt-20260810t134909z` 的 write-once 双 suite 均通过：V3.2 `816/816`、全 Theory `1583/1583`，零网络，aggregate digest=`b8a6da79da8989bfda9c4cbd3eeb9ce7adc1219349811ca55a485e0ee09b6a96`。 |
 | 已完成 | 标准系统网络栈的一次性非授权 transport smoke：`GET https://openapi.okx.com/api/v5/public/time`，单请求、无重试、无凭据、HTTP 200；该结果只证明当时公开路由可达。 |
 | 已完成（失败关闭） | 上述 qualification 完成 Phase-A、唯一 PUBLIC_SOURCE、Proposal 请求/领取/交付和 Selection 请求；Selection 领取时 CURRENT_CODEX 总窗口已过期，controller revision `4 / FAILED_CLOSED`，failure digest=`3e6912a49fa31cd1f92406a78223b2cbcbd33369bf1fadc92c6d2bcf285c69b2`。该 exact pair 永久不重试、不复用；未创建 target authority、genesis、cycle 或 outcome monitor。 |
-| 进行中 | 按真实耗时纠正操作路径而非放宽合同：pre-proposal=`95.010892s <= 120s`、middle=`85.437411s <= 90s`；本次 proposal request→delivery=`433.385141s > 180s`，是主因。下一 fresh pair 必须在 claim 前准备好确定的生成/提交路径，claim 后不得再做仓库探索；Proposal 与 Selection 各自在原阶段预算内单次交付。 |
+| 已完成（Phase-A 失败） | 新提交 `44fab8a6978656c0b2c91e4c0e7a611808920403` 的 exact pair `v32-qualification-btcusdt-20260810t151431z` / `v32-prospective-btcusdt-20260810t151431z` 完成 write-once 双门：V3.2 `816/816`、全 Theory `1583/1583`、零网络；随后 prepare 在写入任何 qualification runtime/authority 前以 `V32_LIFECYCLE_CHRONOLOGY_INVALID` 停止。sealed Phase-A intent 中 `manifest_created_at == qualification_gate_evaluated_at == 2026-08-10T16:15:42.648507Z`，违反既有严格 `<` 合同；该 pair 永久不重试、不改 intent。 |
+| 已完成 | Phase-A/Phase-B 的两处 write-once 时钟生成已改为有界重读真实 System UTC，精确保持原 `<=`/`<` 语义链；无法前进时在持久化前失败关闭。未合成 `+1µs`、未放宽 chronology、未改全局时钟或旧 intent。近期三个已永久终止 exact pair 已纳入现有静态 tombstone；已有 Q0–Q8 工件的 CURRENT_CODEX 过期 pair 同时精确登记九份原历史摘要，保留“可审计、不可重启”。时钟/恢复模块 `31/31` 与墓碑/重入/历史回放聚焦回归 `3/3` 通过。 |
 | 未开始 | 新 exact pair 的 qualification、target Cycle 1 与固定 outcome monitor。 |
 | 受阻 | 无人工阻塞。人工数据不是 baseline 前置条件；可选 FRED key、Google Trends/CFTC 文件只能在 importer 与 revision reader 完成后接入未来 cycle。 |
 
@@ -52,6 +53,7 @@
 - 2026-08-10：新 exact pair `v32-qualification-btcusdt-20260810t131414z` / `v32-prospective-btcusdt-20260810t131414z` 只调用一次 post-commit runner；第一套 `V32_FULL_DISCOVERY` 在 `816` tests 后以 `18 errors / 3 failures` 写入永久失败收据，未运行第二套、未 prepare/advance、未联网、未创建 target。该 pair 不重试。修复范围限于把已变更合同同步到遗漏的旧回归夹具与精确 closure 断言；若聚焦复现显示生产错误，再单独扩大，不逐测试打补丁。
 - 2026-08-10：失败收据独立复核确认 21 个表象只有三项共同根因，没有该收据直接证明的生产语义缺陷。最小同步后 source replay `14/14`、cycle-zero `4/4`、closure `5/5`、actual-capability 精确失败方法 `2/2` 通过；closure 同时显式要求 `v32_outcome_window_expiry.py` 与 `v32_read_only_status.py` 可达，避免只更新魔法计数。
 - 2026-08-10：提交 `065d4ad` 的第二个 exact pair 完成两套正式回归和单请求 OKX transport smoke，但 CURRENT_CODEX qualification 在 Selection claim 前永久失败关闭。耐久时序显示 reservation→proposal request=`95.010892s`、proposal request→claim=`60.644029s`、claim→proposal delivery=`372.741112s`、proposal delivery→selection request=`85.437411s`；Selection 入队时总预算只剩 `46.166556s`。本次不修改理论、不扩大 `660s`、不后移 reservation，也不把 qualification PASS 冒充 target；下一批次先消除领取后的人工探索和重复工具往返，以原 `120/180/90/180/90` 阶段预算验证真实快速交付。
+- 2026-08-11：第三个 exact pair 的双门通过后，Phase-A 真实 System UTC 在两个连续语义阶段返回同一微秒，导致 `manifest_created_at < qualification_gate_evaluated_at` 严格门失败。fresh trace 完成时间早于 workspace observation，其他时序均合法；未创建 qualification runtime、authority、source attempt、Agent 或 target。同族裸取钟还出现在 Phase-B 的 `retired_at < target_gate_evaluated_at`，因此用一个窄 helper 在两个生成点按原语义链有界重读真实时钟；不重试该 pair，不修改 chronology 合同、全局时钟或旧 intent。
 
 完整设计入口：`V3_2_RUNTIME_REPAIR_AND_SIMPLIFICATION_PLAN_2026-08-10.md`。
 

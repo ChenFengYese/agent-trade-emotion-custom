@@ -148,6 +148,169 @@ def fresh_trace_receipt(paths: tuple[str, ...]) -> dict:
     )
 
 
+class V32QualificationCompositionClockTests(unittest.TestCase):
+    def test_phase_a_uses_a_real_later_read_for_the_strict_gate_edge(self):
+        observed = [
+            "2026-08-10T16:15:42.648501Z",
+            "2026-08-10T16:15:42.648503Z",
+            "2026-08-10T16:15:42.648505Z",
+            "2026-08-10T16:15:42.648506Z",
+            "2026-08-10T16:15:42.648507Z",
+            "2026-08-10T16:15:42.648507Z",
+            "2026-08-10T16:15:42.648508Z",
+            "2026-08-10T16:15:42.648508Z",
+            "2026-08-10T16:15:42.648509Z",
+            "2026-08-10T16:15:42.648510Z",
+        ]
+        values = iter(observed)
+
+        result = qualification_composition._acquire_lifecycle_phase_times_v1(
+            lambda: next(values),
+            keys=qualification_composition._PHASE_A_TIME_KEYS,
+            strict_successors=frozenset(
+                {"qualification_gate_evaluated_at"}
+            ),
+            not_before="2026-08-10T16:15:42.646609Z",
+        )
+
+        self.assertEqual(
+            "2026-08-10T16:15:42.648507Z",
+            result["manifest_created_at"],
+        )
+        self.assertEqual(
+            "2026-08-10T16:15:42.648508Z",
+            result["qualification_gate_evaluated_at"],
+        )
+        self.assertEqual(
+            result["qualification_gate_evaluated_at"],
+            result["qualification_phase_evaluated_at"],
+        )
+        self.assertTrue(set(result.values()).issubset(set(observed)))
+
+    def test_phase_b_retries_only_until_the_real_strict_successor_arrives(self):
+        observed = iter(
+            [
+                "2026-08-11T00:00:01.000001Z",
+                "2026-08-11T00:00:01.000001Z",
+                "2026-08-11T00:00:01.000002Z",
+                "2026-08-11T00:00:01.000002Z",
+                "2026-08-11T00:00:01.000002Z",
+                "2026-08-11T00:00:01.000002Z",
+            ]
+        )
+
+        result = qualification_composition._acquire_lifecycle_phase_times_v1(
+            lambda: next(observed),
+            keys=qualification_composition._PHASE_B_TIME_KEYS,
+            strict_successors=frozenset({"target_gate_evaluated_at"}),
+            not_before="2026-08-11T00:00:01Z",
+        )
+
+        self.assertEqual(
+            "2026-08-11T00:00:01.000001Z", result["retired_at"]
+        )
+        self.assertEqual(
+            "2026-08-11T00:00:01.000002Z",
+            result["target_gate_evaluated_at"],
+        )
+        self.assertEqual(
+            result["target_gate_evaluated_at"],
+            result["target_authority_recorded_at"],
+        )
+
+    def test_phase_clock_can_recover_from_a_transient_backward_read(self):
+        observed = iter(
+            [
+                "2026-08-11T00:00:01.000001Z",
+                "2026-08-11T00:00:00.999999Z",
+                "2026-08-11T00:00:01.000001Z",
+            ]
+        )
+
+        result = qualification_composition._acquire_lifecycle_phase_times_v1(
+            lambda: next(observed),
+            keys=("weak_first", "weak_second"),
+            strict_successors=frozenset(),
+            not_before="2026-08-11T00:00:01Z",
+        )
+
+        self.assertEqual(
+            "2026-08-11T00:00:01.000001Z", result["weak_second"]
+        )
+
+    def test_phase_clock_fails_closed_when_real_time_never_advances(self):
+        with patch.object(
+            qualification_composition, "_PHASE_TIME_MAX_READS_PER_KEY", 3
+        ), self.assertRaisesRegex(
+            qualification_composition.V32QualificationCompositionError,
+            "V32_QUALIFICATION_PHASE_CLOCK_DID_NOT_ADVANCE",
+        ):
+            qualification_composition._acquire_lifecycle_phase_times_v1(
+                lambda: "2026-08-11T00:00:01Z",
+                keys=("strict_edge",),
+                strict_successors=frozenset({"strict_edge"}),
+                not_before="2026-08-11T00:00:01Z",
+            )
+
+    def test_phase_a_clock_failure_precedes_the_write_once_intent(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch.object(
+                qualification_composition, "PROJECT_ROOT", root
+            ), patch.object(
+                qualification_composition,
+                "_ids",
+                return_value=(TARGET_RUN, QUALIFICATION_RUN),
+            ), patch.object(
+                qualification_composition,
+                "_runtime_paths",
+                return_value={"root": RUNTIME_ROOT},
+            ), patch.object(
+                qualification_composition,
+                "secure_read_bytes",
+                return_value=None,
+            ), patch.object(
+                qualification_composition,
+                "collect_v311_fresh_process_trace_v2",
+                return_value={"completed_at": "2026-08-11T00:00:01Z"},
+            ), patch.object(
+                qualification_composition,
+                "build_v32_system_clock_v1",
+                return_value=lambda: "2026-08-11T00:00:01Z",
+            ), patch.object(
+                qualification_composition,
+                "_PHASE_TIME_MAX_READS_PER_KEY",
+                3,
+            ), patch.object(
+                qualification_composition, "secure_write_once_json"
+            ) as write_intent, self.assertRaisesRegex(
+                qualification_composition.V32QualificationCompositionError,
+                "V32_QUALIFICATION_PHASE_CLOCK_DID_NOT_ADVANCE",
+            ):
+                qualification_composition.prepare_v32_qualification_from_committed_workspace_v1(
+                    target_run_id=TARGET_RUN,
+                    qualification_run_id=QUALIFICATION_RUN,
+                )
+            write_intent.assert_not_called()
+
+    def test_phase_clock_rejects_noncanonical_or_naive_values(self):
+        for invalid in (
+            "2026-08-11T00:00:01+00:00",
+            "2026-08-11T00:00:01",
+            "not-a-time",
+        ):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(
+                qualification_composition.V32QualificationCompositionError,
+                "V32_QUALIFICATION_PHASE_CLOCK_INVALID",
+            ):
+                qualification_composition._acquire_lifecycle_phase_times_v1(
+                    lambda: invalid,
+                    keys=("weak_edge",),
+                    strict_successors=frozenset(),
+                    not_before="2026-08-11T00:00:00Z",
+                )
+
+
 class V32AuthorityLifecycleTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = TemporaryDirectory()

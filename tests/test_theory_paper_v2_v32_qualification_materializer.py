@@ -43,6 +43,8 @@ from trade_system.theory_paper_v2.domain.governance.v32_preflight_gate_subject i
 from trade_system.theory_paper_v2.domain.governance.v32_qualification_identity import (
     EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID,
     EXPIRED_V32_AGENT_WINDOW_TARGET_RUN_ID,
+    EXPIRED_V32_CURRENT_CODEX_QUALIFICATION_RUN_ID,
+    EXPIRED_V32_CURRENT_CODEX_TARGET_RUN_ID,
     FAILED_V32_CONCURRENT_MATERIALIZATION_QUALIFICATION_RUN_ID,
     FAILED_V32_CONCURRENT_MATERIALIZATION_TARGET_RUN_ID,
     FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID,
@@ -54,6 +56,10 @@ from trade_system.theory_paper_v2.domain.governance.v32_qualification_identity i
     FAILED_V32_MATERIALIZATION_TARGET_RUN_ID,
     FAILED_V32_OPENAPI_ROUTE_QUALIFICATION_RUN_ID,
     FAILED_V32_OPENAPI_ROUTE_TARGET_RUN_ID,
+    FAILED_V32_PHASE_A_CHRONOLOGY_QUALIFICATION_RUN_ID,
+    FAILED_V32_PHASE_A_CHRONOLOGY_TARGET_RUN_ID,
+    FAILED_V32_POSTCOMMIT_REGRESSION_QUALIFICATION_RUN_ID,
+    FAILED_V32_POSTCOMMIT_REGRESSION_TARGET_RUN_ID,
     FAILED_V32_QUALIFICATION_RUN_ID,
     FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID,
     FAILED_V32_PUBLIC_SOURCE_TARGET_RUN_ID,
@@ -989,7 +995,7 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                 incident_tree_before, tree_fingerprint(runtime_root)
             )
 
-    def test_terminal_identity_classes_are_disjoint_and_seventh_runtime_truth_is_unchanged(self):
+    def test_terminal_identity_classes_are_disjoint_and_runtime_truth_is_unchanged(self):
         expired_pair = (
             EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID,
             EXPIRED_V32_AGENT_WINDOW_TARGET_RUN_ID,
@@ -998,8 +1004,22 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
             FAILED_V32_CONCURRENT_MATERIALIZATION_QUALIFICATION_RUN_ID,
             FAILED_V32_CONCURRENT_MATERIALIZATION_TARGET_RUN_ID,
         )
-        self.assertEqual(7, len(FAILED_V32_QUALIFICATION_IDENTITY_PAIRS))
-        self.assertEqual(1, len(EXPIRED_V32_QUALIFICATION_IDENTITY_PAIRS))
+        latest_terminal_pairs = {
+            (
+                FAILED_V32_POSTCOMMIT_REGRESSION_QUALIFICATION_RUN_ID,
+                FAILED_V32_POSTCOMMIT_REGRESSION_TARGET_RUN_ID,
+            ),
+            (
+                EXPIRED_V32_CURRENT_CODEX_QUALIFICATION_RUN_ID,
+                EXPIRED_V32_CURRENT_CODEX_TARGET_RUN_ID,
+            ),
+            (
+                FAILED_V32_PHASE_A_CHRONOLOGY_QUALIFICATION_RUN_ID,
+                FAILED_V32_PHASE_A_CHRONOLOGY_TARGET_RUN_ID,
+            ),
+        }
+        self.assertEqual(9, len(FAILED_V32_QUALIFICATION_IDENTITY_PAIRS))
+        self.assertEqual(2, len(EXPIRED_V32_QUALIFICATION_IDENTITY_PAIRS))
         self.assertTrue(
             FAILED_V32_QUALIFICATION_IDENTITY_PAIRS.isdisjoint(
                 EXPIRED_V32_QUALIFICATION_IDENTITY_PAIRS
@@ -1011,13 +1031,24 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
             HISTORICAL_TERMINAL_V32_QUALIFICATION_IDENTITY_PAIRS,
         )
         self.assertEqual(
-            8, len(HISTORICAL_TERMINAL_V32_QUALIFICATION_IDENTITY_PAIRS)
+            11, len(HISTORICAL_TERMINAL_V32_QUALIFICATION_IDENTITY_PAIRS)
         )
         self.assertIn(expired_pair, EXPIRED_V32_QUALIFICATION_IDENTITY_PAIRS)
         self.assertIn(
             failed_concurrent_pair,
             FAILED_V32_QUALIFICATION_IDENTITY_PAIRS,
         )
+        self.assertTrue(
+            latest_terminal_pairs.issubset(
+                HISTORICAL_TERMINAL_V32_QUALIFICATION_IDENTITY_PAIRS
+            )
+        )
+        for qualification, target in latest_terminal_pairs:
+            with self.subTest(qualification=qualification), self.assertRaisesRegex(
+                qualification_composition.V32QualificationCompositionError,
+                "RUN_ID_TOMBSTONED",
+            ):
+                qualification_composition._ids(target, qualification)
         self.assertFalse(
             is_exact_failed_v32_qualification_preflight_identity_v1(
                 profile=FAILED_V32_QUALIFICATION_PREFLIGHT_PROFILE,

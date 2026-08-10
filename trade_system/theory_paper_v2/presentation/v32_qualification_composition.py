@@ -8,9 +8,10 @@ registries are selected inside this composition root.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 import secrets
-from typing import Any, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from ..application.v32_actual_capability_qualification_controller import (
     LocalV32ActualCapabilityQualificationControllerStore,
@@ -143,6 +144,69 @@ _PHASE_A_TIME_KEYS = (
     "qualification_authorization_issued_at",
     "qualification_authority_recorded_at",
 )
+_PHASE_B_TIME_KEYS = (
+    "retired_at",
+    "target_gate_evaluated_at",
+    "target_phase_evaluated_at",
+    "target_authorization_issued_at",
+    "target_authority_recorded_at",
+)
+_PHASE_TIME_MAX_READS_PER_KEY = 4096
+
+
+def _phase_clock_moment_v1(value: Any) -> datetime:
+    if not isinstance(value, str) or not value:
+        raise V32QualificationCompositionError(
+            "V32_QUALIFICATION_PHASE_CLOCK_INVALID"
+        )
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise V32QualificationCompositionError(
+            "V32_QUALIFICATION_PHASE_CLOCK_INVALID"
+        ) from exc
+    if (
+        parsed.tzinfo is None
+        or parsed.astimezone(UTC).isoformat().replace("+00:00", "Z") != value
+    ):
+        raise V32QualificationCompositionError(
+            "V32_QUALIFICATION_PHASE_CLOCK_INVALID"
+        )
+    return parsed.astimezone(UTC)
+
+
+def _acquire_lifecycle_phase_times_v1(
+    clock: Callable[[], str],
+    *,
+    keys: Sequence[str],
+    strict_successors: frozenset[str],
+    not_before: str,
+) -> dict[str, str]:
+    """Read a real UTC plan satisfying the lifecycle's existing order.
+
+    The system wall clock is allowed to return the same microsecond twice or
+    to move backwards.  Neither condition may be normalized into a synthetic
+    future timestamp.  Instead, this pre-persistence helper performs bounded
+    fresh reads and fails closed if the real clock cannot satisfy the exact
+    weak/strict chronology.
+    """
+
+    previous = _phase_clock_moment_v1(not_before)
+    acquired: dict[str, str] = {}
+    for key in keys:
+        strict = key in strict_successors
+        for _ in range(_PHASE_TIME_MAX_READS_PER_KEY):
+            value = clock()
+            moment = _phase_clock_moment_v1(value)
+            if moment > previous or (not strict and moment == previous):
+                acquired[key] = value
+                previous = moment
+                break
+        else:
+            raise V32QualificationCompositionError(
+                "V32_QUALIFICATION_PHASE_CLOCK_DID_NOT_ADVANCE"
+            )
+    return acquired
 
 
 def _ids(target_run_id: str, qualification_run_id: str) -> tuple[str, str]:
@@ -663,7 +727,14 @@ def prepare_v32_qualification_from_committed_workspace_v1(
                 production_root_paths=PRODUCTION_ROOT_PATHS,
             )
             clock = build_v32_system_clock_v1()
-            times = {key: clock() for key in _PHASE_A_TIME_KEYS}
+            times = _acquire_lifecycle_phase_times_v1(
+                clock,
+                keys=_PHASE_A_TIME_KEYS,
+                strict_successors=frozenset(
+                    {"qualification_gate_evaluated_at"}
+                ),
+                not_before=str(fresh_process_trace["completed_at"]),
+            )
             intent = self_digest(
                 {
                     "schema_id": _PHASE_A_INTENT_SCHEMA_ID,
@@ -1349,13 +1420,6 @@ def _finalize_v32_target_authority_from_completed_qualification_unguarded_v1(
         raise V32QualificationCompositionError(
             "V32_QUALIFICATION_COMPLETE_CONTROLLER_REQUIRED"
         )
-    keys = (
-        "retired_at",
-        "target_gate_evaluated_at",
-        "target_phase_evaluated_at",
-        "target_authorization_issued_at",
-        "target_authority_recorded_at",
-    )
     times = load_v32_target_finalization_phase_times_if_started(
         project_root=PROJECT_ROOT,
         runtime_root_relative_ref=paths["root"],
@@ -1368,7 +1432,12 @@ def _finalize_v32_target_authority_from_completed_qualification_unguarded_v1(
     )
     if times is None:
         clock = build_v32_system_clock_v1()
-        times = {key: clock() for key in keys}
+        times = _acquire_lifecycle_phase_times_v1(
+            clock,
+            keys=_PHASE_B_TIME_KEYS,
+            strict_successors=frozenset({"target_gate_evaluated_at"}),
+            not_before=str(controller["updated_at"]),
+        )
     result = finalize_v32_target_authority(
         project_root=PROJECT_ROOT,
         runtime_root_relative_ref=paths["root"],
