@@ -1,6 +1,6 @@
 # V3.2 运行时修复、简化与实验恢复计划
 
-状态：DESIGN_FROZEN / IMPLEMENTATION_RELEASE_READY / EXPERIMENT_PAUSED_AWAITING_POSTCOMMIT_GATE
+状态：DESIGN_FROZEN / POSTCOMMIT_FIXTURE_DRIFT_CLOSED / EXPERIMENT_PAUSED_AWAITING_NEW_COMMIT_AND_GATE
 
 日期：2026-08-10
 
@@ -555,13 +555,14 @@ Cycle 1 后可另立 receipt v2 迁移。它必须是 v1 的严格超集，完�
 - 已关闭随后暴露的同族缺口：active permit 的 registry/permit 损坏耐久失败关闭、跨 grace 后网络前阻断、FAILED_CLOSED 在损坏 registry 前幂等短路、`SOURCE_STALE_AFTER_AGENT` typed owner，以及 aggregate-commit 后进程重启恢复。
 - 分层本地验证已覆盖真实两阶段 Agent、四时钟严格顺序、非整刻 selection sealed time、Supervisor READY、48-row 容量投影、零第二网络/写入和 mutable-head 双读。慢速 local-analysis 最近一次完整为 8/8 PASS；正式全量门尚未运行。
 - 提交前静态边界已完成：34 个变更 Python 文件可解析，diff 格式与敏感正向能力扫描通过，用户副本字节和 SHA-256 不变且明确排除在提交之外。
+- 第一次 post-commit pair 已永久失败关闭且未进入 qualification。`18 errors / 3 failures` 归并为三项遗漏旧夹具/闭包断言；仅修改 4 个测试文件后对应聚焦 25 项通过，生产代码没有再次变更。
 
 尚未完成：
 
-- 提交后的 write-once 正式双 suite；
+- 回归治理小提交及新的 write-once 正式双 suite；
 - 标准系统网络栈的一次 transport smoke；
 - fresh qualification；
 - target authority、target genesis、Cycle 1 或 outcome monitor；
 - 市场预测增量、概率校准、成本后收益和跨 regime 泛化评价。
 
-推荐唯一下一步：以本提交冻结 Phase 1 release slice；随后只运行一次 write-once 正式双 suite 和一次标准系统 transport smoke。两者都通过才创建 fresh qualification；在此之前不修改理论，也不要求用户获取数据。
+推荐唯一下一步：提交已通过聚焦验证的 4 文件回归治理，再用全新 exact pair 运行一次 write-once 双 suite。通过后才做标准系统 transport smoke 和 fresh qualification；在此之前不修改理论，也不要求用户获取数据。

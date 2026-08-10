@@ -64,6 +64,24 @@ class EmptyMailbox:
 
 
 class NoopAnalysisPort:
+    def load_durable_prepared_source(
+        self, *, run_id, cycle_index, supervisor_checkpoint
+    ):
+        del supervisor_checkpoint
+        return {
+            "run_id": run_id,
+            "cycle_index": cycle_index,
+            "source_cutoff_at": "2026-08-08T10:01:00Z",
+            "admitted_at": "2026-08-08T10:01:10Z",
+            "replayed_at": "2026-08-08T10:01:20Z",
+            "source_qualification_digest": "1" * 64,
+            "source_admission_digest": "2" * 64,
+            "durable_source_replay_receipt_digest": "3" * 64,
+        }
+
+    def prepare_cycle_source(self, **_kwargs):
+        raise AssertionError("durable prepared source must be consumed")
+
     def load_durable_analysis_completion(self, *, permit):
         return None
 

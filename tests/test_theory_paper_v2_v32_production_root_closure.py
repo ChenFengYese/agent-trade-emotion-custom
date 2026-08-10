@@ -35,6 +35,7 @@ REQUIRED_REACHABLE_V32_PATHS = frozenset(
         "trade_system/theory_paper_v2/domain/governance/v311_fresh_process_trace_v2.py",
         "trade_system/theory_paper_v2/domain/v32_current_root_agent_mailbox.py",
         "trade_system/theory_paper_v2/domain/v32_dynamic_research.py",
+        "trade_system/theory_paper_v2/domain/v32_outcome_window_expiry.py",
         "trade_system/theory_paper_v2/domain/v32_qualification_monitor_probe.py",
         "trade_system/theory_paper_v2/domain/v32_timeframe_cache.py",
         "trade_system/theory_paper_v2/infrastructure/authority/v32_actual_capability_attempt_ports.py",
@@ -53,6 +54,7 @@ REQUIRED_REACHABLE_V32_PATHS = frozenset(
         "trade_system/theory_paper_v2/infrastructure/v32_public_market_graph_projection.py",
         "trade_system/theory_paper_v2/infrastructure/v32_public_https_route.py",
         "trade_system/theory_paper_v2/infrastructure/v32_recovery_supervision_store.py",
+        "trade_system/theory_paper_v2/infrastructure/v32_read_only_status.py",
         "trade_system/theory_paper_v2/infrastructure/v32_terminal_seal_store.py",
     }
 )
@@ -243,8 +245,8 @@ class V32ProductionRootClosureTests(unittest.TestCase):
             trace_paths=PRODUCTION_ROOT_PATHS,
         )
         self.assertEqual(43, len(PRODUCTION_ROOT_PATHS))
-        self.assertEqual(194, len(closure))
-        self.assertEqual(194, len(bindings))
+        self.assertEqual(196, len(closure))
+        self.assertEqual(196, len(bindings))
         self.assertEqual(closure, tuple(bindings))
         self.assertTrue(REQUIRED_REACHABLE_V32_PATHS.issubset(closure))
         self.assertTrue(

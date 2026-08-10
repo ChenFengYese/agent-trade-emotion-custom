@@ -184,7 +184,7 @@ class PublicSourceAttempt:
             run_id=authority["run_id"],
             cycle_index=1,
             decision_time=collected.formal_qualification["decision_time"],
-            admitted_at=iso(base + timedelta(seconds=5, microseconds=500_000)),
+            admitted_at=iso(base + timedelta(seconds=6, microseconds=500_000)),
         )
         compose_and_persist_v32_durable_source_replay_receipt(
             public_evidence_verifier=V32InfrastructurePublicEvidenceVerifier(),

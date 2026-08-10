@@ -144,7 +144,7 @@ class V32DurableSourceReplayTests(unittest.TestCase):
             cycle_index=1,
             decision_time=collected.formal_qualification["decision_time"],
             admitted_at=ts(
-                BASE + timedelta(seconds=5, microseconds=500_000)
+                BASE + timedelta(seconds=6, microseconds=500_000)
             ),
         )
 

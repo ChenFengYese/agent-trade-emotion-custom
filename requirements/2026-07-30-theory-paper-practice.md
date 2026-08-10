@@ -34,7 +34,9 @@
 | 已完成 | 三个原始 P0、revision-input P1 与只读 status 候选实现；并关闭 active permit registry/permit 损坏、跨 grace 网络闸门、terminal reload、typed post-Agent stale 与 aggregate crash-reload 等同族缺口。 |
 | 已完成 | 分层本地验证：source partial-prefix 仅一次网络；local-analysis 8/8；Supervisor/cycle 25/25；prospective runtime 28/28；read-status 4/4；非整刻四时钟经真实两阶段 Agent 后到 Supervisor READY；expiry 新实例重载零第二写/网络。 |
 | 已完成 | 提交前静态边界：34 个变更 Python 文件均可解析，`git diff --check` 通过，未发现冲突标记、凭据或正向账户/订单/可执行交易开关；用户副本保持 `63,676` bytes、SHA-256=`91ce66f9a17e98ec8989d16f0a4c8133644001c8d2b500cea6dc88f9eb156b3c` 且不进入 staging。本次提交用于冻结该 release slice。 |
-| 未开始 | 提交后一次现有正式双 suite 门、非授权 transport smoke、fresh qualification、target Cycle 1。 |
+| 已完成 | 提交 `f881e2ca4f11378f1ce610261aec3117c4a31270` 的正式门在第一套 V3.2 discovery 后失败关闭：`816` tests、`18` errors、`3` failures。21 个表象已归并为三项旧回归漂移并以 4 个测试文件最小修复：source admitted/cutoff 顺序、cycle-zero SOURCE_READY 夹具、closure `194→196` 及两个新增关键路径显式可达。对应聚焦 `25` 项通过；生产代码零改动，原 exact pair 永久不重试。 |
+| 进行中 | 显式提交上述回归治理，并以全新 exact pair 运行一次 write-once 双 suite。 |
+| 未开始 | 非授权 transport smoke、fresh qualification、target Cycle 1。 |
 | 受阻 | 无人工阻塞。人工数据不是 baseline 前置条件；可选 FRED key、Google Trends/CFTC 文件只能在 importer 与 revision reader 完成后接入未来 cycle。 |
 
 ### 需求变更记录
@@ -44,6 +46,8 @@
 - 2026-08-10：实现复核发现第一版候选又把 qualification、admission、replay 拆成三次外部 wake，五分钟 cadence 会在第四次开 permit 前耗尽 900 秒 freshness；同时 Supervisor 仍要求 successor schedule decision 等于 legacy source cutoff。修复收敛为一个 SOURCE_READY bounded burst，并对 admission v1/v2 显式分派 legacy/source-cutoff 与 successor/decision-sealed 时钟。没有采用同 cycle 自动重采：现有 admission 路径按 cycle 固定且 write-once，加入多代 source 身份会扩张整条 acceptance/continuity/runtime closure；Phase 1 对罕见的长中断 stale prefix 保持零 Agent、零第二网络失败关闭，未来只有真实实验证明高频发生时才设计 generation successor。
 - 2026-08-10：Phase 1 候选完成分层验证。Outcome expiry 使用一个聚合 typed terminal，而非复制 intent/receipt/batch 第二套框架；48 个 expiry row 的共享材料投影约 126 KB，与现有 cycle-2 packet 粗合并约 458 KB，低于 1 MiB。active permit 若损坏、跨宽限期或绑定 registry 损坏，均在网络前一次失败关闭；后续 wake 在读取损坏 registry 前返回既有终态。read-status 不实例化会落锁的 stores，而是双读所有 mutable heads，变化即 `BUSY_UNSTABLE`。正式实验仍未开始。
 - 2026-08-10：提交前静态边界完成；本次只冻结 Phase 1 最小修复及相邻回归，不修改理论，不纳入用户副本，不创建 qualification/target，也不访问网络、账户或订单。提交后的唯一下一门是 write-once 双 suite。
+- 2026-08-10：新 exact pair `v32-qualification-btcusdt-20260810t131414z` / `v32-prospective-btcusdt-20260810t131414z` 只调用一次 post-commit runner；第一套 `V32_FULL_DISCOVERY` 在 `816` tests 后以 `18 errors / 3 failures` 写入永久失败收据，未运行第二套、未 prepare/advance、未联网、未创建 target。该 pair 不重试。修复范围限于把已变更合同同步到遗漏的旧回归夹具与精确 closure 断言；若聚焦复现显示生产错误，再单独扩大，不逐测试打补丁。
+- 2026-08-10：失败收据独立复核确认 21 个表象只有三项共同根因，没有该收据直接证明的生产语义缺陷。最小同步后 source replay `14/14`、cycle-zero `4/4`、closure `5/5`、actual-capability 精确失败方法 `2/2` 通过；closure 同时显式要求 `v32_outcome_window_expiry.py` 与 `v32_read_only_status.py` 可达，避免只更新魔法计数。
 
 完整设计入口：`V3_2_RUNTIME_REPAIR_AND_SIMPLIFICATION_PLAN_2026-08-10.md`。
 
