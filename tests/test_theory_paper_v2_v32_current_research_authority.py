@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import copy
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import hashlib
 from pathlib import Path
 import subprocess
@@ -64,6 +64,7 @@ from trade_system.theory_paper_v2.domain.governance.v32_postcommit_regression im
 from trade_system.theory_paper_v2.domain.governance.v32_preflight_gate_subject import (
     DIGEST_FIELD as PREFLIGHT_SUBJECT_DIGEST_FIELD,
     EXPIRED_AGENT_WINDOW_SUBJECT_DIGESTS,
+    FAILED_CONCURRENT_MATERIALIZATION_SUBJECT_DIGESTS,
     FAILED_CONTEXT_CAPACITY_SUBJECT_DIGESTS,
     FAILED_FUNDING_TIME_SUBJECT_DIGESTS,
     FAILED_MATERIALIZATION_SUBJECT_DIGESTS,
@@ -79,6 +80,8 @@ from trade_system.theory_paper_v2.domain.governance.v32_preflight_gate_subject i
 from trade_system.theory_paper_v2.domain.governance.v32_qualification_identity import (
     EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID,
     EXPIRED_V32_AGENT_WINDOW_TARGET_RUN_ID,
+    FAILED_V32_CONCURRENT_MATERIALIZATION_QUALIFICATION_RUN_ID,
+    FAILED_V32_CONCURRENT_MATERIALIZATION_TARGET_RUN_ID,
     FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID,
     FAILED_V32_CONTEXT_CAPACITY_TARGET_RUN_ID,
     FAILED_V32_FUNDING_TIME_QUALIFICATION_RUN_ID,
@@ -1397,6 +1400,13 @@ class V32CurrentResearchAuthorityTests(unittest.TestCase):
                         ),
                     )
                 )
+                stack.enter_context(
+                    patch.object(
+                        qualification_composition,
+                        "_qualification_composition_guard_v1",
+                        return_value=nullcontext(),
+                    )
+                )
                 side_effects = {
                     name: stack.enter_context(
                         patch.object(qualification_composition, name)
@@ -1571,6 +1581,11 @@ class V32CurrentResearchAuthorityTests(unittest.TestCase):
                 EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID,
                 EXPIRED_V32_AGENT_WINDOW_TARGET_RUN_ID,
                 EXPIRED_AGENT_WINDOW_SUBJECT_DIGESTS,
+            ),
+            (
+                FAILED_V32_CONCURRENT_MATERIALIZATION_QUALIFICATION_RUN_ID,
+                FAILED_V32_CONCURRENT_MATERIALIZATION_TARGET_RUN_ID,
+                FAILED_CONCURRENT_MATERIALIZATION_SUBJECT_DIGESTS,
             ),
         ):
             historical_root = (

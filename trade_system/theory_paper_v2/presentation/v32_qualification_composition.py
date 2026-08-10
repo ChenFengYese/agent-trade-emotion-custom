@@ -7,9 +7,10 @@ registries are selected inside this composition root.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from pathlib import Path
 import secrets
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
 from ..application.v32_actual_capability_qualification_controller import (
     LocalV32ActualCapabilityQualificationControllerStore,
@@ -58,6 +59,7 @@ from ..infrastructure.authority.v32_qualification_runtime_namespace import (
     RUNTIME_BASE,
     V32QualificationRuntimeNamespaceError,
     assert_v32_qualification_runtime_namespace_v1,
+    assert_v32_qualification_runtime_root_components_v1,
     build_v32_qualification_runtime_paths_v1,
 )
 from ..infrastructure.authority.v32_qualification_materializer import (
@@ -93,6 +95,7 @@ from ..infrastructure.v32_public_https_route import (
     V32_PUBLIC_HTTPS_ROUTE_POLICY_ID,
 )
 from ..infrastructure.v32_runtime_clock import build_v32_system_clock_v1
+from ..v32_durable_json import ensure_directory_tree, exclusive_lock_file
 
 
 class V32QualificationCompositionError(ValueError):
@@ -126,6 +129,7 @@ _PUBLIC_HTTPS_LOCALIZATION_ADAPTER = {
     "changes_authority_boundary": False,
 }
 _PHASE_A_INTENT_BASE = ".runtime/v32/qualification-phase-a-intents"
+_QUALIFICATION_COMPOSITION_LOCK_BASE = f"{RUNTIME_BASE}/.composition-locks"
 _PHASE_A_INTENT_SCHEMA_ID = "theory_paper_v32_phase_a_materialization_intent_v1"
 _PHASE_A_INTENT_DIGEST_FIELD = "phase_a_materialization_intent_digest"
 _PHASE_A_TIME_KEYS = (
@@ -169,6 +173,65 @@ def _assert_namespace(qualification_run_id: str) -> dict[str, str]:
         )
     except V32QualificationRuntimeNamespaceError as exc:
         raise V32QualificationCompositionError(str(exc)) from exc
+
+
+@contextmanager
+def _qualification_composition_guard_v1(
+    qualification_run_id: str,
+) -> Iterator[None]:
+    """Serialize every post-Phase-A live mutation across processes.
+
+    Material, mailbox and controller stores have deliberately separate local
+    CAS locks.  Without one outer owner, two long-running composition calls
+    can each pass their own replay and then interleave those otherwise valid
+    store mutations.  The guard lives outside every scanned evidence prefix
+    so it cannot be mistaken for material, mailbox or failure evidence.
+    """
+
+    try:
+        assert_v32_qualification_runtime_root_components_v1(
+            project_root=PROJECT_ROOT,
+            qualification_run_id=qualification_run_id,
+        )
+    except V32QualificationRuntimeNamespaceError as exc:
+        raise V32QualificationCompositionError(str(exc)) from exc
+    lock_path = PROJECT_ROOT.joinpath(
+        *_QUALIFICATION_COMPOSITION_LOCK_BASE.split("/")
+    ).joinpath(f"{qualification_run_id}.lock")
+    try:
+        ensure_directory_tree(lock_path.parent)
+        lock_manager = exclusive_lock_file(lock_path)
+        lock_manager.__enter__()
+    except (OSError, TypeError, ValueError) as exc:
+        raise V32QualificationCompositionError(
+            "V32_QUALIFICATION_COMPOSITION_GUARD_FAILED"
+        ) from exc
+    try:
+        # Recheck after waiting: a caller that blocked behind another process
+        # must begin from the complete successor it published.
+        _assert_namespace(qualification_run_id)
+        yield
+    except BaseException as primary:
+        try:
+            lock_manager.__exit__(
+                type(primary), primary, primary.__traceback__
+            )
+        except BaseException as cleanup_error:
+            try:
+                primary.add_note(
+                    "V32_QUALIFICATION_COMPOSITION_GUARD_RELEASE_FAILED:"
+                    f"{type(cleanup_error).__name__}"
+                )
+            except (AttributeError, TypeError):
+                pass
+        raise
+    else:
+        try:
+            lock_manager.__exit__(None, None, None)
+        except (OSError, TypeError, ValueError) as exc:
+            raise V32QualificationCompositionError(
+                "V32_QUALIFICATION_COMPOSITION_GUARD_FAILED"
+            ) from exc
 
 
 _V32_QUALIFICATION_APPEND_ONLY_MATERIAL_BOUNDARIES = frozenset(
@@ -684,7 +747,7 @@ def run_v32_postcommit_regressions_for_qualification_once_v1(
         raise V32QualificationCompositionError(str(exc)) from exc
 
 
-def advance_v32_qualification_once_v1(
+def _advance_v32_qualification_once_unguarded_v1(
     *, target_run_id: str, qualification_run_id: str
 ) -> Mapping[str, Any]:
     """Advance one controller/probe boundary and a bounded material substage burst."""
@@ -943,7 +1006,7 @@ def advance_v32_qualification_once_v1(
     return result
 
 
-def read_and_claim_v32_qualification_agent_request_v1(
+def _read_and_claim_v32_qualification_agent_request_unguarded_v1(
     *, target_run_id: str, qualification_run_id: str
 ) -> Mapping[str, Any]:
     """Claim the sole currently queued canonical packet for current Codex."""
@@ -1088,7 +1151,7 @@ def read_and_claim_v32_qualification_agent_request_v1(
     return result
 
 
-def submit_v32_qualification_agent_delivery_v1(
+def _submit_v32_qualification_agent_delivery_unguarded_v1(
     *,
     target_run_id: str,
     qualification_run_id: str,
@@ -1262,7 +1325,7 @@ def submit_v32_qualification_agent_delivery_v1(
     return result
 
 
-def finalize_v32_target_authority_from_completed_qualification_v1(
+def _finalize_v32_target_authority_from_completed_qualification_unguarded_v1(
     *, target_run_id: str, qualification_run_id: str
 ) -> Mapping[str, Any]:
     """Retire one COMPLETE qualification through the fixed per-ID namespace."""
@@ -1319,6 +1382,72 @@ def finalize_v32_target_authority_from_completed_qualification_v1(
     )
     _assert_namespace(qualification)
     return result
+
+
+def advance_v32_qualification_once_v1(
+    *, target_run_id: str, qualification_run_id: str
+) -> Mapping[str, Any]:
+    """Advance one qualification wake under its sole composition owner."""
+
+    target, qualification = _ids(target_run_id, qualification_run_id)
+    with _qualification_composition_guard_v1(qualification):
+        return _advance_v32_qualification_once_unguarded_v1(
+            target_run_id=target,
+            qualification_run_id=qualification,
+        )
+
+
+def read_and_claim_v32_qualification_agent_request_v1(
+    *, target_run_id: str, qualification_run_id: str
+) -> Mapping[str, Any]:
+    """Claim the sole Agent request under the same composition owner."""
+
+    target, qualification = _ids(target_run_id, qualification_run_id)
+    with _qualification_composition_guard_v1(qualification):
+        return _read_and_claim_v32_qualification_agent_request_unguarded_v1(
+            target_run_id=target,
+            qualification_run_id=qualification,
+        )
+
+
+def submit_v32_qualification_agent_delivery_v1(
+    *,
+    target_run_id: str,
+    qualification_run_id: str,
+    stage: str,
+    expected_request_digest: str,
+    expected_current_codex_presentation_digest: str,
+    payload_utf8: str,
+) -> Mapping[str, Any]:
+    """Submit one Agent delivery under the same composition owner."""
+
+    target, qualification = _ids(target_run_id, qualification_run_id)
+    with _qualification_composition_guard_v1(qualification):
+        return _submit_v32_qualification_agent_delivery_unguarded_v1(
+            target_run_id=target,
+            qualification_run_id=qualification,
+            stage=stage,
+            expected_request_digest=expected_request_digest,
+            expected_current_codex_presentation_digest=(
+                expected_current_codex_presentation_digest
+            ),
+            payload_utf8=payload_utf8,
+        )
+
+
+def finalize_v32_target_authority_from_completed_qualification_v1(
+    *, target_run_id: str, qualification_run_id: str
+) -> Mapping[str, Any]:
+    """Finalize one COMPLETE qualification under its composition owner."""
+
+    target, qualification = _ids(target_run_id, qualification_run_id)
+    with _qualification_composition_guard_v1(qualification):
+        return (
+            _finalize_v32_target_authority_from_completed_qualification_unguarded_v1(
+                target_run_id=target,
+                qualification_run_id=qualification,
+            )
+        )
 
 
 __all__ = [

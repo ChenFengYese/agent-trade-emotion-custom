@@ -43,6 +43,8 @@ from trade_system.theory_paper_v2.domain.governance.v32_preflight_gate_subject i
 from trade_system.theory_paper_v2.domain.governance.v32_qualification_identity import (
     EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID,
     EXPIRED_V32_AGENT_WINDOW_TARGET_RUN_ID,
+    FAILED_V32_CONCURRENT_MATERIALIZATION_QUALIFICATION_RUN_ID,
+    FAILED_V32_CONCURRENT_MATERIALIZATION_TARGET_RUN_ID,
     FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID,
     FAILED_V32_CONTEXT_CAPACITY_TARGET_RUN_ID,
     FAILED_V32_FUNDING_TIME_QUALIFICATION_RUN_ID,
@@ -609,6 +611,18 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                 "v32-new-qualification",
             ),
             (
+                FAILED_V32_CONCURRENT_MATERIALIZATION_TARGET_RUN_ID,
+                "v32-new-qualification",
+            ),
+            (
+                "v32-new-target",
+                FAILED_V32_CONCURRENT_MATERIALIZATION_QUALIFICATION_RUN_ID,
+            ),
+            (
+                FAILED_V32_CONCURRENT_MATERIALIZATION_QUALIFICATION_RUN_ID,
+                "v32-new-qualification",
+            ),
+            (
                 EXPIRED_V32_AGENT_WINDOW_TARGET_RUN_ID,
                 "v32-new-qualification",
             ),
@@ -670,6 +684,10 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                 qualification_composition,
                 "_runtime_paths",
                 side_effect=AssertionError("tombstone must precede runtime access"),
+            ), patch.object(
+                qualification_composition,
+                "_qualification_composition_guard_v1",
+                side_effect=AssertionError("tombstone must precede guard access"),
             ):
                 for call in calls:
                     with self.subTest(call=call), self.assertRaisesRegex(
@@ -702,6 +720,10 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
             qualification_composition,
             "_runtime_paths",
             side_effect=AssertionError("tombstone must precede runtime access"),
+        ), patch.object(
+            qualification_composition,
+            "_qualification_composition_guard_v1",
+            side_effect=AssertionError("tombstone must precede guard access"),
         ):
             calls = (
                 lambda: qualification_composition.prepare_v32_qualification_from_committed_workspace_v1(
@@ -759,6 +781,10 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
             qualification_composition,
             "_runtime_paths",
             side_effect=AssertionError("tombstone must precede runtime access"),
+        ), patch.object(
+            qualification_composition,
+            "_qualification_composition_guard_v1",
+            side_effect=AssertionError("tombstone must precede guard access"),
         ):
             calls = (
                 lambda: qualification_composition.prepare_v32_qualification_from_committed_workspace_v1(
@@ -842,12 +868,137 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                     ):
                         call()
 
+    def test_eighth_concurrent_failure_identity_is_tombstoned_before_any_live_api(self):
+        runtime_root = (
+            Path(__file__).resolve().parents[1]
+            / ".runtime/v32/qualifications"
+            / FAILED_V32_CONCURRENT_MATERIALIZATION_QUALIFICATION_RUN_ID
+        )
+        incident_tree_before = (
+            tree_fingerprint(runtime_root) if runtime_root.is_dir() else None
+        )
+        with patch.object(
+            qualification_composition,
+            "_runtime_paths",
+            side_effect=AssertionError("tombstone must precede runtime access"),
+        ), patch.object(
+            qualification_composition,
+            "_qualification_composition_guard_v1",
+            side_effect=AssertionError("tombstone must precede guard access"),
+        ):
+            calls = (
+                lambda: qualification_composition.prepare_v32_qualification_from_committed_workspace_v1(
+                    target_run_id=FAILED_V32_CONCURRENT_MATERIALIZATION_TARGET_RUN_ID,
+                    qualification_run_id=FAILED_V32_CONCURRENT_MATERIALIZATION_QUALIFICATION_RUN_ID,
+                ),
+                lambda: qualification_composition.run_v32_postcommit_regressions_for_qualification_once_v1(
+                    target_run_id=FAILED_V32_CONCURRENT_MATERIALIZATION_TARGET_RUN_ID,
+                    qualification_run_id=FAILED_V32_CONCURRENT_MATERIALIZATION_QUALIFICATION_RUN_ID,
+                ),
+                lambda: qualification_composition.advance_v32_qualification_once_v1(
+                    target_run_id=FAILED_V32_CONCURRENT_MATERIALIZATION_TARGET_RUN_ID,
+                    qualification_run_id=FAILED_V32_CONCURRENT_MATERIALIZATION_QUALIFICATION_RUN_ID,
+                ),
+                lambda: qualification_composition.read_and_claim_v32_qualification_agent_request_v1(
+                    target_run_id=FAILED_V32_CONCURRENT_MATERIALIZATION_TARGET_RUN_ID,
+                    qualification_run_id=FAILED_V32_CONCURRENT_MATERIALIZATION_QUALIFICATION_RUN_ID,
+                ),
+                lambda: qualification_composition.submit_v32_qualification_agent_delivery_v1(
+                    target_run_id=FAILED_V32_CONCURRENT_MATERIALIZATION_TARGET_RUN_ID,
+                    qualification_run_id=FAILED_V32_CONCURRENT_MATERIALIZATION_QUALIFICATION_RUN_ID,
+                    stage="PROPOSAL",
+                    expected_request_digest="a" * 64,
+                    expected_current_codex_presentation_digest="b" * 64,
+                    payload_utf8="{}",
+                ),
+                lambda: qualification_composition.finalize_v32_target_authority_from_completed_qualification_v1(
+                    target_run_id=FAILED_V32_CONCURRENT_MATERIALIZATION_TARGET_RUN_ID,
+                    qualification_run_id=FAILED_V32_CONCURRENT_MATERIALIZATION_QUALIFICATION_RUN_ID,
+                ),
+            )
+            for call in calls:
+                with self.subTest(call=call), self.assertRaisesRegex(
+                    qualification_composition.V32QualificationCompositionError,
+                    "RUN_ID_TOMBSTONED",
+                ):
+                    call()
+
+        with patch.object(
+            target_run_composition,
+            "load_v32_current_research_authority",
+            side_effect=AssertionError("tombstone must precede authority access"),
+        ):
+            for call in (
+                target_run_composition.replay_v32_target_run_from_current_authority_v1,
+                target_run_composition.seal_v32_cycle_zero_qualification_audit_v1,
+                target_run_composition.initialize_v32_target_run_from_current_authority_v1,
+            ):
+                with self.subTest(target_call=call), self.assertRaisesRegex(
+                    target_run_composition.V32TargetRunCompositionError,
+                    "RUN_ID_TOMBSTONED",
+                ):
+                    call(
+                        project_root=Path("/definitely-not-accessed"),
+                        expected_run_id=FAILED_V32_CONCURRENT_MATERIALIZATION_TARGET_RUN_ID,
+                    )
+
+        if runtime_root.is_dir():
+            controller_paths = sorted(
+                (runtime_root / "controller/checkpoints").glob("*.json")
+            )
+            self.assertTrue(controller_paths)
+            controller = json.loads(
+                controller_paths[-1].read_text(encoding="utf-8")
+            )
+            failure = json.loads(
+                (
+                    runtime_root / "controller/materialization-failure.json"
+                ).read_text(encoding="utf-8")
+            )
+            self.assertEqual(4, controller["revision"])
+            self.assertEqual("FAILED_CLOSED", controller["status"])
+            self.assertEqual(
+                "MATERIALIZATION_FAILED:CURRENT_CODEX:"
+                "V32_QUALIFICATION_MATERIAL_BURST_BOUNDARY_INVALID",
+                controller["failure_code"],
+            )
+            self.assertEqual(
+                ["V32_QUALIFICATION_MATERIAL_BURST_BOUNDARY_INVALID"],
+                failure["failure_codes"],
+            )
+            self.assertFalse(failure["retry_allowed"])
+            self.assertEqual(14, failure["material_predecessor_count"])
+            self.assertEqual([], failure["mailbox_prefix_bindings"])
+            actual_roles = sorted(
+                (
+                    runtime_root
+                    / "material/v32-qualification-material-v1/roles"
+                ).glob("*.json")
+            )
+            self.assertEqual(15, len(actual_roles))
+            self.assertIn("proposal_input", {path.stem for path in actual_roles})
+            mailbox_cycle = (
+                runtime_root
+                / "mailbox/v32-current-root-agent-mailbox-v1/cycles/0001"
+            )
+            self.assertTrue((mailbox_cycle / "checkpoint.json").is_file())
+            self.assertTrue(
+                (mailbox_cycle / "proposal/request.json").is_file()
+            )
+            self.assertEqual(
+                incident_tree_before, tree_fingerprint(runtime_root)
+            )
+
     def test_terminal_identity_classes_are_disjoint_and_seventh_runtime_truth_is_unchanged(self):
         expired_pair = (
             EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID,
             EXPIRED_V32_AGENT_WINDOW_TARGET_RUN_ID,
         )
-        self.assertEqual(6, len(FAILED_V32_QUALIFICATION_IDENTITY_PAIRS))
+        failed_concurrent_pair = (
+            FAILED_V32_CONCURRENT_MATERIALIZATION_QUALIFICATION_RUN_ID,
+            FAILED_V32_CONCURRENT_MATERIALIZATION_TARGET_RUN_ID,
+        )
+        self.assertEqual(7, len(FAILED_V32_QUALIFICATION_IDENTITY_PAIRS))
         self.assertEqual(1, len(EXPIRED_V32_QUALIFICATION_IDENTITY_PAIRS))
         self.assertTrue(
             FAILED_V32_QUALIFICATION_IDENTITY_PAIRS.isdisjoint(
@@ -859,7 +1010,14 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
             | EXPIRED_V32_QUALIFICATION_IDENTITY_PAIRS,
             HISTORICAL_TERMINAL_V32_QUALIFICATION_IDENTITY_PAIRS,
         )
+        self.assertEqual(
+            8, len(HISTORICAL_TERMINAL_V32_QUALIFICATION_IDENTITY_PAIRS)
+        )
         self.assertIn(expired_pair, EXPIRED_V32_QUALIFICATION_IDENTITY_PAIRS)
+        self.assertIn(
+            failed_concurrent_pair,
+            FAILED_V32_QUALIFICATION_IDENTITY_PAIRS,
+        )
         self.assertFalse(
             is_exact_failed_v32_qualification_preflight_identity_v1(
                 profile=FAILED_V32_QUALIFICATION_PREFLIGHT_PROFILE,
@@ -915,6 +1073,7 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
         for qualification_run_id in (
             FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID,
             EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID,
+            FAILED_V32_CONCURRENT_MATERIALIZATION_QUALIFICATION_RUN_ID,
         ):
             with self.subTest(
                 qualification_run_id=qualification_run_id
@@ -1031,6 +1190,10 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
             qualification_composition,
             "_ids",
             return_value=(target, qualification),
+        ), patch.object(
+            qualification_composition,
+            "_qualification_composition_guard_v1",
+            return_value=nullcontext(),
         ), patch.object(
             qualification_composition,
             "_load_authority",
@@ -1304,6 +1467,10 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
             ),
         ), patch.object(
             qualification_composition,
+            "_qualification_composition_guard_v1",
+            return_value=nullcontext(),
+        ), patch.object(
+            qualification_composition,
             "_assert_namespace",
             return_value=paths,
         ), patch.object(
@@ -1454,6 +1621,10 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
             ),
         ), patch.object(
             qualification_composition,
+            "_qualification_composition_guard_v1",
+            return_value=nullcontext(),
+        ), patch.object(
+            qualification_composition,
             "_replay_controller_before_agent_v1",
             side_effect=terminal,
         ) as replay, patch.object(
@@ -1535,6 +1706,10 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                 {"v32_experiment_contract_digest": "d" * 64},
                 paths,
             ),
+        ), patch.object(
+            qualification_composition,
+            "_qualification_composition_guard_v1",
+            return_value=nullcontext(),
         ), patch.object(
             qualification_composition,
             "build_v32_system_clock_v1",
@@ -1690,6 +1865,10 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
             ),
         ), patch.object(
             qualification_composition,
+            "_qualification_composition_guard_v1",
+            return_value=nullcontext(),
+        ), patch.object(
+            qualification_composition,
             "_replay_controller_before_agent_v1",
             return_value=(controller, evidence),
         ), patch.object(
@@ -1833,8 +2012,13 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                     "verify_v32_current_codex_attempt_time_v1",
                 ),
                 patch.object(qualification_composition, "_assert_namespace"),
+                patch.object(
+                    qualification_composition,
+                    "assert_v32_qualification_runtime_root_components_v1",
+                    return_value={},
+                ),
             )
-            with common_patches[0], common_patches[1], common_patches[2], common_patches[3], common_patches[4], patch.object(
+            with common_patches[0], common_patches[1], common_patches[2], common_patches[3], common_patches[4], common_patches[5], patch.object(
                 qualification_composition,
                 "build_v32_system_clock_v1",
                 return_value=lambda: "2026-08-07T00:16:20Z",
@@ -1877,8 +2061,13 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                     "verify_v32_current_codex_attempt_time_v1",
                 ),
                 patch.object(qualification_composition, "_assert_namespace"),
+                patch.object(
+                    qualification_composition,
+                    "assert_v32_qualification_runtime_root_components_v1",
+                    return_value={},
+                ),
             )
-            with common_patches[0], common_patches[1], common_patches[2], common_patches[3], common_patches[4], patch.object(
+            with common_patches[0], common_patches[1], common_patches[2], common_patches[3], common_patches[4], common_patches[5], patch.object(
                 qualification_composition,
                 "build_v32_system_clock_v1",
                 side_effect=AssertionError(
@@ -2004,6 +2193,11 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                         "verify_v32_current_codex_attempt_time_v1",
                     ),
                     patch.object(qualification_composition, "_assert_namespace"),
+                    patch.object(
+                        qualification_composition,
+                        "assert_v32_qualification_runtime_root_components_v1",
+                        return_value={},
+                    ),
                 )
                 original_write = LocalV32CurrentRootAgentMailbox._write_document
 
@@ -2041,6 +2235,7 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                     common_patches[2],
                     common_patches[3],
                     common_patches[4],
+                    common_patches[5],
                     patch.object(
                         qualification_composition,
                         "build_v32_system_clock_v1",
@@ -2078,6 +2273,7 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                     common_patches[2],
                     common_patches[3],
                     common_patches[4],
+                    common_patches[5],
                     patch.object(
                         qualification_composition,
                         "build_v32_system_clock_v1",

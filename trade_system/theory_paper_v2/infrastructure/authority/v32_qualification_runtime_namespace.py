@@ -208,6 +208,33 @@ def assert_v32_qualification_runtime_namespace_v1(
     return paths
 
 
+def assert_v32_qualification_runtime_root_components_v1(
+    *, project_root: Path, qualification_run_id: Any
+) -> Mapping[str, str]:
+    """Verify the prepared lexical root without scanning its mutable tree.
+
+    This narrow pre-lock check exists so a composition contender can confirm
+    that Phase A created the exact run root before it waits on the external
+    run lock.  A complete tree replay still runs after the lock is acquired;
+    doing it before the lock would race write-once temporary publications.
+    """
+
+    project = _project_root(project_root)
+    paths = build_v32_qualification_runtime_paths_v1(qualification_run_id)
+    components = _verify_components(project, paths["root"], require_root=True)
+    runtime_root = components[-1]
+    try:
+        if runtime_root.resolve(strict=True) != runtime_root:
+            raise V32QualificationRuntimeNamespaceError(
+                "V32_QUALIFICATION_NAMESPACE_ALIAS_FORBIDDEN"
+            )
+    except (OSError, ValueError) as exc:
+        raise V32QualificationRuntimeNamespaceError(
+            "V32_QUALIFICATION_NAMESPACE_COMPONENT_INVALID"
+        ) from exc
+    return paths
+
+
 def create_v32_qualification_runtime_namespace_v1(
     *, project_root: Path, qualification_run_id: Any
 ) -> Mapping[str, str]:
@@ -328,6 +355,7 @@ __all__ = [
     "RUNTIME_BASE",
     "V32QualificationRuntimeNamespaceError",
     "assert_v32_qualification_runtime_namespace_v1",
+    "assert_v32_qualification_runtime_root_components_v1",
     "assert_v32_qualification_runtime_paths_exact_v1",
     "build_v32_qualification_runtime_paths_v1",
     "create_v32_qualification_runtime_namespace_v1",

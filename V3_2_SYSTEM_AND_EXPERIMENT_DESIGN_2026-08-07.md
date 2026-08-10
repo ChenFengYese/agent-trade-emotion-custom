@@ -775,3 +775,31 @@ proposal/selection mailbox 等待点绝不跨越；probe schedule 是独立高�
 候选可行性本身也属于 owning system，而不是 Agent 的自由叙事字段。当前实现对每个 `BLOCKED` 候选逐一复核，不再只在“多空全部归零”时检查：Domain hard gate、residual cap=`0 + exact hypothesis-source refs`、全 instrument churn 对 `OPEN_PROBE/REENTER/REVERSE` 的 `COOLDOWN/EXHAUSTED + exact failure refs`，以及 compiler 从正式 packet 独立证明的 objective-input 缺失是当前仅有合法来源。`AVAILABLE/RESET` 假冷却、自由 COST/GEOMETRY、别名、superset refs 或把新增风险量子理由用于 `HOLD/REDUCE/CLOSE` 均失败关闭。没有 typed owner 的 geometry/cost 判断仍可写入 trigger、guard、rationale 和 WAIT comparison，但不能静默删除一侧方向后放大另一侧仓位。
 
 生产外层 composition 接口的确定性夹具回归现要求两个 outer-wake 断言，而非私有 helper 或最多 80 次循环：reservation 后一次 wake 必须直达 proposal waiting，proposal delivery 后一次 wake 必须直达 selection waiting；两次均须 `burst_step_count>1`、controller revision 不越界且耗时小于 `660s`。该回归没有调用 fresh public network 或真实 Current Codex，只验证本地资格热路径；正式 qualification 和 target 仍须分别通过真实交付，以及 PIT、完整 graph dependency closure、跨周期 continuity 和 monitor 门。
+
+---
+
+## 19. 第八资格并发事故与单写者设计
+
+第八资格没有证明 Current Codex delivery。它在同一 CURRENT_CODEX reservation 下被两个 `advance` 进程交错推进：后发进程先写入材料化失败，先发进程随后完成 proposal material 与 mailbox request，导致 controller failure receipt 描述的前缀不再等于实际磁盘前缀。该 pair 永久失败；不允许以修复后的代码重放或补齐。
+
+修复后的运行拓扑为：
+
+```text
+validated exact identity
+        │
+        ├─ root-components-only precheck
+        ▼
+external per-qualification process lock
+        │
+        ├─ full namespace + authority replay
+        ├─ material / mailbox / controller / probe mutation
+        └─ publish one complete durable successor
+        ▼
+next contender replays that successor under the same lock
+```
+
+锁文件固定在 `.runtime/v32/qualifications/.composition-locks/<qualification-id>.lock`，是 qualification roots 的 sibling，不属于任一 qualification 的 material、mailbox、controller、probe 或 evidence inventory；该父目录沿用已经冻结的 qualifications 忽略边界，不会制造 workspace-freeze 的 untracked drift。锁前禁止深扫运行树，以免与首调用的 write-once 临时发布发生竞态；锁后必须完整深扫和 authority replay。四个 Phase-A 后公开写入口——`advance`、Agent request claim、Agent delivery submit、target authority finalize——都只能通过同一个 guard 到达内部实现。线程、独立进程、不同入口同时竞争时只能串行；等待者进入后必须看到首调用发布完毕的 revision，不能使用等待前快照。
+
+外部编排也增加一条同等重要的约束：命令返回 running session 时，唯一合法动作是轮询该 session；未取得原进程终态前不得再次调用相同写入口。排他锁是最后一道一致性保护，不是允许重复调用、自动重试或并发加速的许可。
+
+第八 pair 的 exact Q0–Q8 digest 加入历史只读白名单，identity 在任何 runtime、authority、网络、Agent 或 target 访问之前即 tombstone。后续新第九 pair 仍须按 commit-first → fixed post-commit receipts → Phase-A → single PUBLIC_SOURCE → single CURRENT_CODEX → fixed monitor → target authority 的原顺序运行，且每次只跨一个可审计状态边界。

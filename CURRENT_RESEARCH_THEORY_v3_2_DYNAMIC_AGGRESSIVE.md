@@ -1010,3 +1010,20 @@ V3.2 只有在以下全部完成后才能成为新实验 authority 的理论输�
 混沌/无方向状态还必须能在**没有任何 eligible risk candidate** 时完成最终 Selection。此时不得虚构多空比较，也不得因为 `WAIT` 行没有自身证据引用而让流程死锁；唯一合法理由为 `WAIT_NO_ELIGIBLE_RISK_BY_SEALED_EVALUATION`，其引用由已封存的 blocked-risk evidence、plan blocking evidence 与 regime evidence 确定性合并。若存在 eligible risk candidate，则继续使用原有的 sealed-variant dominance 论证，不能借新路径绕开动作比较。这样，“不下注方向”成为可完整封存、可重放、可被篡改测试拒绝的积极判断，而不是默认空值。
 
 第八资格只能验证上述语义能被当前 Codex 在固定窗口内耐久交付；它不等同于正式 target 的 PIT 数据准入、图依赖闭包、跨周期连续性、outcome monitor 或任何收益证据。市场预测增量、概率校准、成本后收益和跨 regime 泛化仍为 `UNKNOWN_NOT_EVALUATED`。
+
+---
+
+## 26. 第八资格事故补充：资格运行必须只有一个组合写入者
+
+提交 `cd011ad1aee9c0e3ea995746ce2eec51ddbef3ca` 已把第 25 节的五项修复落到 committed bytes；其固定 post-commit runner 得到 V3.2 `779/779`、全 Theory Paper `1546/1546` 两份 write-once PASS 收据且网络调用为零。第八资格 `v32-qualification-btcusdt-20260810t063618z` 随后完成 Phase-A、唯一 PUBLIC_SOURCE attempt 与 CURRENT_CODEX reservation，但暴露了一个独立的 P0：一个仍在运行的长 materialization 调用因外部工具提前 yield 而未被调用端继续轮询，随后第二进程又调用同一 `advance`。material、mailbox 与 controller 各自的 CAS 锁只能保护本 store，不能阻止两个 composition 跨 store 交错；最终一边封存失败，另一边又发布 proposal request，形成不可自洽的历史前缀。
+
+因此 V3.2 新增以下不可降级不变量：
+
+- 同一 qualification identity 在 Phase-A 后只能有一个 run-scoped composition owner；`advance / Agent claim / Agent submit / finalize` 必须共享同一个线程内和跨进程排他锁，不得各自只依赖子 store 锁；
+- 锁必须位于 exact qualification evidence tree 之外的 qualifications sibling lock namespace，由已经语法验证且已存在的 exact qualification root 派生。等待前只核对 lexical root components，不扫描正在变化的子树；取得锁后才完整重放 namespace、authority、Q0–Q8、support 与当前 durable successor；
+- 首调用完成前，后续调用只能等待。取得锁后必须从首调用已经完整发布的 successor 重新开始，不得沿用等待前的 checkpoint、material inventory、mailbox view 或时钟；
+- 外部工具返回 running session/yield 只表示调用仍在执行，不是无结果完成。调用端必须持续轮询原 session；不得用第二次 `advance` 作为超时、解卡或恢复手段；
+- body 的业务失败必须保留原错误身份；锁取得或正常释放失败才可归一化为 composition-guard failure。primary body failure 与 release failure 同时出现时保留 primary，并附加 release 诊断；
+- 该锁只负责 Phase-A 后的 live mutation 串行化，不把 prepare/post-commit regression 变成可重试步骤，也不改变每项 external attempt=`1/retry=false`、Agent 单次尝试或失败关闭规则。
+
+第八 qualification/target exact pair 现为第七个 durable failure pair，并与一组 `EXPIRED_TERMINAL` 共同形成八组永久 tombstone。其原 Q0–Q8 subject 可按固定 digest 逐项只读验证，但完整 runtime replay 必须继续以 `V32_ACTUAL_MATERIAL_FAILURE_PREDECESSORS_INVALID` 拒绝这棵不自洽历史；不得重试、推进、修补、删除、重签或用于 target。事故前后均未发生 Agent claim/delivery、monitor、target authority/genesis/cycle/outcome，故当前 Codex 耐久交付、固定 outcome monitor 与真实 15 分钟端到端仍为 `UNKNOWN_NOT_QUALIFIED`。只有新提交、全量回归与全新第九 pair 才能继续资格实验。

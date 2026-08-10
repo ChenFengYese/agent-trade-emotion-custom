@@ -1,10 +1,10 @@
 # V3.2 实施、故障修复与实验前日志
 
-状态：`SEVENTH_QUALIFICATION_EXPIRED_TERMINAL / V3_2_6_FIVE_TRAP_HARDENING_CANDIDATE / NO_TARGET_AUTHORITY / NO_TARGET_RUN / NO_OUTCOME`
+状态：`EIGHTH_QUALIFICATION_FAILED_CLOSED / V3_2_6_COMPOSITION_GUARD_COMMIT_CANDIDATE / NO_TARGET_AUTHORITY / NO_TARGET_RUN / NO_OUTCOME`
 
-版本语义：正式 authority/schema 兼容字段仍为 `theory_version=3.2.1`；`V3_2_6_FIVE_TRAP_HARDENING_CANDIDATE` 是同一语义族内尚待新提交与资格冻结的修订标签。
+版本语义：正式 authority/schema 兼容字段仍为 `theory_version=3.2.1`；`V3_2_6_COMPOSITION_GUARD_COMMIT_CANDIDATE` 是同一语义族内尚待新提交与资格冻结的修订标签。
 
-日期：2026-08-10（第七资格过期后修订候选）
+日期：2026-08-10（第八资格并发失败后的单写者修订候选）
 
 需求入口：`requirements/2026-07-30-theory-paper-practice.md`
 
@@ -445,3 +445,12 @@ Supervisor permit
 - **物理逃生边界**：current research 的合约/压力输入缺失由 compiler-owned `RESEARCH_REFERENCE_LOSS_BOUND_UNKNOWN` 处理；legacy `UNKNOWN_MAX_LOSS` 和权限未知只关闭未来真实执行，候选自报 `MAX_LOSS` 删除当前研究方向会被拒绝。未来 `EmergencyExecutionCapsule` 明确为 `NOT_IMPLEMENTED_NOT_QUALIFIED`，当前 read-only recovery observer 不是 execution risk supervisor。必须另行取得执行授权，并完成真实 position truth、venue-native protection、reduce-only reconciliation、fill/latency/chaos 资格与 unresolved-exposure 告警后，才可讨论实现；仍不得承诺成交或无滑点清仓。
 - **新风险证据所有权**：`ADD/REENTER/REVERSE` 和其他 eligible 新风险必须由本轮 cutoff 之后当前 PIT 可得、方向支持为正且被该 hypothesis `supporting_refs` 实际引用的新证据支撑；仅有新反证、无关新 datum、旧 evidence 或 Agent 自报引用均不得解锁。没有 fresh positive support 时走 exact `NO_NEW_CURRENT_PIT_EVIDENCE_REF`，不能生成 tranche。FACT 也必须由真实 UNKNOWN PIT datum/source UNKNOWN/具体 request/citable closure 拥有，不能用自签文本制造。
 - **当前验证边界**：五问题、typed trigger 与 lineage 聚焦=`114/114 PASS / 88.708s`；414-bar/双 Agent-stage 资格端到端修正复跑=`1/1 PASS / 279.361s`；从零完整 V3.2=`779/779 PASS / 1596.797s`；正确全口径 `test_theory_paper*.py`=`1546/1546 PASS / 1887.454s`；compileall 与 `git diff --check` 通过。第一次完整 V3.2 运行在 779 项中的唯一错误是测试本地 `boundaries` 列表未初始化，生产路径未失败；补变量后单项与全量均从零通过。exact commit/post-commit runner、fresh Current Codex、fixed monitor 与真实 15 分钟端到端仍待后续边界；预测增量、概率校准、成本后收益和跨 regime 泛化继续为 `UNKNOWN_NOT_EVALUATED`。
+
+### 10.31 commit cd011ad、第八资格并发失败与 composition owner P0
+
+- 10.30 候选已提交为 `cd011ad1aee9c0e3ea995746ce2eec51ddbef3ca`，tree=`937d5a2de67aad38d268ac1c4025ce6df80e6b42`。该提交的固定 post-commit runner 仅运行一次：V3.2 `779/779 PASS / 1586.769s`，全 Theory Paper `1546/1546 PASS / 1865.004s`，aggregate digest=`c7fb9dfb7ff6d10c6925865f694b55fde621aff940316dc100f3281fb71e4eaa`，网络调用为零。
+- 第八 exact pair=`v32-qualification-btcusdt-20260810t063618z / v32-prospective-btcusdt-20260810t063618z` 完成 Phase-A、PUBLIC_SOURCE 唯一 attempt 与 CURRENT_CODEX reservation。第一次 materialization 调用超过外部工具的初始 yield 后仍在运行，但调用端没有继续轮询原 session，而是启动第二个 `advance`。这是编排错误，同时揭示 production P0：material、mailbox、controller 的局部锁之间没有 qualification-wide composition owner。
+- 后发进程先以 `V32_QUALIFICATION_MATERIAL_BURST_BOUNDARY_INVALID` 写入 materialization failure 和 controller revision `4 / FAILED_CLOSED`；先发进程随后继续写入 `proposal_input`、mailbox checkpoint 与 proposal request。failure receipt 固定 `material_predecessor_count=14`、`mailbox_prefix_status=VERIFIED_EXACT`，已不能描述后续交错形成的真实磁盘前缀，full replay 因 `V32_ACTUAL_MATERIAL_FAILURE_PREDECESSORS_INVALID` 拒绝。该历史不能修补；Agent claim/delivery、monitor、target authority/genesis/cycle/outcome 均为零。
+- 第八 qualification/target 已加入第七个 durable failed identity pair；连同第七资格的一个 expired pair，历史终态总数为八。其原 Q0–Q8 typed subject digests 已逐项冻结到 historical verifier，确保 tombstone 后仍能按原字节只读验证，而 arbitrary self-digested replacement 继续被拒绝。
+- 修复新增一个 qualification 外部、每 identity 唯一的 composition lock：路径为 `.runtime/v32/qualifications/.composition-locks/<qualification-id>.lock`，与 qualification roots 为 sibling 并位于既有 qualifications 忽略边界内。锁前只验证 Phase-A 已创建的 lexical root components，避免深扫首进程正在发布/删除的临时对象；锁后完整重放 namespace 和 authority。`advance / claim / submit / finalize` 四入口使用同一线程锁与 OS `flock`，等待者只能从前一调用完整 successor 继续。
+- sibling-lock 版本的聚焦回归=`13/13 PASS / 20.162s`，资格材料化模块=`28/28 PASS / 504.763s`，授权全回放模块=`29/29 PASS / 26.593s`。它们实际证明 advance 与 submit 不重叠、等待方只观察 revision `1` successor、四个公开入口共享同一 guard、独立 Python 进程之间互斥、业务 ValueError 不被改写为锁错误、第八 tombstone 在 live API 前生效、真实第八 controller/failure 字节保持只读，以及第八 Q0–Q8 历史 subject 可完整验证。追加事故物理前缀断言与锁路径常量派生后，最小复核=`6/6 PASS / 0.716s`，最终完整 V3.2=`785/785 PASS / 1596.369s`，正确全口径 `test_theory_paper*.py`=`1552/1552 PASS / 1886.760s`。显式提交和全新第九 pair 仍须在后续边界完成；当前修复仍是提交前候选，绝不能用于续跑、修补或重放第八 pair。
