@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Iterator, Mapping
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -36,6 +38,7 @@ from trade_system.theory_paper_v2.infrastructure.v32_public_market_graph_project
     V32PublicMarketGraphProjectionError,
     build_v32_public_market_graph_projection_v1,
     build_v32_verified_graph_dependency_registry_v1,
+    v32_public_graph_verification_scope_v1,
     verify_v32_public_market_graph_projection_v1,
     verify_v32_verified_graph_dependency_registry_v1,
 )
@@ -46,6 +49,20 @@ from trade_system.theory_paper_v2.infrastructure.v32_public_source_collector imp
 from trade_system.theory_paper_v2.infrastructure.v32_incremental_market_graph import (
     verify_v32_market_knowledge_graph_transition,
 )
+
+
+class _StableCustomMapping(Mapping[str, object]):
+    def __init__(self, value: Mapping[str, object]) -> None:
+        self._value = value
+
+    def __getitem__(self, key: str) -> object:
+        return self._value[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._value)
+
+    def __len__(self) -> int:
+        return len(self._value)
 
 
 class V32PublicMarketGraphProjectionTests(unittest.TestCase):
@@ -332,6 +349,156 @@ class V32PublicMarketGraphProjectionTests(unittest.TestCase):
         transitioned_full_history_builder.assert_called_once_with(
             transitioned["knowledge_graph"]
         )
+
+    def test_verification_scope_reuses_one_success_only_inside_scope(self) -> None:
+        original_builder = graph_projection_module._build_evidence_dependency_closure
+        with mock.patch.object(
+            graph_projection_module,
+            "_build_evidence_dependency_closure",
+            wraps=original_builder,
+        ) as full_history_builder:
+            with v32_public_graph_verification_scope_v1():
+                verify_v32_public_market_graph_projection_v1(
+                    self.projection,
+                    analysis_bundle=self.analysis,
+                )
+                verify_v32_verified_graph_dependency_registry_v1(
+                    self.registry,
+                    graph_projection=self.projection,
+                    analysis_bundle=self.analysis,
+                )
+                self.assertEqual(full_history_builder.call_count, 1)
+
+            verify_v32_public_market_graph_projection_v1(
+                self.projection,
+                analysis_bundle=self.analysis,
+            )
+            self.assertEqual(full_history_builder.call_count, 2)
+
+    def test_verification_scope_does_not_cache_failures(self) -> None:
+        forged = deepcopy(self.projection)
+        forged["unknown_retained"] = not forged["unknown_retained"]
+        forged = self_digest(forged, GRAPH_PROJECTION_DIGEST_FIELD)
+        original_builder = graph_projection_module._build_evidence_dependency_closure
+        with mock.patch.object(
+            graph_projection_module,
+            "_build_evidence_dependency_closure",
+            wraps=original_builder,
+        ) as full_history_builder, v32_public_graph_verification_scope_v1():
+            with self.assertRaises(V32PublicMarketGraphProjectionError):
+                verify_v32_public_market_graph_projection_v1(
+                    forged,
+                    analysis_bundle=self.analysis,
+                )
+            with self.assertRaises(V32PublicMarketGraphProjectionError):
+                verify_v32_public_market_graph_projection_v1(
+                    forged,
+                    analysis_bundle=self.analysis,
+                )
+            self.assertEqual(full_history_builder.call_count, 2)
+
+    def test_verification_scope_key_and_verifier_share_strict_snapshot(
+        self,
+    ) -> None:
+        projection = deepcopy(self.projection)
+        projection_before_mutation = deepcopy(projection)
+        original_builder = graph_projection_module._build_evidence_dependency_closure
+        original_canonical_bytes = graph_projection_module.canonical_bytes
+        key_completed = False
+
+        def canonicalize_then_mutate_original(value):
+            nonlocal key_completed
+            encoded = original_canonical_bytes(value)
+            if (
+                not key_completed
+                and type(value) is dict
+                and set(value)
+                == {"document", "analysis_bundle", "previous_projection"}
+            ):
+                key_completed = True
+                projection["unknown_retained"] = not projection[
+                    "unknown_retained"
+                ]
+            return encoded
+
+        with mock.patch.object(
+            graph_projection_module,
+            "_build_evidence_dependency_closure",
+            wraps=original_builder,
+        ) as full_history_builder, v32_public_graph_verification_scope_v1(), mock.patch.object(
+            graph_projection_module,
+            "canonical_bytes",
+            side_effect=canonicalize_then_mutate_original,
+        ):
+            self.assertEqual(
+                verify_v32_public_market_graph_projection_v1(
+                    projection,
+                    analysis_bundle=self.analysis,
+                ),
+                projection_before_mutation[GRAPH_PROJECTION_DIGEST_FIELD],
+            )
+            self.assertTrue(key_completed)
+            verify_v32_public_market_graph_projection_v1(
+                projection_before_mutation,
+                analysis_bundle=self.analysis,
+            )
+            self.assertEqual(full_history_builder.call_count, 1)
+
+            with self.assertRaises(V32PublicMarketGraphProjectionError):
+                verify_v32_public_market_graph_projection_v1(
+                    projection,
+                    analysis_bundle=self.analysis,
+                )
+            with self.assertRaises(V32PublicMarketGraphProjectionError):
+                verify_v32_public_market_graph_projection_v1(
+                    projection,
+                    analysis_bundle=self.analysis,
+                )
+            # Both calls reject the caller's new content before a closure
+            # rebuild; neither can consume the cached original snapshot.
+            self.assertEqual(full_history_builder.call_count, 1)
+
+    def test_custom_mapping_is_never_memoized(self) -> None:
+        projection = _StableCustomMapping(self.projection)
+        original_builder = graph_projection_module._build_evidence_dependency_closure
+        with mock.patch.object(
+            graph_projection_module,
+            "_build_evidence_dependency_closure",
+            wraps=original_builder,
+        ) as full_history_builder, v32_public_graph_verification_scope_v1():
+            verify_v32_public_market_graph_projection_v1(
+                projection,
+                analysis_bundle=self.analysis,
+            )
+            verify_v32_public_market_graph_projection_v1(
+                projection,
+                analysis_bundle=self.analysis,
+            )
+            self.assertEqual(full_history_builder.call_count, 2)
+
+    def test_async_child_cannot_reuse_parent_verification_scope(self) -> None:
+        async def scenario() -> None:
+            async def child() -> None:
+                verify_v32_public_market_graph_projection_v1(
+                    self.projection,
+                    analysis_bundle=self.analysis,
+                )
+
+            with v32_public_graph_verification_scope_v1():
+                verify_v32_public_market_graph_projection_v1(
+                    self.projection,
+                    analysis_bundle=self.analysis,
+                )
+                await asyncio.create_task(child())
+
+        original_builder = graph_projection_module._build_evidence_dependency_closure
+        with mock.patch.object(
+            graph_projection_module,
+            "_build_evidence_dependency_closure",
+            wraps=original_builder,
+        ) as full_history_builder:
+            asyncio.run(scenario())
+            self.assertEqual(full_history_builder.call_count, 2)
 
     def test_registry_single_rebuild_still_rejects_self_resigned_closure_tamper(
         self,

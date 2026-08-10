@@ -11,7 +11,7 @@ review still produces analysis, baselines, and shadow plans only.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Mapping
 
@@ -21,7 +21,10 @@ from ..domain.contracts.canonical import (
     verify_self_digest,
 )
 from ..domain.v32_dynamic_action_plan import (
+    CURRENT_PILOT_REENTRY_WINDOW_SECONDS,
     DIGEST_FIELD as ACTION_PLAN_DIGEST_FIELD,
+    REENTRY_MAX_ATTEMPTS,
+    REENTRY_MAX_CUMULATIVE_REFERENCE_RISK,
     V32DynamicActionPlanError,
     v32_action_consumes_instrument_churn_budget_v1,
     verify_v32_dynamic_action_plan_v1,
@@ -172,6 +175,43 @@ def _state_pit_refs(state: Mapping[str, Any]) -> set[str]:
     return refs
 
 
+def _reference_tranche_failure_refs(
+    state: Mapping[str, Any], reference: Mapping[str, Any]
+) -> set[str]:
+    """Collect only typed contradiction/invalidation refs for the parent.
+
+    Generic source, support, renewal, tier-update, and zone-observation refs
+    are intentionally excluded: path relevance alone cannot prove failure.
+    """
+
+    refs: set[str] = set()
+    hypothesis_ids = set(reference["supporting_hypothesis_ids"])
+    zone_ids = set(reference["zone_ids"])
+    for hypothesis in state["hypotheses"]:
+        if hypothesis["hypothesis_id"] not in hypothesis_ids:
+            continue
+        refs.update(str(item) for item in hypothesis["opposing_refs"])
+    modifier_ids = {
+        str(modifier_id)
+        for hypothesis in state["hypotheses"]
+        if hypothesis["hypothesis_id"] in hypothesis_ids
+        for modifier_id in hypothesis["path_modifier_ids"]
+    } | {
+        str(modifier_id)
+        for zone in state["zones"]
+        if zone["zone_id"] in zone_ids
+        for modifier_id in zone["path_modifier_ids"]
+    }
+    for modifier in state["path_modifiers"]:
+        if (
+            modifier["modifier_id"] in modifier_ids
+            and modifier["status"] == "ACTIVE"
+            and modifier["effect"] == "INVALIDATES_PATH"
+        ):
+            refs.update(str(item) for item in modifier["source_refs"])
+    return refs
+
+
 def _material_market_change(
     *, previous_state: Mapping[str, Any], current_state: Mapping[str, Any]
 ) -> tuple[bool, list[str]]:
@@ -314,6 +354,7 @@ def _material_plan_signature(plan: Mapping[str, Any]) -> str:
     )
     material = {
         "reference_context": plan["reference_context"],
+        "reference_tranche_state": plan["reference_tranche_state"],
         "plan_state": plan["plan_state"],
         "selected_candidate": selected,
         "selected_tranche": selected_tranche,
@@ -381,6 +422,161 @@ def _selected_counted_reentry_reference_risk(
     return _selected_counted_instrument_churn_reference_risk(plan)
 
 
+def _selected_initial_probe_reference_risk(
+    plan: Mapping[str, Any],
+) -> tuple[Mapping[str, Any] | None, Decimal]:
+    """Identify the sole free initial probe that must arm a durable lock."""
+
+    selected = _selected_candidate(plan)
+    risk = Decimal(plan["selected_candidate_reference_risk_budget"])
+    if (
+        plan["reentry_budget_state"]["status"] == "INACTIVE"
+        and selected["action_kind"] == "OPEN_PROBE"
+        and selected["feasibility"] == "ELIGIBLE"
+        and risk > 0
+    ):
+        return selected, risk
+    return None, Decimal("0")
+
+
+def _none_reference_tranche_state() -> dict[str, Any]:
+    return {
+        "status": "NONE",
+        "tranche_id": None,
+        "direction": "NONE",
+        "entry_reference": None,
+        "protective_stop_reference": None,
+        "valid_until": None,
+        "supporting_hypothesis_ids": [],
+        "supporting_cluster_ids": [],
+        "zone_ids": [],
+    }
+
+
+def _resulting_reference_tranche_state(
+    plan: Mapping[str, Any], *, next_as_of: str | None = None
+) -> dict[str, Any]:
+    """Derive the next research-only parent from the selected sealed plan.
+
+    This is plan lineage, not a fill or position claim. OPEN_PROBE, ADD,
+    REENTER, and REVERSE promote their exact selected research tranche; HOLD
+    and REDUCE retain the current parent; CLOSE retires it.
+    """
+
+    selected = _selected_candidate(plan)
+    action = selected["action_kind"]
+    if action == "CLOSE":
+        return _none_reference_tranche_state()
+    if action in {"OPEN_PROBE", "ADD", "REENTER", "REVERSE"}:
+        selected_risk = Decimal(
+            plan["selected_candidate_reference_risk_budget"]
+        )
+        tranche = next(
+            (
+                row
+                for row in plan["risk_tranches"]
+                if row["candidate_id"] == selected["candidate_id"]
+                and row["tranche_id"] == selected["risk_tranche_id"]
+            ),
+            None,
+        )
+        if (
+            selected["feasibility"] != "ELIGIBLE"
+            or selected_risk <= 0
+            or tranche is None
+        ):
+            raise V32ActionPlanContinuityError(
+                "V32_PLAN_CONTINUITY_SELECTED_RISK_TRANCHE_INVALID"
+            )
+        valid_until_moment = min(
+            _moment(
+                plan["expires_at"],
+                "V32_PLAN_CONTINUITY_REFERENCE_TRANCHE_TIME_INVALID",
+            ),
+            _moment(
+                selected["horizon_at"],
+                "V32_PLAN_CONTINUITY_REFERENCE_TRANCHE_TIME_INVALID",
+            ),
+            _moment(
+                tranche["time_stop_at"],
+                "V32_PLAN_CONTINUITY_REFERENCE_TRANCHE_TIME_INVALID",
+            ),
+        )
+        valid_until = valid_until_moment.isoformat().replace("+00:00", "Z")
+        if next_as_of is not None and valid_until_moment <= _moment(
+            next_as_of,
+            "V32_PLAN_CONTINUITY_REFERENCE_TRANCHE_TIME_INVALID",
+        ):
+            return _none_reference_tranche_state()
+        return {
+            "status": "ACTIVE",
+            "tranche_id": tranche["tranche_id"],
+            "direction": selected["direction"],
+            "entry_reference": tranche["conditional_entry_reference"],
+            "protective_stop_reference": tranche[
+                "protective_stop_reference"
+            ],
+            "valid_until": valid_until,
+            "supporting_hypothesis_ids": list(selected["hypothesis_ids"]),
+            "supporting_cluster_ids": list(selected["cluster_ids"]),
+            "zone_ids": list(selected["zone_ids"]),
+        }
+    carried = dict(plan["reference_tranche_state"])
+    if (
+        carried["status"] == "ACTIVE"
+        and next_as_of is not None
+        and _moment(
+            carried["valid_until"],
+            "V32_PLAN_CONTINUITY_REFERENCE_TRANCHE_TIME_INVALID",
+        )
+        <= _moment(
+            next_as_of,
+            "V32_PLAN_CONTINUITY_REFERENCE_TRANCHE_TIME_INVALID",
+        )
+    ):
+        return _none_reference_tranche_state()
+    return carried
+
+
+def _verify_reference_tranche_continuity(
+    *,
+    previous_state: Mapping[str, Any],
+    current_state: Mapping[str, Any],
+    previous_plan: Mapping[str, Any],
+    current_plan: Mapping[str, Any],
+) -> None:
+    previous_failure_refs = set(
+        previous_plan["reentry_budget_state"]["failure_evidence_refs"]
+    )
+    current_failure_refs = set(
+        current_plan["reentry_budget_state"]["failure_evidence_refs"]
+    )
+    new_failure_refs = current_failure_refs - previous_failure_refs
+    resulting = _resulting_reference_tranche_state(
+        previous_plan, next_as_of=current_state["as_of"]
+    )
+    if new_failure_refs:
+        fresh_relevant_refs = _reference_tranche_failure_refs(
+            current_state, resulting
+        ) - _reference_tranche_failure_refs(previous_state, resulting)
+        if (
+            resulting["status"] != "ACTIVE"
+            or current_plan["reentry_budget_state"]["failure_cluster_id"]
+            not in resulting["supporting_cluster_ids"]
+            or not new_failure_refs.issubset(fresh_relevant_refs)
+        ):
+            raise V32ActionPlanContinuityError(
+                "V32_PLAN_CONTINUITY_FAILURE_NOT_BOUND_TO_REFERENCE_TRANCHE"
+            )
+        expected = _none_reference_tranche_state()
+    else:
+        expected = resulting
+    if dict(current_plan["reference_tranche_state"]) != expected:
+        raise V32ActionPlanContinuityError(
+            "V32_PLAN_CONTINUITY_REFERENCE_TRANCHE_TRANSITION_INVALID"
+        )
+
+
 def _verify_reentry_budget_continuity(
     *,
     previous_state: Mapping[str, Any],
@@ -393,7 +589,9 @@ def _verify_reentry_budget_continuity(
     Canonical REENTER keeps its original counted behavior.  While the sole
     instrument ledger is active, a selected eligible positive-risk OPEN_PROBE
     or REVERSE also consumes one attempt and its exact reference risk,
-    regardless of direction.  An initial OPEN_PROBE on INACTIVE remains free.
+    regardless of direction.  An initial OPEN_PROBE on INACTIVE remains free,
+    but its exact durable successor must arm the single-use lock or record a
+    fresh initial-failure transition.  An unrelated WAIT cannot invent one.
     """
 
     previous = previous_plan["reentry_budget_state"]
@@ -509,20 +707,149 @@ def _verify_reentry_budget_continuity(
         return
 
     if previous["status"] == "INACTIVE":
-        if current["status"] == "INACTIVE":
-            return
-        if (
-            current["status"] != "AVAILABLE"
-            or current["attempts_used"] != 0
-            or current["consecutive_failures"] != 0
-            or Decimal(current["cumulative_reference_risk"]) != 0
-            or current["rolling_window_started_at"] != current_state["as_of"]
-            or not set(current["failure_evidence_refs"]).intersection(
-                _state_pit_refs(current_state) - _state_pit_refs(previous_state)
+        initial_candidate, initial_risk = _selected_initial_probe_reference_risk(
+            previous_plan
+        )
+        if initial_risk > 0:
+            previous_as_of = _moment(
+                previous_state["as_of"],
+                "V32_PLAN_CONTINUITY_REENTRY_TIME_INVALID",
             )
+            expected_end = (
+                previous_as_of
+                + timedelta(seconds=CURRENT_PILOT_REENTRY_WINDOW_SECONDS)
+            ).isoformat().replace("+00:00", "Z")
+            common_transition_invalid = (
+                initial_candidate is None
+                or current["direction"] != initial_candidate["direction"]
+                or current["rolling_window_started_at"]
+                != previous_state["as_of"]
+                or current["rolling_window_expires_at"] != expected_end
+                or current["attempts_used"] != 0
+                or current["max_attempts"] != REENTRY_MAX_ATTEMPTS
+                or Decimal(current["cumulative_reference_risk"]) != 0
+                or Decimal(current["max_cumulative_reference_risk"])
+                != REENTRY_MAX_CUMULATIVE_REFERENCE_RISK
+            )
+            if current["status"] == "INITIAL_PROBE_USED":
+                invalid = (
+                    common_transition_invalid
+                    or current["consecutive_failures"] != 0
+                    or current["failure_cluster_id"] is not None
+                    or current["failure_evidence_refs"]
+                )
+            elif current["status"] == "AVAILABLE":
+                fresh_failure_refs = set(
+                    current["failure_evidence_refs"]
+                ).intersection(
+                    _state_pit_refs(current_state)
+                    - _state_pit_refs(previous_state)
+                )
+                invalid = (
+                    common_transition_invalid
+                    or current["consecutive_failures"] != 1
+                    or current["failure_cluster_id"]
+                    not in initial_candidate["cluster_ids"]
+                    or not fresh_failure_refs
+                )
+            else:
+                invalid = True
+            if invalid:
+                raise V32ActionPlanContinuityError(
+                    "V32_PLAN_CONTINUITY_INITIAL_PROBE_LOCK_REQUIRED"
+                )
+            return
+        if current["status"] != "INACTIVE":
+            raise V32ActionPlanContinuityError(
+                "V32_PLAN_CONTINUITY_INITIAL_FAILURE_WITHOUT_PROBE_FORBIDDEN"
+            )
+        return
+
+    if previous["status"] == "INITIAL_PROBE_USED":
+        previous_expiry = _moment(
+            previous["rolling_window_expires_at"],
+            "V32_PLAN_CONTINUITY_REENTRY_TIME_INVALID",
+        )
+        current_as_of = _moment(
+            current_state["as_of"],
+            "V32_PLAN_CONTINUITY_REENTRY_TIME_INVALID",
+        )
+        if current_as_of >= previous_expiry:
+            if current["status"] != "INACTIVE":
+                raise V32ActionPlanContinuityError(
+                    "V32_PLAN_CONTINUITY_INITIAL_PROBE_LOCK_EXPIRY_INVALID"
+                )
+            return
+        consumed = _selected_counted_instrument_churn_reference_risk(
+            previous_plan
+        )
+        selected = _selected_candidate(previous_plan)
+        expected_attempts = previous["attempts_used"] + (
+            1 if consumed > 0 else 0
+        )
+        expected_cumulative = (
+            Decimal(previous["cumulative_reference_risk"]) + consumed
+        )
+        expected_direction = (
+            selected["direction"] if consumed > 0 else previous["direction"]
+        )
+        exhausted_without_failure = (
+            expected_attempts >= previous["max_attempts"]
+            or expected_cumulative
+            >= Decimal(previous["max_cumulative_reference_risk"])
+        )
+        common_invalid = (
+            current["direction"] != expected_direction
+            or current["rolling_window_started_at"]
+            != previous["rolling_window_started_at"]
+            or current["rolling_window_expires_at"]
+            != previous["rolling_window_expires_at"]
+            or current["max_cumulative_reference_risk"]
+            != previous["max_cumulative_reference_risk"]
+            or current["attempts_used"] != expected_attempts
+            or Decimal(current["cumulative_reference_risk"])
+            != expected_cumulative
+        )
+        if current["status"] == "INITIAL_PROBE_USED":
+            expected_cooldown = (
+                previous["rolling_window_expires_at"]
+                if exhausted_without_failure
+                else None
+            )
+            if (
+                common_invalid
+                or current["consecutive_failures"] != 0
+                or current["failure_cluster_id"] is not None
+                or current["failure_evidence_refs"]
+                or current["cooldown_until"] != expected_cooldown
+            ):
+                raise V32ActionPlanContinuityError(
+                    "V32_PLAN_CONTINUITY_INITIAL_PROBE_LOCK_MUTATED"
+                )
+            return
+        fresh_failure_refs = set(current["failure_evidence_refs"]).intersection(
+            _state_pit_refs(current_state) - _state_pit_refs(previous_state)
+        )
+        failure_exhausted = exhausted_without_failure or (
+            current["consecutive_failures"] >= 2
+        )
+        expected_status = "EXHAUSTED" if failure_exhausted else "AVAILABLE"
+        expected_cooldown = (
+            previous["rolling_window_expires_at"]
+            if failure_exhausted
+            else None
+        )
+        if (
+            common_invalid
+            or current["status"] != expected_status
+            or current["consecutive_failures"] != 1
+            or current["failure_cluster_id"]
+            not in selected.get("cluster_ids", [])
+            or not fresh_failure_refs
+            or current["cooldown_until"] != expected_cooldown
         ):
             raise V32ActionPlanContinuityError(
-                "V32_PLAN_CONTINUITY_REENTRY_INITIAL_FAILURE_INVALID"
+                "V32_PLAN_CONTINUITY_INITIAL_PROBE_FAILURE_INVALID"
             )
         return
 
@@ -627,6 +954,12 @@ def compose_v32_action_plan_continuity_v1(
             raise V32ActionPlanContinuityError(
                 "V32_PLAN_CONTINUITY_GENESIS_REENTRY_BUDGET_NOT_INACTIVE"
             )
+        if dict(current_action_plan["reference_tranche_state"]) != (
+            _none_reference_tranche_state()
+        ):
+            raise V32ActionPlanContinuityError(
+                "V32_PLAN_CONTINUITY_GENESIS_REFERENCE_TRANCHE_FORBIDDEN"
+            )
         expected_since = as_of
         expected_consecutive = 0
         expected_model_since = as_of
@@ -669,6 +1002,12 @@ def compose_v32_action_plan_continuity_v1(
             raise V32ActionPlanContinuityError(
                 "V32_PLAN_CONTINUITY_PREVIOUS_IDENTITY_INVALID"
             )
+        _verify_reference_tranche_continuity(
+            previous_state=durable_previous_dynamic_state,
+            current_state=current_dynamic_state,
+            previous_plan=durable_previous_action_plan,
+            current_plan=current_action_plan,
+        )
         previous_watchdog = durable_previous_action_plan[
             "inactivity_opportunity_watchdog"
         ]

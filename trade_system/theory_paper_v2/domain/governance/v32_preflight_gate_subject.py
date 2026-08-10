@@ -15,6 +15,7 @@ from typing import Any, Mapping
 
 from ..contracts.canonical import self_digest, verify_self_digest
 from .v32_qualification_identity import (
+    EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID,
     FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID,
     FAILED_V32_FUNDING_TIME_QUALIFICATION_RUN_ID,
     FAILED_V32_MATERIALIZATION_QUALIFICATION_RUN_ID,
@@ -22,7 +23,7 @@ from .v32_qualification_identity import (
     FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID,
     TOMBSTONED_V32_RUN_IDS,
     V32QualificationIdentityError,
-    is_exact_failed_v32_qualification_preflight_identity_v1,
+    is_exact_historical_v32_qualification_preflight_identity_v1,
     validate_v32_active_qualification_identity_v1,
     validate_v32_run_id_syntax_v1,
 )
@@ -138,7 +139,9 @@ GATE_IMPLEMENTATION_PATHS = {
         "trade_system/theory_paper_v2/v32_durable_json.py",
     ),
 }
-# Exact semantic identities of the permanently FAILED_CLOSED qualifications.
+# Exact semantic identities of permanently tombstoned historical
+# qualifications.  Most are durable FAILED_CLOSED; the Agent-window case is
+# EXPIRED_TERMINAL with its original RUNNING/REQUESTED bytes preserved.
 # Historical replay is digest-bound below; these values are never an alternate
 # path policy for a new run.
 FAILED_PRE_NETWORK_SUBJECT_DIGESTS = {
@@ -207,7 +210,18 @@ FAILED_CONTEXT_CAPACITY_SUBJECT_DIGESTS = {
     "Q7": "927b56b68c8ebdd302b19fd45b94e0acb82d82a3e05fd4a489f97435e895eae0",
     "Q8": "61742f50e6a0a1a6d07ed15be67068de057bd61bf75ae5ec54bba690c68990dd",
 }
-_FAILED_SUBJECT_DIGESTS_BY_QUALIFICATION_RUN_ID = {
+EXPIRED_AGENT_WINDOW_SUBJECT_DIGESTS = {
+    "Q0": "9d5b0063574c37242eaa975811a06b6118f1610e8531b3abc45a64f94699b787",
+    "Q1": "9a8f1e7cb52cb7d7e9f32ff0d34d00d41920c989392ecb177ec782f58007ca58",
+    "Q2": "0136f3c8dbd845b7b9f874601c03fc4be3c1e764bd27d467144e643179455bf9",
+    "Q3": "49e7a4887d073e9826614b239a0bf703b422f04bb5c255cb492a7eb3d062c01a",
+    "Q4": "b3a5a0251bf6fa0a48e2d290a56b1bfc930f6f6b94b6a63b33096a67339afba5",
+    "Q5": "102c7e4fb18c59691f8bb386416b2727ebe128f10f2aecfabeede46ae331518e",
+    "Q6": "620b2374ee303bb26dee58e1e50e4f5e8d0d68f60f60ad4a166f77f4a3bfbc10",
+    "Q7": "83d3b69d1dcd59a3601748ccea9d1aeae2013d6f4c02737634db0ef6bcf6a626",
+    "Q8": "7a8ba30b8ad5abbe6269c303faa8d5b3d26f0d945a7637be3d040bf0039873c8",
+}
+_HISTORICAL_SUBJECT_DIGESTS_BY_QUALIFICATION_RUN_ID = {
     # The first failed qualification used the earlier pre-network closure.
     # The second reached its sole public request and is frozen separately.
     "v32-qualification-btcusdt-20260808t150343z": (
@@ -227,6 +241,9 @@ _FAILED_SUBJECT_DIGESTS_BY_QUALIFICATION_RUN_ID = {
     ),
     FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID: (
         FAILED_CONTEXT_CAPACITY_SUBJECT_DIGESTS
+    ),
+    EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID: (
+        EXPIRED_AGENT_WINDOW_SUBJECT_DIGESTS
     ),
 }
 
@@ -487,13 +504,13 @@ def verify_v32_typed_preflight_gate_subject_v1(
         raise V32PreflightGateSubjectError("V32_PREFLIGHT_SUBJECT_INVALID")
     try:
         supplied = verify_self_digest(document, DIGEST_FIELD)
-        if is_exact_failed_v32_qualification_preflight_identity_v1(
+        if is_exact_historical_v32_qualification_preflight_identity_v1(
             profile=document.get("profile"),
             run_id=document.get("run_id"),
             target_run_id=document.get("target_run_id"),
         ):
             gate_id = document.get("gate_id")
-            historical_digests = _FAILED_SUBJECT_DIGESTS_BY_QUALIFICATION_RUN_ID.get(
+            historical_digests = _HISTORICAL_SUBJECT_DIGESTS_BY_QUALIFICATION_RUN_ID.get(
                 document.get("run_id")
             )
             if (
@@ -530,7 +547,9 @@ __all__ = [
     "GATE_ANCHOR_ROLES",
     "GATE_IDS",
     "GATE_IMPLEMENTATION_PATHS",
+    "EXPIRED_AGENT_WINDOW_SUBJECT_DIGESTS",
     "FAILED_CONTEXT_CAPACITY_SUBJECT_DIGESTS",
+    "FAILED_FUNDING_TIME_SUBJECT_DIGESTS",
     "FAILED_MATERIALIZATION_SUBJECT_DIGESTS",
     "FAILED_OPENAPI_ROUTE_SUBJECT_DIGESTS",
     "FAILED_PUBLIC_SOURCE_SUBJECT_DIGESTS",

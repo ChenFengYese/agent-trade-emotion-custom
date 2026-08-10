@@ -63,8 +63,11 @@ from trade_system.theory_paper_v2.domain.governance.v32_postcommit_regression im
 )
 from trade_system.theory_paper_v2.domain.governance.v32_preflight_gate_subject import (
     DIGEST_FIELD as PREFLIGHT_SUBJECT_DIGEST_FIELD,
+    EXPIRED_AGENT_WINDOW_SUBJECT_DIGESTS,
     FAILED_CONTEXT_CAPACITY_SUBJECT_DIGESTS,
+    FAILED_FUNDING_TIME_SUBJECT_DIGESTS,
     FAILED_MATERIALIZATION_SUBJECT_DIGESTS,
+    FAILED_OPENAPI_ROUTE_SUBJECT_DIGESTS,
     FAILED_PRE_NETWORK_SUBJECT_DIGESTS,
     GATE_ANCHOR_ROLES,
     GATE_IMPLEMENTATION_PATHS,
@@ -74,10 +77,16 @@ from trade_system.theory_paper_v2.domain.governance.v32_preflight_gate_subject i
     verify_v32_typed_preflight_gate_subject_v1,
 )
 from trade_system.theory_paper_v2.domain.governance.v32_qualification_identity import (
+    EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID,
+    EXPIRED_V32_AGENT_WINDOW_TARGET_RUN_ID,
     FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID,
     FAILED_V32_CONTEXT_CAPACITY_TARGET_RUN_ID,
+    FAILED_V32_FUNDING_TIME_QUALIFICATION_RUN_ID,
+    FAILED_V32_FUNDING_TIME_TARGET_RUN_ID,
     FAILED_V32_MATERIALIZATION_QUALIFICATION_RUN_ID,
     FAILED_V32_MATERIALIZATION_TARGET_RUN_ID,
+    FAILED_V32_OPENAPI_ROUTE_QUALIFICATION_RUN_ID,
+    FAILED_V32_OPENAPI_ROUTE_TARGET_RUN_ID,
     FAILED_V32_QUALIFICATION_RUN_ID,
     FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID,
     FAILED_V32_PUBLIC_SOURCE_TARGET_RUN_ID,
@@ -1452,7 +1461,7 @@ class V32CurrentResearchAuthorityTests(unittest.TestCase):
                     (actual_binding["schema_id"], actual_binding["digest_field"]),
                 )
 
-    def test_pre_network_compatibility_is_exact_failed_identity_and_digest_only(self) -> None:
+    def test_historical_compatibility_is_exact_terminal_identity_and_digest_only(self) -> None:
         gate_id = "Q2"
         old_paths = (
             "trade_system/theory_paper_v2/application/"
@@ -1539,6 +1548,16 @@ class V32CurrentResearchAuthorityTests(unittest.TestCase):
 
         for qualification_id, target_id, expected_digests in (
             (
+                FAILED_V32_OPENAPI_ROUTE_QUALIFICATION_RUN_ID,
+                FAILED_V32_OPENAPI_ROUTE_TARGET_RUN_ID,
+                FAILED_OPENAPI_ROUTE_SUBJECT_DIGESTS,
+            ),
+            (
+                FAILED_V32_FUNDING_TIME_QUALIFICATION_RUN_ID,
+                FAILED_V32_FUNDING_TIME_TARGET_RUN_ID,
+                FAILED_FUNDING_TIME_SUBJECT_DIGESTS,
+            ),
+            (
                 FAILED_V32_MATERIALIZATION_QUALIFICATION_RUN_ID,
                 FAILED_V32_MATERIALIZATION_TARGET_RUN_ID,
                 FAILED_MATERIALIZATION_SUBJECT_DIGESTS,
@@ -1547,6 +1566,11 @@ class V32CurrentResearchAuthorityTests(unittest.TestCase):
                 FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID,
                 FAILED_V32_CONTEXT_CAPACITY_TARGET_RUN_ID,
                 FAILED_CONTEXT_CAPACITY_SUBJECT_DIGESTS,
+            ),
+            (
+                EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID,
+                EXPIRED_V32_AGENT_WINDOW_TARGET_RUN_ID,
+                EXPIRED_AGENT_WINDOW_SUBJECT_DIGESTS,
             ),
         ):
             historical_root = (

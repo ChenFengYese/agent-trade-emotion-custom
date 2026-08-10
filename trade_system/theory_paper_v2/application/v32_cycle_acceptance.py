@@ -2132,9 +2132,12 @@ def build_v32_analysis_cycle_acceptance_receipt_v1(
     proposal_lossless_context_package: Mapping[str, Any] | None = None,
     selection_lossless_context_package: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Replay once while sharing only content-bound lifecycle validations."""
+    """Replay once with owner-bound lifecycle and public-graph scopes."""
 
-    with v32_lifecycle_verification_scope_v1():
+    with (
+        public_evidence_verifier.verification_scope(),
+        v32_lifecycle_verification_scope_v1(),
+    ):
         return _build_v32_analysis_cycle_acceptance_receipt_v1(
             public_evidence_verifier=public_evidence_verifier,
             shadow_decision_verifier=shadow_decision_verifier,

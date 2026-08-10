@@ -33,7 +33,7 @@ class V32DynamicActionPlanError(ValueError):
 
 
 SCHEMA_ID = "theory_paper_v32_dynamic_action_plan_v1"
-SCHEMA_VERSION = "1.0.0"
+SCHEMA_VERSION = "1.1.0"
 DIGEST_FIELD = "dynamic_action_plan_digest"
 
 ACTION_KINDS = (
@@ -100,6 +100,12 @@ INSTRUMENT_CHURN_ACTION_KINDS = frozenset(
     {"OPEN_PROBE", "REENTER", "REVERSE"}
 )
 REFERENCE_RISK_QUANTUM = Decimal("0.000001")
+OBJECTIVE_REFERENCE_INPUTS_UNAVAILABLE_REF = (
+    "objective-reference-risk-inputs-unavailable"
+)
+NO_NEW_CURRENT_PIT_EVIDENCE_REF = (
+    "no-new-current-pit-evidence-since-predecessor"
+)
 CURRENT_PILOT_REFERENCE_RISK_ENVELOPE = Decimal("1")
 CURRENT_PILOT_REENTRY_WINDOW_SECONDS = 86400
 CURRENT_PILOT_REENTRY_CHURN_SCOPE = "RUN_SINGLE_INSTRUMENT_WIDE"
@@ -143,6 +149,13 @@ PATH_MODIFIER_RISK_CAPS = {
 UNKNOWN_PATH_MODIFIER_RISK_CAP = 50
 MAX_ACTION_CANDIDATES = 16
 REENTRY_MAX_ATTEMPTS = 2
+REENTRY_MAX_CONSECUTIVE_FAILURES = 2
+REENTRY_MAX_CUMULATIVE_REFERENCE_RISK = (
+    CURRENT_PILOT_REFERENCE_RISK_ENVELOPE * REENTRY_MAX_ATTEMPTS
+)
+INSTRUMENT_CHURN_BUDGET_LIMIT_REACHED_REF = (
+    "system:instrument-churn-budget-limit-reached"
+)
 CURRENT_DIRECTIONAL_ZERO_RISK_MARKET_REGIMES = (
     NON_DIRECTIONAL_MARKET_REGIMES | frozenset({"TRANSITION"})
 )
@@ -208,6 +221,53 @@ _CANDIDATE_FIELDS = frozenset(
         "close_first_candidate_id",
         "reentry_obligation_id",
         "new_evidence_refs",
+    }
+)
+_RESEARCH_BREAKOUT_TRIGGER_LEG_FIELDS = frozenset(
+    {
+        "candidate_id",
+        "direction",
+        "zone_id",
+        "boundary_field",
+        "threshold_value",
+        "comparator",
+    }
+)
+_RESEARCH_BREAKOUT_TRIGGER_PAIR_FIELDS = frozenset(
+    {
+        "schema_id",
+        "schema_version",
+        "pair_id",
+        "source_component_id",
+        "source_scope",
+        "timeframe",
+        "observed_field",
+        "closed_bar_required",
+        "required_consecutive_closed_bars",
+        "valid_from",
+        "expires_at",
+        "pit_rule",
+        "resolution_policy",
+        "match_effect",
+        "status",
+        "legs",
+        "external_execution_authority",
+        "order_claim",
+        "oco_claim",
+        "executable",
+    }
+)
+_REFERENCE_TRANCHE_STATE_FIELDS = frozenset(
+    {
+        "status",
+        "tranche_id",
+        "direction",
+        "entry_reference",
+        "protective_stop_reference",
+        "valid_until",
+        "supporting_hypothesis_ids",
+        "supporting_cluster_ids",
+        "zone_ids",
     }
 )
 _TRANCHE_INPUT_FIELDS = frozenset(
@@ -305,6 +365,7 @@ _REENTRY_BUDGET_FIELDS = frozenset(
 )
 REENTRY_BUDGET_STATUSES = (
     "INACTIVE",
+    "INITIAL_PROBE_USED",
     "AVAILABLE",
     "COOLDOWN",
     "EXHAUSTED",
@@ -404,6 +465,7 @@ _STATE_FIELDS = frozenset(
         "expires_at",
         "dynamic_research_state_digest",
         "reference_context",
+        "reference_tranche_state",
         "plan_state",
         "reference_risk_unit_budget",
         "subjective_tier_cap_units",
@@ -419,6 +481,7 @@ _STATE_FIELDS = frozenset(
         "current_executable_reference_risk_budget",
         "legal_actions_considered",
         "candidates",
+        "research_breakout_trigger_pairs",
         "cluster_risk_allocations",
         "risk_tranches",
         "reentry_obligations",
@@ -468,7 +531,8 @@ def v32_action_consumes_instrument_churn_budget_v1(
     Canonical REENTER always remains a counted reentry action.  Once the same
     run/instrument ledger is active, selecting OPEN_PROBE or REVERSE is also a
     churn attempt regardless of direction.  An initial OPEN_PROBE while the
-    ledger is INACTIVE is the original probe and does not consume reentry room.
+    ledger is INACTIVE does not consume a reentry attempt, but continuity must
+    arm INITIAL_PROBE_USED so another unfailed "initial" probe is impossible.
     """
 
     action = _text(action_kind, "V32_ACTION_INSTRUMENT_CHURN_ACTION_INVALID")
@@ -698,11 +762,20 @@ def _allocate_cluster_risk(
 
     total_units = int(units_exact)
     raw_units = int(raw_units_exact)
+    # Independent clusters may diversify the evidence lineage, but their count
+    # is not directional confidence.  Summing cluster tiers here allowed an
+    # Agent to increase one side's allocation merely by splitting the same
+    # thesis into more clusters.  Direction-to-direction apportionment therefore
+    # uses the strongest tier on each side; cluster weights are used only to
+    # divide that already-fixed directional allocation within the side.
     direction_weights = {
-        direction: sum(
-            allocation_units[cluster_id]
-            for cluster_id in ordered
-            if cluster_directions[cluster_id] == direction
+        direction: max(
+            (
+                allocation_units[cluster_id]
+                for cluster_id in ordered
+                if cluster_directions[cluster_id] == direction
+            ),
+            default=0,
         )
         for direction in ("LONG", "SHORT")
     }
@@ -1266,6 +1339,207 @@ def _current_execution_gate(
     }
 
 
+def _reference_tranche_state(
+    row: Any, *, reference_context: str, as_of: datetime
+) -> dict[str, Any]:
+    """Normalize the sole research-intent parent carried between cycles."""
+
+    code = "V32_ACTION_REFERENCE_TRANCHE_STATE_INVALID"
+    if not isinstance(row, Mapping) or set(row) != _REFERENCE_TRANCHE_STATE_FIELDS:
+        raise V32DynamicActionPlanError(code)
+    status = _text(row["status"], code)
+    tranche_id = _nullable_id(row["tranche_id"], code)
+    direction = _text(row["direction"], code)
+    entry = _nullable_decimal(row["entry_reference"], code)
+    stop = _nullable_decimal(row["protective_stop_reference"], code)
+    valid_until_text = _nullable_time(row["valid_until"], code)
+    valid_until = (
+        _moment(valid_until_text, code) if valid_until_text is not None else None
+    )
+    hypothesis_ids = _strings(
+        row["supporting_hypothesis_ids"], code, allow_empty=True
+    )
+    cluster_ids = _strings(
+        row["supporting_cluster_ids"], code, allow_empty=True
+    )
+    zone_ids = _strings(row["zone_ids"], code, allow_empty=True)
+    context_direction = (
+        "LONG"
+        if reference_context == "LONG_RESEARCH_INTENT"
+        else "SHORT" if reference_context == "SHORT_RESEARCH_INTENT" else None
+    )
+    if status == "NONE":
+        if (
+            tranche_id is not None
+            or direction != "NONE"
+            or entry is not None
+            or stop is not None
+            or valid_until is not None
+            or hypothesis_ids
+            or cluster_ids
+            or zone_ids
+            or context_direction is not None
+        ):
+            raise V32DynamicActionPlanError(code)
+        return {
+            "status": "NONE",
+            "tranche_id": None,
+            "direction": "NONE",
+            "entry_reference": None,
+            "protective_stop_reference": None,
+            "valid_until": None,
+            "supporting_hypothesis_ids": [],
+            "supporting_cluster_ids": [],
+            "zone_ids": [],
+        }
+    if (
+        status != "ACTIVE"
+        or tranche_id is None
+        or direction != context_direction
+        or entry is None
+        or stop is None
+        or valid_until is None
+        or not hypothesis_ids
+        or not cluster_ids
+        or not zone_ids
+        or entry <= 0
+        or stop <= 0
+        or valid_until <= as_of
+        or (direction == "LONG" and stop >= entry)
+        or (direction == "SHORT" and stop <= entry)
+    ):
+        raise V32DynamicActionPlanError(code)
+    return {
+        "status": "ACTIVE",
+        "tranche_id": tranche_id,
+        "direction": direction,
+        "entry_reference": canonical_decimal(entry),
+        "protective_stop_reference": canonical_decimal(stop),
+        "valid_until": valid_until_text,
+        "supporting_hypothesis_ids": hypothesis_ids,
+        "supporting_cluster_ids": cluster_ids,
+        "zone_ids": zone_ids,
+    }
+
+
+def _derive_research_breakout_trigger_pairs(
+    *,
+    run_id: str,
+    cycle_index: int,
+    as_of: str,
+    regime_is_nondirectional: bool,
+    candidates: Sequence[Mapping[str, Any]],
+    zones: Mapping[str, Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Derive one sealed research-only breakout pair for a zero-risk regime.
+
+    This is not Agent-authored order logic. It binds the two legal directional
+    research paths to exact typed zone boundaries and can only request a fresh
+    analysis after a future public 15-minute bar closes. It cannot unlock
+    risk, submit an order, or claim an OCO facility.
+    """
+
+    if not regime_is_nondirectional:
+        return []
+    risk_candidates = [
+        candidate
+        for candidate in candidates
+        if candidate["action_kind"] in RISK_INCREASING_ACTIONS
+    ]
+    by_direction = {
+        direction: [
+            candidate
+            for candidate in risk_candidates
+            if candidate["direction"] == direction
+        ]
+        for direction in ("LONG", "SHORT")
+    }
+    if any(len(by_direction[direction]) != 1 for direction in by_direction):
+        raise V32DynamicActionPlanError(
+            "V32_ACTION_NONDIRECTIONAL_TRIGGER_DIRECTION_COVERAGE_INVALID"
+        )
+    long_candidate = by_direction["LONG"][0]
+    short_candidate = by_direction["SHORT"][0]
+    if any(
+        len(candidate["zone_ids"]) != 1
+        for candidate in (long_candidate, short_candidate)
+    ):
+        raise V32DynamicActionPlanError(
+            "V32_ACTION_NONDIRECTIONAL_TRIGGER_SINGLE_ZONE_REQUIRED"
+        )
+    long_zone_id = long_candidate["zone_ids"][0]
+    short_zone_id = short_candidate["zone_ids"][0]
+    long_threshold = Decimal(zones[long_zone_id]["upper_bound"])
+    short_threshold = Decimal(zones[short_zone_id]["lower_bound"])
+    if long_threshold <= short_threshold:
+        raise V32DynamicActionPlanError(
+            "V32_ACTION_NONDIRECTIONAL_TRIGGER_THRESHOLDS_OVERLAP"
+        )
+    expires_at = min(
+        (long_candidate["horizon_at"], short_candidate["horizon_at"]),
+        key=lambda value: _moment(
+            value, "V32_ACTION_NONDIRECTIONAL_TRIGGER_TIME_INVALID"
+        ),
+    )
+    pair = {
+        "schema_id": "theory_paper_v32_research_breakout_trigger_pair_v1",
+        "schema_version": "1.0.0",
+        "pair_id": (
+            f"research-breakout::{run_id}::{cycle_index}::"
+            f"{long_zone_id}::{short_zone_id}"
+        ),
+        "source_component_id": "CLOSED_CANDLES_15M",
+        "source_scope": "PUBLIC_NON_ACCOUNT_ONLY",
+        "timeframe": "15M",
+        "observed_field": "close",
+        "closed_bar_required": True,
+        "required_consecutive_closed_bars": 1,
+        "valid_from": as_of,
+        "expires_at": expires_at,
+        "pit_rule": (
+            "BAR_CLOSE_AFTER_VALID_FROM_AND_VERIFIED_BUNDLE_AVAILABLE_BY_"
+            "REANALYSIS"
+        ),
+        "resolution_policy": (
+            "FIRST_MATCH_RETIRES_PAIR_AND_REQUIRES_FRESH_REANALYSIS"
+        ),
+        "match_effect": (
+            "RESEARCH_REANALYSIS_ONLY_NO_AUTOMATIC_ACTION_OR_RISK"
+        ),
+        "status": "UNOBSERVED_AT_PLAN_SEAL",
+        "legs": [
+            {
+                "candidate_id": long_candidate["candidate_id"],
+                "direction": "LONG",
+                "zone_id": long_zone_id,
+                "boundary_field": "upper_bound",
+                "threshold_value": canonical_decimal(long_threshold),
+                "comparator": "CLOSE_GT_THRESHOLD",
+            },
+            {
+                "candidate_id": short_candidate["candidate_id"],
+                "direction": "SHORT",
+                "zone_id": short_zone_id,
+                "boundary_field": "lower_bound",
+                "threshold_value": canonical_decimal(short_threshold),
+                "comparator": "CLOSE_LT_THRESHOLD",
+            },
+        ],
+        "external_execution_authority": "NONE_LOCAL_SIMULATION",
+        "order_claim": "NONE_NO_ORDER",
+        "oco_claim": "NONE_NO_OCO_ORDER",
+        "executable": False,
+    }
+    if set(pair) != _RESEARCH_BREAKOUT_TRIGGER_PAIR_FIELDS or any(
+        set(leg) != _RESEARCH_BREAKOUT_TRIGGER_LEG_FIELDS
+        for leg in pair["legs"]
+    ):
+        raise V32DynamicActionPlanError(
+            "V32_ACTION_NONDIRECTIONAL_TRIGGER_INTERNAL_INVALID"
+        )
+    return [pair]
+
+
 def _candidate(
     row: Any,
     *,
@@ -1288,11 +1562,15 @@ def _candidate(
     if (
         action not in ACTION_KINDS
         or direction not in ACTION_DIRECTIONS
-        or state not in PLAN_STATES
+        or state != "CONDITIONAL"
         or feasibility not in FEASIBILITY_STATES
         or block_reason not in BLOCK_REASONS
     ):
-        raise V32DynamicActionPlanError(code)
+        raise V32DynamicActionPlanError(
+            "V32_ACTION_CANDIDATE_PLAN_STATE_INVALID"
+            if state != "CONDITIONAL"
+            else code
+        )
     horizon_text = _time(row["horizon_at"], "V32_ACTION_HORIZON_INVALID")
     horizon = _moment(horizon_text, "V32_ACTION_HORIZON_INVALID")
     if not as_of < horizon <= expires_at:
@@ -1308,12 +1586,15 @@ def _candidate(
     else:
         if block_reason == "NONE" or not blocking_refs:
             raise V32DynamicActionPlanError("V32_ACTION_BLOCK_REASON_REQUIRED")
-        if block_reason in {"FACT_INTEGRITY", "MAX_LOSS"}:
-            expected_type = (
-                "UNKNOWN_FACT_INTEGRITY"
-                if block_reason == "FACT_INTEGRITY"
-                else "UNKNOWN_MAX_LOSS"
+        if block_reason == "MAX_LOSS":
+            # This plan has no position or order authority.  Unknown real
+            # execution loss is an instrument-wide future-executor gate, not
+            # a switch for deleting one current research direction.
+            raise V32DynamicActionPlanError(
+                "V32_ACTION_REAL_EXECUTION_MAX_LOSS_CANNOT_BLOCK_RESEARCH"
             )
+        if block_reason == "FACT_INTEGRITY":
+            expected_type = "UNKNOWN_FACT_INTEGRITY"
             if not blocking_unknown_ids or any(
                 unknown_id not in unknowns
                 or unknowns[unknown_id]["unknown_type"] != expected_type
@@ -1351,18 +1632,24 @@ def _candidate(
         clusters[item]["direction"] != direction for item in cluster_ids
     ):
         raise V32DynamicActionPlanError("V32_ACTION_HOLD_CLUSTER_DIRECTION_INVALID")
-    if action in RISK_INCREASING_ACTIONS and any(
-        not {
+    if action in RISK_INCREASING_ACTIONS:
+        actionable_cluster_hypothesis_ids = {
             hypothesis_id
-            for hypothesis_id in clusters[item]["member_hypothesis_ids"]
+            for cluster_id in cluster_ids
+            for hypothesis_id in clusters[cluster_id]["member_hypothesis_ids"]
             if hypotheses[hypothesis_id]["status"]
             in ACTIONABLE_HYPOTHESIS_STATUSES
-        }.issubset(hypothesis_ids)
-        for item in cluster_ids
-    ):
-        raise V32DynamicActionPlanError(
-            "V32_ACTION_RISK_CLUSTER_HYPOTHESIS_BINDING_INVALID"
-        )
+        }
+        if (
+            set(hypothesis_ids) != actionable_cluster_hypothesis_ids
+            or any(
+                hypotheses[hypothesis_id]["direction"] != direction
+                for hypothesis_id in hypothesis_ids
+            )
+        ):
+            raise V32DynamicActionPlanError(
+                "V32_ACTION_RISK_CLUSTER_HYPOTHESIS_BINDING_INVALID"
+            )
     if action in RISK_INCREASING_ACTIONS:
         earliest_hypothesis_expiry = min(
             _moment(
@@ -1420,13 +1707,6 @@ def _candidate(
         if unknown["unknown_type"] == "UNKNOWN_FACT_INTEGRITY"
         and candidate_dependencies.intersection(unknown["dependency_refs"])
     )
-    max_loss_blockers = sorted(
-        unknown_id
-        for unknown_id, unknown in unknowns.items()
-        if unknown["unknown_type"] == "UNKNOWN_MAX_LOSS"
-        and candidate_dependencies.intersection(unknown["dependency_refs"])
-    )
-
     applicable_modifier_ids = sorted(
         {
             modifier_id
@@ -1466,14 +1746,6 @@ def _candidate(
                 for unknown_id in fact_integrity_blockers
                 for ref in unknowns[unknown_id]["dependency_refs"]
             } | invalidation_refs
-        elif max_loss_blockers:
-            expected_reason = "MAX_LOSS"
-            expected_unknowns = max_loss_blockers
-            expected_refs = {
-                ref
-                for unknown_id in max_loss_blockers
-                for ref in unknowns[unknown_id]["dependency_refs"]
-            } | invalidation_refs
         elif active_invalidating_modifiers:
             expected_reason = "PATH_MODIFIER_INVALIDATION"
             expected_unknowns = []
@@ -1496,14 +1768,13 @@ def _candidate(
                 feasibility != "BLOCKED"
                 or block_reason != expected_reason
                 or blocking_unknown_ids != expected_unknowns
-                or not expected_refs.issubset(blocking_refs)
+                or blocking_refs != sorted(expected_refs)
             ):
                 raise V32DynamicActionPlanError(
                     "V32_ACTION_DERIVED_HARD_GATE_MUST_BLOCK_NEW_RISK"
                 )
         elif block_reason in {
             "FACT_INTEGRITY",
-            "MAX_LOSS",
             "PATH_MODIFIER_INVALIDATION",
             "SUBJECTIVE_TIER_EXTREME_UNCERTAINTY",
         }:
@@ -1543,7 +1814,7 @@ def _candidate(
     elif action == "ADD":
         if parent_tranche_id is None or close_first is not None or reentry_id is not None:
             raise V32DynamicActionPlanError("V32_ACTION_ADD_PARENT_INVALID")
-        if not new_evidence:
+        if feasibility == "ELIGIBLE" and not new_evidence:
             raise V32DynamicActionPlanError("V32_ACTION_ADD_NEW_EVIDENCE_REQUIRED")
     elif action in {"HOLD", "REDUCE", "CLOSE"}:
         if parent_tranche_id is None or any((close_first, reentry_id)):
@@ -1551,13 +1822,26 @@ def _candidate(
     elif action == "REENTER":
         if reentry_id is None or any((parent_tranche_id, close_first)):
             raise V32DynamicActionPlanError("V32_ACTION_REENTRY_OBLIGATION_REQUIRED")
-        if not new_evidence:
+        if feasibility == "ELIGIBLE" and not new_evidence:
             raise V32DynamicActionPlanError("V32_ACTION_REENTRY_NEW_EVIDENCE_REQUIRED")
     elif action == "REVERSE":
         if parent_tranche_id is None or close_first is None or reentry_id is not None:
             raise V32DynamicActionPlanError("V32_ACTION_REVERSE_SEQUENCE_INVALID")
-        if not new_evidence:
+        if feasibility == "ELIGIBLE" and not new_evidence:
             raise V32DynamicActionPlanError("V32_ACTION_REVERSE_NEW_EVIDENCE_REQUIRED")
+
+    if block_reason == "NO_NEW_EVIDENCE":
+        if (
+            action not in {"ADD", "REENTER", "REVERSE"}
+            or feasibility != "BLOCKED"
+            or new_evidence
+            or blocking_unknown_ids
+            or blocking_refs != [NO_NEW_CURRENT_PIT_EVIDENCE_REF]
+            or risk_tranche_id is not None
+        ):
+            raise V32DynamicActionPlanError(
+                "V32_ACTION_NO_NEW_EVIDENCE_BLOCK_INVALID"
+            )
 
     return {
         "candidate_id": _text(row["candidate_id"], code),
@@ -1767,7 +2051,8 @@ def _reentry_budget_state(
         or not 0 <= attempts <= REENTRY_MAX_ATTEMPTS
         or isinstance(consecutive, bool)
         or not isinstance(consecutive, int)
-        or not 0 <= consecutive <= attempts
+        or not 0 <= consecutive <= REENTRY_MAX_CONSECUTIVE_FAILURES
+        or consecutive > attempts + 1
     ):
         raise V32DynamicActionPlanError(code)
     cumulative = _decimal(row["cumulative_reference_risk"], code)
@@ -1811,6 +2096,43 @@ def _reentry_budget_state(
             or has_reset
         ):
             raise V32DynamicActionPlanError(code)
+    elif status == "INITIAL_PROBE_USED":
+        start_moment = _moment(start, code) if start is not None else None
+        end_moment = _moment(end, code) if end is not None else None
+        budget_exhausted_without_failure = (
+            attempts >= REENTRY_MAX_ATTEMPTS or cumulative >= maximum
+        )
+        if (
+            failure_cluster_id is not None
+            or direction not in {"LONG", "SHORT"}
+            or start_moment is None
+            or end_moment is None
+            or start_moment > as_of
+            or end_moment <= as_of
+            or end_moment - start_moment
+            != timedelta(seconds=CURRENT_PILOT_REENTRY_WINDOW_SECONDS)
+            or maximum != REENTRY_MAX_CUMULATIVE_REFERENCE_RISK
+            or consecutive != 0
+            or cumulative > maximum
+            or cumulative > CURRENT_PILOT_REFERENCE_RISK_ENVELOPE * attempts
+            or cumulative < REFERENCE_RISK_QUANTUM * attempts
+            or (attempts == 0 and cumulative != 0)
+            or (cumulative / REFERENCE_RISK_QUANTUM)
+            != (cumulative / REFERENCE_RISK_QUANTUM).to_integral_value()
+            or (
+                budget_exhausted_without_failure
+                and (
+                    cooldown is None
+                    or _moment(cooldown, code) != end_moment
+                )
+            )
+            or (not budget_exhausted_without_failure and cooldown is not None)
+            or failure_refs
+            or has_reset
+        ):
+            raise V32DynamicActionPlanError(
+                "V32_ACTION_INITIAL_PROBE_LOCK_INVALID"
+            )
     else:
         start_moment = _moment(start, code) if start is not None else None
         end_moment = _moment(end, code) if end is not None else None
@@ -1825,14 +2147,21 @@ def _reentry_budget_state(
             or start_moment > as_of
             or end_moment - start_moment
             != timedelta(seconds=CURRENT_PILOT_REENTRY_WINDOW_SECONDS)
-            or maximum != CURRENT_PILOT_REFERENCE_RISK_ENVELOPE
+            or maximum != REENTRY_MAX_CUMULATIVE_REFERENCE_RISK
             or cumulative > maximum
+            or cumulative
+            > CURRENT_PILOT_REFERENCE_RISK_ENVELOPE * attempts
+            or cumulative < REFERENCE_RISK_QUANTUM * attempts
+            or (cumulative / REFERENCE_RISK_QUANTUM)
+            != (cumulative / REFERENCE_RISK_QUANTUM).to_integral_value()
+            or (maximum / REFERENCE_RISK_QUANTUM)
+            != (maximum / REFERENCE_RISK_QUANTUM).to_integral_value()
             or not failure_refs
         ):
             raise V32DynamicActionPlanError(code)
         budget_exhausted = (
             attempts >= REENTRY_MAX_ATTEMPTS
-            or consecutive >= REENTRY_MAX_ATTEMPTS
+            or consecutive >= REENTRY_MAX_CONSECUTIVE_FAILURES
             or cumulative >= maximum
         )
         window_active = end_moment > as_of
@@ -1870,7 +2199,12 @@ def _reentry_budget_state(
                 raise V32DynamicActionPlanError(
                     "V32_ACTION_REENTRY_AVAILABLE_INVALID"
                 )
-            if status == "COOLDOWN" and (not active_cooldown or exhausted):
+            if status == "COOLDOWN" and (
+                not active_cooldown
+                or exhausted
+                or attempts < 1
+                or consecutive < 1
+            ):
                 raise V32DynamicActionPlanError(
                     "V32_ACTION_REENTRY_BLOCK_STATE_INVALID"
                 )
@@ -2122,6 +2456,7 @@ def build_v32_dynamic_action_plan_v1(
     plan_id: str,
     expires_at: str,
     reference_context: str,
+    reference_tranche_state: Mapping[str, Any],
     plan_state: str,
     reference_risk_unit_budget: Decimal | str,
     candidates: Sequence[Mapping[str, Any]],
@@ -2155,8 +2490,13 @@ def build_v32_dynamic_action_plan_v1(
     expires = _moment(expires_text, "V32_ACTION_EXPIRES_AT_INVALID")
     if expires <= as_of:
         raise V32DynamicActionPlanError("V32_ACTION_EXPIRES_AT_INVALID")
-    if reference_context not in REFERENCE_CONTEXTS or plan_state not in PLAN_STATES:
+    if reference_context not in REFERENCE_CONTEXTS or plan_state != "CONDITIONAL":
         raise V32DynamicActionPlanError("V32_ACTION_PLAN_STATE_INVALID")
+    normalized_reference_tranche = _reference_tranche_state(
+        reference_tranche_state,
+        reference_context=reference_context,
+        as_of=as_of,
+    )
 
     hypotheses = {
         row["hypothesis_id"]: row for row in dynamic_research_state["hypotheses"]
@@ -2166,6 +2506,74 @@ def build_v32_dynamic_action_plan_v1(
         for row in dynamic_research_state["dependency_clusters"]
     }
     zones = {row["zone_id"]: row for row in dynamic_research_state["zones"]}
+    if normalized_reference_tranche["status"] == "ACTIVE" and (
+        any(
+            hypothesis_id not in hypotheses
+            for hypothesis_id in normalized_reference_tranche[
+                "supporting_hypothesis_ids"
+            ]
+        )
+        or any(
+            hypotheses[hypothesis_id]["direction"]
+            != normalized_reference_tranche["direction"]
+            or hypotheses[hypothesis_id]["status"]
+            not in ACTIONABLE_HYPOTHESIS_STATUSES
+            or _moment(
+                hypotheses[hypothesis_id]["expires_at"],
+                "V32_ACTION_REFERENCE_TRANCHE_SUPPORT_BINDING_INVALID",
+            )
+            <= as_of
+            for hypothesis_id in normalized_reference_tranche[
+                "supporting_hypothesis_ids"
+            ]
+            if hypothesis_id in hypotheses
+        )
+        or any(
+            cluster_id not in clusters
+            or clusters[cluster_id]["direction"]
+            != normalized_reference_tranche["direction"]
+            for cluster_id in normalized_reference_tranche[
+                "supporting_cluster_ids"
+            ]
+        )
+        or any(
+            not set(clusters[cluster_id]["member_hypothesis_ids"]).issubset(
+                normalized_reference_tranche["supporting_hypothesis_ids"]
+            )
+            for cluster_id in normalized_reference_tranche[
+                "supporting_cluster_ids"
+            ]
+            if cluster_id in clusters
+        )
+        or {
+            hypothesis_id
+            for cluster_id in normalized_reference_tranche[
+                "supporting_cluster_ids"
+            ]
+            if cluster_id in clusters
+            for hypothesis_id in clusters[cluster_id]["member_hypothesis_ids"]
+            if hypothesis_id in hypotheses
+            and hypotheses[hypothesis_id]["status"]
+            in ACTIONABLE_HYPOTHESIS_STATUSES
+        }
+        != set(normalized_reference_tranche["supporting_hypothesis_ids"])
+        or any(
+            zone_id not in zones
+            for zone_id in normalized_reference_tranche["zone_ids"]
+        )
+        or any(
+            _moment(
+                zones[zone_id]["expires_at"],
+                "V32_ACTION_REFERENCE_TRANCHE_SUPPORT_BINDING_INVALID",
+            )
+            <= as_of
+            for zone_id in normalized_reference_tranche["zone_ids"]
+            if zone_id in zones
+        )
+    ):
+        raise V32DynamicActionPlanError(
+            "V32_ACTION_REFERENCE_TRANCHE_SUPPORT_BINDING_INVALID"
+        )
     instruments = {str(row["instrument"]) for row in zones.values()}
     if len(instruments) != 1:
         raise V32DynamicActionPlanError(
@@ -2204,6 +2612,33 @@ def build_v32_dynamic_action_plan_v1(
     if len(candidate_ids) != len(set(candidate_ids)):
         raise V32DynamicActionPlanError("V32_ACTION_CANDIDATE_ID_DUPLICATE")
     candidate_map = {row["candidate_id"]: row for row in normalized_candidates}
+    parent_candidates = [
+        row
+        for row in normalized_candidates
+        if row["action_kind"] in {"ADD", "HOLD", "REDUCE", "CLOSE", "REVERSE"}
+    ]
+    if normalized_reference_tranche["status"] == "ACTIVE":
+        if not parent_candidates or any(
+            candidate["parent_tranche_id"]
+            != normalized_reference_tranche["tranche_id"]
+            for candidate in parent_candidates
+        ):
+            raise V32DynamicActionPlanError(
+                "V32_ACTION_REFERENCE_TRANCHE_CANDIDATE_BINDING_INVALID"
+            )
+        if any(
+            candidate["action_kind"] in {"ADD", "REVERSE"}
+            and candidate["risk_tranche_id"]
+            == normalized_reference_tranche["tranche_id"]
+            for candidate in normalized_candidates
+        ):
+            raise V32DynamicActionPlanError(
+                "V32_ACTION_NEW_TRANCHE_ID_MUST_DIFFER_FROM_PARENT"
+            )
+    elif parent_candidates:
+        raise V32DynamicActionPlanError(
+            "V32_ACTION_REFERENCE_TRANCHE_CANDIDATE_BINDING_INVALID"
+        )
     expected_keys = legal_v32_dynamic_action_keys_v1(reference_context)
     actual_keys = [(row["action_kind"], row["direction"]) for row in normalized_candidates]
     expected_wait_count = 1 if ("WAIT", "NONE") in expected_keys else 0
@@ -2242,13 +2677,82 @@ def build_v32_dynamic_action_plan_v1(
                 raise V32DynamicActionPlanError(
                     "V32_ACTION_NONDIRECTIONAL_REGIME_MUST_BLOCK_NEW_RISK"
                 )
+            if not candidate["zone_ids"] or any(
+                zones[zone_id]["role"] != "BREAKOUT_BOUNDARY"
+                for zone_id in candidate["zone_ids"]
+            ):
+                raise V32DynamicActionPlanError(
+                    "V32_ACTION_NONDIRECTIONAL_BREAKOUT_BOUNDARY_REQUIRED"
+                )
             if (
                 candidate["block_reason"] == "MARKET_REGIME_NON_DIRECTIONAL"
-                and not regime_refs.issubset(candidate["blocking_evidence_refs"])
+                and candidate["blocking_evidence_refs"] != sorted(regime_refs)
             ):
                 raise V32DynamicActionPlanError(
                     "V32_ACTION_NONDIRECTIONAL_REGIME_EVIDENCE_REQUIRED"
                 )
+    research_breakout_trigger_pairs = _derive_research_breakout_trigger_pairs(
+        run_id=run_id,
+        cycle_index=cycle_index,
+        as_of=as_of_text,
+        regime_is_nondirectional=regime_is_nondirectional,
+        candidates=normalized_candidates,
+        zones=zones,
+    )
+
+    churn_budget_closed = normalized_reentry_budget["status"] in {
+        "COOLDOWN",
+        "EXHAUSTED",
+    } or (
+        normalized_reentry_budget["status"] == "INITIAL_PROBE_USED"
+        and (
+            normalized_reentry_budget["attempts_used"]
+            >= normalized_reentry_budget["max_attempts"]
+            or Decimal(
+                normalized_reentry_budget["cumulative_reference_risk"]
+            )
+            >= Decimal(
+                normalized_reentry_budget[
+                    "max_cumulative_reference_risk"
+                ]
+            )
+        )
+    )
+    churn_budget_blocking_refs = (
+        normalized_reentry_budget["failure_evidence_refs"]
+        or [INSTRUMENT_CHURN_BUDGET_LIMIT_REACHED_REF]
+    )
+    prior_churn_gate_reasons = {
+        "FACT_INTEGRITY",
+        "MARKET_REGIME_NON_DIRECTIONAL",
+        "PATH_MODIFIER_INVALIDATION",
+        "SUBJECTIVE_TIER_EXTREME_UNCERTAINTY",
+    }
+    for candidate in normalized_candidates:
+        if candidate["action_kind"] not in INSTRUMENT_CHURN_ACTION_KINDS:
+            continue
+        if churn_budget_closed:
+            valid_prior_gate = (
+                candidate["feasibility"] == "BLOCKED"
+                and candidate["block_reason"] in prior_churn_gate_reasons
+            )
+            valid_budget_gate = (
+                candidate["feasibility"] == "BLOCKED"
+                and candidate["plan_state"] == "CONDITIONAL"
+                and candidate["block_reason"]
+                == "REENTRY_COOLDOWN_OR_BUDGET"
+                and candidate["blocking_evidence_refs"]
+                == churn_budget_blocking_refs
+                and candidate["risk_tranche_id"] is None
+            )
+            if not valid_prior_gate and not valid_budget_gate:
+                raise V32DynamicActionPlanError(
+                    "V32_ACTION_INSTRUMENT_CHURN_BUDGET_MUST_BLOCK"
+                )
+        elif candidate["block_reason"] == "REENTRY_COOLDOWN_OR_BUDGET":
+            raise V32DynamicActionPlanError(
+                "V32_ACTION_REENTRY_BUDGET_BLOCK_WITHOUT_CAUSE"
+            )
 
     selected = _text(selected_candidate_id, "V32_ACTION_SELECTED_CANDIDATE_INVALID")
     if selected not in candidate_map or candidate_map[selected]["feasibility"] != "ELIGIBLE":
@@ -2305,22 +2809,37 @@ def build_v32_dynamic_action_plan_v1(
                 if not budget_available:
                     allowed_prior_gate = candidate["block_reason"] in {
                         "FACT_INTEGRITY",
-                        "MAX_LOSS",
                         "PATH_MODIFIER_INVALIDATION",
                         "SUBJECTIVE_TIER_EXTREME_UNCERTAINTY",
                     }
-                    if not allowed_prior_gate and (
-                        candidate["feasibility"] != "BLOCKED"
-                        or candidate["plan_state"] != "CONDITIONAL"
-                        or candidate["block_reason"]
-                        != "REENTRY_COOLDOWN_OR_BUDGET"
-                        or not set(
-                            normalized_reentry_budget["failure_evidence_refs"]
-                        ).issubset(candidate["blocking_evidence_refs"])
-                    ):
+                    valid_budget_block = (
+                        candidate["feasibility"] == "BLOCKED"
+                        and candidate["plan_state"] == "CONDITIONAL"
+                        and candidate["block_reason"]
+                        == "REENTRY_COOLDOWN_OR_BUDGET"
+                        and normalized_reentry_budget["status"]
+                        in {"COOLDOWN", "EXHAUSTED"}
+                        and bool(
+                            normalized_reentry_budget[
+                                "failure_evidence_refs"
+                            ]
+                        )
+                        and candidate["blocking_evidence_refs"]
+                        == normalized_reentry_budget[
+                            "failure_evidence_refs"
+                        ]
+                    )
+                    if not allowed_prior_gate and not valid_budget_block:
                         raise V32DynamicActionPlanError(
                             "V32_ACTION_REENTRY_BUDGET_MUST_BLOCK"
                         )
+                elif (
+                    candidate["block_reason"]
+                    == "REENTRY_COOLDOWN_OR_BUDGET"
+                ):
+                    raise V32DynamicActionPlanError(
+                        "V32_ACTION_REENTRY_BUDGET_BLOCK_WITHOUT_CAUSE"
+                    )
                 elif candidate["feasibility"] == "ELIGIBLE":
                     expected_cluster = (
                         normalized_reentry_budget["reset_independent_cluster_id"]
@@ -2437,6 +2956,97 @@ def build_v32_dynamic_action_plan_v1(
         raise V32DynamicActionPlanError(
             "V32_ACTION_RISK_QUANTUM_SELECTION_DID_NOT_CONVERGE"
         )
+
+    # ``RISK_BUDGET_BELOW_CLUSTER_QUANTUM`` is produced by this builder, not
+    # selected by the Agent.  On reconstruction it arrives as an already
+    # blocked candidate, so bind it back to the only currently reachable
+    # owning cause: residual uncertainty has reduced the global envelope to
+    # zero.  Exact source refs prevent arbitrary evidence from being attached
+    # to an otherwise valid zero-risk decision.
+    for candidate in normalized_candidates:
+        if candidate["block_reason"] != "RISK_BUDGET_BELOW_CLUSTER_QUANTUM":
+            continue
+        expected_refs = sorted(
+            {
+                ref
+                for hypothesis_id in candidate["hypothesis_ids"]
+                for ref in hypotheses[hypothesis_id]["source_refs"]
+            }
+        )
+        if (
+            candidate["action_kind"] not in RISK_INCREASING_ACTIONS
+            or residual_uncertainty_cap_units != 0
+            or candidate["feasibility"] != "BLOCKED"
+            or candidate["plan_state"] != "CONDITIONAL"
+            or candidate["blocking_unknown_ids"]
+            or candidate["blocking_evidence_refs"] != expected_refs
+            or candidate["risk_tranche_id"] is not None
+        ):
+            raise V32DynamicActionPlanError(
+                "V32_ACTION_RISK_QUANTUM_BLOCK_WITHOUT_CAUSE"
+            )
+
+    # Feasibility is an owning-system decision, not an Agent narrative knob.
+    # Every blocked candidate must therefore have a cause reconstructed above
+    # or a single pending Application proof.  Geometry and generic planning
+    # prose remain useful diagnostics/guards, but cannot silently delete one
+    # legal alternative until a typed owner exists for them.
+    owned_risk_block_reasons = {
+        "FACT_INTEGRITY",
+        "MARKET_REGIME_NON_DIRECTIONAL",
+        "NO_NEW_EVIDENCE",
+        "PATH_MODIFIER_INVALIDATION",
+        "REENTRY_COOLDOWN_OR_BUDGET",
+        "RISK_BUDGET_BELOW_CLUSTER_QUANTUM",
+        "SUBJECTIVE_TIER_EXTREME_UNCERTAINTY",
+    }
+    for candidate in normalized_candidates:
+        if candidate["feasibility"] != "BLOCKED":
+            continue
+        if candidate["action_kind"] not in RISK_INCREASING_ACTIONS:
+            raise V32DynamicActionPlanError(
+                "V32_ACTION_UNOWNED_FEASIBILITY_BLOCK_FORBIDDEN"
+            )
+        reason = candidate["block_reason"]
+        if reason == "COST_OR_LIQUIDITY":
+            if candidate["blocking_evidence_refs"] != [
+                OBJECTIVE_REFERENCE_INPUTS_UNAVAILABLE_REF
+            ]:
+                raise V32DynamicActionPlanError(
+                    "V32_ACTION_UNOWNED_FEASIBILITY_BLOCK_FORBIDDEN"
+                )
+            continue
+        if (
+            reason not in owned_risk_block_reasons
+            or (
+                reason == "MARKET_REGIME_NON_DIRECTIONAL"
+                and not regime_is_nondirectional
+            )
+            or (
+                reason == "NO_NEW_EVIDENCE"
+                and (
+                    candidate["action_kind"]
+                    not in {"ADD", "REENTER", "REVERSE"}
+                    or candidate["blocking_evidence_refs"]
+                    != [NO_NEW_CURRENT_PIT_EVIDENCE_REF]
+                    or candidate["new_evidence_refs"]
+                    or candidate["blocking_unknown_ids"]
+                )
+            )
+            or (
+                reason == "REENTRY_COOLDOWN_OR_BUDGET"
+                and (
+                    candidate["action_kind"]
+                    not in INSTRUMENT_CHURN_ACTION_KINDS
+                    or not churn_budget_closed
+                    or candidate["blocking_evidence_refs"]
+                    != churn_budget_blocking_refs
+                )
+            )
+        ):
+            raise V32DynamicActionPlanError(
+                "V32_ACTION_UNOWNED_FEASIBILITY_BLOCK_FORBIDDEN"
+            )
     if candidate_map[selected]["feasibility"] != "ELIGIBLE":
         raise V32DynamicActionPlanError("V32_ACTION_SELECTED_CANDIDATE_INVALID")
     allocation_map = {row["cluster_id"]: row for row in allocations}
@@ -2483,6 +3093,21 @@ def build_v32_dynamic_action_plan_v1(
             )
         )
     tranche_map = {row["tranche_id"]: row for row in normalized_tranches}
+    if normalized_reference_tranche["status"] == "ACTIVE":
+        for candidate in normalized_candidates:
+            if candidate["action_kind"] != "ADD" or candidate["feasibility"] != "ELIGIBLE":
+                continue
+            tranche = tranche_map.get(candidate["risk_tranche_id"])
+            if (
+                tranche is None
+                or tranche["parent_entry_reference"]
+                != normalized_reference_tranche["entry_reference"]
+                or tranche["previous_stop_reference"]
+                != normalized_reference_tranche["protective_stop_reference"]
+            ):
+                raise V32DynamicActionPlanError(
+                    "V32_ACTION_REFERENCE_TRANCHE_GEOMETRY_BINDING_INVALID"
+                )
     if normalized_reentry_budget["status"] == "RESET" and (
         normalized_reentry_budget["reset_new_tranche_id"] not in tranche_map
     ):
@@ -2552,6 +3177,14 @@ def build_v32_dynamic_action_plan_v1(
         else Decimal("0")
     )
     selected_candidate = candidate_map[selected]
+    if (
+        normalized_reentry_budget["status"] == "INACTIVE"
+        and selected_reference_risk > 0
+        and selected_candidate["action_kind"] in {"REENTER", "REVERSE"}
+    ):
+        raise V32DynamicActionPlanError(
+            "V32_ACTION_INACTIVE_LEDGER_RISK_ALIAS_FORBIDDEN"
+        )
     selected_consumes_instrument_churn = (
         selected_reference_risk > 0
         and v32_action_consumes_instrument_churn_budget_v1(
@@ -2568,7 +3201,8 @@ def build_v32_dynamic_action_plan_v1(
         )
         remaining = maximum - cumulative
         if (
-            normalized_reentry_budget["status"] not in {"AVAILABLE", "RESET"}
+            normalized_reentry_budget["status"]
+            not in {"INITIAL_PROBE_USED", "AVAILABLE", "RESET"}
             or normalized_reentry_budget["attempts_used"]
             >= normalized_reentry_budget["max_attempts"]
             or remaining <= 0
@@ -2593,6 +3227,7 @@ def build_v32_dynamic_action_plan_v1(
         "expires_at": expires_text,
         "dynamic_research_state_digest": dynamic_digest,
         "reference_context": reference_context,
+        "reference_tranche_state": normalized_reference_tranche,
         "plan_state": plan_state,
         "reference_risk_unit_budget": canonical_decimal(reference_budget),
         "subjective_tier_cap_units": subjective_tier_cap_units,
@@ -2623,6 +3258,7 @@ def build_v32_dynamic_action_plan_v1(
         "candidates": sorted(
             normalized_candidates, key=lambda candidate: candidate["candidate_id"]
         ),
+        "research_breakout_trigger_pairs": research_breakout_trigger_pairs,
         "cluster_risk_allocations": allocations,
         "risk_tranches": sorted(
             normalized_tranches, key=lambda tranche: tranche["tranche_id"]
@@ -2677,6 +3313,7 @@ def verify_v32_dynamic_action_plan_v1(
         plan_id=document["plan_id"],
         expires_at=document["expires_at"],
         reference_context=document["reference_context"],
+        reference_tranche_state=document["reference_tranche_state"],
         plan_state=document["plan_state"],
         reference_risk_unit_budget=document["reference_risk_unit_budget"],
         candidates=document["candidates"],
@@ -2704,11 +3341,14 @@ __all__ = [
     "ENTRY_MODES",
     "FEASIBILITY_STATES",
     "INSTRUMENT_CHURN_ACTION_KINDS",
+    "INSTRUMENT_CHURN_BUDGET_LIMIT_REACHED_REF",
     "PLAN_STATES",
     "REFERENCE_CONTEXTS",
     "REFERENCE_RISK_QUANTUM",
     "REENTRY_BUDGET_STATUSES",
     "REENTRY_MAX_ATTEMPTS",
+    "REENTRY_MAX_CONSECUTIVE_FAILURES",
+    "REENTRY_MAX_CUMULATIVE_REFERENCE_RISK",
     "REQUIRED_EXECUTION_HAZARD_SCENARIOS",
     "RISK_INCREASING_ACTIONS",
     "SCHEMA_ID",
@@ -2716,6 +3356,8 @@ __all__ = [
     "TRAILING_MODES",
     "FUTURE_EXECUTION_CONTROL_REQUIREMENTS",
     "MAX_ACTION_CANDIDATES",
+    "NO_NEW_CURRENT_PIT_EVIDENCE_REF",
+    "OBJECTIVE_REFERENCE_INPUTS_UNAVAILABLE_REF",
     "V32DynamicActionPlanError",
     "WAIT_DOMINANCE_REASONS",
     "build_v32_dynamic_action_plan_v1",

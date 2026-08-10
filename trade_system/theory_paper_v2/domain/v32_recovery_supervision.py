@@ -110,6 +110,7 @@ _POLICY_FIELDS = frozenset(
         "supervisor_is_advisory_only",
         "supervisor_may_mutate_state",
         "supervisor_may_start_agent_stage",
+        "supervisor_is_execution_risk_supervisor",
         "single_strategy_agent_owner",
         "same_run_auto_repair_allowlist",
         "prequalification_versioned_repair_allowlist",
@@ -268,6 +269,7 @@ def build_v32_recovery_supervision_policy_v1(
             "supervisor_is_advisory_only": True,
             "supervisor_may_mutate_state": False,
             "supervisor_may_start_agent_stage": False,
+            "supervisor_is_execution_risk_supervisor": False,
             "single_strategy_agent_owner": True,
             "same_run_auto_repair_allowlist": list(SAME_RUN_AUTO_REPAIR_ALLOWLIST),
             "prequalification_versioned_repair_allowlist": list(

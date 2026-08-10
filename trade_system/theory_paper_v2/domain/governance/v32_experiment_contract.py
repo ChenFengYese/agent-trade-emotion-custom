@@ -453,7 +453,8 @@ def build_v32_experiment_contract_v1(
             ),
             "minimum_forced_risk": "0",
             "unknown_fact_integrity_blocks_dependent_risk": True,
-            "unknown_max_loss_blocks_new_risk": True,
+            "unknown_research_reference_loss_bound_blocks_new_risk": True,
+            "unknown_real_execution_max_loss_blocks_future_execution": True,
             "loss_averaging_forbidden": True,
             "unlocked_paper_profit_as_free_budget_forbidden": True,
         },
@@ -469,6 +470,23 @@ def build_v32_experiment_contract_v1(
                 "WAIT",
             ],
             "future_physical_escape_contract": {
+                "owner": (
+                    "INDEPENDENT_EXECUTION_RISK_CAPSULE_NOT_STRATEGY_AGENT_"
+                    "OR_RESEARCH_RECOVERY_SUPERVISOR"
+                ),
+                "implementation_status": "NOT_IMPLEMENTED_NOT_QUALIFIED",
+                "separate_authority_required": True,
+                "research_recovery_supervisor_is_execution_risk_supervisor": False,
+                "activation_gates": [
+                    "SEPARATE_ACCOUNT_ORDER_CREDENTIAL_AND_FUNDS_AUTHORITY",
+                    "VENUE_ATOMIC_PROTECTION_CAPABILITY_QUALIFIED",
+                    "POSITION_ORDER_FILL_ACK_AND_PROTECTION_TRUTH_STATE_MACHINE_QUALIFIED",
+                    "IDEMPOTENT_REDUCE_ONLY_AND_MARKET_FALLBACK_ROUTE_QUALIFIED",
+                    "PARTIAL_FILL_OVER_CLOSE_DEDUP_TIMEOUT_AND_RECONCILIATION_TRANSITIONS_QUALIFIED",
+                    "TRANSPORT_REDUNDANCY_OR_EXPLICIT_DEGRADED_MODE_QUALIFIED",
+                    "EXTERNAL_ALERT_AND_HUMAN_ACK_CHANNEL_QUALIFIED",
+                    "LATENCY_PARTITION_AND_VENUE_OUTAGE_CHAOS_TESTS_QUALIFIED",
+                ],
                 "current_pilot_order_capability": False,
                 "current_pilot_scope": "PUBLIC_LOCAL_NON_EXECUTABLE",
                 "current_latency_bound_ms": None,
@@ -532,23 +550,78 @@ def build_v32_experiment_contract_v1(
             "nondirectional_regime_policy": (
                 "NEUTRAL_CHOPPY_VOLATILITY_WITHOUT_DIRECTION_TRANSITION_"
                 "OTHER_UNKNOWN_"
-                "BLOCK_DIRECTIONAL_NEW_RISK_ZERO_CURRENT_BUDGET_RANGE_"
-                "MAY_RETAIN_BOUNDARY_CONDITIONAL_MEAN_REVERSION_PATHS"
+                "BLOCK_DIRECTIONAL_NEW_RISK_ZERO_CURRENT_BUDGET_"
+                "RISK_CANDIDATES_REMAIN_UNTRIGGERED_CONDITIONAL_PLANS_"
+                "BOUND_ONLY_TO_TYPED_BREAKOUT_BOUNDARIES_"
+                "NO_ORDER_SUBMISSION_RANGE_MAY_RETAIN_CONDITIONAL_"
+                "MEAN_REVERSION_PATHS"
             ),
+            "nondirectional_research_breakout_trigger_policy": {
+                "derivation_owner": "DOMAIN_FROM_SEALED_CANDIDATES_AND_ZONES",
+                "agent_supplied_threshold_or_comparator_allowed": False,
+                "source_component_id": "CLOSED_CANDLES_15M",
+                "timeframe": "15M",
+                "observed_field": "close",
+                "closed_bar_required": True,
+                "required_consecutive_closed_bars_for_reanalysis": 1,
+                "direction_transition_gate_unchanged": (
+                    "TWO_FRESH_MECHANISM_DISTINCT_REFS_OR_TWO_CONSECUTIVE_"
+                    "MACHINE_VERIFIED_CLOSED_15M_BARS"
+                ),
+                "long_leg_binding": "ZONE_UPPER_BOUND_STRICT_GT",
+                "short_leg_binding": "ZONE_LOWER_BOUND_STRICT_LT",
+                "candidate_zone_count_per_direction": 1,
+                "resolution_policy": (
+                    "FIRST_MATCH_RETIRES_PAIR_AND_REQUIRES_FRESH_REANALYSIS"
+                ),
+                "match_effect": (
+                    "RESEARCH_REANALYSIS_ONLY_NO_AUTOMATIC_ACTION_OR_RISK"
+                ),
+                "continuous_monitor_implemented": False,
+                "order_or_oco_claim": "NONE",
+                "executable": False,
+            },
+            "reference_tranche_lineage_policy": {
+                "scope": "SOLE_RESEARCH_INTENT_PARENT_NOT_POSITION_OR_FILL",
+                "genesis_active_parent_allowed": False,
+                "risk_plan_promotes_exact_selected_tranche": True,
+                "hold_or_reduce_carries_exact_parent": True,
+                "close_retires_parent": True,
+                "add_parent_id_direction_entry_and_stop_exact_echo_required": True,
+                "new_add_or_reverse_tranche_id_must_differ_from_parent": True,
+                "parent_support_is_exact_actionable_same_direction_cluster_closure": True,
+                "parent_valid_until_is_minimum_of_plan_candidate_and_time_stop": True,
+                "expired_parent_must_retire_before_next_plan": True,
+                "failure_refs_must_be_fresh_typed_contradiction_or_active_invalidation": True,
+                "generic_source_support_renewal_tier_or_zone_ref_cannot_prove_failure": True,
+                "failure_cluster_must_be_in_parent_support": True,
+                "agent_parent_rotation_or_geometry_rewrite_allowed": False,
+            },
             "reentry_budget_policy": {
                 "scope": "ONE_GLOBAL_CHURN_BREAKER_PER_INSTRUMENT",
                 "rolling_utc_window_required": True,
                 "rolling_window_seconds": REENTRY_ROLLING_WINDOW_SECONDS,
                 "max_attempts": 2,
-                "max_cumulative_reference_risk": "1",
+                "max_cumulative_reference_risk": "2",
                 "max_cumulative_reference_risk_unit": (
                     "NON_ACCOUNT_RESEARCH_STRESS_USDT"
                 ),
                 "current_pilot_budget_policy": (
-                    "FIXED_ONE_NON_ACCOUNT_RESEARCH_STRESS_USDT_ENVELOPE_"
-                    "NO_AGENT_OVERRIDE"
+                    "FIXED_ONE_NON_ACCOUNT_RESEARCH_STRESS_USDT_PER_COUNTED_"
+                    "ATTEMPT_ENVELOPE_TWO_ATTEMPT_CUMULATIVE_CAP_NO_AGENT_"
+                    "OVERRIDE"
                 ),
                 "initial_inactive_open_probe_counts": False,
+                "initial_probe_arms_single_use_lock": True,
+                "initial_probe_lock_status": "INITIAL_PROBE_USED",
+                "initial_probe_lock_window_seconds": (
+                    REENTRY_ROLLING_WINDOW_SECONDS
+                ),
+                "second_unfailed_initial_probe_cannot_be_free": True,
+                "initial_probe_lock_allows_counted_open_or_reverse": True,
+                "initial_probe_lock_counted_attempts_and_risk_are_durable": True,
+                "initial_stop_counts_toward_consecutive_failure_breaker": True,
+                "max_consecutive_stop_failures": 2,
                 "active_ledger_counted_action_kinds": [
                     "OPEN_PROBE",
                     "REENTER",
@@ -569,13 +642,14 @@ def build_v32_experiment_contract_v1(
                     "REFERENCE_RISK_ELSE_BOTH_UNCHANGED"
                 ),
                 "consecutive_failure_transition": (
-                    "PLUS_ONE_MAX_ONLY_AFTER_COUNTED_ACTIVE_LEDGER_"
-                    "INSTRUMENT_CHURN_ACTION_OPEN_PROBE_REENTER_OR_REVERSE_"
-                    "AND_FRESH_CURRENT_PIT_FAILURE_REF_ELSE_UNCHANGED"
+                    "INITIAL_STOP_STARTS_AT_ONE_THEN_PLUS_ONE_MAX_ONLY_AFTER_"
+                    "COUNTED_ACTIVE_LEDGER_INSTRUMENT_CHURN_ACTION_OPEN_PROBE_"
+                    "REENTER_OR_REVERSE_AND_FRESH_CURRENT_PIT_FAILURE_REF_"
+                    "ELSE_UNCHANGED"
                 ),
                 "initial_exit_available_counters": {
                     "attempts_used": 0,
-                    "consecutive_failures": 0,
+                    "consecutive_failures": 1,
                     "cumulative_reference_risk": "0",
                 },
                 "cumulative_reference_risk_cap_required": True,

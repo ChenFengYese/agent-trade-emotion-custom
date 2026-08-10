@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Protocol
+from typing import Any, ContextManager, Mapping, Protocol
 
 
 ANALYSIS_BUNDLE_SCHEMA_ID = "theory_paper_v32_public_market_analysis_bundle_v1"
@@ -29,6 +29,8 @@ class V32PublicEvidenceVerificationError(ValueError):
 
 class V32PublicEvidenceVerifierPort(Protocol):
     """Full semantic verification implemented by an outer adapter."""
+
+    def verification_scope(self) -> ContextManager[None]: ...
 
     def verify_public_market_analysis_bundle(
         self, document: Mapping[str, Any]

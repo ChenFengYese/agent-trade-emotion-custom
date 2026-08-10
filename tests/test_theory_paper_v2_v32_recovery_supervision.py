@@ -55,6 +55,7 @@ class V32RecoverySupervisionTests(unittest.TestCase):
             )[POLICY_DIGEST_FIELD],
         )
         self.assertFalse(self.policy["supervisor_may_mutate_state"])
+        self.assertFalse(self.policy["supervisor_is_execution_risk_supervisor"])
         self.assertFalse(self.policy["future_outcome_access"])
         self.assertFalse(self.policy["executable"])
 

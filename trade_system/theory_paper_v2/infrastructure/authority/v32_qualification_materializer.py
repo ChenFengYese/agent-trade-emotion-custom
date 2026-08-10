@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 import hashlib
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, ContextManager, Mapping
 
 from ...application.v32_agent_market_graph_view import build_v32_agent_market_graph_view_v1
 from ...application.v32_agent_semantic_compiler import (
@@ -319,12 +319,25 @@ class LocalV32QualificationMaterializer:
     def _phase(self, value: str) -> None:
         self._active_materialization_phase = value
 
+    def verification_scope(self) -> ContextManager[None]:
+        """Own graph verification for one caller-defined material burst."""
+
+        return self.public.verification_scope()
+
     def advance_once(self) -> Mapping[str, Any]:
         """Advance one boundary and attach its actual entered phase on failure."""
 
         self._phase("MATERIALIZATION:ENTRY")
         try:
-            return self._advance_once_impl()
+            # One materialization boundary is the owning verification request.
+            # Projection, registry, and Agent-view verification may all need the
+            # same strict current graph snapshot during this call; keep their
+            # successful reconstruction local to this owner only.  During a
+            # bounded qualification wake this inner scope nests inside the
+            # outer burst scope.  Any append changes the strict snapshot key,
+            # so the prior reconstruction cannot be reused for changed bytes.
+            with self.public.verification_scope():
+                return self._advance_once_impl()
         except Exception as exc:
             failure = V32QualificationMaterializerError(
                 "V32_QUALIFICATION_MATERIALIZATION_PHASE_FAILED"

@@ -128,6 +128,67 @@ class V32ExperimentContractTests(unittest.TestCase):
             "DISTINCT_REFS_OR_TWO_CONSECUTIVE_MACHINE_VERIFIED_CLOSED_15M_BARS",
             risk["regime_transition_policy"],
         )
+        self.assertEqual(
+            "NEUTRAL_CHOPPY_VOLATILITY_WITHOUT_DIRECTION_TRANSITION_OTHER_"
+            "UNKNOWN_BLOCK_DIRECTIONAL_NEW_RISK_ZERO_CURRENT_BUDGET_"
+            "RISK_CANDIDATES_REMAIN_UNTRIGGERED_CONDITIONAL_PLANS_BOUND_ONLY_"
+            "TO_TYPED_BREAKOUT_BOUNDARIES_NO_ORDER_SUBMISSION_RANGE_MAY_"
+            "RETAIN_CONDITIONAL_MEAN_REVERSION_PATHS",
+            _contract()["action_policy"]["nondirectional_regime_policy"],
+        )
+        trigger = _contract()["action_policy"][
+            "nondirectional_research_breakout_trigger_policy"
+        ]
+        self.assertEqual(
+            "DOMAIN_FROM_SEALED_CANDIDATES_AND_ZONES",
+            trigger["derivation_owner"],
+        )
+        self.assertFalse(
+            trigger["agent_supplied_threshold_or_comparator_allowed"]
+        )
+        self.assertEqual("CLOSED_CANDLES_15M", trigger["source_component_id"])
+        self.assertTrue(trigger["closed_bar_required"])
+        self.assertEqual(
+            1, trigger["required_consecutive_closed_bars_for_reanalysis"]
+        )
+        self.assertEqual(
+            "RESEARCH_REANALYSIS_ONLY_NO_AUTOMATIC_ACTION_OR_RISK",
+            trigger["match_effect"],
+        )
+        self.assertFalse(trigger["continuous_monitor_implemented"])
+        self.assertEqual("NONE", trigger["order_or_oco_claim"])
+        self.assertFalse(trigger["executable"])
+        lineage = _contract()["action_policy"][
+            "reference_tranche_lineage_policy"
+        ]
+        self.assertFalse(lineage["genesis_active_parent_allowed"])
+        self.assertTrue(lineage["risk_plan_promotes_exact_selected_tranche"])
+        self.assertTrue(lineage["hold_or_reduce_carries_exact_parent"])
+        self.assertTrue(lineage["close_retires_parent"])
+        self.assertTrue(
+            lineage[
+                "add_parent_id_direction_entry_and_stop_exact_echo_required"
+            ]
+        )
+        self.assertTrue(
+            lineage[
+                "failure_refs_must_be_fresh_typed_contradiction_or_active_invalidation"
+            ]
+        )
+        self.assertTrue(
+            lineage[
+                "generic_source_support_renewal_tier_or_zone_ref_cannot_prove_failure"
+            ]
+        )
+        self.assertTrue(
+            lineage[
+                "new_add_or_reverse_tranche_id_must_differ_from_parent"
+            ]
+        )
+        self.assertTrue(lineage["expired_parent_must_retire_before_next_plan"])
+        self.assertFalse(
+            lineage["agent_parent_rotation_or_geometry_rewrite_allowed"]
+        )
         self.assertEqual("0", risk["minimum_forced_risk"])
         self.assertEqual(
             "MAX_ACTIONABLE_MEMBER_TIER_NO_SUM",
@@ -227,7 +288,12 @@ class V32ExperimentContractTests(unittest.TestCase):
         )
         reentry = contract["action_policy"]["reentry_budget_policy"]
         self.assertEqual(86400, reentry["rolling_window_seconds"])
-        self.assertEqual("1", reentry["max_cumulative_reference_risk"])
+        self.assertEqual("2", reentry["max_cumulative_reference_risk"])
+        self.assertEqual(
+            "FIXED_ONE_NON_ACCOUNT_RESEARCH_STRESS_USDT_PER_COUNTED_"
+            "ATTEMPT_ENVELOPE_TWO_ATTEMPT_CUMULATIVE_CAP_NO_AGENT_OVERRIDE",
+            reentry["current_pilot_budget_policy"],
+        )
         self.assertEqual(
             "NON_ACCOUNT_RESEARCH_STRESS_USDT",
             reentry["max_cumulative_reference_risk_unit"],
@@ -245,6 +311,29 @@ class V32ExperimentContractTests(unittest.TestCase):
             reentry["active_ledger_counted_action_kinds"],
         )
         self.assertFalse(reentry["initial_inactive_open_probe_counts"])
+        self.assertTrue(reentry["initial_probe_arms_single_use_lock"])
+        self.assertEqual(
+            "INITIAL_PROBE_USED", reentry["initial_probe_lock_status"]
+        )
+        self.assertEqual(86400, reentry["initial_probe_lock_window_seconds"])
+        self.assertTrue(
+            reentry["second_unfailed_initial_probe_cannot_be_free"]
+        )
+        self.assertTrue(
+            reentry["initial_probe_lock_allows_counted_open_or_reverse"]
+        )
+        self.assertTrue(
+            reentry["initial_stop_counts_toward_consecutive_failure_breaker"]
+        )
+        self.assertEqual(2, reentry["max_consecutive_stop_failures"])
+        self.assertEqual(
+            {
+                "attempts_used": 0,
+                "consecutive_failures": 1,
+                "cumulative_reference_risk": "0",
+            },
+            reentry["initial_exit_available_counters"],
+        )
         self.assertTrue(reentry["opposite_direction_aliases_are_not_free"])
         self.assertEqual(
             "ANY_DIRECTION_SAME_INSTRUMENT",
@@ -253,6 +342,15 @@ class V32ExperimentContractTests(unittest.TestCase):
         self.assertEqual(
             "REENTER", reentry["canonical_same_direction_action_kind"]
         )
+        escape = contract["action_policy"]["future_physical_escape_contract"]
+        self.assertEqual(
+            "NOT_IMPLEMENTED_NOT_QUALIFIED", escape["implementation_status"]
+        )
+        self.assertTrue(escape["separate_authority_required"])
+        self.assertFalse(
+            escape["research_recovery_supervisor_is_execution_risk_supervisor"]
+        )
+        self.assertEqual(8, len(escape["activation_gates"]))
         self.assertIn(
             "COUNTED_ACTIVE_LEDGER_INSTRUMENT_CHURN_ACTION_OPEN_PROBE_"
             "REENTER_OR_REVERSE",

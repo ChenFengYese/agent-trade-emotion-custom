@@ -9,6 +9,8 @@ from tests import test_theory_paper_v2_v32_dynamic_action_plan as action_fixture
 from trade_system.theory_paper_v2.application.v32_action_plan_continuity import (
     DIGEST_FIELD as CONTINUITY_DIGEST_FIELD,
     V32ActionPlanContinuityError,
+    _none_reference_tranche_state,
+    _resulting_reference_tranche_state,
     _selected_counted_instrument_churn_reference_risk,
     _verify_reentry_budget_continuity,
     compose_v32_action_plan_continuity_v1,
@@ -61,6 +63,8 @@ def _next_state(
     material_change: bool = False,
     laundered_change: bool = False,
     initial_failure_ref: str | None = None,
+    initial_failure_hypothesis_id: str = "h-long",
+    fresh_supporting_ref: str | None = None,
 ) -> dict:
     hypotheses = deepcopy(previous["hypotheses"])
     for hypothesis in hypotheses:
@@ -91,8 +95,14 @@ def _next_state(
         )["supporting_refs"].append("fresh-pit:unrelated-to-zone-change")
     if initial_failure_ref is not None:
         next(
+            row
+            for row in hypotheses
+            if row["hypothesis_id"] == initial_failure_hypothesis_id
+        )["opposing_refs"].append(initial_failure_ref)
+    if fresh_supporting_ref is not None:
+        next(
             row for row in hypotheses if row["hypothesis_id"] == "h-long"
-        )["source_refs"].append(initial_failure_ref)
+        )["supporting_refs"].append(fresh_supporting_ref)
     return build_v32_dynamic_research_state_v1(
         run_id=previous["run_id"],
         cycle_index=cycle_index,
@@ -135,16 +145,41 @@ def _build_plan(
     max_wait_cycles_before_review: int = 8,
     max_inactivity_seconds: int = 7200,
     reentry_budget_state: dict | None = None,
+    selected_parent_tranche_id: str | None = None,
+    reference_tranche_state: dict | None = None,
 ) -> dict:
-    if action_kind == "HOLD":
+    if action_kind in {"HOLD", "ADD", "REVERSE"}:
         args = action_fixture._long_intent_args()
-        args["selected_candidate_id"] = "hold-long"
-        args["alternative_candidate_rank"] = [
-            "add-long",
-            "reduce-long",
-            "close-long",
-            "reverse-short",
-        ]
+        if action_kind == "HOLD":
+            args["selected_candidate_id"] = "hold-long"
+            args["alternative_candidate_rank"] = [
+                "add-long",
+                "reduce-long",
+                "close-long",
+                "reverse-short",
+            ]
+        elif action_kind == "ADD":
+            args["selected_candidate_id"] = "add-long"
+            args["alternative_candidate_rank"] = [
+                "hold-long",
+                "reduce-long",
+                "close-long",
+                "reverse-short",
+            ]
+            if selected_parent_tranche_id is not None:
+                next(
+                    row
+                    for row in args["candidates"]
+                    if row["candidate_id"] == "add-long"
+                )["parent_tranche_id"] = selected_parent_tranche_id
+        else:
+            args["selected_candidate_id"] = "reverse-short"
+            args["alternative_candidate_rank"] = [
+                "add-long",
+                "hold-long",
+                "reduce-long",
+                "close-long",
+            ]
         risk_shadow_ids = ["add-long", "reverse-short"]
     else:
         args = action_fixture._flat_args()
@@ -157,6 +192,22 @@ def _build_plan(
             raise AssertionError(action_kind)
 
     args["dynamic_research_state"] = state
+    if reference_tranche_state is not None:
+        args["reference_tranche_state"] = deepcopy(reference_tranche_state)
+        if reference_tranche_state["status"] == "ACTIVE":
+            for candidate in args["candidates"]:
+                if candidate["parent_tranche_id"] is not None:
+                    candidate["parent_tranche_id"] = reference_tranche_state[
+                        "tranche_id"
+                    ]
+            for tranche in args["risk_tranches"]:
+                if tranche["candidate_id"] == "add-long":
+                    tranche["parent_entry_reference"] = (
+                        reference_tranche_state["entry_reference"]
+                    )
+                    tranche["previous_stop_reference"] = (
+                        reference_tranche_state["protective_stop_reference"]
+                    )
     if reentry_budget_state is not None:
         args["reentry_budget_state"] = deepcopy(reentry_budget_state)
     instrument = state["zones"][0]["instrument"]
@@ -225,22 +276,37 @@ def _build_plan(
     return build_v32_dynamic_action_plan_v1(**args)
 
 
+def _initial_probe_used_budget(*, selected_at: str, direction: str = "LONG") -> dict:
+    budget = action_fixture._inactive_reentry_budget()
+    selected = datetime.fromisoformat(selected_at.replace("Z", "+00:00"))
+    budget.update(
+        {
+            "direction": direction,
+            "rolling_window_started_at": selected_at,
+            "rolling_window_expires_at": _time(selected + timedelta(days=1)),
+            "max_cumulative_reference_risk": "2",
+            "status": "INITIAL_PROBE_USED",
+        }
+    )
+    return budget
+
+
 def _chain() -> tuple[list[dict], list[dict], list[dict]]:
     actions = [
         "WAIT",
         "WAIT",
-        "HOLD",
-        "HOLD",
-        "HOLD",
-        "HOLD",
-        "HOLD",
-        "HOLD",
-        "HOLD",
-        "OPEN_PROBE",
         "WAIT",
+        "WAIT",
+        "WAIT",
+        "WAIT",
+        "WAIT",
+        "WAIT",
+        "WAIT",
+        "OPEN_PROBE",
+        "HOLD",
     ]
     expected_counts = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0]
-    expected_model_counts = [0, 1, 0, 1, 2, 3, 4, 5, 6, 0, 0]
+    expected_model_counts = [0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0]
     states: list[dict] = []
     plans: list[dict] = []
     receipts: list[dict] = []
@@ -262,8 +328,13 @@ def _chain() -> tuple[list[dict], list[dict], list[dict]]:
             # Cycle 10 selected a qualified OPEN_PROBE, so the next cycle starts
             # a new inactivity interval at cycle 10's exact decision time.
             inactivity_since = states[-1]["as_of"]
-        if cycle in {3, 10, 11}:
+        if cycle in {10, 11}:
             model_inactivity_since = state["as_of"]
+        reentry_budget = (
+            _initial_probe_used_budget(selected_at=states[-1]["as_of"])
+            if cycle == 11
+            else None
+        )
         plan = _build_plan(
             state,
             action_kind=action,
@@ -271,6 +342,12 @@ def _chain() -> tuple[list[dict], list[dict], list[dict]]:
             consecutive_wait_cycles=count,
             model_adaptation_inactivity_since=model_inactivity_since,
             consecutive_model_stale_cycles=model_count,
+            reentry_budget_state=reentry_budget,
+            reference_tranche_state=(
+                _resulting_reference_tranche_state(plans[-1])
+                if cycle == 11
+                else None
+            ),
         )
         receipt = compose_v32_action_plan_continuity_v1(
             current_dynamic_state=state,
@@ -542,7 +619,7 @@ class V32ActionPlanContinuityTests(unittest.TestCase):
             {
                 "attempts_used": 0,
                 "cumulative_reference_risk": "0",
-                "consecutive_failures": 0,
+                "consecutive_failures": 1,
                 "cooldown_until": None,
             }
         )
@@ -551,7 +628,7 @@ class V32ActionPlanContinuityTests(unittest.TestCase):
             {
                 "attempts_used": 1,
                 "cumulative_reference_risk": "0.4",
-                "consecutive_failures": 1,
+                "consecutive_failures": 2,
                 "failure_evidence_refs": [fresh_ref],
             }
         )
@@ -591,7 +668,7 @@ class V32ActionPlanContinuityTests(unittest.TestCase):
             {
                 "attempts_used": 0,
                 "cumulative_reference_risk": "0",
-                "consecutive_failures": 0,
+                "consecutive_failures": 1,
                 "cooldown_until": None,
             }
         )
@@ -600,7 +677,7 @@ class V32ActionPlanContinuityTests(unittest.TestCase):
             {
                 "attempts_used": 1,
                 "cumulative_reference_risk": "0.4",
-                "consecutive_failures": 1,
+                "consecutive_failures": 2,
                 "failure_evidence_refs": ["source:h-long", fresh_ref],
             }
         )
@@ -629,7 +706,7 @@ class V32ActionPlanContinuityTests(unittest.TestCase):
             {
                 "attempts_used": 0,
                 "cumulative_reference_risk": "0",
-                "consecutive_failures": 0,
+                "consecutive_failures": 1,
             }
         )
         with self.assertRaisesRegex(
@@ -675,7 +752,7 @@ class V32ActionPlanContinuityTests(unittest.TestCase):
         previous = _genesis_state()
         previous_plan = _build_plan(
             previous,
-            action_kind="WAIT",
+            action_kind="OPEN_PROBE",
             inactivity_since=previous["as_of"],
             consecutive_wait_cycles=0,
         )
@@ -689,23 +766,23 @@ class V32ActionPlanContinuityTests(unittest.TestCase):
         budget = action_fixture._available_reentry_budget()
         budget.update(
             {
-                "rolling_window_started_at": current["as_of"],
+                "rolling_window_started_at": previous["as_of"],
                 "rolling_window_expires_at": _time(
-                    datetime.fromisoformat(current["as_of"].replace("Z", "+00:00"))
+                    datetime.fromisoformat(previous["as_of"].replace("Z", "+00:00"))
                     + timedelta(hours=24)
                 ),
                 "attempts_used": 0,
                 "cumulative_reference_risk": "0",
-                "consecutive_failures": 0,
+                "consecutive_failures": 1,
                 "cooldown_until": None,
                 "failure_evidence_refs": [failure_ref],
             }
         )
         current_plan = _build_plan(
             current,
-            action_kind="OPEN_PROBE",
+            action_kind="WAIT",
             inactivity_since=previous["as_of"],
-            consecutive_wait_cycles=1,
+            consecutive_wait_cycles=0,
             model_adaptation_inactivity_since=current["as_of"],
             consecutive_model_stale_cycles=0,
             reentry_budget_state=budget,
@@ -735,7 +812,660 @@ class V32ActionPlanContinuityTests(unittest.TestCase):
             current_plan["reentry_budget_state"]["obligation_forces_entry"]
         )
 
-    def test_genesis_wait_hold_accumulation_due_and_nonwait_reset(self) -> None:
+    def test_initial_probe_arms_single_use_lock_and_rejects_second_free_probe(
+        self,
+    ) -> None:
+        previous = _genesis_state()
+        previous_plan = _build_plan(
+            previous,
+            action_kind="OPEN_PROBE",
+            inactivity_since=previous["as_of"],
+            consecutive_wait_cycles=0,
+        )
+        current = _next_state(
+            previous,
+            cycle_index=2,
+            as_of=START + timedelta(minutes=5),
+        )
+
+        replayed_free_probe = _build_plan(
+            current,
+            action_kind="OPEN_PROBE",
+            inactivity_since=previous["as_of"],
+            consecutive_wait_cycles=0,
+            model_adaptation_inactivity_since=current["as_of"],
+            consecutive_model_stale_cycles=0,
+        )
+        with self.assertRaisesRegex(
+            V32ActionPlanContinuityError,
+            "REFERENCE_TRANCHE_TRANSITION_INVALID",
+        ):
+            compose_v32_action_plan_continuity_v1(
+                current_dynamic_state=current,
+                current_action_plan=replayed_free_probe,
+                durable_previous_dynamic_state=previous,
+                durable_previous_dynamic_state_digest=previous[
+                    DYNAMIC_STATE_DIGEST_FIELD
+                ],
+                durable_previous_action_plan=previous_plan,
+                durable_previous_action_plan_digest=previous_plan[
+                    ACTION_PLAN_DIGEST_FIELD
+                ],
+            )
+
+        locked_plan = _build_plan(
+            current,
+            action_kind="HOLD",
+            inactivity_since=previous["as_of"],
+            consecutive_wait_cycles=0,
+            model_adaptation_inactivity_since=current["as_of"],
+            consecutive_model_stale_cycles=0,
+            reentry_budget_state=_initial_probe_used_budget(
+                selected_at=previous["as_of"]
+            ),
+            reference_tranche_state=_resulting_reference_tranche_state(
+                previous_plan
+            ),
+        )
+        receipt = compose_v32_action_plan_continuity_v1(
+            current_dynamic_state=current,
+            current_action_plan=locked_plan,
+            durable_previous_dynamic_state=previous,
+            durable_previous_dynamic_state_digest=previous[
+                DYNAMIC_STATE_DIGEST_FIELD
+            ],
+            durable_previous_action_plan=previous_plan,
+            durable_previous_action_plan_digest=previous_plan[
+                ACTION_PLAN_DIGEST_FIELD
+            ],
+        )
+        self.assertEqual(
+            receipt[CONTINUITY_DIGEST_FIELD],
+            verify_v32_action_plan_continuity_v1(
+                receipt,
+                current_dynamic_state=current,
+                current_action_plan=locked_plan,
+                durable_previous_dynamic_state=previous,
+                durable_previous_dynamic_state_digest=previous[
+                    DYNAMIC_STATE_DIGEST_FIELD
+                ],
+                durable_previous_action_plan=previous_plan,
+                durable_previous_action_plan_digest=previous_plan[
+                    ACTION_PLAN_DIGEST_FIELD
+                ],
+            ),
+        )
+
+    def test_wait_cannot_invent_an_initial_failure_budget(self) -> None:
+        previous = _genesis_state()
+        previous_plan = _build_plan(
+            previous,
+            action_kind="WAIT",
+            inactivity_since=previous["as_of"],
+            consecutive_wait_cycles=0,
+        )
+        failure_ref = "fresh-pit:invented-exit"
+        current = _next_state(
+            previous,
+            cycle_index=2,
+            as_of=START + timedelta(minutes=5),
+            initial_failure_ref=failure_ref,
+        )
+        invented = action_fixture._available_reentry_budget()
+        invented.update(
+            {
+                "rolling_window_started_at": previous["as_of"],
+                "rolling_window_expires_at": _time(START + timedelta(days=1)),
+                "attempts_used": 0,
+                "cumulative_reference_risk": "0",
+                "consecutive_failures": 1,
+                "cooldown_until": None,
+                "failure_evidence_refs": [failure_ref],
+            }
+        )
+        current_plan = _build_plan(
+            current,
+            action_kind="WAIT",
+            inactivity_since=previous["as_of"],
+            consecutive_wait_cycles=0,
+            model_adaptation_inactivity_since=current["as_of"],
+            consecutive_model_stale_cycles=0,
+            reentry_budget_state=invented,
+        )
+        with self.assertRaisesRegex(
+            V32ActionPlanContinuityError,
+            "FAILURE_NOT_BOUND_TO_REFERENCE_TRANCHE",
+        ):
+            compose_v32_action_plan_continuity_v1(
+                current_dynamic_state=current,
+                current_action_plan=current_plan,
+                durable_previous_dynamic_state=previous,
+                durable_previous_dynamic_state_digest=previous[
+                    DYNAMIC_STATE_DIGEST_FIELD
+                ],
+                durable_previous_action_plan=previous_plan,
+                durable_previous_action_plan_digest=previous_plan[
+                    ACTION_PLAN_DIGEST_FIELD
+                ],
+            )
+
+    def test_supporting_evidence_cannot_be_relabelled_as_parent_failure(
+        self,
+    ) -> None:
+        previous = _genesis_state()
+        previous_plan = _build_plan(
+            previous,
+            action_kind="OPEN_PROBE",
+            inactivity_since=previous["as_of"],
+            consecutive_wait_cycles=0,
+        )
+        supporting_ref = "fresh-pit:bullish-confirmation"
+        current = _next_state(
+            previous,
+            cycle_index=2,
+            as_of=START + timedelta(minutes=5),
+            fresh_supporting_ref=supporting_ref,
+        )
+        budget = action_fixture._available_reentry_budget()
+        budget.update(
+            {
+                "rolling_window_started_at": previous["as_of"],
+                "rolling_window_expires_at": _time(START + timedelta(days=1)),
+                "attempts_used": 0,
+                "cumulative_reference_risk": "0",
+                "consecutive_failures": 1,
+                "cooldown_until": None,
+                "failure_evidence_refs": [supporting_ref],
+            }
+        )
+        current_plan = _build_plan(
+            current,
+            action_kind="WAIT",
+            inactivity_since=previous["as_of"],
+            consecutive_wait_cycles=0,
+            model_adaptation_inactivity_since=current["as_of"],
+            consecutive_model_stale_cycles=0,
+            reentry_budget_state=budget,
+        )
+        with self.assertRaisesRegex(
+            V32ActionPlanContinuityError,
+            "FAILURE_NOT_BOUND_TO_REFERENCE_TRANCHE",
+        ):
+            compose_v32_action_plan_continuity_v1(
+                current_dynamic_state=current,
+                current_action_plan=current_plan,
+                durable_previous_dynamic_state=previous,
+                durable_previous_dynamic_state_digest=previous[
+                    DYNAMIC_STATE_DIGEST_FIELD
+                ],
+                durable_previous_action_plan=previous_plan,
+                durable_previous_action_plan_digest=previous_plan[
+                    ACTION_PLAN_DIGEST_FIELD
+                ],
+            )
+
+    def test_expired_selected_tranche_is_retired_before_next_plan(self) -> None:
+        previous = _genesis_state()
+        previous_args = action_fixture._flat_args(dynamic_state=previous)
+        next(
+            row
+            for row in previous_args["risk_tranches"]
+            if row["candidate_id"] == "open-long"
+        )["time_stop_at"] = _time(START + timedelta(minutes=4))
+        previous_plan = build_v32_dynamic_action_plan_v1(**previous_args)
+        current = _next_state(
+            previous,
+            cycle_index=2,
+            as_of=START + timedelta(minutes=5),
+        )
+        self.assertEqual(
+            _none_reference_tranche_state(),
+            _resulting_reference_tranche_state(
+                previous_plan, next_as_of=current["as_of"]
+            ),
+        )
+        current_plan = _build_plan(
+            current,
+            action_kind="WAIT",
+            inactivity_since=previous["as_of"],
+            consecutive_wait_cycles=0,
+            model_adaptation_inactivity_since=current["as_of"],
+            consecutive_model_stale_cycles=0,
+            reentry_budget_state=_initial_probe_used_budget(
+                selected_at=previous["as_of"]
+            ),
+        )
+        receipt = compose_v32_action_plan_continuity_v1(
+            current_dynamic_state=current,
+            current_action_plan=current_plan,
+            durable_previous_dynamic_state=previous,
+            durable_previous_dynamic_state_digest=previous[
+                DYNAMIC_STATE_DIGEST_FIELD
+            ],
+            durable_previous_action_plan=previous_plan,
+            durable_previous_action_plan_digest=previous_plan[
+                ACTION_PLAN_DIGEST_FIELD
+            ],
+        )
+        self.assertEqual(
+            receipt[CONTINUITY_DIGEST_FIELD],
+            verify_v32_action_plan_continuity_v1(
+                receipt,
+                current_dynamic_state=current,
+                current_action_plan=current_plan,
+                durable_previous_dynamic_state=previous,
+                durable_previous_dynamic_state_digest=previous[
+                    DYNAMIC_STATE_DIGEST_FIELD
+                ],
+                durable_previous_action_plan=previous_plan,
+                durable_previous_action_plan_digest=previous_plan[
+                    ACTION_PLAN_DIGEST_FIELD
+                ],
+            ),
+        )
+
+    def test_initial_probe_lock_allows_counted_reverse_not_free_replay(
+        self,
+    ) -> None:
+        previous = _genesis_state()
+        previous_plan = _build_plan(
+            previous,
+            action_kind="OPEN_PROBE",
+            inactivity_since=previous["as_of"],
+            consecutive_wait_cycles=0,
+        )
+        current = _next_state(
+            previous,
+            cycle_index=2,
+            as_of=START + timedelta(minutes=5),
+        )
+        locked_budget = _initial_probe_used_budget(
+            selected_at=previous["as_of"]
+        )
+        reverse_plan = _build_plan(
+            current,
+            action_kind="REVERSE",
+            inactivity_since=previous["as_of"],
+            consecutive_wait_cycles=0,
+            model_adaptation_inactivity_since=current["as_of"],
+            consecutive_model_stale_cycles=0,
+            reentry_budget_state=locked_budget,
+            reference_tranche_state=_resulting_reference_tranche_state(
+                previous_plan
+            ),
+        )
+        compose_v32_action_plan_continuity_v1(
+            current_dynamic_state=current,
+            current_action_plan=reverse_plan,
+            durable_previous_dynamic_state=previous,
+            durable_previous_dynamic_state_digest=previous[
+                DYNAMIC_STATE_DIGEST_FIELD
+            ],
+            durable_previous_action_plan=previous_plan,
+            durable_previous_action_plan_digest=previous_plan[
+                ACTION_PLAN_DIGEST_FIELD
+            ],
+        )
+        next_state = _next_state(
+            current,
+            cycle_index=3,
+            as_of=START + timedelta(minutes=10),
+        )
+        next_budget = deepcopy(reverse_plan["reentry_budget_state"])
+        next_budget.update(
+            {
+                "direction": "SHORT",
+                "attempts_used": 1,
+                "cumulative_reference_risk": reverse_plan[
+                    "selected_candidate_reference_risk_budget"
+                ],
+            }
+        )
+        _verify_reentry_budget_continuity(
+            previous_state=current,
+            current_state=next_state,
+            previous_plan=reverse_plan,
+            current_plan={"reentry_budget_state": next_budget},
+        )
+
+    def test_selected_add_requires_exact_prior_selected_funded_tranche(
+        self,
+    ) -> None:
+        previous = _genesis_state()
+        previous_plan = _build_plan(
+            previous,
+            action_kind="OPEN_PROBE",
+            inactivity_since=previous["as_of"],
+            consecutive_wait_cycles=0,
+        )
+        current = _next_state(
+            previous,
+            cycle_index=2,
+            as_of=START + timedelta(minutes=5),
+        )
+        locked = _initial_probe_used_budget(selected_at=previous["as_of"])
+        unproven = _build_plan(
+            current,
+            action_kind="ADD",
+            inactivity_since=previous["as_of"],
+            consecutive_wait_cycles=0,
+            model_adaptation_inactivity_since=current["as_of"],
+            consecutive_model_stale_cycles=0,
+            reentry_budget_state=locked,
+        )
+        with self.assertRaisesRegex(
+            V32ActionPlanContinuityError,
+            "REFERENCE_TRANCHE_TRANSITION_INVALID",
+        ):
+            compose_v32_action_plan_continuity_v1(
+                current_dynamic_state=current,
+                current_action_plan=unproven,
+                durable_previous_dynamic_state=previous,
+                durable_previous_dynamic_state_digest=previous[
+                    DYNAMIC_STATE_DIGEST_FIELD
+                ],
+                durable_previous_action_plan=previous_plan,
+                durable_previous_action_plan_digest=previous_plan[
+                    ACTION_PLAN_DIGEST_FIELD
+                ],
+            )
+
+        proven = _build_plan(
+            current,
+            action_kind="ADD",
+            inactivity_since=previous["as_of"],
+            consecutive_wait_cycles=0,
+            model_adaptation_inactivity_since=current["as_of"],
+            consecutive_model_stale_cycles=0,
+            reentry_budget_state=locked,
+            selected_parent_tranche_id="t-long",
+            reference_tranche_state=_resulting_reference_tranche_state(
+                previous_plan
+            ),
+        )
+        receipt = compose_v32_action_plan_continuity_v1(
+            current_dynamic_state=current,
+            current_action_plan=proven,
+            durable_previous_dynamic_state=previous,
+            durable_previous_dynamic_state_digest=previous[
+                DYNAMIC_STATE_DIGEST_FIELD
+            ],
+            durable_previous_action_plan=previous_plan,
+            durable_previous_action_plan_digest=previous_plan[
+                ACTION_PLAN_DIGEST_FIELD
+            ],
+        )
+        self.assertEqual(
+            "t-long",
+            next(
+                row
+                for row in proven["candidates"]
+                if row["candidate_id"] == proven["selected_candidate_id"]
+            )["parent_tranche_id"],
+        )
+        self.assertEqual(
+            receipt[CONTINUITY_DIGEST_FIELD],
+            verify_v32_action_plan_continuity_v1(
+                receipt,
+                current_dynamic_state=current,
+                current_action_plan=proven,
+                durable_previous_dynamic_state=previous,
+                durable_previous_dynamic_state_digest=previous[
+                    DYNAMIC_STATE_DIGEST_FIELD
+                ],
+                durable_previous_action_plan=previous_plan,
+                durable_previous_action_plan_digest=previous_plan[
+                    ACTION_PLAN_DIGEST_FIELD
+                ],
+            ),
+        )
+
+    def test_parent_lineage_rejects_direction_and_geometry_aliases(self) -> None:
+        previous = _genesis_state()
+        short_args = action_fixture._flat_args(dynamic_state=previous)
+        short_args["selected_candidate_id"] = "open-short"
+        short_args["alternative_candidate_rank"] = ["open-long", "wait"]
+        previous_short = build_v32_dynamic_action_plan_v1(**short_args)
+        current = _next_state(
+            previous,
+            cycle_index=2,
+            as_of=START + timedelta(minutes=5),
+        )
+        false_long_parent = _resulting_reference_tranche_state(previous_short)
+        false_long_parent.update(
+            {
+                "direction": "LONG",
+                "entry_reference": "100",
+                "protective_stop_reference": "95",
+                "supporting_hypothesis_ids": ["h-long"],
+                "supporting_cluster_ids": ["c-long"],
+            }
+        )
+        direction_alias = _build_plan(
+            current,
+            action_kind="ADD",
+            inactivity_since=previous["as_of"],
+            consecutive_wait_cycles=0,
+            model_adaptation_inactivity_since=current["as_of"],
+            consecutive_model_stale_cycles=0,
+            reentry_budget_state=_initial_probe_used_budget(
+                selected_at=previous["as_of"], direction="SHORT"
+            ),
+            reference_tranche_state=false_long_parent,
+        )
+        with self.assertRaisesRegex(
+            V32ActionPlanContinuityError,
+            "REFERENCE_TRANCHE_TRANSITION_INVALID",
+        ):
+            compose_v32_action_plan_continuity_v1(
+                current_dynamic_state=current,
+                current_action_plan=direction_alias,
+                durable_previous_dynamic_state=previous,
+                durable_previous_dynamic_state_digest=previous[
+                    DYNAMIC_STATE_DIGEST_FIELD
+                ],
+                durable_previous_action_plan=previous_short,
+                durable_previous_action_plan_digest=previous_short[
+                    ACTION_PLAN_DIGEST_FIELD
+                ],
+            )
+
+        previous_long = _build_plan(
+            previous,
+            action_kind="OPEN_PROBE",
+            inactivity_since=previous["as_of"],
+            consecutive_wait_cycles=0,
+        )
+        false_geometry = _resulting_reference_tranche_state(previous_long)
+        false_geometry.update(
+            {
+                "entry_reference": "90",
+                "protective_stop_reference": "85",
+            }
+        )
+        geometry_alias = _build_plan(
+            current,
+            action_kind="ADD",
+            inactivity_since=previous["as_of"],
+            consecutive_wait_cycles=0,
+            model_adaptation_inactivity_since=current["as_of"],
+            consecutive_model_stale_cycles=0,
+            reentry_budget_state=_initial_probe_used_budget(
+                selected_at=previous["as_of"]
+            ),
+            reference_tranche_state=false_geometry,
+        )
+        with self.assertRaisesRegex(
+            V32ActionPlanContinuityError,
+            "REFERENCE_TRANCHE_TRANSITION_INVALID",
+        ):
+            compose_v32_action_plan_continuity_v1(
+                current_dynamic_state=current,
+                current_action_plan=geometry_alias,
+                durable_previous_dynamic_state=previous,
+                durable_previous_dynamic_state_digest=previous[
+                    DYNAMIC_STATE_DIGEST_FIELD
+                ],
+                durable_previous_action_plan=previous_long,
+                durable_previous_action_plan_digest=previous_long[
+                    ACTION_PLAN_DIGEST_FIELD
+                ],
+            )
+
+    def test_hold_carries_exact_parent_and_later_add_remains_legal(self) -> None:
+        first = _genesis_state()
+        first_plan = _build_plan(
+            first,
+            action_kind="OPEN_PROBE",
+            inactivity_since=first["as_of"],
+            consecutive_wait_cycles=0,
+        )
+        second = _next_state(
+            first,
+            cycle_index=2,
+            as_of=START + timedelta(minutes=5),
+        )
+        locked = _initial_probe_used_budget(selected_at=first["as_of"])
+        second_plan = _build_plan(
+            second,
+            action_kind="HOLD",
+            inactivity_since=first["as_of"],
+            consecutive_wait_cycles=0,
+            model_adaptation_inactivity_since=second["as_of"],
+            consecutive_model_stale_cycles=0,
+            reentry_budget_state=locked,
+            reference_tranche_state=_resulting_reference_tranche_state(
+                first_plan
+            ),
+        )
+        compose_v32_action_plan_continuity_v1(
+            current_dynamic_state=second,
+            current_action_plan=second_plan,
+            durable_previous_dynamic_state=first,
+            durable_previous_dynamic_state_digest=first[
+                DYNAMIC_STATE_DIGEST_FIELD
+            ],
+            durable_previous_action_plan=first_plan,
+            durable_previous_action_plan_digest=first_plan[
+                ACTION_PLAN_DIGEST_FIELD
+            ],
+        )
+
+        third = _next_state(
+            second,
+            cycle_index=3,
+            as_of=START + timedelta(minutes=10),
+        )
+        third_plan = _build_plan(
+            third,
+            action_kind="ADD",
+            inactivity_since=first["as_of"],
+            consecutive_wait_cycles=1,
+            model_adaptation_inactivity_since=third["as_of"],
+            consecutive_model_stale_cycles=0,
+            reentry_budget_state=locked,
+            reference_tranche_state=_resulting_reference_tranche_state(
+                second_plan
+            ),
+        )
+        receipt = compose_v32_action_plan_continuity_v1(
+            current_dynamic_state=third,
+            current_action_plan=third_plan,
+            durable_previous_dynamic_state=second,
+            durable_previous_dynamic_state_digest=second[
+                DYNAMIC_STATE_DIGEST_FIELD
+            ],
+            durable_previous_action_plan=second_plan,
+            durable_previous_action_plan_digest=second_plan[
+                ACTION_PLAN_DIGEST_FIELD
+            ],
+        )
+        self.assertEqual(
+            second_plan["reference_tranche_state"],
+            third_plan["reference_tranche_state"],
+        )
+        self.assertEqual(
+            receipt[CONTINUITY_DIGEST_FIELD],
+            verify_v32_action_plan_continuity_v1(
+                receipt,
+                current_dynamic_state=third,
+                current_action_plan=third_plan,
+                durable_previous_dynamic_state=second,
+                durable_previous_dynamic_state_digest=second[
+                    DYNAMIC_STATE_DIGEST_FIELD
+                ],
+                durable_previous_action_plan=second_plan,
+                durable_previous_action_plan_digest=second_plan[
+                    ACTION_PLAN_DIGEST_FIELD
+                ],
+            ),
+        )
+
+    def test_failure_must_bind_to_exact_carried_parent_path(self) -> None:
+        previous = _genesis_state()
+        previous_plan = _build_plan(
+            previous,
+            action_kind="OPEN_PROBE",
+            inactivity_since=previous["as_of"],
+            consecutive_wait_cycles=0,
+        )
+        for hypothesis_id, cluster_id in (
+            ("h-short", "c-long"),
+            ("h-zone-long", "c-zone-long"),
+        ):
+            with self.subTest(
+                hypothesis_id=hypothesis_id, cluster_id=cluster_id
+            ):
+                failure_ref = f"fresh-pit:unbound:{hypothesis_id}"
+                current = _next_state(
+                    previous,
+                    cycle_index=2,
+                    as_of=START + timedelta(minutes=5),
+                    initial_failure_ref=failure_ref,
+                    initial_failure_hypothesis_id=hypothesis_id,
+                )
+                budget = action_fixture._available_reentry_budget()
+                budget.update(
+                    {
+                        "failure_cluster_id": cluster_id,
+                        "rolling_window_started_at": previous["as_of"],
+                        "rolling_window_expires_at": _time(
+                            START + timedelta(days=1)
+                        ),
+                        "attempts_used": 0,
+                        "cumulative_reference_risk": "0",
+                        "consecutive_failures": 1,
+                        "cooldown_until": None,
+                        "failure_evidence_refs": [failure_ref],
+                    }
+                )
+                current_plan = _build_plan(
+                    current,
+                    action_kind="WAIT",
+                    inactivity_since=previous["as_of"],
+                    consecutive_wait_cycles=0,
+                    model_adaptation_inactivity_since=current["as_of"],
+                    consecutive_model_stale_cycles=0,
+                    reentry_budget_state=budget,
+                )
+                with self.assertRaisesRegex(
+                    V32ActionPlanContinuityError,
+                    "FAILURE_NOT_BOUND_TO_REFERENCE_TRANCHE",
+                ):
+                    compose_v32_action_plan_continuity_v1(
+                        current_dynamic_state=current,
+                        current_action_plan=current_plan,
+                        durable_previous_dynamic_state=previous,
+                        durable_previous_dynamic_state_digest=previous[
+                            DYNAMIC_STATE_DIGEST_FIELD
+                        ],
+                        durable_previous_action_plan=previous_plan,
+                        durable_previous_action_plan_digest=previous_plan[
+                            ACTION_PLAN_DIGEST_FIELD
+                        ],
+                    )
+
+    def test_genesis_wait_accumulation_due_and_probe_reset(self) -> None:
         states, plans, receipts = _chain()
         self.assertEqual(0, receipts[0]["expected_consecutive_wait_cycles"])
         self.assertIsNone(receipts[0]["previous_action_plan_digest"])
@@ -744,7 +1474,7 @@ class V32ActionPlanContinuityTests(unittest.TestCase):
             [receipt["expected_consecutive_wait_cycles"] for receipt in receipts],
         )
         self.assertEqual(
-            [0, 1, 0, 1, 2, 3, 4, 5, 6, 0, 0],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0],
             [
                 receipt["expected_consecutive_model_stale_cycles"]
                 for receipt in receipts
@@ -765,7 +1495,7 @@ class V32ActionPlanContinuityTests(unittest.TestCase):
         )
         self.assertTrue(receipts[8]["forced_review_due"])
         self.assertTrue(receipts[8]["testable_risk_plan_review_due"])
-        self.assertFalse(receipts[8]["model_adaptation_review_due"])
+        self.assertTrue(receipts[8]["model_adaptation_review_due"])
         self.assertEqual(
             "COMPLETE_BASELINE_OPPORTUNITY_AND_SHADOW_REVIEW",
             receipts[8]["required_response_status"],
@@ -788,7 +1518,7 @@ class V32ActionPlanContinuityTests(unittest.TestCase):
             for row in plans[8]["candidates"]
             if row["candidate_id"] == plans[8]["selected_candidate_id"]
         )
-        self.assertEqual("HOLD", selected_due["action_kind"])
+        self.assertEqual("WAIT", selected_due["action_kind"])
         self.assertEqual(states[9]["as_of"], receipts[10]["expected_inactivity_since"])
         self.assertFalse(receipts[10]["forced_review_due"])
         self.assertEqual("NONE_RESEARCH_PLAN_ONLY", receipts[10]["real_exposure_claim"])
@@ -983,7 +1713,7 @@ class V32ActionPlanContinuityTests(unittest.TestCase):
             with self.subTest(since=since, count=count):
                 self_consistent = _build_plan(
                     states[2],
-                    action_kind="HOLD",
+                    action_kind="WAIT",
                     inactivity_since=since,
                     consecutive_wait_cycles=count,
                 )

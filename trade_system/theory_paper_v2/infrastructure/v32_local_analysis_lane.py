@@ -684,6 +684,7 @@ class LocalV32AnalysisLane:
             else V32InfrastructurePublicEvidenceVerifier()
         )
         required_public_verifier_methods = (
+            "verification_scope",
             "verify_graph_dependency_registry",
             "verify_public_market_analysis_bundle",
             "verify_public_market_graph_projection",
@@ -2529,10 +2530,13 @@ class LocalV32AnalysisLane:
             if failure is not None:
                 return self._advance("FAILURE_SEALED", canonical_digest(failure))
             try:
-                # Share only exact, owner-bound lifecycle validations within
-                # this one wake.  The scope clears on return/failure and never
-                # crosses a wake, thread, task, process, or custom Mapping.
-                with v32_lifecycle_verification_scope_v1():
+                # Share exact, owner-bound lifecycle and public-graph
+                # validations within this one wake.  Both scopes clear on
+                # return/failure and never cross an execution owner.
+                with (
+                    self._public.verification_scope(),
+                    v32_lifecycle_verification_scope_v1(),
+                ):
                     self._validate_supervisor_chain(
                         permit=permit,
                         before=supervisor_checkpoint_before_permit,
@@ -2576,9 +2580,12 @@ class LocalV32AnalysisLane:
                     "V32_LOCAL_ANALYSIS_COMPLETION_DURABILITY_MISMATCH"
                 )
             # Completion replay is another single-call verification boundary.
-            # Deduplicate only exact successful lifecycle checks inside this
-            # call; the scope is cleared before returning to the caller.
-            with v32_lifecycle_verification_scope_v1():
+            # Deduplicate exact successful lifecycle and public-graph checks;
+            # both scopes are cleared before returning to the caller.
+            with (
+                self._public.verification_scope(),
+                v32_lifecycle_verification_scope_v1(),
+            ):
                 expected = self._build_completion_envelope(permit=permit)
             # completed_at is a sealed lane time.  Replay every semantic field
             # while retaining that original time rather than asking the clock

@@ -12,7 +12,10 @@ from trade_system.theory_paper_v2.application.v32_agent_semantic_compiler import
     SELECTION_COMPILE_RECEIPT_DIGEST_FIELD,
     SELECTION_SEMANTIC_OUTPUT_DIGEST_FIELD,
     V32AgentSemanticCompilerError,
+    _validate_candidate_new_evidence_binding,
     _validate_evaluation_plan_binding,
+    _validate_packet_owned_fact_and_max_loss_blocks,
+    _validate_zero_eligible_risk_causes,
     build_v32_proposal_semantic_output_v1,
     build_v32_selection_semantic_output_v1,
     canonical_v32_agent_semantic_json_v1,
@@ -51,6 +54,8 @@ from trade_system.theory_paper_v2.domain.v32_agent_market_graph_view import (
     seal_v32_agent_market_graph_view_v1,
 )
 from trade_system.theory_paper_v2.domain.v32_dynamic_action_plan import (
+    NO_NEW_CURRENT_PIT_EVIDENCE_REF,
+    RISK_INCREASING_ACTIONS,
     build_v32_dynamic_action_plan_v1,
 )
 from trade_system.theory_paper_v2.domain import v32_dynamic_research as dynamic_domain
@@ -410,6 +415,85 @@ def _market_bound_dynamic_state(proposal_packet: dict) -> dict:
     )
 
 
+def _choppy_dynamic_state(dynamic_state: dict) -> dict:
+    citable_refs = sorted(
+        {
+            evidence_ref
+            for hypothesis in dynamic_state["hypotheses"]
+            for field in ("source_refs", "supporting_refs", "opposing_refs")
+            for evidence_ref in hypothesis[field]
+        }
+    )
+    if len(citable_refs) < 4:
+        raise AssertionError("fixture lacks choppy regime evidence")
+    evidence_refs = citable_refs[:3]
+    return build_v32_dynamic_research_state_v1(
+        run_id=dynamic_state["run_id"],
+        cycle_index=dynamic_state["cycle_index"],
+        as_of=dynamic_state["as_of"],
+        frame_mode=dynamic_state["frame_mode"],
+        previous_state_digest=dynamic_state["previous_state_digest"],
+        market_regime_state={
+            "regime": "CHOPPY",
+            "evidence_refs": evidence_refs,
+            "counter_evidence_refs": [citable_refs[3]],
+            "regime_feature_assessments": [
+                {
+                    "feature_type": "DIRECTIONAL_PERSISTENCE",
+                    "feature_state": "LOW",
+                    "evidence_refs": [evidence_refs[0]],
+                },
+                {
+                    "feature_type": "REVERSAL_FREQUENCY",
+                    "feature_state": "HIGH",
+                    "evidence_refs": [evidence_refs[1]],
+                },
+                {
+                    "feature_type": "EXECUTION_CHURN_PRESSURE",
+                    "feature_state": "HIGH",
+                    "evidence_refs": [evidence_refs[2]],
+                },
+            ],
+            "expires_at": dynamic_state["market_regime_state"]["expires_at"],
+            "previous_regime": None,
+            "transition_evidence_refs": [],
+        },
+        unknowns=dynamic_state["unknowns"],
+        zones=dynamic_state["zones"],
+        hypotheses=dynamic_state["hypotheses"],
+        path_modifiers=dynamic_state["path_modifiers"],
+        dependency_clusters=dynamic_state["dependency_clusters"],
+    )
+
+
+def _residual_zero_dynamic_state(dynamic_state: dict) -> dict:
+    hypotheses = deepcopy(dynamic_state["hypotheses"])
+    changed = 0
+    for hypothesis in hypotheses:
+        if hypothesis["direction"] not in {"OTHER", "UNKNOWN"}:
+            continue
+        hypothesis["subjective_plausibility_tier"] = "HIGH"
+        hypothesis["semantic_fingerprint"] = dynamic_domain._hypothesis_fingerprint(
+            hypothesis
+        )
+        changed += 1
+    if changed != 2:
+        raise AssertionError("fixture requires exactly two residual hypotheses")
+    return build_v32_dynamic_research_state_v1(
+        run_id=dynamic_state["run_id"],
+        cycle_index=dynamic_state["cycle_index"],
+        as_of=dynamic_state["as_of"],
+        frame_mode=dynamic_state["frame_mode"],
+        previous_state_digest=dynamic_state["previous_state_digest"],
+        market_regime_state=dynamic_state["market_regime_state"],
+        unknowns=dynamic_state["unknowns"],
+        zones=dynamic_state["zones"],
+        hypotheses=hypotheses,
+        path_modifiers=dynamic_state["path_modifiers"],
+        dependency_clusters=dynamic_state["dependency_clusters"],
+    )
+
+
 def _plan_variants(
     dynamic_state: dict,
     *,
@@ -545,7 +629,12 @@ def _plan_variants(
     return sorted(variants, key=lambda row: row["candidate_id"])
 
 
-def _zero_risk_variants(dynamic_state: dict) -> list[dict]:
+def _zero_risk_variants(
+    dynamic_state: dict,
+    *,
+    block_reason: str = "COST_OR_LIQUIDITY",
+    blocking_evidence_refs: list[str] | None = None,
+) -> list[dict]:
     args = deepcopy(action_fixture._flat_args(dynamic_state=dynamic_state))
     clusters = {
         row["cluster_id"]: row for row in dynamic_state["dependency_clusters"]
@@ -565,10 +654,11 @@ def _zero_risk_variants(dynamic_state: dict) -> list[dict]:
             candidate.update(
                 {
                     "feasibility": "BLOCKED",
-                    "block_reason": "COST_OR_LIQUIDITY",
-                    "blocking_evidence_refs": [
-                        "objective-reference-risk-inputs-unavailable"
-                    ],
+                    "block_reason": block_reason,
+                    "blocking_evidence_refs": sorted(
+                        blocking_evidence_refs
+                        or ["objective-reference-risk-inputs-unavailable"]
+                    ),
                     "risk_tranche_id": None,
                 }
             )
@@ -654,6 +744,91 @@ def _packet_without_contract_datum(packet: dict, datum_id: str) -> dict:
             "matured_outcome_receipt_bindings"
         ],
     )
+
+
+def _selection_fixture_for_proposal(
+    *,
+    proposal_context: dict,
+    proposal_context_binding: dict,
+    proposal_output: dict,
+    selected_candidate_id: str,
+) -> dict:
+    proposal_payload = canonical_v32_agent_semantic_json_v1(proposal_output)
+    (
+        proposal_delivery,
+        proposal_delivery_binding,
+        proposal_consumption,
+        proposal_consumption_binding,
+    ) = _delivery_chain(
+        proposal_context,
+        proposal_context_binding,
+        proposal_payload,
+        reserved_at="2026-08-07T00:16:10Z",
+        delivered_at="2026-08-07T00:16:20Z",
+        consumed_at="2026-08-07T00:16:30Z",
+    )
+    proposal_receipt = compile_v32_proposal_delivery_v1(
+        proposal_input_context=proposal_context,
+        proposal_delivery=proposal_delivery,
+        proposal_consumption=proposal_consumption,
+        compiled_at="2026-08-07T00:16:40Z",
+    )
+    dynamic_binding = lifecycle_fixture._embedded(
+        "semantic-zero-risk-compiled-dynamic",
+        proposal_receipt["compiled_dynamic_research_state"],
+        "theory_paper_v32_dynamic_research_state_v1",
+        "dynamic_research_state_digest",
+    )
+    evaluation_binding = lifecycle_fixture._embedded(
+        "semantic-zero-risk-sealed-evaluation",
+        proposal_receipt["sealed_action_evaluation"],
+        ACTION_EVALUATION_SCHEMA_ID,
+        ACTION_EVALUATION_DIGEST_FIELD,
+    )
+    selection_packet = build_v32_selection_canonical_packet_v1(
+        proposal_input_context=proposal_context,
+        proposal_input_context_binding=proposal_context_binding,
+        proposal_delivery=proposal_delivery,
+        proposal_delivery_binding=proposal_delivery_binding,
+        proposal_consumption=proposal_consumption,
+        proposal_consumption_binding=proposal_consumption_binding,
+        compiled_dynamic_research_state=proposal_receipt[
+            "compiled_dynamic_research_state"
+        ],
+        compiled_dynamic_research_state_binding=dynamic_binding,
+        sealed_action_evaluation=proposal_receipt["sealed_action_evaluation"],
+        sealed_action_evaluation_binding=evaluation_binding,
+        prepared_at="2026-08-07T00:16:45Z",
+    )
+    selection_context, selection_context_binding = _context(
+        "SELECTION", selection_packet, created_at="2026-08-07T00:16:50Z"
+    )
+    selection_output = build_v32_selection_semantic_output_v1(
+        selection_input_context=selection_context,
+        selected_candidate_id=selected_candidate_id,
+    )
+    selection_payload = canonical_v32_agent_semantic_json_v1(selection_output)
+    (
+        selection_delivery,
+        selection_delivery_binding,
+        selection_consumption,
+        selection_consumption_binding,
+    ) = _delivery_chain(
+        selection_context,
+        selection_context_binding,
+        selection_payload,
+        reserved_at="2026-08-07T00:17:00Z",
+        delivered_at="2026-08-07T00:17:10Z",
+        consumed_at="2026-08-07T00:17:20Z",
+    )
+    selection_receipt = compile_v32_selection_delivery_v1(
+        proposal_compile_receipt=proposal_receipt,
+        selection_input_context=selection_context,
+        selection_delivery=selection_delivery,
+        selection_consumption=selection_consumption,
+        compiled_at="2026-08-07T00:17:30Z",
+    )
+    return locals()
 
 
 def _full_fixture(
@@ -779,6 +954,267 @@ class V32AgentSemanticRiskBindingUnitTests(unittest.TestCase):
             "V32_AGENT_RISK_ARITHMETIC_BINDING_INVALID",
         ):
             _validate_evaluation_plan_binding(evaluation=drifted, plan=plan)
+
+    def test_new_risk_evidence_uses_sealed_availability_not_prior_citation(self) -> None:
+        old_digest = "1" * 64
+        fresh_digest = "2" * 64
+        opposing_only_digest = "3" * 64
+        invented_digest = "4" * 64
+        packet = {
+            "decision_time": "2026-08-07T00:30:00Z",
+            "previous_dynamic_research_state": {
+                "as_of": "2026-08-07T00:15:00Z"
+            },
+            "support_documents": {
+                "agent_market_graph_view": {
+                    "citable_evidence_records": [
+                        {
+                            "evidence_digest": old_digest,
+                            "available_at": "2026-08-07T00:14:00Z",
+                        },
+                        {
+                            "evidence_digest": fresh_digest,
+                            "available_at": "2026-08-07T00:16:00Z",
+                        },
+                        {
+                            "evidence_digest": opposing_only_digest,
+                            "available_at": "2026-08-07T00:17:00Z",
+                        },
+                    ]
+                }
+            },
+        }
+
+        def state(
+            *, supporting_refs: list[str], opposing_refs: list[str] | None = None
+        ) -> dict:
+            return {
+                "as_of": "2026-08-07T00:30:00Z",
+                "hypotheses": [
+                    {
+                        "hypothesis_id": "h-long",
+                        "source_refs": [],
+                        "supporting_refs": supporting_refs,
+                        "opposing_refs": opposing_refs or [],
+                        "tier_update_refs": [],
+                        "renewal_evidence_refs": [],
+                    }
+                ]
+            }
+
+        def variants(
+            *,
+            new_evidence_refs: list[str],
+            feasibility: str = "ELIGIBLE",
+            block_reason: str = "NONE",
+            blocking_evidence_refs: list[str] | None = None,
+        ) -> list[dict]:
+            return [
+                {
+                    "dynamic_action_plan": {
+                        "candidates": [
+                            {
+                                "action_kind": "ADD",
+                                "hypothesis_ids": ["h-long"],
+                                "new_evidence_refs": new_evidence_refs,
+                                "feasibility": feasibility,
+                                "block_reason": block_reason,
+                                "blocking_evidence_refs": (
+                                    blocking_evidence_refs or []
+                                ),
+                            }
+                        ]
+                    }
+                }
+            ]
+
+        # An old datum remains old even when the predecessor Agent omitted it.
+        with self.assertRaisesRegex(
+            V32AgentSemanticCompilerError,
+            "V32_AGENT_NEW_EVIDENCE_BINDING_INVALID",
+        ):
+            _validate_candidate_new_evidence_binding(
+                proposal_packet=packet,
+                dynamic_state=state(supporting_refs=[old_digest]),
+                variants=variants(new_evidence_refs=[old_digest]),
+            )
+
+        # An arbitrary string and fresh counter-evidence cannot authorize more risk.
+        for supplied, current_state in (
+            (
+                invented_digest,
+                state(supporting_refs=[invented_digest]),
+            ),
+            (
+                opposing_only_digest,
+                state(
+                    supporting_refs=[old_digest],
+                    opposing_refs=[opposing_only_digest],
+                ),
+            ),
+        ):
+            with self.subTest(supplied=supplied), self.assertRaisesRegex(
+                V32AgentSemanticCompilerError,
+                "V32_AGENT_NEW_EVIDENCE_BINDING_INVALID",
+            ):
+                _validate_candidate_new_evidence_binding(
+                    proposal_packet=packet,
+                    dynamic_state=current_state,
+                    variants=variants(new_evidence_refs=[supplied]),
+                )
+
+        _validate_candidate_new_evidence_binding(
+            proposal_packet=packet,
+            dynamic_state=state(supporting_refs=[fresh_digest]),
+            variants=variants(new_evidence_refs=[fresh_digest]),
+        )
+        _validate_candidate_new_evidence_binding(
+            proposal_packet=packet,
+            dynamic_state=state(supporting_refs=[old_digest]),
+            variants=variants(
+                new_evidence_refs=[],
+                feasibility="BLOCKED",
+                block_reason="NO_NEW_EVIDENCE",
+                blocking_evidence_refs=[NO_NEW_CURRENT_PIT_EVIDENCE_REF],
+            ),
+        )
+        with self.assertRaisesRegex(
+            V32AgentSemanticCompilerError,
+            "V32_AGENT_NEW_EVIDENCE_BINDING_INVALID",
+        ):
+            _validate_candidate_new_evidence_binding(
+                proposal_packet=packet,
+                dynamic_state=state(supporting_refs=[fresh_digest]),
+                variants=variants(
+                    new_evidence_refs=[],
+                    feasibility="BLOCKED",
+                    block_reason="NO_NEW_EVIDENCE",
+                    blocking_evidence_refs=[NO_NEW_CURRENT_PIT_EVIDENCE_REF],
+                ),
+            )
+
+    def test_candidate_fact_and_max_loss_blocks_require_packet_owner(self) -> None:
+        packet = lifecycle_fixture._proposal_packet()
+        dynamic = _market_bound_dynamic_state(packet)
+        long_candidate = deepcopy(action_fixture._flat_args()["candidates"][0])
+        long_candidate["hypothesis_ids"] = ["h-long"]
+        fake_unknown = next(
+            row
+            for row in dynamic["unknowns"]
+            if row["unknown_type"] == "UNKNOWN_FACT_INTEGRITY"
+        )
+        fake_unknown["dependency_refs"] = ["REQUEST:FUNDING_RATE"]
+        long_candidate.update(
+            {
+                "block_reason": "FACT_INTEGRITY",
+                "blocking_unknown_ids": [fake_unknown["unknown_id"]],
+            }
+        )
+
+        with self.assertRaisesRegex(
+            V32AgentSemanticCompilerError,
+            "V32_AGENT_RISK_BLOCK_CAUSE_INVALID",
+        ):
+            _validate_packet_owned_fact_and_max_loss_blocks(
+                proposal_packet=packet,
+                dynamic_state=dynamic,
+                candidate=long_candidate,
+                error_code="V32_AGENT_RISK_BLOCK_CAUSE_INVALID",
+            )
+
+        max_loss_candidate = deepcopy(long_candidate)
+        max_loss_candidate["block_reason"] = "MAX_LOSS"
+        with self.assertRaisesRegex(
+            V32AgentSemanticCompilerError,
+            "V32_AGENT_RISK_BLOCK_CAUSE_INVALID",
+        ):
+            _validate_packet_owned_fact_and_max_loss_blocks(
+                proposal_packet=packet,
+                dynamic_state=dynamic,
+                candidate=max_loss_candidate,
+                error_code="V32_AGENT_RISK_BLOCK_CAUSE_INVALID",
+            )
+
+        unknown_datum = self_digest(
+            {
+                "schema_id": "theory_paper_v32_minimal_pit_datum_v1",
+                "schema_version": "1.1.0",
+                "instrument_id": "BTC-USDT-SWAP",
+                "source_component_id": "FUNDING_RATE",
+                "source_event_id": "okx-public-request:funding_rate",
+                "metric_kind": "FUNDING_RATE",
+                "status": "UNKNOWN",
+                "value": None,
+                "unit": None,
+                "provider_observed_at": None,
+                "observed_at": None,
+                "available_at": "2026-08-07T00:14:00Z",
+                "effective_at": None,
+                "provider_clock_ahead_milliseconds": None,
+                "clock_uncertainty_status": "UNKNOWN",
+                "raw_binding": None,
+                "reason_code": "PUBLIC_SOURCE_UNAVAILABLE",
+                "derivation": "NOT_DERIVED_SOURCE_UNKNOWN",
+                "point_in_time": True,
+                "missing_is_zero": False,
+                "dependency_group_ids": ["REQUEST:FUNDING_RATE"],
+            },
+            "pit_datum_digest",
+        )
+        unknown_digest = unknown_datum["pit_datum_digest"]
+        owned_packet = {
+            "decision_time": "2026-08-07T00:15:00Z",
+            "support_documents": {
+                "agent_market_graph_view": {
+                    "instrument": {"instrument_id": "BTC-USDT-SWAP"},
+                    "current_non_bar_datums": [unknown_datum],
+                    "source_event_claim_ceilings": [
+                        {"component_id": "FUNDING_RATE", "status": "UNKNOWN"}
+                    ],
+                    "citable_evidence_records": [
+                        {
+                            "evidence_digest": unknown_digest,
+                            "closure_status": "VERIFIED_COMPLETE_GRAPH_CLOSURE",
+                            "dependency_group_ids": ["REQUEST:FUNDING_RATE"],
+                        }
+                    ],
+                }
+            },
+        }
+        owned_state = {
+            "unknowns": [
+                {
+                    "unknown_id": "u-funding",
+                    "unknown_type": "UNKNOWN_FACT_INTEGRITY",
+                    "dependency_refs": ["REQUEST:FUNDING_RATE"],
+                }
+            ],
+            "hypotheses": [
+                {
+                    "hypothesis_id": "h-long",
+                    "source_refs": [unknown_digest],
+                    "supporting_refs": [],
+                    "opposing_refs": [],
+                    "tier_update_refs": [],
+                    "renewal_evidence_refs": [],
+                }
+            ],
+            "zones": [],
+        }
+        owned_candidate = {
+            "block_reason": "FACT_INTEGRITY",
+            "blocking_unknown_ids": ["u-funding"],
+            "hypothesis_ids": ["h-long"],
+            "zone_ids": [],
+        }
+        self.assertTrue(
+            _validate_packet_owned_fact_and_max_loss_blocks(
+                proposal_packet=owned_packet,
+                dynamic_state=owned_state,
+                candidate=owned_candidate,
+                error_code="V32_AGENT_RISK_BLOCK_CAUSE_INVALID",
+            )
+        )
 
 
 class V32AgentSemanticCompilerTests(unittest.TestCase):
@@ -1047,6 +1483,574 @@ class V32AgentSemanticCompilerTests(unittest.TestCase):
             output["sealed_plan_variants"][0]["dynamic_action_plan"][
                 "risk_tranches"
             ],
+        )
+
+    def test_domain_derived_residual_zero_budget_compiles_to_wait(self) -> None:
+        state = _residual_zero_dynamic_state(
+            self.fx["proposal_output"]["current_dynamic_research_state"]
+        )
+        args = deepcopy(action_fixture._flat_args(dynamic_state=state))
+        clusters = {
+            row["cluster_id"]: row for row in state["dependency_clusters"]
+        }
+        for candidate in args["candidates"]:
+            if candidate["cluster_ids"]:
+                candidate["hypothesis_ids"] = sorted(
+                    {
+                        hypothesis_id
+                        for cluster_id in candidate["cluster_ids"]
+                        for hypothesis_id in clusters[cluster_id][
+                            "member_hypothesis_ids"
+                        ]
+                    }
+                )
+        args["risk_tranches"] = []
+        args["reentry_obligations"] = []
+        args["selected_candidate_id"] = "wait"
+        args["alternative_candidate_rank"] = ["open-long", "open-short"]
+        args["wait_assessment"]["review_deadline"] = "2026-08-07T00:30:00Z"
+        args["inactivity_opportunity_watchdog"][
+            "next_watchdog_review_at"
+        ] = "2026-08-07T00:30:00Z"
+        args["inactivity_opportunity_watchdog"]["inactivity_since"] = state[
+            "as_of"
+        ]
+        args["inactivity_opportunity_watchdog"][
+            "model_adaptation_inactivity_since"
+        ] = state["as_of"]
+        plan = build_v32_dynamic_action_plan_v1(**args)
+        variant = {
+            "variant_id": "variant::wait",
+            "candidate_id": "wait",
+            "dynamic_action_plan": plan,
+            "dynamic_action_plan_digest": plan["dynamic_action_plan_digest"],
+        }
+        risk_arithmetic = _risk_arithmetic()
+        risk_arithmetic.update(
+            {
+                "subjective_plausibility_tier": "EXTREME_UNCERTAINTY",
+                "residual_uncertainty_tier": "HIGH",
+                "agent_reference_risk_ceiling": "0",
+            }
+        )
+
+        output = build_v32_proposal_semantic_output_v1(
+            proposal_input_context=self.fx["proposal_context"],
+            current_dynamic_research_state=state,
+            reference_context="FLAT_RESEARCH_INTENT",
+            risk_arithmetic=risk_arithmetic,
+            candidate_rows=_candidate_rows(
+                plan,
+                risk_arithmetic=risk_arithmetic,
+            ),
+            sealed_plan_variants=[variant],
+        )
+
+        self.assertEqual(["wait"], output["eligible_candidate_ids"])
+        self.assertEqual(0, plan["residual_uncertainty_cap_units"])
+        self.assertEqual(
+            {"RISK_BUDGET_BELOW_CLUSTER_QUANTUM"},
+            {
+                row["block_reason"]
+                for row in plan["candidates"]
+                if row["action_kind"] in RISK_INCREASING_ACTIONS
+            },
+        )
+
+    def test_exhausted_instrument_churn_blocks_every_direction_and_selects_wait(
+        self,
+    ) -> None:
+        state = self.fx["proposal_output"]["current_dynamic_research_state"]
+        args = deepcopy(action_fixture._flat_args(dynamic_state=state))
+        clusters = {
+            row["cluster_id"]: row for row in state["dependency_clusters"]
+        }
+        for candidate in args["candidates"]:
+            if candidate["cluster_ids"]:
+                candidate["hypothesis_ids"] = sorted(
+                    {
+                        hypothesis_id
+                        for cluster_id in candidate["cluster_ids"]
+                        for hypothesis_id in clusters[cluster_id][
+                            "member_hypothesis_ids"
+                        ]
+                    }
+                )
+        failure_ref = next(
+            row
+            for row in state["hypotheses"]
+            if row["hypothesis_id"] == "h-long"
+        )["source_refs"][0]
+        budget_id = args["reentry_budget_state"]["budget_id"]
+        args["reentry_budget_state"] = action_fixture._available_reentry_budget()
+        args["reentry_budget_state"].update(
+            {
+                "budget_id": budget_id,
+                "attempts_used": 2,
+                "cumulative_reference_risk": "1",
+                "consecutive_failures": 2,
+                "cooldown_until": action_fixture.REENTRY_WINDOW_EXPIRES,
+                "failure_evidence_refs": [failure_ref],
+                "status": "EXHAUSTED",
+            }
+        )
+        for candidate in args["candidates"]:
+            if candidate["action_kind"] in RISK_INCREASING_ACTIONS:
+                candidate.update(
+                    {
+                        "feasibility": "BLOCKED",
+                        "block_reason": "REENTRY_COOLDOWN_OR_BUDGET",
+                        "blocking_evidence_refs": [failure_ref],
+                        "risk_tranche_id": None,
+                    }
+                )
+        args["risk_tranches"] = []
+        args["reentry_obligations"] = []
+        args["selected_candidate_id"] = "wait"
+        args["alternative_candidate_rank"] = ["open-long", "open-short"]
+        args["wait_assessment"]["review_deadline"] = "2026-08-07T00:30:00Z"
+        args["inactivity_opportunity_watchdog"][
+            "next_watchdog_review_at"
+        ] = "2026-08-07T00:30:00Z"
+        args["inactivity_opportunity_watchdog"]["inactivity_since"] = state[
+            "as_of"
+        ]
+        args["inactivity_opportunity_watchdog"][
+            "model_adaptation_inactivity_since"
+        ] = state["as_of"]
+        plan = build_v32_dynamic_action_plan_v1(**args)
+        risk_arithmetic = _risk_arithmetic()
+        risk_arithmetic.update(
+            {
+                "subjective_plausibility_tier": "EXTREME_UNCERTAINTY",
+                "agent_reference_risk_ceiling": "0",
+            }
+        )
+        proposal_output = build_v32_proposal_semantic_output_v1(
+            proposal_input_context=self.fx["proposal_context"],
+            current_dynamic_research_state=state,
+            reference_context="FLAT_RESEARCH_INTENT",
+            risk_arithmetic=risk_arithmetic,
+            candidate_rows=_candidate_rows(
+                plan,
+                risk_arithmetic=risk_arithmetic,
+            ),
+            sealed_plan_variants=[
+                {
+                    "variant_id": "variant::wait",
+                    "candidate_id": "wait",
+                    "dynamic_action_plan": plan,
+                    "dynamic_action_plan_digest": plan[
+                        "dynamic_action_plan_digest"
+                    ],
+                }
+            ],
+        )
+        flow = _selection_fixture_for_proposal(
+            proposal_context=self.fx["proposal_context"],
+            proposal_context_binding=self.fx["proposal_context_binding"],
+            proposal_output=proposal_output,
+            selected_candidate_id="wait",
+        )
+
+        self.assertEqual(["wait"], proposal_output["eligible_candidate_ids"])
+        self.assertEqual(
+            "WAIT_NO_ELIGIBLE_RISK_BY_SEALED_EVALUATION",
+            flow["selection_output"]["selection_reason_code"],
+        )
+        self.assertEqual(
+            "wait", flow["selection_receipt"]["selected_candidate_id"]
+        )
+
+    def test_wait_selection_round_trip_with_no_eligible_risk_candidates(self) -> None:
+        base_state = self.fx["proposal_output"][
+            "current_dynamic_research_state"
+        ]
+        objective_packet = _packet_without_contract_datum(
+            self.fx["proposal_packet"], "contract-multiplier"
+        )
+        objective_context, objective_context_binding = _context(
+            "PROPOSAL",
+            objective_packet,
+            created_at="2026-08-07T00:16:00Z",
+        )
+        objective_state = _market_bound_dynamic_state(objective_packet)
+        choppy_state = _choppy_dynamic_state(base_state)
+        choppy_regime = choppy_state["market_regime_state"]
+        cases = (
+            {
+                "case_name": "objective-zero-risk",
+                "context": objective_context,
+                "context_binding": objective_context_binding,
+                "state": objective_state,
+                "block_reason": "COST_OR_LIQUIDITY",
+                "blocking_refs": [
+                    "objective-reference-risk-inputs-unavailable"
+                ],
+            },
+            {
+                "case_name": "choppy-zero-direction",
+                "context": self.fx["proposal_context"],
+                "context_binding": self.fx["proposal_context_binding"],
+                "state": choppy_state,
+                "block_reason": "MARKET_REGIME_NON_DIRECTIONAL",
+                "blocking_refs": sorted(
+                    set(
+                        choppy_regime["evidence_refs"]
+                        + choppy_regime["counter_evidence_refs"]
+                    )
+                ),
+            },
+        )
+        for case in cases:
+            case_name = case["case_name"]
+            state = case["state"]
+            with self.subTest(case_name=case_name):
+                variants = _zero_risk_variants(
+                    state,
+                    block_reason=case["block_reason"],
+                    blocking_evidence_refs=case["blocking_refs"],
+                )
+                risk_arithmetic = _risk_arithmetic()
+                risk_arithmetic["subjective_plausibility_tier"] = (
+                    "EXTREME_UNCERTAINTY"
+                )
+                risk_arithmetic["agent_reference_risk_ceiling"] = "0"
+                proposal_output = build_v32_proposal_semantic_output_v1(
+                    proposal_input_context=case["context"],
+                    current_dynamic_research_state=state,
+                    reference_context="FLAT_RESEARCH_INTENT",
+                    risk_arithmetic=risk_arithmetic,
+                    candidate_rows=_candidate_rows(
+                        variants[0]["dynamic_action_plan"],
+                        risk_arithmetic=risk_arithmetic,
+                    ),
+                    sealed_plan_variants=variants,
+                )
+                flow = _selection_fixture_for_proposal(
+                    proposal_context=case["context"],
+                    proposal_context_binding=case["context_binding"],
+                    proposal_output=proposal_output,
+                    selected_candidate_id="wait",
+                )
+                selection = flow["selection_output"]
+                plan = variants[0]["dynamic_action_plan"]
+                evaluation = flow["proposal_receipt"][
+                    "sealed_action_evaluation"
+                ]
+                expected_refs = set()
+                for candidate in evaluation["candidate_rows"]:
+                    if (
+                        candidate["action_kind"] in RISK_INCREASING_ACTIONS
+                        and candidate["feasibility"] == "BLOCKED"
+                    ):
+                        expected_refs.update(candidate["evidence_refs"])
+                for candidate in plan["candidates"]:
+                    if (
+                        candidate["action_kind"] in RISK_INCREASING_ACTIONS
+                        and candidate["feasibility"] == "BLOCKED"
+                    ):
+                        expected_refs.update(
+                            candidate["blocking_evidence_refs"]
+                        )
+                regime = state["market_regime_state"]
+                for field in (
+                    "evidence_refs",
+                    "counter_evidence_refs",
+                    "transition_evidence_refs",
+                ):
+                    expected_refs.update(regime[field])
+                self.assertEqual(
+                    "WAIT_NO_ELIGIBLE_RISK_BY_SEALED_EVALUATION",
+                    selection["selection_reason_code"],
+                )
+                self.assertEqual(
+                    sorted(expected_refs), selection["selection_reason_refs"]
+                )
+                self.assertEqual(
+                    "wait", flow["selection_receipt"]["selected_candidate_id"]
+                )
+                self.assertEqual(
+                    "wait",
+                    flow["selection_receipt"]["final_dynamic_action_plan"][
+                        "selected_candidate_id"
+                    ],
+                )
+
+                for field in ("selection_reason_code", "selection_reason_refs"):
+                    tampered = deepcopy(selection)
+                    if field == "selection_reason_code":
+                        tampered[field] = "WAIT_DOMINANCE_PROVEN_BY_SEALED_VARIANT"
+                    else:
+                        tampered[field] = tampered[field][1:]
+                    tampered = self_digest(
+                        tampered, SELECTION_SEMANTIC_OUTPUT_DIGEST_FIELD
+                    )
+                    delivery, _, consumption, _ = _delivery_chain(
+                        flow["selection_context"],
+                        flow["selection_context_binding"],
+                        canonical_v32_agent_semantic_json_v1(tampered),
+                        reserved_at="2026-08-07T00:17:00Z",
+                        delivered_at="2026-08-07T00:17:10Z",
+                        consumed_at="2026-08-07T00:17:20Z",
+                    )
+                    with self.subTest(
+                        case_name=case_name, tampered_field=field
+                    ), self.assertRaisesRegex(
+                        V32AgentSemanticCompilerError,
+                        "RECONSTRUCTION_MISMATCH",
+                    ):
+                        compile_v32_selection_delivery_v1(
+                            proposal_compile_receipt=flow["proposal_receipt"],
+                            selection_input_context=flow["selection_context"],
+                            selection_delivery=delivery,
+                            selection_consumption=consumption,
+                            compiled_at="2026-08-07T00:17:30Z",
+                        )
+
+    def test_complete_objective_inputs_reject_agent_claimed_zero_risk(self) -> None:
+        state = self.fx["proposal_output"][
+            "current_dynamic_research_state"
+        ]
+        variants = _zero_risk_variants(
+            state,
+            block_reason="COST_OR_LIQUIDITY",
+            blocking_evidence_refs=[
+                "objective-reference-risk-inputs-unavailable"
+            ],
+        )
+        risk_arithmetic = _risk_arithmetic()
+        risk_arithmetic["subjective_plausibility_tier"] = (
+            "EXTREME_UNCERTAINTY"
+        )
+        risk_arithmetic["agent_reference_risk_ceiling"] = "0"
+        with self.assertRaisesRegex(
+            V32AgentSemanticCompilerError,
+            "V32_AGENT_ZERO_ELIGIBLE_RISK_CAUSE_INVALID",
+        ):
+            build_v32_proposal_semantic_output_v1(
+                proposal_input_context=self.fx["proposal_context"],
+                current_dynamic_research_state=state,
+                reference_context="FLAT_RESEARCH_INTENT",
+                risk_arithmetic=risk_arithmetic,
+                candidate_rows=_candidate_rows(
+                    variants[0]["dynamic_action_plan"],
+                    risk_arithmetic=risk_arithmetic,
+                ),
+                sealed_plan_variants=variants,
+            )
+
+    def test_complete_objective_inputs_reject_one_sided_soft_block(self) -> None:
+        state = self.fx["proposal_output"]["current_dynamic_research_state"]
+        clusters = {
+            row["cluster_id"]: row for row in state["dependency_clusters"]
+        }
+        base = deepcopy(action_fixture._flat_args(dynamic_state=state))
+        for candidate in base["candidates"]:
+            if candidate["cluster_ids"]:
+                candidate["hypothesis_ids"] = sorted(
+                    {
+                        hypothesis_id
+                        for cluster_id in candidate["cluster_ids"]
+                        for hypothesis_id in clusters[cluster_id][
+                            "member_hypothesis_ids"
+                        ]
+                    }
+                )
+        for obligation in base["reentry_obligations"]:
+            obligation["parent_hypothesis_ids"] = sorted(
+                {
+                    hypothesis_id
+                    for cluster_id in obligation["supporting_cluster_ids"]
+                    for hypothesis_id in clusters[cluster_id][
+                        "member_hypothesis_ids"
+                    ]
+                }
+            )
+        short = next(
+            row
+            for row in base["candidates"]
+            if row["candidate_id"] == "open-short"
+        )
+        short.update(
+            {
+                "feasibility": "BLOCKED",
+                "block_reason": "COST_OR_LIQUIDITY",
+                "blocking_evidence_refs": [
+                    "objective-reference-risk-inputs-unavailable"
+                ],
+                "risk_tranche_id": None,
+            }
+        )
+        base["risk_tranches"] = [
+            row
+            for row in base["risk_tranches"]
+            if row["candidate_id"] != "open-short"
+        ]
+        base["reentry_obligations"] = [
+            row
+            for row in base["reentry_obligations"]
+            if row["obligation_id"] != "o-short"
+        ]
+        base["wait_assessment"]["review_deadline"] = "2026-08-07T00:30:00Z"
+        base["inactivity_opportunity_watchdog"][
+            "next_watchdog_review_at"
+        ] = "2026-08-07T00:30:00Z"
+        base["inactivity_opportunity_watchdog"]["inactivity_since"] = state[
+            "as_of"
+        ]
+        base["inactivity_opportunity_watchdog"][
+            "model_adaptation_inactivity_since"
+        ] = state["as_of"]
+
+        variants = []
+        for selected in ("open-long", "wait"):
+            args = deepcopy(base)
+            args["selected_candidate_id"] = selected
+            args["alternative_candidate_rank"] = [
+                candidate_id
+                for candidate_id in ("open-long", "open-short", "wait")
+                if candidate_id != selected
+            ]
+            if selected == "wait":
+                args["wait_assessment"] = action_fixture._wait(
+                    [
+                        {
+                            "candidate_id": "open-long",
+                            "dominance_reason": "INFORMATION_VALUE_DOMINATES_UNTIL_DEADLINE",
+                            "evidence_refs": [
+                                "distinguishing-observation:open-long"
+                            ],
+                            "rationale": "one bounded observation dominates immediate reference risk",
+                        }
+                    ]
+                )
+                args["wait_assessment"]["review_deadline"] = (
+                    "2026-08-07T00:30:00Z"
+                )
+            plan = build_v32_dynamic_action_plan_v1(**args)
+            variants.append(
+                {
+                    "variant_id": f"variant::{selected}",
+                    "candidate_id": selected,
+                    "dynamic_action_plan": plan,
+                    "dynamic_action_plan_digest": plan[
+                        "dynamic_action_plan_digest"
+                    ],
+                }
+            )
+
+        with self.assertRaisesRegex(
+            V32AgentSemanticCompilerError,
+            "V32_AGENT_RISK_BLOCK_CAUSE_INVALID",
+        ):
+            build_v32_proposal_semantic_output_v1(
+                proposal_input_context=self.fx["proposal_context"],
+                current_dynamic_research_state=state,
+                reference_context="FLAT_RESEARCH_INTENT",
+                risk_arithmetic=_risk_arithmetic(),
+                candidate_rows=_candidate_rows(
+                    variants[0]["dynamic_action_plan"]
+                ),
+                sealed_plan_variants=variants,
+            )
+
+    def test_zero_eligible_reentry_requires_a_real_bound_ledger_block(self) -> None:
+        state = self.fx["proposal_output"]["current_dynamic_research_state"]
+        evaluation = {
+            "candidate_rows": [
+                {
+                    "candidate_id": "reenter-long",
+                    "action_kind": "REENTER",
+                    "feasibility": "BLOCKED",
+                }
+            ]
+        }
+        candidate = {
+            "candidate_id": "reenter-long",
+            "action_kind": "REENTER",
+            "feasibility": "BLOCKED",
+            "block_reason": "REENTRY_COOLDOWN_OR_BUDGET",
+            "blocking_evidence_refs": ["source:h-long"],
+        }
+        budget = action_fixture._available_reentry_budget()
+        variants = [
+            {
+                "dynamic_action_plan": {
+                    "candidates": [candidate],
+                    "reentry_budget_state": budget,
+                }
+            }
+        ]
+        with self.assertRaisesRegex(
+            V32AgentSemanticCompilerError,
+            "V32_AGENT_ZERO_ELIGIBLE_RISK_CAUSE_INVALID",
+        ):
+            _validate_zero_eligible_risk_causes(
+                proposal_packet=self.fx["proposal_packet"],
+                dynamic_state=state,
+                evaluation=evaluation,
+                variants=variants,
+            )
+
+        budget["status"] = "EXHAUSTED"
+        budget["attempts_used"] = 2
+        budget["cumulative_reference_risk"] = "1"
+        budget["consecutive_failures"] = 2
+        budget["cooldown_until"] = action_fixture.REENTRY_WINDOW_EXPIRES
+        _validate_zero_eligible_risk_causes(
+            proposal_packet=self.fx["proposal_packet"],
+            dynamic_state=state,
+            evaluation=evaluation,
+            variants=variants,
+        )
+
+        candidate["blocking_evidence_refs"] = [
+            "source:h-long",
+            "source:h-short",
+        ]
+        with self.assertRaisesRegex(
+            V32AgentSemanticCompilerError,
+            "V32_AGENT_ZERO_ELIGIBLE_RISK_CAUSE_INVALID",
+        ):
+            _validate_zero_eligible_risk_causes(
+                proposal_packet=self.fx["proposal_packet"],
+                dynamic_state=state,
+                evaluation=evaluation,
+                variants=variants,
+            )
+
+    def test_directional_wait_keeps_sealed_dominance_reason(self) -> None:
+        flow = _selection_fixture_for_proposal(
+            proposal_context=self.fx["proposal_context"],
+            proposal_context_binding=self.fx["proposal_context_binding"],
+            proposal_output=self.fx["proposal_output"],
+            selected_candidate_id="wait",
+        )
+        wait_variant = next(
+            row
+            for row in self.fx["proposal_output"]["sealed_plan_variants"]
+            if row["candidate_id"] == "wait"
+        )
+        expected_refs = sorted(
+            {
+                ref
+                for comparison in wait_variant["dynamic_action_plan"][
+                    "wait_assessment"
+                ]["dominance_comparisons"]
+                for ref in comparison["evidence_refs"]
+            }
+        )
+        self.assertEqual(
+            "WAIT_DOMINANCE_PROVEN_BY_SEALED_VARIANT",
+            flow["selection_output"]["selection_reason_code"],
+        )
+        self.assertEqual(
+            expected_refs,
+            flow["selection_output"]["selection_reason_refs"],
+        )
+        self.assertEqual(
+            "wait", flow["selection_receipt"]["selected_candidate_id"]
         )
 
     def test_resigned_state_cannot_exceed_contract_hypothesis_ttl(self) -> None:

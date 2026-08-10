@@ -55,7 +55,11 @@ from ..domain.v32_agent_lifecycle import (
     verify_v32_selection_canonical_packet_v1,
 )
 from ..domain.v32_dynamic_action_plan import (
+    CURRENT_DIRECTIONAL_ZERO_RISK_MARKET_REGIMES,
     DIGEST_FIELD as ACTION_PLAN_DIGEST_FIELD,
+    INSTRUMENT_CHURN_ACTION_KINDS,
+    NO_NEW_CURRENT_PIT_EVIDENCE_REF,
+    OBJECTIVE_REFERENCE_INPUTS_UNAVAILABLE_REF,
     RISK_INCREASING_ACTIONS,
     V32DynamicActionPlanError,
     verify_v32_dynamic_action_plan_v1,
@@ -97,6 +101,13 @@ _AUTHORITY = "NONE_LOCAL_SIMULATION"
 _CLAIM = "CANONICAL_AGENT_SEMANTICS_ONLY_NO_EXECUTION_OR_OUTCOME_CLAIM"
 _DUMMY_CONSUMPTION_DIGEST = "0" * 64
 _HEX_64 = re.compile(r"^[0-9a-f]{64}$")
+_DOMAIN_DERIVED_ZERO_RISK_BLOCK_REASONS = frozenset(
+    {
+        "PATH_MODIFIER_INVALIDATION",
+        "RISK_BUDGET_BELOW_CLUSTER_QUANTUM",
+        "SUBJECTIVE_TIER_EXTREME_UNCERTAINTY",
+    }
+)
 
 _PRESELECTION_FIELDS = frozenset(
     {
@@ -662,6 +673,443 @@ def _validate_objective_reference_risk_input_binding(
             )
 
 
+def _packet_owned_unknown_fact_datums(
+    *, proposal_packet: Mapping[str, Any]
+) -> dict[str, frozenset[str]]:
+    """Return exact UNKNOWN PIT datum digests by concrete request owner.
+
+    A broad graph group such as VENUE or OBSERVABLE_FAMILY cannot own a hard
+    feasibility decision.  Only a self-validating current datum whose owning
+    public request also failed may support ``FACT_INTEGRITY``.
+    """
+
+    try:
+        view = proposal_packet["support_documents"]["agent_market_graph_view"]
+        decision_at = _moment(
+            proposal_packet["decision_time"],
+            "V32_AGENT_FACT_INTEGRITY_OWNER_INVALID",
+        )
+        instrument_id = view["instrument"]["instrument_id"]
+        datums = view["current_non_bar_datums"]
+        claims = view["source_event_claim_ceilings"]
+        closures = view["citable_evidence_records"]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise V32AgentSemanticCompilerError(
+            "V32_AGENT_FACT_INTEGRITY_OWNER_INVALID"
+        ) from exc
+    if any(
+        isinstance(rows, (str, bytes)) or not isinstance(rows, Sequence)
+        for rows in (datums, claims, closures)
+    ):
+        raise V32AgentSemanticCompilerError(
+            "V32_AGENT_FACT_INTEGRITY_OWNER_INVALID"
+        )
+    claim_by_component: dict[str, Mapping[str, Any]] = {}
+    for claim in claims:
+        if not isinstance(claim, Mapping):
+            raise V32AgentSemanticCompilerError(
+                "V32_AGENT_FACT_INTEGRITY_OWNER_INVALID"
+            )
+        component = claim.get("component_id")
+        if not isinstance(component, str) or component in claim_by_component:
+            raise V32AgentSemanticCompilerError(
+                "V32_AGENT_FACT_INTEGRITY_OWNER_INVALID"
+            )
+        claim_by_component[component] = claim
+    closure_by_digest: dict[str, Mapping[str, Any]] = {}
+    for closure in closures:
+        if not isinstance(closure, Mapping):
+            raise V32AgentSemanticCompilerError(
+                "V32_AGENT_FACT_INTEGRITY_OWNER_INVALID"
+            )
+        digest = closure.get("evidence_digest")
+        if not isinstance(digest, str) or digest in closure_by_digest:
+            raise V32AgentSemanticCompilerError(
+                "V32_AGENT_FACT_INTEGRITY_OWNER_INVALID"
+            )
+        closure_by_digest[digest] = closure
+
+    owned: dict[str, set[str]] = {}
+    for datum in datums:
+        if not isinstance(datum, Mapping) or datum.get("status") != "UNKNOWN":
+            continue
+        try:
+            datum_digest = verify_self_digest(datum, _PIT_DATUM_DIGEST_FIELD)
+            available_at = _moment(
+                datum.get("available_at"),
+                "V32_AGENT_FACT_INTEGRITY_OWNER_INVALID",
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise V32AgentSemanticCompilerError(
+                "V32_AGENT_FACT_INTEGRITY_OWNER_INVALID"
+            ) from exc
+        component = datum.get("source_component_id")
+        request_group = f"REQUEST:{component}"
+        claim = claim_by_component.get(component) if isinstance(component, str) else None
+        closure = closure_by_digest.get(datum_digest)
+        dependency_groups = datum.get("dependency_group_ids")
+        closure_groups = None if closure is None else closure.get("dependency_group_ids")
+        if (
+            datum.get("schema_id") != _PIT_DATUM_SCHEMA_ID
+            or datum.get("schema_version") != _PIT_DATUM_SCHEMA_VERSION
+            or datum.get("instrument_id") != instrument_id
+            or not isinstance(component, str)
+            or not component
+            or datum.get("source_event_id")
+            != f"okx-public-request:{component.lower()}"
+            or datum.get("value") is not None
+            or datum.get("unit") is not None
+            or datum.get("observed_at") is not None
+            or datum.get("provider_observed_at") is not None
+            or datum.get("effective_at") is not None
+            or datum.get("provider_clock_ahead_milliseconds") is not None
+            or datum.get("clock_uncertainty_status") != "UNKNOWN"
+            or datum.get("raw_binding") is not None
+            or not isinstance(datum.get("reason_code"), str)
+            or not datum["reason_code"]
+            or datum.get("derivation") != "NOT_DERIVED_SOURCE_UNKNOWN"
+            or datum.get("point_in_time") is not True
+            or datum.get("missing_is_zero") is not False
+            or available_at > decision_at
+            or not isinstance(dependency_groups, list)
+            or request_group not in dependency_groups
+            or claim is None
+            or claim.get("status") != "UNKNOWN"
+            or closure is None
+            or closure.get("closure_status")
+            != "VERIFIED_COMPLETE_GRAPH_CLOSURE"
+            or not isinstance(closure_groups, list)
+            or request_group not in closure_groups
+        ):
+            raise V32AgentSemanticCompilerError(
+                "V32_AGENT_FACT_INTEGRITY_OWNER_INVALID"
+            )
+        owned.setdefault(request_group, set()).add(datum_digest)
+    return {key: frozenset(value) for key, value in owned.items()}
+
+
+def _candidate_actual_pit_evidence_refs(
+    *, dynamic_state: Mapping[str, Any], candidate: Mapping[str, Any]
+) -> frozenset[str]:
+    hypothesis_by_id = {
+        row["hypothesis_id"]: row for row in dynamic_state["hypotheses"]
+    }
+    zone_by_id = {row["zone_id"]: row for row in dynamic_state["zones"]}
+    refs: set[str] = set()
+    for hypothesis_id in candidate["hypothesis_ids"]:
+        hypothesis = hypothesis_by_id[hypothesis_id]
+        for field in (
+            "source_refs",
+            "supporting_refs",
+            "opposing_refs",
+            "tier_update_refs",
+            "renewal_evidence_refs",
+        ):
+            refs.update(hypothesis[field])
+    for zone_id in candidate["zone_ids"]:
+        zone = zone_by_id[zone_id]
+        for field in (
+            "evidence_refs",
+            "touch_refs",
+            "reaction_refs",
+            "volume_at_price_refs",
+            "dwell_time_refs",
+            "round_number_refs",
+            "orderbook_flow_refs",
+            "leverage_refs",
+            "options_refs",
+        ):
+            refs.update(zone[field])
+    return frozenset(refs)
+
+
+def _current_citable_evidence_availability(
+    *, proposal_packet: Mapping[str, Any]
+) -> dict[str, datetime]:
+    """Return the current sealed evidence-digest availability clock.
+
+    Freshness is a property of when the system first had the evidence, not of
+    whether an Agent happened to cite it in the predecessor state.  The market
+    graph view is already bound to the verified PIT availability registry by
+    the proposal-packet verifier; this helper retains only exact evidence
+    digests and their sealed availability times.
+    """
+
+    try:
+        decision_at = _moment(
+            proposal_packet["decision_time"],
+            "V32_AGENT_NEW_EVIDENCE_AVAILABILITY_INVALID",
+        )
+        records = proposal_packet["support_documents"][
+            "agent_market_graph_view"
+        ]["citable_evidence_records"]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise V32AgentSemanticCompilerError(
+            "V32_AGENT_NEW_EVIDENCE_AVAILABILITY_INVALID"
+        ) from exc
+    if isinstance(records, (str, bytes)) or not isinstance(records, Sequence):
+        raise V32AgentSemanticCompilerError(
+            "V32_AGENT_NEW_EVIDENCE_AVAILABILITY_INVALID"
+        )
+    result: dict[str, datetime] = {}
+    for record in records:
+        if not isinstance(record, Mapping):
+            raise V32AgentSemanticCompilerError(
+                "V32_AGENT_NEW_EVIDENCE_AVAILABILITY_INVALID"
+            )
+        evidence_digest = record.get("evidence_digest")
+        try:
+            available_at = _moment(
+                record.get("available_at"),
+                "V32_AGENT_NEW_EVIDENCE_AVAILABILITY_INVALID",
+            )
+        except (TypeError, ValueError) as exc:
+            raise V32AgentSemanticCompilerError(
+                "V32_AGENT_NEW_EVIDENCE_AVAILABILITY_INVALID"
+            ) from exc
+        if (
+            not isinstance(evidence_digest, str)
+            or _HEX_64.fullmatch(evidence_digest) is None
+            or evidence_digest in result
+            or available_at > decision_at
+        ):
+            raise V32AgentSemanticCompilerError(
+                "V32_AGENT_NEW_EVIDENCE_AVAILABILITY_INVALID"
+            )
+        result[evidence_digest] = available_at
+    return result
+
+
+def _candidate_new_risk_support_refs(
+    *, dynamic_state: Mapping[str, Any], candidate: Mapping[str, Any]
+) -> frozenset[str]:
+    """Return positive/fresh refs that may authorize more directional risk.
+
+    Only the hypothesis field explicitly typed as supporting the thesis may
+    authorize ADD/REENTER/REVERSE.  Source provenance, counter-evidence, tier
+    update evidence, renewal evidence, and untyped zone observations may alter
+    research state, but cannot be relabelled as positive action evidence.
+    """
+
+    hypothesis_by_id = {
+        row["hypothesis_id"]: row for row in dynamic_state["hypotheses"]
+    }
+    refs: set[str] = set()
+    for hypothesis_id in candidate["hypothesis_ids"]:
+        hypothesis = hypothesis_by_id[hypothesis_id]
+        refs.update(hypothesis["supporting_refs"])
+    return frozenset(refs)
+
+
+def _validate_candidate_new_evidence_binding(
+    *,
+    proposal_packet: Mapping[str, Any],
+    dynamic_state: Mapping[str, Any],
+    variants: Sequence[Mapping[str, Any]],
+) -> None:
+    """Bind add/reentry/reverse evidence to actual fresh sealed PIT refs."""
+
+    if not variants:
+        return
+    plan = variants[0]["dynamic_action_plan"]
+    current_availability = _current_citable_evidence_availability(
+        proposal_packet=proposal_packet
+    )
+    previous_state = proposal_packet.get("previous_dynamic_research_state")
+    freshness_cutoff = (
+        None
+        if previous_state is None
+        else _moment(
+            previous_state.get("as_of"),
+            "V32_AGENT_NEW_EVIDENCE_AVAILABILITY_INVALID",
+        )
+    )
+    current_state_as_of = _moment(
+        dynamic_state.get("as_of"),
+        "V32_AGENT_NEW_EVIDENCE_AVAILABILITY_INVALID",
+    )
+    for candidate in plan["candidates"]:
+        if candidate["action_kind"] not in {"ADD", "REENTER", "REVERSE"}:
+            continue
+        actual_refs = _candidate_new_risk_support_refs(
+            dynamic_state=dynamic_state, candidate=candidate
+        )
+        fresh_refs = {
+            ref
+            for ref in actual_refs
+            if ref in current_availability
+            and current_availability[ref] <= current_state_as_of
+            and (
+                freshness_cutoff is None
+                or current_availability[ref] > freshness_cutoff
+            )
+        }
+        supplied = set(candidate["new_evidence_refs"])
+        if candidate["feasibility"] == "ELIGIBLE":
+            if not supplied or not supplied.issubset(fresh_refs):
+                raise V32AgentSemanticCompilerError(
+                    "V32_AGENT_NEW_EVIDENCE_BINDING_INVALID"
+                )
+        elif candidate["block_reason"] == "NO_NEW_EVIDENCE":
+            if (
+                supplied
+                or fresh_refs
+                or candidate["blocking_evidence_refs"]
+                != [NO_NEW_CURRENT_PIT_EVIDENCE_REF]
+            ):
+                raise V32AgentSemanticCompilerError(
+                    "V32_AGENT_NEW_EVIDENCE_BINDING_INVALID"
+                )
+
+
+def _validate_packet_owned_fact_and_max_loss_blocks(
+    *,
+    proposal_packet: Mapping[str, Any],
+    dynamic_state: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+    error_code: str,
+) -> bool:
+    """Validate the two hard gates that the pure Domain cannot own alone."""
+
+    reason = candidate["block_reason"]
+    if reason == "MAX_LOSS":
+        # In the current public/local/non-executable pilot, unbounded venue
+        # loss is already an instrument-wide future-execution gate.  There is
+        # no position or venue receipt that could justify deleting one
+        # research direction.
+        raise V32AgentSemanticCompilerError(error_code)
+    if reason != "FACT_INTEGRITY":
+        return False
+
+    owned = _packet_owned_unknown_fact_datums(proposal_packet=proposal_packet)
+    unknown_by_id = {
+        row["unknown_id"]: row for row in dynamic_state["unknowns"]
+    }
+    actual_evidence_refs = _candidate_actual_pit_evidence_refs(
+        dynamic_state=dynamic_state, candidate=candidate
+    )
+
+    for unknown_id in candidate["blocking_unknown_ids"]:
+        unknown = unknown_by_id.get(unknown_id)
+        if (
+            unknown is None
+            or unknown.get("unknown_type") != "UNKNOWN_FACT_INTEGRITY"
+            or not unknown.get("dependency_refs")
+            or any(
+                not isinstance(ref, str)
+                or not ref.startswith("REQUEST:")
+                or ref not in owned
+                or not actual_evidence_refs.intersection(owned[ref])
+                for ref in unknown["dependency_refs"]
+            )
+        ):
+            raise V32AgentSemanticCompilerError(error_code)
+    return True
+
+
+def _validate_zero_eligible_risk_causes(
+    *,
+    proposal_packet: Mapping[str, Any],
+    dynamic_state: Mapping[str, Any],
+    evaluation: Mapping[str, Any],
+    variants: Sequence[Mapping[str, Any]],
+) -> None:
+    """Reject Agent-authored soft blockers masquerading as objective zero risk.
+
+    A zero-candidate WAIT is lawful only when the owning Domain can derive the
+    hard gate, or when this compiler independently proves that the frozen
+    objective reference inputs are unavailable.  Cost, geometry, and generic
+    prose refs cannot be used to erase otherwise comparable directional
+    candidates.
+    """
+
+    risk_rows = [
+        row
+        for row in evaluation["candidate_rows"]
+        if row["action_kind"] in RISK_INCREASING_ACTIONS
+    ]
+    if not risk_rows:
+        return
+    zero_eligible = not any(
+        row["feasibility"] == "ELIGIBLE" for row in risk_rows
+    )
+    blocked_rows = [
+        row for row in risk_rows if row["feasibility"] == "BLOCKED"
+    ]
+    if not blocked_rows:
+        return
+    error_code = (
+        "V32_AGENT_ZERO_ELIGIBLE_RISK_CAUSE_INVALID"
+        if zero_eligible
+        else "V32_AGENT_RISK_BLOCK_CAUSE_INVALID"
+    )
+    if not variants:
+        raise V32AgentSemanticCompilerError(error_code)
+    regime = dynamic_state["market_regime_state"]["regime"]
+    regime_is_nondirectional = (
+        regime in CURRENT_DIRECTIONAL_ZERO_RISK_MARKET_REGIMES
+    )
+
+    objective_inputs_unavailable = (
+        _derive_objective_reference_risk_inputs(
+            proposal_packet=proposal_packet
+        )
+        is None
+    )
+    plan = variants[0]["dynamic_action_plan"]
+    plan_candidates = {
+        row["candidate_id"]: row
+        for row in plan["candidates"]
+    }
+    reentry_budget = plan["reentry_budget_state"]
+    for row in blocked_rows:
+        candidate = plan_candidates.get(row["candidate_id"])
+        if candidate is None or candidate["feasibility"] != "BLOCKED":
+            raise V32AgentSemanticCompilerError(error_code)
+        reason = candidate["block_reason"]
+        if _validate_packet_owned_fact_and_max_loss_blocks(
+            proposal_packet=proposal_packet,
+            dynamic_state=dynamic_state,
+            candidate=candidate,
+            error_code=error_code,
+        ):
+            continue
+        if reason == "MARKET_REGIME_NON_DIRECTIONAL" and regime_is_nondirectional:
+            # The Domain verifier has already required the exact sealed regime
+            # evidence on this candidate.  Other claimed hard gates must still
+            # be validated even when the regime independently forces zero risk.
+            continue
+        if reason == "NO_NEW_EVIDENCE":
+            # The packet-relative freshness proof was reconstructed for every
+            # plan candidate before this owning-cause pass.
+            continue
+        if reason in _DOMAIN_DERIVED_ZERO_RISK_BLOCK_REASONS:
+            # These causes and their evidence bindings are reconstructed by
+            # verify_v32_dynamic_action_plan_v1 from the sealed state.  The
+            # risk-quantum reason additionally requires the Domain-derived
+            # residual cap to be zero and exact hypothesis source refs.
+            continue
+        if (
+            reason == "REENTRY_COOLDOWN_OR_BUDGET"
+            and candidate["action_kind"] in INSTRUMENT_CHURN_ACTION_KINDS
+            and reentry_budget["status"] in {"COOLDOWN", "EXHAUSTED"}
+            and bool(reentry_budget["failure_evidence_refs"])
+            and candidate["blocking_evidence_refs"]
+            == reentry_budget["failure_evidence_refs"]
+        ):
+            # The Domain verifier binds this exact action to the durable,
+            # exhausted instrument-wide reentry ledger and failure refs.
+            continue
+        if (
+            reason == "COST_OR_LIQUIDITY"
+            and objective_inputs_unavailable
+            and candidate["blocking_evidence_refs"]
+            == [OBJECTIVE_REFERENCE_INPUTS_UNAVAILABLE_REF]
+        ):
+            continue
+        raise V32AgentSemanticCompilerError(error_code)
+
+
 def _verify_stage_chain(
     *,
     expected_stage: str,
@@ -1021,6 +1469,17 @@ def build_v32_proposal_semantic_output_v1(
         dynamic_state=current_dynamic_research_state,
         evaluation=evaluation,
     )
+    _validate_candidate_new_evidence_binding(
+        proposal_packet=packet,
+        dynamic_state=current_dynamic_research_state,
+        variants=variants,
+    )
+    _validate_zero_eligible_risk_causes(
+        proposal_packet=packet,
+        dynamic_state=current_dynamic_research_state,
+        evaluation=evaluation,
+        variants=variants,
+    )
     _validate_objective_reference_risk_input_binding(
         proposal_packet=packet,
         variants=variants,
@@ -1303,11 +1762,45 @@ def _selection_reason(
     action = row["action_kind"]
     refs = set(row["evidence_refs"])
     if action == "WAIT":
-        code = "WAIT_DOMINANCE_PROVEN_BY_SEALED_VARIANT"
-        for comparison in variant["dynamic_action_plan"]["wait_assessment"][
-            "dominance_comparisons"
-        ]:
+        plan = variant["dynamic_action_plan"]
+        comparisons = plan["wait_assessment"]["dominance_comparisons"]
+        eligible_risk_rows = [
+            candidate
+            for candidate in evaluation["candidate_rows"]
+            if candidate["action_kind"] in RISK_INCREASING_ACTIONS
+            and candidate["feasibility"] == "ELIGIBLE"
+        ]
+        for comparison in comparisons:
             refs.update(comparison["evidence_refs"])
+        if eligible_risk_rows:
+            code = "WAIT_DOMINANCE_PROVEN_BY_SEALED_VARIANT"
+        else:
+            if comparisons:
+                raise V32AgentSemanticCompilerError(
+                    "V32_AGENT_SELECTION_WAIT_ZERO_RISK_COMPARISON_INVALID"
+                )
+            code = "WAIT_NO_ELIGIBLE_RISK_BY_SEALED_EVALUATION"
+            for candidate in evaluation["candidate_rows"]:
+                if (
+                    candidate["action_kind"] in RISK_INCREASING_ACTIONS
+                    and candidate["feasibility"] == "BLOCKED"
+                ):
+                    refs.update(candidate["evidence_refs"])
+            for candidate in plan["candidates"]:
+                if (
+                    candidate["action_kind"] in RISK_INCREASING_ACTIONS
+                    and candidate["feasibility"] == "BLOCKED"
+                ):
+                    refs.update(candidate["blocking_evidence_refs"])
+            regime = proposal_output["current_dynamic_research_state"][
+                "market_regime_state"
+            ]
+            for field in (
+                "evidence_refs",
+                "counter_evidence_refs",
+                "transition_evidence_refs",
+            ):
+                refs.update(regime[field])
     elif action == "HOLD":
         code = "HOLD_CONTINUITY_PROVEN_BY_SEALED_VARIANT"
     else:

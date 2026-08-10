@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -9,6 +10,7 @@ import inspect
 import json
 import os
 import shutil
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -39,10 +41,13 @@ from trade_system.theory_paper_v2.domain.governance.v32_preflight_gate_subject i
     PRODUCTION_ROOT_PATHS,
 )
 from trade_system.theory_paper_v2.domain.governance.v32_qualification_identity import (
+    EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID,
+    EXPIRED_V32_AGENT_WINDOW_TARGET_RUN_ID,
     FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID,
     FAILED_V32_CONTEXT_CAPACITY_TARGET_RUN_ID,
     FAILED_V32_FUNDING_TIME_QUALIFICATION_RUN_ID,
     FAILED_V32_FUNDING_TIME_TARGET_RUN_ID,
+    FAILED_V32_QUALIFICATION_PREFLIGHT_PROFILE,
     FAILED_V32_MATERIALIZATION_QUALIFICATION_RUN_ID,
     FAILED_V32_MATERIALIZATION_TARGET_RUN_ID,
     FAILED_V32_OPENAPI_ROUTE_QUALIFICATION_RUN_ID,
@@ -51,6 +56,11 @@ from trade_system.theory_paper_v2.domain.governance.v32_qualification_identity i
     FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID,
     FAILED_V32_PUBLIC_SOURCE_TARGET_RUN_ID,
     FAILED_V32_TARGET_RUN_ID,
+    EXPIRED_V32_QUALIFICATION_IDENTITY_PAIRS,
+    FAILED_V32_QUALIFICATION_IDENTITY_PAIRS,
+    HISTORICAL_TERMINAL_V32_QUALIFICATION_IDENTITY_PAIRS,
+    is_exact_failed_v32_qualification_preflight_identity_v1,
+    is_exact_historical_v32_qualification_preflight_identity_v1,
 )
 from trade_system.theory_paper_v2.domain.v32_agent_lifecycle import (
     AGENT_INPUT_CONTEXT_DIGEST_FIELD,
@@ -90,6 +100,9 @@ from trade_system.theory_paper_v2.infrastructure.authority.v32_qualification_run
 from trade_system.theory_paper_v2.infrastructure.authority import (
     v32_qualification_runtime_namespace as namespace_module,
 )
+from trade_system.theory_paper_v2.infrastructure import (
+    v32_public_market_graph_projection as graph_projection_module,
+)
 from trade_system.theory_paper_v2.infrastructure.authority.v32_actual_capability_replay import (
     LocalV32ActualCapabilityEvidenceStore,
 )
@@ -105,6 +118,9 @@ from trade_system.theory_paper_v2.infrastructure.v32_current_root_agent_mailbox 
     LocalV32CurrentRootAgentMailbox,
     V32CurrentRootAgentMailboxStoreError,
 )
+from trade_system.theory_paper_v2.infrastructure.v32_public_evidence_verifier import (
+    V32InfrastructurePublicEvidenceVerifier,
+)
 from trade_system.theory_paper_v2.infrastructure.v32_okx_public_outcome_adapter import (
     OKX_V32_MARK_PRICE_URL,
 )
@@ -116,6 +132,9 @@ from trade_system.theory_paper_v2.presentation import (
 )
 from trade_system.theory_paper_v2.presentation import (
     v32_target_run_composition as target_run_composition,
+)
+from trade_system.theory_paper_v2.presentation import (
+    v32_target_wake_composition as target_wake_composition,
 )
 
 
@@ -267,6 +286,191 @@ def tree_fingerprint(root: Path) -> tuple[tuple[str, str, str], ...]:
 
 
 class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
+    def test_qualification_material_burst_stops_at_agent_boundary(self):
+        materializer = Mock()
+        materializer.verification_scope.return_value = nullcontext()
+        materializer.advance_once.side_effect = [
+            {
+                "status": "PENDING",
+                "boundary_kind": "QUALIFICATION_MATERIAL_PERSISTED:first",
+                "state_changed": True,
+                "observed_state_digest": "a" * 64,
+            },
+            {
+                "status": "PENDING",
+                "boundary_kind": "QUALIFICATION_PROPOSAL_ENQUEUED",
+                "state_changed": True,
+                "observed_state_digest": "b" * 64,
+            },
+            {
+                "status": "AWAITING_AGENT",
+                "boundary_kind": "NO_ADVANCE_AWAITING_PROPOSAL",
+                "state_changed": False,
+                "observed_state_digest": "b" * 64,
+            },
+        ]
+        result = qualification_composition._advance_v32_qualification_material_burst_v1(
+            materializer
+        )
+        self.assertEqual("AWAITING_AGENT", result["status"])
+        self.assertEqual("AGENT_REQUIRED", result["burst_stop_reason"])
+        self.assertEqual(3, result["burst_step_count"])
+        self.assertEqual(2, result["internal_append_only_substage_count"])
+        self.assertEqual(
+            [
+                "QUALIFICATION_MATERIAL_PERSISTED:first",
+                "QUALIFICATION_PROPOSAL_ENQUEUED",
+                "NO_ADVANCE_AWAITING_PROPOSAL",
+            ],
+            result["burst_step_boundaries"],
+        )
+        self.assertEqual(3, materializer.advance_once.call_count)
+
+    def test_qualification_material_burst_has_hard_sixty_four_step_cap(self):
+        materializer = Mock()
+        materializer.verification_scope.return_value = nullcontext()
+        materializer.advance_once.side_effect = [
+            {
+                "status": "PENDING",
+                "boundary_kind": f"QUALIFICATION_MATERIAL_PERSISTED:r{index}",
+                "state_changed": True,
+                "observed_state_digest": f"{index:064x}",
+            }
+            for index in range(
+                qualification_composition.MAX_ANALYSIS_SUBSTAGES_PER_WAKE
+            )
+        ]
+        result = qualification_composition._advance_v32_qualification_material_burst_v1(
+            materializer
+        )
+        self.assertEqual("PENDING", result["status"])
+        self.assertEqual(
+            "SUBSTAGE_LIMIT_REACHED", result["burst_stop_reason"]
+        )
+        self.assertEqual(
+            qualification_composition.MAX_ANALYSIS_SUBSTAGES_PER_WAKE,
+            result["burst_step_count"],
+        )
+        self.assertEqual(
+            qualification_composition.MAX_ANALYSIS_SUBSTAGES_PER_WAKE,
+            materializer.advance_once.call_count,
+        )
+
+    def test_qualification_material_burst_stops_at_probe_boundary(self):
+        materializer = Mock()
+        materializer.verification_scope.return_value = nullcontext()
+        materializer.advance_once.side_effect = [
+            {
+                "status": "PENDING",
+                "boundary_kind": "QUALIFICATION_MATERIAL_PERSISTED:action_plan",
+                "state_changed": True,
+                "observed_state_digest": "a" * 64,
+            },
+            {
+                "status": "PENDING",
+                "boundary_kind": "QUALIFICATION_MONITOR_PROBE_SCHEDULED",
+                "state_changed": True,
+                "observed_state_digest": "b" * 64,
+            },
+            {
+                "status": "READY",
+                "boundary_kind": "NO_ADVANCE_MATERIAL_COMPLETE",
+                "state_changed": False,
+                "observed_state_digest": "c" * 64,
+            },
+        ]
+        result = qualification_composition._advance_v32_qualification_material_burst_v1(
+            materializer
+        )
+        self.assertEqual(
+            "PROBE_BOUNDARY_COMPLETED", result["burst_stop_reason"]
+        )
+        self.assertEqual(2, result["burst_step_count"])
+        self.assertEqual(1, result["internal_append_only_substage_count"])
+        self.assertTrue(result["qualification_probe_boundary_completed"])
+        self.assertEqual(2, materializer.advance_once.call_count)
+
+    def test_qualification_material_burst_outer_controller_boundary_policy(self):
+        base = {
+            "status": "PENDING",
+            "boundary_kind": "QUALIFICATION_MONITOR_PROBE_SCHEDULED",
+            "state_changed": True,
+            "burst_stop_reason": "PROBE_BOUNDARY_COMPLETED",
+        }
+        self.assertTrue(
+            qualification_composition._v32_qualification_material_burst_stops_before_controller_v1(
+                base
+            )
+        )
+        self.assertFalse(
+            qualification_composition._v32_qualification_material_burst_stops_before_controller_v1(
+                {
+                    **base,
+                    "boundary_kind": "QUALIFICATION_MONITOR_PROBE_ALREADY_SCHEDULED",
+                    "state_changed": False,
+                }
+            )
+        )
+        self.assertFalse(
+            qualification_composition._v32_qualification_material_burst_stops_before_controller_v1(
+                {
+                    **base,
+                    "status": "READY",
+                    "boundary_kind": "NO_ADVANCE_MATERIAL_COMPLETE",
+                    "state_changed": False,
+                    "burst_stop_reason": "MATERIAL_READY",
+                }
+            )
+        )
+        for stop_reason in ("SUBSTAGE_LIMIT_REACHED", "NO_PROGRESS"):
+            with self.subTest(stop_reason=stop_reason):
+                self.assertTrue(
+                    qualification_composition._v32_qualification_material_burst_stops_before_controller_v1(
+                        {
+                            **base,
+                            "state_changed": False,
+                            "burst_stop_reason": stop_reason,
+                        }
+                    )
+                )
+
+    def test_qualification_material_burst_stops_on_pending_no_progress(self):
+        materializer = Mock()
+        materializer.verification_scope.return_value = nullcontext()
+        materializer.advance_once.return_value = {
+            "status": "PENDING",
+            "boundary_kind": "NO_ADVANCE_NO_PROGRESS",
+            "state_changed": False,
+            "observed_state_digest": "a" * 64,
+        }
+        result = qualification_composition._advance_v32_qualification_material_burst_v1(
+            materializer
+        )
+        self.assertEqual("PENDING", result["status"])
+        self.assertEqual("NO_PROGRESS", result["burst_stop_reason"])
+        self.assertEqual(1, materializer.advance_once.call_count)
+
+    def test_qualification_material_burst_rejects_unknown_future_boundary(self):
+        for state_changed in (False, True):
+            materializer = Mock()
+            materializer.verification_scope.return_value = nullcontext()
+            materializer.advance_once.return_value = {
+                "status": "PENDING",
+                "boundary_kind": "FUTURE_UNCLASSIFIED_HIGH_LEVEL_BOUNDARY",
+                "state_changed": state_changed,
+                "observed_state_digest": "a" * 64,
+            }
+            with self.subTest(
+                state_changed=state_changed
+            ), self.assertRaisesRegex(
+                qualification_composition.V32QualificationCompositionError,
+                "MATERIAL_BURST_BOUNDARY_INVALID",
+            ):
+                qualification_composition._advance_v32_qualification_material_burst_v1(
+                    materializer
+                )
+            self.assertEqual(1, materializer.advance_once.call_count)
+
     def test_formal_production_api_signatures_expose_no_runtime_injection(self):
         expected = {
             qualification_composition.prepare_v32_qualification_from_committed_workspace_v1: (
@@ -404,6 +608,18 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                 FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID,
                 "v32-new-qualification",
             ),
+            (
+                EXPIRED_V32_AGENT_WINDOW_TARGET_RUN_ID,
+                "v32-new-qualification",
+            ),
+            (
+                "v32-new-target",
+                EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID,
+            ),
+            (
+                EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID,
+                "v32-new-qualification",
+            ),
         ):
             with self.subTest(
                 target=target, qualification=qualification
@@ -538,21 +754,182 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                         expected_run_id=FAILED_V32_CONTEXT_CAPACITY_TARGET_RUN_ID,
                     )
 
-    def test_runtime_namespace_write_boundary_rejects_tombstone_before_mkdir(self):
-        with TemporaryDirectory() as folder:
-            project = Path(folder)
-            with patch("os.mkdir") as mkdir, self.assertRaisesRegex(
-                V32QualificationRuntimeNamespaceError,
-                "V32_QUALIFICATION_RUN_ID_TOMBSTONED",
+    def test_seventh_expired_agent_identity_is_tombstoned_before_fixed_api_access(self):
+        with patch.object(
+            qualification_composition,
+            "_runtime_paths",
+            side_effect=AssertionError("tombstone must precede runtime access"),
+        ):
+            calls = (
+                lambda: qualification_composition.prepare_v32_qualification_from_committed_workspace_v1(
+                    target_run_id=EXPIRED_V32_AGENT_WINDOW_TARGET_RUN_ID,
+                    qualification_run_id=EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID,
+                ),
+                lambda: qualification_composition.run_v32_postcommit_regressions_for_qualification_once_v1(
+                    target_run_id=EXPIRED_V32_AGENT_WINDOW_TARGET_RUN_ID,
+                    qualification_run_id=EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID,
+                ),
+                lambda: qualification_composition.advance_v32_qualification_once_v1(
+                    target_run_id=EXPIRED_V32_AGENT_WINDOW_TARGET_RUN_ID,
+                    qualification_run_id=EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID,
+                ),
+                lambda: qualification_composition.read_and_claim_v32_qualification_agent_request_v1(
+                    target_run_id=EXPIRED_V32_AGENT_WINDOW_TARGET_RUN_ID,
+                    qualification_run_id=EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID,
+                ),
+                lambda: qualification_composition.submit_v32_qualification_agent_delivery_v1(
+                    target_run_id=EXPIRED_V32_AGENT_WINDOW_TARGET_RUN_ID,
+                    qualification_run_id=EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID,
+                    stage="PROPOSAL",
+                    expected_request_digest="a" * 64,
+                    expected_current_codex_presentation_digest="b" * 64,
+                    payload_utf8="{}",
+                ),
+                lambda: qualification_composition.finalize_v32_target_authority_from_completed_qualification_v1(
+                    target_run_id=EXPIRED_V32_AGENT_WINDOW_TARGET_RUN_ID,
+                    qualification_run_id=EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID,
+                ),
+            )
+            for call in calls:
+                with self.subTest(call=call), self.assertRaisesRegex(
+                    qualification_composition.V32QualificationCompositionError,
+                    "RUN_ID_TOMBSTONED",
+                ):
+                    call()
+        with patch.object(
+            target_run_composition,
+            "load_v32_current_research_authority",
+            side_effect=AssertionError("tombstone must precede authority access"),
+        ):
+            for call in (
+                target_run_composition.replay_v32_target_run_from_current_authority_v1,
+                target_run_composition.seal_v32_cycle_zero_qualification_audit_v1,
+                target_run_composition.initialize_v32_target_run_from_current_authority_v1,
             ):
-                create_v32_qualification_runtime_namespace_v1(
-                    project_root=project,
-                    qualification_run_id=(
-                        FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID
+                with self.subTest(target_call=call), self.assertRaisesRegex(
+                    target_run_composition.V32TargetRunCompositionError,
+                    "RUN_ID_TOMBSTONED",
+                ):
+                    call(
+                        project_root=Path("/definitely-not-accessed"),
+                        expected_run_id=EXPIRED_V32_AGENT_WINDOW_TARGET_RUN_ID,
+                    )
+            with TemporaryDirectory() as folder:
+                project = Path(folder)
+                for call in (
+                    lambda: target_wake_composition.read_and_claim_v32_target_agent_request_v1(
+                        project_root=project,
+                        expected_run_id=EXPIRED_V32_AGENT_WINDOW_TARGET_RUN_ID,
                     ),
-                )
-            mkdir.assert_not_called()
-            self.assertFalse((project / ".runtime").exists())
+                    lambda: target_wake_composition.submit_v32_target_agent_delivery_v1(
+                        project_root=project,
+                        expected_run_id=EXPIRED_V32_AGENT_WINDOW_TARGET_RUN_ID,
+                        stage="PROPOSAL",
+                        expected_request_digest="a" * 64,
+                        expected_current_codex_presentation_digest="b" * 64,
+                        payload_utf8="{}",
+                    ),
+                    lambda: target_wake_composition.run_v32_target_wake_v1(
+                        project_root=project,
+                        expected_run_id=EXPIRED_V32_AGENT_WINDOW_TARGET_RUN_ID,
+                    ),
+                ):
+                    with self.subTest(
+                        target_wake_call=call
+                    ), self.assertRaisesRegex(
+                        ValueError,
+                        "RUN_ID_TOMBSTONED",
+                    ):
+                        call()
+
+    def test_terminal_identity_classes_are_disjoint_and_seventh_runtime_truth_is_unchanged(self):
+        expired_pair = (
+            EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID,
+            EXPIRED_V32_AGENT_WINDOW_TARGET_RUN_ID,
+        )
+        self.assertEqual(6, len(FAILED_V32_QUALIFICATION_IDENTITY_PAIRS))
+        self.assertEqual(1, len(EXPIRED_V32_QUALIFICATION_IDENTITY_PAIRS))
+        self.assertTrue(
+            FAILED_V32_QUALIFICATION_IDENTITY_PAIRS.isdisjoint(
+                EXPIRED_V32_QUALIFICATION_IDENTITY_PAIRS
+            )
+        )
+        self.assertEqual(
+            FAILED_V32_QUALIFICATION_IDENTITY_PAIRS
+            | EXPIRED_V32_QUALIFICATION_IDENTITY_PAIRS,
+            HISTORICAL_TERMINAL_V32_QUALIFICATION_IDENTITY_PAIRS,
+        )
+        self.assertIn(expired_pair, EXPIRED_V32_QUALIFICATION_IDENTITY_PAIRS)
+        self.assertFalse(
+            is_exact_failed_v32_qualification_preflight_identity_v1(
+                profile=FAILED_V32_QUALIFICATION_PREFLIGHT_PROFILE,
+                run_id=expired_pair[0],
+                target_run_id=expired_pair[1],
+            )
+        )
+        self.assertTrue(
+            is_exact_historical_v32_qualification_preflight_identity_v1(
+                profile=FAILED_V32_QUALIFICATION_PREFLIGHT_PROFILE,
+                run_id=expired_pair[0],
+                target_run_id=expired_pair[1],
+            )
+        )
+
+        runtime_root = (
+            Path(__file__).resolve().parents[1]
+            / ".runtime/v32/qualifications"
+            / EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID
+        )
+        if not runtime_root.is_dir():
+            return
+        before = tree_fingerprint(runtime_root)
+        controller_paths = sorted(
+            (runtime_root / "controller/checkpoints").glob("*.json")
+        )
+        self.assertTrue(controller_paths)
+        controller = json.loads(
+            controller_paths[-1].read_text(encoding="utf-8")
+        )
+        mailbox = json.loads(
+            (
+                runtime_root
+                / "mailbox/v32-current-root-agent-mailbox-v1/cycles/0001/checkpoint.json"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual("RUNNING", controller["status"])
+        self.assertEqual(3, controller["revision"])
+        self.assertEqual("WAITING_FOR_PROPOSAL", mailbox["status"])
+        self.assertEqual(
+            "REQUESTED", mailbox["stage_states"]["PROPOSAL"]["status"]
+        )
+        self.assertEqual(
+            "BLOCKED", mailbox["stage_states"]["SELECTION"]["status"]
+        )
+        self.assertIsNone(mailbox["stage_states"]["PROPOSAL"]["claim_digest"])
+        self.assertIsNone(
+            mailbox["stage_states"]["PROPOSAL"]["delivery_receipt_digest"]
+        )
+        self.assertEqual(before, tree_fingerprint(runtime_root))
+
+    def test_runtime_namespace_write_boundary_rejects_tombstone_before_mkdir(self):
+        for qualification_run_id in (
+            FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID,
+            EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID,
+        ):
+            with self.subTest(
+                qualification_run_id=qualification_run_id
+            ), TemporaryDirectory() as folder:
+                project = Path(folder)
+                with patch("os.mkdir") as mkdir, self.assertRaisesRegex(
+                    V32QualificationRuntimeNamespaceError,
+                    "V32_QUALIFICATION_RUN_ID_TOMBSTONED",
+                ):
+                    create_v32_qualification_runtime_namespace_v1(
+                        project_root=project,
+                        qualification_run_id=qualification_run_id,
+                    )
+                mkdir.assert_not_called()
+                self.assertFalse((project / ".runtime").exists())
 
     def test_runtime_namespace_repairs_parent_fsync_failure_on_retry(self):
         qualification = "v32-qualification-btcusdt-20260810t000000z"
@@ -717,6 +1094,7 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
     def test_materializer_failure_uses_entered_phase_and_hint_includes_action_evaluation(self):
         materializer = object.__new__(LocalV32QualificationMaterializer)
         materializer.authority = {"run_id": "qualification-phase-test"}
+        materializer.public = V32InfrastructurePublicEvidenceVerifier()
         materializer._current_codex_time = Mock(
             side_effect=V32ContextCompactionError(
                 "CONTEXT_CAPACITY_UNRESOLVED"
@@ -872,9 +1250,20 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
             ),
         ]
         materializer = Mock()
+        materializer.verification_scope.return_value = nullcontext()
         capacity = V32ContextCompactionError("CONTEXT_CAPACITY_UNRESOLVED")
         capacity.materialization_phase = "CONTEXT_PACKAGE:PROPOSAL"
-        materializer.advance_once.side_effect = capacity
+        materializer.advance_once.side_effect = [
+            {
+                "status": "PENDING",
+                "boundary_kind": (
+                    "QUALIFICATION_MATERIAL_PERSISTED:agent_market_graph_view"
+                ),
+                "state_changed": True,
+                "observed_state_digest": "1" * 64,
+            },
+            capacity,
+        ]
         mailbox_binding = {
             "relative_ref": "v32-current-root-agent-mailbox-v1/cycles/0001/checkpoint.json",
             "schema_id": "mailbox-checkpoint",
@@ -975,7 +1364,7 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                 qualification_run_id=qualification,
             )
             self.assertEqual("FAILED_CLOSED", first["runtime_status"])
-            self.assertEqual(1, materializer.advance_once.call_count)
+            self.assertEqual(2, materializer.advance_once.call_count)
             capture_type.reset_mock()
             monitor_type.reset_mock()
             materializer_type.reset_mock()
@@ -1827,13 +2216,32 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                 clock=clock,
             )
 
-            boundaries: list[str] = []
-            while True:
-                result = materializer.advance_once()
-                boundaries.append(result["boundary_kind"])
-                if result["status"] == "AWAITING_AGENT":
-                    break
-                self.assertTrue(result["state_changed"])
+            original_graph_builder = (
+                graph_projection_module._build_evidence_dependency_closure
+            )
+            with patch.object(
+                graph_projection_module,
+                "_build_evidence_dependency_closure",
+                wraps=original_graph_builder,
+            ) as graph_builder:
+                result = qualification_composition._advance_v32_qualification_material_burst_v1(
+                    materializer
+                )
+                self.assertEqual("AWAITING_AGENT", result["status"])
+                self.assertEqual("AGENT_REQUIRED", result["burst_stop_reason"])
+                self.assertIn(
+                    "QUALIFICATION_MATERIAL_PERSISTED:agent_market_graph_view",
+                    result["burst_step_boundaries"],
+                )
+                # One build creates the projection.  The owner-bound burst
+                # then verifies that exact projection once for registry and
+                # market-view work; the latter must reuse the same success.
+                self.assertEqual(2, graph_builder.call_count)
+            boundaries = list(result["burst_step_boundaries"])
+            self.assertEqual(
+                "NO_ADVANCE_AWAITING_PROPOSAL",
+                result["burst_step_boundaries"][-1],
+            )
             self.assertEqual(
                 mailbox.next_pending_request(
                     run_id=authority["run_id"], cycle_index=1
@@ -2328,36 +2736,91 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                 boundaries: list[str] = []
                 controller_revisions: list[int] = []
 
-                def advance_until_agent(stage: str) -> dict:
-                    for _ in range(80):
-                        result = qualification_composition.advance_v32_qualification_once_v1(
-                            target_run_id=target_run,
-                            qualification_run_id=qualification_run,
+                # Advance only controller-level prerequisites.  The regression
+                # below begins at the exact CURRENT_CODEX reservation boundary.
+                for _ in range(8):
+                    result = qualification_composition.advance_v32_qualification_once_v1(
+                        target_run_id=target_run,
+                        qualification_run_id=qualification_run,
+                    )
+                    boundaries.append(result["boundary_kind"])
+                    revision = result["checkpoint"]["revision"]
+                    if controller_revisions:
+                        self.assertIn(
+                            revision - controller_revisions[-1], (0, 1)
                         )
-                        boundaries.append(result["boundary_kind"])
-                        revision = result["checkpoint"]["revision"]
-                        if controller_revisions:
-                            self.assertIn(
-                                revision - controller_revisions[-1], (0, 1)
-                            )
-                        controller_revisions.append(revision)
-                        if result["runtime_status"] == "FAILED_CLOSED":
-                            self.fail(
-                                f"qualification failed: {result['checkpoint']['failure_code']} {boundaries}"
-                            )
-                        if result.get("material", {}).get("status") == "AWAITING_AGENT":
-                            claimed = qualification_composition.read_and_claim_v32_qualification_agent_request_v1(
-                                target_run_id=target_run,
-                                qualification_run_id=qualification_run,
-                            )
-                            self.assertEqual(
-                                claimed["request"]["agent_input_context"]["agent_stage"],
-                                stage,
-                            )
-                            return claimed
-                    self.fail(f"{stage} request not reached: {boundaries[-12:]}")
+                    controller_revisions.append(revision)
+                    if result["runtime_status"] == "FAILED_CLOSED":
+                        self.fail(
+                            f"qualification failed before CURRENT_CODEX: {result['checkpoint']['failure_code']} {boundaries}"
+                        )
+                    if result["boundary_kind"] == "ATTEMPT_RESERVED:CURRENT_CODEX":
+                        break
+                else:
+                    self.fail(
+                        f"CURRENT_CODEX reservation not reached: {boundaries}"
+                    )
+                for relative_ref in (
+                    runtime_paths["material"],
+                    runtime_paths["mailbox"],
+                ):
+                    prefix = project / relative_ref
+                    self.assertFalse(prefix.exists() or prefix.is_symlink())
 
-                proposal_claim = advance_until_agent("PROPOSAL")
+                def advance_once_to_agent(stage: str) -> dict:
+                    prior_revision = controller_revisions[-1]
+                    wake_started = time.monotonic()
+                    result = qualification_composition.advance_v32_qualification_once_v1(
+                        target_run_id=target_run,
+                        qualification_run_id=qualification_run,
+                    )
+                    wake_elapsed = time.monotonic() - wake_started
+                    boundaries.append(result["boundary_kind"])
+                    revision = result["checkpoint"]["revision"]
+                    controller_revisions.append(revision)
+                    if result["runtime_status"] == "FAILED_CLOSED":
+                        self.fail(
+                            f"qualification failed: {result['checkpoint']['failure_code']} {boundaries}"
+                        )
+                    self.assertEqual(
+                        "AWAITING_AGENT", result.get("material", {}).get("status")
+                    )
+                    material = result["material"]
+                    self.assertEqual(
+                        f"NO_ADVANCE_AWAITING_{stage}",
+                        result["boundary_kind"],
+                    )
+                    self.assertGreater(material["burst_step_count"], 1)
+                    self.assertGreater(
+                        material["internal_append_only_substage_count"], 1
+                    )
+                    self.assertEqual(
+                        {
+                            "PROPOSAL": (
+                                "QUALIFICATION_MATERIAL_PERSISTED:"
+                                "active_authority_projection"
+                            ),
+                            "SELECTION": "QUALIFICATION_PROPOSAL_CONSUMED",
+                        }[stage],
+                        material["burst_step_boundaries"][0],
+                    )
+                    self.assertEqual(
+                        f"NO_ADVANCE_AWAITING_{stage}",
+                        material["burst_step_boundaries"][-1],
+                    )
+                    self.assertLess(wake_elapsed, 660)
+                    self.assertEqual(prior_revision, revision)
+                    claimed = qualification_composition.read_and_claim_v32_qualification_agent_request_v1(
+                        target_run_id=target_run,
+                        qualification_run_id=qualification_run,
+                    )
+                    self.assertEqual(
+                        claimed["request"]["agent_input_context"]["agent_stage"],
+                        stage,
+                    )
+                    return claimed
+
+                proposal_claim = advance_once_to_agent("PROPOSAL")
                 proposal_input = proposal_claim["request"]["agent_input_context"]
                 proposal_package = proposal_claim["lossless_context_package"]
                 proposal_packet = proposal_input["canonical_packet"]
@@ -2433,7 +2896,7 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
                     ),
                 )
 
-                selection_claim = advance_until_agent("SELECTION")
+                selection_claim = advance_once_to_agent("SELECTION")
                 selection_package = selection_claim[
                     "lossless_context_package"
                 ]

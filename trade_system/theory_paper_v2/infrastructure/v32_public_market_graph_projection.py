@@ -13,11 +13,16 @@ this module.
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
+import threading
 from typing import Any, Mapping, Sequence
 
 from ..domain.association_model import build_association_revision
 from ..domain.contracts.canonical import (
+    canonical_bytes,
     canonical_digest,
     self_digest,
     verify_self_digest,
@@ -74,6 +79,85 @@ def _observable_family_dependency(component_id: str) -> str:
 
 class V32PublicMarketGraphProjectionError(ValueError):
     """The public-market graph projection failed closed."""
+
+
+class _PublicGraphVerificationMemo:
+    __slots__ = ("owner", "results")
+
+    def __init__(self, owner: tuple[object, object | None]) -> None:
+        self.owner = owner
+        self.results: dict[tuple[str, bytes], tuple[str, str]] = {}
+
+
+_PUBLIC_GRAPH_VERIFICATION_MEMO: ContextVar[
+    _PublicGraphVerificationMemo | None
+] = ContextVar("v32_public_graph_verification_memo", default=None)
+_MEMO_MISSING = object()
+_STRICT_SNAPSHOT_UNAVAILABLE = object()
+
+
+def _execution_owner() -> tuple[object, object | None]:
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        task = None
+    return threading.current_thread(), task
+
+
+def _strict_builtin_json_snapshot(value: Any) -> Any:
+    """Copy only the canonical built-in JSON shapes accepted for memo use."""
+
+    value_type = type(value)
+    if value is None or value_type in {str, bool, int}:
+        return value
+    if value_type is list:
+        snapshot: list[Any] = []
+        try:
+            for item in value:
+                copied = _strict_builtin_json_snapshot(item)
+                if copied is _STRICT_SNAPSHOT_UNAVAILABLE:
+                    return _STRICT_SNAPSHOT_UNAVAILABLE
+                snapshot.append(copied)
+        except (KeyError, RuntimeError):
+            return _STRICT_SNAPSHOT_UNAVAILABLE
+        return snapshot
+    if value_type is dict:
+        snapshot_dict: dict[str, Any] = {}
+        try:
+            for key, item in value.items():
+                if type(key) is not str:
+                    return _STRICT_SNAPSHOT_UNAVAILABLE
+                copied = _strict_builtin_json_snapshot(item)
+                if copied is _STRICT_SNAPSHOT_UNAVAILABLE:
+                    return _STRICT_SNAPSHOT_UNAVAILABLE
+                snapshot_dict[key] = copied
+        except (KeyError, RuntimeError):
+            return _STRICT_SNAPSHOT_UNAVAILABLE
+        return snapshot_dict
+    return _STRICT_SNAPSHOT_UNAVAILABLE
+
+
+@contextmanager
+def v32_public_graph_verification_scope_v1():
+    """Share successful exact graph verification inside one owning call.
+
+    The key and verifier consume the same strict built-in snapshot.  Nested
+    scopes owned by the same thread/task share results; copied ContextVars,
+    custom Mapping objects, failures, and completed scopes never do.
+    """
+
+    owner = _execution_owner()
+    active = _PUBLIC_GRAPH_VERIFICATION_MEMO.get()
+    if active is not None and active.owner == owner:
+        yield
+        return
+    created = _PublicGraphVerificationMemo(owner)
+    token = _PUBLIC_GRAPH_VERIFICATION_MEMO.set(created)
+    try:
+        yield
+    finally:
+        created.results.clear()
+        _PUBLIC_GRAPH_VERIFICATION_MEMO.reset(token)
 
 
 SCHEMA_VERSION = "1.0.0"
@@ -1300,7 +1384,7 @@ def build_v32_public_market_graph_projection_v1(
     )
 
 
-def _verify_v32_public_market_graph_projection_once(
+def _verify_v32_public_market_graph_projection_once_uncached(
     document: Mapping[str, Any],
     *,
     analysis_bundle: Mapping[str, Any],
@@ -1351,6 +1435,70 @@ def _verify_v32_public_market_graph_projection_once(
             "V32_GRAPH_PROJECTION_RECONSTRUCTION_MISMATCH"
         )
     return supplied, closure_digest
+
+
+def _verify_v32_public_market_graph_projection_once(
+    document: Mapping[str, Any],
+    *,
+    analysis_bundle: Mapping[str, Any],
+    previous_projection: Mapping[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Verify once, memoizing only exact successful strict snapshots."""
+
+    memo = _PUBLIC_GRAPH_VERIFICATION_MEMO.get()
+    if memo is None:
+        return _verify_v32_public_market_graph_projection_once_uncached(
+            document,
+            analysis_bundle=analysis_bundle,
+            previous_projection=previous_projection,
+        )
+    if memo.owner != _execution_owner():
+        # asyncio tasks copy ContextVars.  A child task must never consume the
+        # mutable verification authority created by its parent task.
+        with v32_public_graph_verification_scope_v1():
+            return _verify_v32_public_market_graph_projection_once(
+                document,
+                analysis_bundle=analysis_bundle,
+                previous_projection=previous_projection,
+            )
+
+    document_snapshot = _strict_builtin_json_snapshot(document)
+    analysis_snapshot = _strict_builtin_json_snapshot(analysis_bundle)
+    previous_snapshot = _strict_builtin_json_snapshot(previous_projection)
+    if any(
+        snapshot is _STRICT_SNAPSHOT_UNAVAILABLE
+        for snapshot in (
+            document_snapshot,
+            analysis_snapshot,
+            previous_snapshot,
+        )
+    ):
+        return _verify_v32_public_market_graph_projection_once_uncached(
+            document,
+            analysis_bundle=analysis_bundle,
+            previous_projection=previous_projection,
+        )
+
+    key = (
+        "PUBLIC_MARKET_GRAPH_PROJECTION_V1",
+        canonical_bytes(
+            {
+                "document": document_snapshot,
+                "analysis_bundle": analysis_snapshot,
+                "previous_projection": previous_snapshot,
+            }
+        ),
+    )
+    cached = memo.results.get(key, _MEMO_MISSING)
+    if cached is not _MEMO_MISSING:
+        return cached
+    result = _verify_v32_public_market_graph_projection_once_uncached(
+        document_snapshot,
+        analysis_bundle=analysis_snapshot,
+        previous_projection=previous_snapshot,
+    )
+    memo.results[key] = result
+    return result
 
 
 def verify_v32_public_market_graph_projection_v1(
@@ -1486,6 +1634,7 @@ __all__ = [
     "V32PublicMarketGraphProjectionError",
     "build_v32_public_market_graph_projection_v1",
     "build_v32_verified_graph_dependency_registry_v1",
+    "v32_public_graph_verification_scope_v1",
     "verify_v32_public_market_graph_projection_v1",
     "verify_v32_verified_graph_dependency_registry_v1",
 ]

@@ -663,7 +663,9 @@ class V32DynamicResearchTests(unittest.TestCase):
         self.assertEqual(
             effects["UNKNOWN_FACT_INTEGRITY"], "BLOCK_DEPENDENT_ACTIONS"
         )
-        self.assertEqual(effects["UNKNOWN_MAX_LOSS"], "BLOCK_NEW_RISK")
+        self.assertEqual(
+            effects["UNKNOWN_MAX_LOSS"], "BLOCK_FUTURE_EXECUTION"
+        )
 
     def test_all_four_hypothesis_types_are_required(self) -> None:
         values = _kwargs()

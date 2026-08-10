@@ -43,7 +43,11 @@ UNKNOWN_TYPES = (
 UNKNOWN_BEHAVIOR_EFFECT = {
     "UNKNOWN_FACT_INTEGRITY": "BLOCK_DEPENDENT_ACTIONS",
     "UNKNOWN_PERMISSION": "BLOCK_EXECUTION_ONLY",
-    "UNKNOWN_MAX_LOSS": "BLOCK_NEW_RISK",
+    # Legacy generic token retained for schema continuity.  In the current
+    # public/non-executable model it is an instrument-wide future-execution
+    # gate; current research reference-risk is owned separately by the
+    # compiler's exact objective-input diagnosis.
+    "UNKNOWN_MAX_LOSS": "BLOCK_FUTURE_EXECUTION",
     "UNKNOWN_DIRECTION": "ALLOW_BOUNDED_PROBE",
     "UNKNOWN_CAUSE": "DOES_NOT_BLOCK_BOUNDED_PROBE",
     "UNKNOWN_ACTOR": "BEHAVIOR_HYPOTHESIS_ONLY",

@@ -32,6 +32,9 @@ from ..domain.v32_current_root_agent_mailbox import (
 )
 from ..domain.contracts.canonical import self_digest, verify_self_digest
 from ..domain.v32_cycle_source_admission import build_v32_active_authority_projection
+from ..domain.v32_runtime_support_contracts import (
+    MAX_ANALYSIS_SUBSTAGES_PER_WAKE,
+)
 from ..infrastructure.authority.v32_actual_capability_attempt_ports import (
     V32CurrentCodexQualificationAttemptPort,
     V32OutcomeMonitorQualificationAttemptPort,
@@ -166,6 +169,164 @@ def _assert_namespace(qualification_run_id: str) -> dict[str, str]:
         )
     except V32QualificationRuntimeNamespaceError as exc:
         raise V32QualificationCompositionError(str(exc)) from exc
+
+
+_V32_QUALIFICATION_APPEND_ONLY_MATERIAL_BOUNDARIES = frozenset(
+    {
+        "QUALIFICATION_MAILBOX_INITIALIZED",
+        "QUALIFICATION_PROPOSAL_ENQUEUED",
+        "QUALIFICATION_PROPOSAL_CONSUMED",
+        "QUALIFICATION_SELECTION_ENQUEUED",
+        "QUALIFICATION_SELECTION_CONSUMED",
+    }
+)
+_V32_QUALIFICATION_READ_ONLY_MATERIAL_BOUNDARIES = frozenset(
+    {
+        "NO_ADVANCE_AWAITING_PROPOSAL",
+        "NO_ADVANCE_AWAITING_SELECTION",
+        "NO_ADVANCE_MATERIAL_COMPLETE",
+        "NO_ADVANCE_NO_PROGRESS",
+    }
+)
+
+
+def _is_v32_qualification_append_only_material_boundary_v1(
+    boundary: str,
+) -> bool:
+    return bool(
+        boundary.startswith("QUALIFICATION_MATERIAL_PERSISTED:")
+        or boundary in _V32_QUALIFICATION_APPEND_ONLY_MATERIAL_BOUNDARIES
+    )
+
+
+def _advance_v32_qualification_material_burst_v1(
+    materializer: LocalV32QualificationMaterializer,
+) -> Mapping[str, Any]:
+    """Own one exact graph-verification scope for the bounded wake."""
+
+    with materializer.verification_scope():
+        return _advance_v32_qualification_material_burst_within_scope_v1(
+            materializer
+        )
+
+
+def _advance_v32_qualification_material_burst_within_scope_v1(
+    materializer: LocalV32QualificationMaterializer,
+) -> Mapping[str, Any]:
+    """Run only append-only material substages until an external boundary."""
+
+    burst_boundaries: list[str] = []
+    append_only_boundaries: list[str] = []
+    material: Mapping[str, Any] | None = None
+    for _ in range(MAX_ANALYSIS_SUBSTAGES_PER_WAKE):
+        material = materializer.advance_once()
+        boundary = material.get("boundary_kind")
+        status = material.get("status")
+        state_changed = material.get("state_changed")
+        if (
+            not isinstance(boundary, str)
+            or not boundary
+            or status not in {"PENDING", "AWAITING_AGENT", "READY"}
+            or not isinstance(state_changed, bool)
+        ):
+            raise V32QualificationCompositionError(
+                "V32_QUALIFICATION_MATERIAL_BURST_RESULT_INVALID"
+            )
+        probe_boundary = boundary.startswith(
+            "QUALIFICATION_MONITOR_PROBE_"
+        )
+        append_only_boundary = (
+            _is_v32_qualification_append_only_material_boundary_v1(boundary)
+        )
+        read_only_boundary = (
+            boundary in _V32_QUALIFICATION_READ_ONLY_MATERIAL_BOUNDARIES
+        )
+        if state_changed is True and not (
+            append_only_boundary or probe_boundary
+        ):
+            raise V32QualificationCompositionError(
+                "V32_QUALIFICATION_MATERIAL_BURST_BOUNDARY_INVALID"
+            )
+        if state_changed is False and not (
+            read_only_boundary or probe_boundary
+        ):
+            raise V32QualificationCompositionError(
+                "V32_QUALIFICATION_MATERIAL_BURST_BOUNDARY_INVALID"
+            )
+        if (
+            status == "AWAITING_AGENT"
+            and boundary
+            not in {
+                "NO_ADVANCE_AWAITING_PROPOSAL",
+                "NO_ADVANCE_AWAITING_SELECTION",
+            }
+        ) or (
+            status == "READY"
+            and boundary != "NO_ADVANCE_MATERIAL_COMPLETE"
+        ) or (
+            status == "PENDING"
+            and boundary
+            in {
+                "NO_ADVANCE_AWAITING_PROPOSAL",
+                "NO_ADVANCE_AWAITING_SELECTION",
+                "NO_ADVANCE_MATERIAL_COMPLETE",
+            }
+        ):
+            raise V32QualificationCompositionError(
+                "V32_QUALIFICATION_MATERIAL_BURST_BOUNDARY_INVALID"
+            )
+        burst_boundaries.append(boundary)
+        if state_changed is True and append_only_boundary:
+            append_only_boundaries.append(boundary)
+        if (
+            status in {"AWAITING_AGENT", "READY"}
+            or probe_boundary
+        ):
+            break
+        if state_changed is not True:
+            break
+    if material is None:
+        raise V32QualificationCompositionError(
+            "V32_QUALIFICATION_MATERIAL_BURST_EMPTY"
+        )
+    return {
+        **dict(material),
+        "burst_step_count": len(burst_boundaries),
+        "burst_step_limit": MAX_ANALYSIS_SUBSTAGES_PER_WAKE,
+        "burst_step_boundaries": burst_boundaries,
+        "internal_append_only_substage_count": len(append_only_boundaries),
+        "internal_append_only_substage_boundaries": append_only_boundaries,
+        "qualification_probe_boundary_completed": str(
+            material["boundary_kind"]
+        ).startswith("QUALIFICATION_MONITOR_PROBE_")
+        and material["state_changed"] is True,
+        "burst_stop_reason": (
+            "AGENT_REQUIRED"
+            if material["status"] == "AWAITING_AGENT"
+            else "PROBE_BOUNDARY_COMPLETED"
+            if str(material["boundary_kind"]).startswith(
+                "QUALIFICATION_MONITOR_PROBE_"
+            )
+            else "MATERIAL_READY"
+            if material["status"] == "READY"
+            else "NO_PROGRESS"
+            if material["state_changed"] is False
+            else "SUBSTAGE_LIMIT_REACHED"
+        ),
+    }
+
+
+def _v32_qualification_material_burst_stops_before_controller_v1(
+    material: Mapping[str, Any],
+) -> bool:
+    """Keep one wake from crossing a committed material/probe boundary."""
+
+    return bool(
+        material.get("state_changed") is True
+        or material.get("status") == "AWAITING_AGENT"
+        or material.get("burst_stop_reason")
+        in {"SUBSTAGE_LIMIT_REACHED", "NO_PROGRESS"}
+    )
 
 
 def _project_store_binding(
@@ -526,7 +687,7 @@ def run_v32_postcommit_regressions_for_qualification_once_v1(
 def advance_v32_qualification_once_v1(
     *, target_run_id: str, qualification_run_id: str
 ) -> Mapping[str, Any]:
-    """Advance at most one controller/probe boundary using fixed production ports."""
+    """Advance one controller/probe boundary and a bounded material substage burst."""
 
     authority, authority_binding, contract, paths = _load_authority(
         target_run_id=target_run_id, qualification_run_id=qualification_run_id
@@ -656,7 +817,9 @@ def advance_v32_qualification_once_v1(
                 clock=clock,
             )
             material_stage = "MATERIALIZER:ADVANCE"
-            material = materializer.advance_once()
+            material = _advance_v32_qualification_material_burst_v1(
+                materializer
+            )
         except Exception as exc:
             material_stage = str(
                 getattr(
@@ -755,7 +918,9 @@ def advance_v32_qualification_once_v1(
             )
             _assert_namespace(qualification_run_id)
             return result
-        if material["state_changed"] or material["status"] == "AWAITING_AGENT":
+        if _v32_qualification_material_burst_stops_before_controller_v1(
+            material
+        ):
             result = {
                 "runtime_status": "PENDING",
                 "boundary_kind": material["boundary_kind"],

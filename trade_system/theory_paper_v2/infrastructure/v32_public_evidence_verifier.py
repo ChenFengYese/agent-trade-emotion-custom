@@ -8,6 +8,7 @@ from ..application.v32_public_evidence_port import (
     V32PublicEvidenceVerificationError,
 )
 from .v32_public_market_graph_projection import (
+    v32_public_graph_verification_scope_v1,
     verify_v32_public_market_graph_projection_v1,
     verify_v32_verified_graph_dependency_registry_v1,
 )
@@ -20,6 +21,9 @@ from .v32_public_source_collector import (
 
 class V32InfrastructurePublicEvidenceVerifier:
     """Delegate full reconstruction to the frozen concrete evidence contracts."""
+
+    def verification_scope(self):
+        return v32_public_graph_verification_scope_v1()
 
     def verify_public_market_analysis_bundle(
         self, document: Mapping[str, Any]

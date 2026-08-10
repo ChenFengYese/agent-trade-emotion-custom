@@ -28,6 +28,9 @@ from trade_system.theory_paper_v2.application.v32_dynamic_state_continuity impor
 from trade_system.theory_paper_v2.infrastructure.v32_public_evidence_verifier import (
     V32InfrastructurePublicEvidenceVerifier,
 )
+from trade_system.theory_paper_v2.infrastructure import (
+    v32_public_market_graph_projection as graph_projection_runtime,
+)
 from trade_system.theory_paper_v2.infrastructure.v32_shadow_decision_verifier import (
     V32InfrastructureShadowDecisionVerifier,
 )
@@ -763,6 +766,18 @@ class V32CycleAcceptanceTests(unittest.TestCase):
             watchdog["max_inactivity_seconds"],
             contract["inactivity_policy"]["review_after_seconds"],
         )
+
+    def test_acceptance_rebuilds_current_projection_closure_only_once(self) -> None:
+        original_builder = (
+            graph_projection_runtime._build_evidence_dependency_closure
+        )
+        with patch.object(
+            graph_projection_runtime,
+            "_build_evidence_dependency_closure",
+            wraps=original_builder,
+        ) as full_history_builder:
+            build_v32_analysis_cycle_acceptance_receipt_v1(**self._kwargs())
+        self.assertEqual(full_history_builder.call_count, 1)
 
     def test_formal_acceptance_rejects_resigned_frame_policy_drift(self) -> None:
         baseline = self.fx["timeframe"]

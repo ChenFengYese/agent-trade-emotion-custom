@@ -6,6 +6,7 @@ import unittest
 
 from trade_system.theory_paper_v2.domain.contracts.canonical import self_digest
 from trade_system.theory_paper_v2.domain.v32_dynamic_action_plan import (
+    RISK_INCREASING_ACTIONS,
     V32DynamicActionPlanError,
     _allocate_cluster_risk,
     build_v32_dynamic_action_plan_v1,
@@ -311,11 +312,20 @@ def _dynamic_state(
 
 
 def _dynamic_state_with_modifier(
-    *, effect: str, status: str = "ACTIVE", modifier_id: str = "modifier-state-long"
+    *,
+    effect: str,
+    status: str = "ACTIVE",
+    modifier_id: str = "modifier-state-long",
+    dynamic_state: dict | None = None,
+    target_hypothesis_id: str = "h-long",
 ) -> dict:
-    state = _dynamic_state()
+    state = dynamic_state or _dynamic_state()
     hypotheses = deepcopy(state["hypotheses"])
-    next(row for row in hypotheses if row["hypothesis_id"] == "h-long")[
+    next(
+        row
+        for row in hypotheses
+        if row["hypothesis_id"] == target_hypothesis_id
+    )[
         "path_modifier_ids"
     ] = [modifier_id]
     return build_v32_dynamic_research_state_v1(
@@ -337,7 +347,7 @@ def _dynamic_state_with_modifier(
                 "mechanism": "a stop run can change the long path without becoming a vote",
                 "source_refs": [f"source:{modifier_id}"],
                 "dependency_groups": ["dependency:state"],
-                "affected_hypothesis_ids": ["h-long"],
+                "affected_hypothesis_ids": [target_hypothesis_id],
                 "affected_zone_ids": [],
                 "affected_action_kinds": [
                     "OPEN_PROBE",
@@ -364,7 +374,9 @@ def _dynamic_state_with_modifier(
     )
 
 
-def _dynamic_state_with_regime(regime: str) -> dict:
+def _dynamic_state_with_regime(
+    regime: str, *, zone_role: str = "BREAKOUT_BOUNDARY"
+) -> dict:
     state = _dynamic_state()
     feature_assessments: list[dict[str, object]] = []
     regime_evidence_refs = ["source:h-long"]
@@ -425,7 +437,10 @@ def _dynamic_state_with_regime(regime: str) -> dict:
             "transition_evidence_refs": [],
         },
         unknowns=state["unknowns"],
-        zones=state["zones"],
+        zones=[
+            {**zone, "role": zone_role, "semantic_fingerprint": None}
+            for zone in state["zones"]
+        ],
         hypotheses=state["hypotheses"],
         path_modifiers=state["path_modifiers"],
         dependency_clusters=state["dependency_clusters"],
@@ -741,7 +756,7 @@ def _available_reentry_budget() -> dict:
         "attempts_used": 1,
         "max_attempts": 2,
         "cumulative_reference_risk": "0.25",
-        "max_cumulative_reference_risk": "1",
+        "max_cumulative_reference_risk": "2",
         "consecutive_failures": 1,
         "cooldown_until": AS_OF,
         "failure_evidence_refs": ["source:h-long"],
@@ -769,6 +784,17 @@ def _flat_args(*, dynamic_state: dict | None = None) -> dict:
         "plan_id": "plan-flat-1",
         "expires_at": EXPIRES,
         "reference_context": "FLAT_RESEARCH_INTENT",
+        "reference_tranche_state": {
+            "status": "NONE",
+            "tranche_id": None,
+            "direction": "NONE",
+            "entry_reference": None,
+            "protective_stop_reference": None,
+            "valid_until": None,
+            "supporting_hypothesis_ids": [],
+            "supporting_cluster_ids": [],
+            "zone_ids": [],
+        },
         "plan_state": "CONDITIONAL",
         "reference_risk_unit_budget": "1",
         "candidates": [
@@ -815,6 +841,17 @@ def _long_intent_args() -> dict:
         "plan_id": "plan-long-intent-1",
         "expires_at": EXPIRES,
         "reference_context": "LONG_RESEARCH_INTENT",
+        "reference_tranche_state": {
+            "status": "ACTIVE",
+            "tranche_id": "prior-long-tranche",
+            "direction": "LONG",
+            "entry_reference": "100",
+            "protective_stop_reference": "95",
+            "valid_until": HORIZON,
+            "supporting_hypothesis_ids": ["h-long"],
+            "supporting_cluster_ids": ["c-long"],
+            "zone_ids": ["z-main"],
+        },
         "plan_state": "CONDITIONAL",
         "reference_risk_unit_budget": "1",
         "candidates": [
@@ -1022,15 +1059,21 @@ class V32DynamicActionPlanTests(unittest.TestCase):
             )
 
     def test_low_tier_caps_total_risk_without_denominator_amplification(self) -> None:
-        args = _flat_args(dynamic_state=_dynamic_state(long_tier="LOW"))
+        state = _dynamic_state_with_modifier(
+            effect="INVALIDATES_PATH",
+            modifier_id="modifier-short-cost-owner",
+            dynamic_state=_dynamic_state(long_tier="LOW"),
+            target_hypothesis_id="h-short",
+        )
+        args = _flat_args(dynamic_state=state)
         short = next(
             row for row in args["candidates"] if row["candidate_id"] == "open-short"
         )
         short.update(
             {
                 "feasibility": "BLOCKED",
-                "block_reason": "COST_OR_LIQUIDITY",
-                "blocking_evidence_refs": ["cost-bound"],
+                "block_reason": "PATH_MODIFIER_INVALIDATION",
+                "blocking_evidence_refs": ["source:modifier-short-cost-owner"],
                 "risk_tranche_id": None,
             }
         )
@@ -1109,6 +1152,32 @@ class V32DynamicActionPlanTests(unittest.TestCase):
             "BLOCKED_PUBLIC_RESEARCH_ONLY",
         )
         self.assertFalse(document["execution_gate"]["order_submission_allowed"])
+
+    def test_terminal_plan_states_cannot_remain_selectable(self) -> None:
+        for terminal_state in ("CANCELLED", "EXPIRED", "SUPERSEDED"):
+            top_level = _flat_args()
+            top_level["plan_state"] = terminal_state
+            with self.subTest(
+                scope="plan", terminal_state=terminal_state
+            ), self.assertRaisesRegex(
+                V32DynamicActionPlanError,
+                "V32_ACTION_PLAN_STATE_INVALID",
+            ):
+                build_v32_dynamic_action_plan_v1(**top_level)
+
+            candidate_level = _flat_args()
+            next(
+                row
+                for row in candidate_level["candidates"]
+                if row["candidate_id"] == "open-long"
+            )["plan_state"] = terminal_state
+            with self.subTest(
+                scope="candidate", terminal_state=terminal_state
+            ), self.assertRaisesRegex(
+                V32DynamicActionPlanError,
+                "V32_ACTION_CANDIDATE_PLAN_STATE_INVALID",
+            ):
+                build_v32_dynamic_action_plan_v1(**candidate_level)
 
     def test_opposing_path_modifier_caps_only_affected_candidate_risk(self) -> None:
         args = _flat_args(
@@ -1197,7 +1266,7 @@ class V32DynamicActionPlanTests(unittest.TestCase):
         self.assertEqual(assessment["risk_cap_units"], 50)
         self.assertEqual(document["selected_candidate_reference_risk_budget"], "0.333333")
 
-    def test_dependent_unknown_max_loss_is_a_derived_hard_gate(self) -> None:
+    def test_real_execution_max_loss_unknown_cannot_delete_research_direction(self) -> None:
         state = _dynamic_state()
         unknowns = deepcopy(state["unknowns"])
         next(row for row in unknowns if row["unknown_id"] == "u-loss")[
@@ -1217,10 +1286,11 @@ class V32DynamicActionPlanTests(unittest.TestCase):
             dependency_clusters=state["dependency_clusters"],
         )
         args = _flat_args(dynamic_state=blocked_state)
-        with self.assertRaisesRegex(
-            V32DynamicActionPlanError, "DERIVED_HARD_GATE_MUST_BLOCK_NEW_RISK"
-        ):
-            build_v32_dynamic_action_plan_v1(**args)
+        document = build_v32_dynamic_action_plan_v1(**args)
+        self.assertGreater(
+            Decimal(document["selected_candidate_reference_risk_budget"]),
+            Decimal("0"),
+        )
 
         for candidate in args["candidates"]:
             if candidate["action_kind"] == "OPEN_PROBE":
@@ -1238,10 +1308,11 @@ class V32DynamicActionPlanTests(unittest.TestCase):
         args["selected_candidate_id"] = "wait"
         args["alternative_candidate_rank"] = ["open-long", "open-short"]
 
-        document = build_v32_dynamic_action_plan_v1(**args)
-
-        self.assertEqual(document["distributable_reference_risk_budget"], "0")
-        self.assertEqual(document["selected_candidate_reference_risk_budget"], "0")
+        with self.assertRaisesRegex(
+            V32DynamicActionPlanError,
+            "REAL_EXECUTION_MAX_LOSS_CANNOT_BLOCK_RESEARCH",
+        ):
+            build_v32_dynamic_action_plan_v1(**args)
 
     def test_objective_quality_is_derived_and_rejects_agent_input(self) -> None:
         args = _flat_args()
@@ -1307,6 +1378,199 @@ class V32DynamicActionPlanTests(unittest.TestCase):
                 self.assertEqual("0", document["distributable_reference_risk_budget"])
                 self.assertEqual([], document["risk_tranches"])
                 self.assertEqual([], document["cluster_risk_allocations"])
+                self.assertEqual(
+                    1, len(document["research_breakout_trigger_pairs"])
+                )
+                pair = document["research_breakout_trigger_pairs"][0]
+                self.assertEqual("CLOSED_CANDLES_15M", pair["source_component_id"])
+                self.assertEqual("15M", pair["timeframe"])
+                self.assertEqual("close", pair["observed_field"])
+                self.assertTrue(pair["closed_bar_required"])
+                self.assertEqual(1, pair["required_consecutive_closed_bars"])
+                self.assertEqual(document["as_of"], pair["valid_from"])
+                self.assertEqual(HORIZON, pair["expires_at"])
+                self.assertEqual(
+                    "RESEARCH_REANALYSIS_ONLY_NO_AUTOMATIC_ACTION_OR_RISK",
+                    pair["match_effect"],
+                )
+                self.assertEqual("NONE_NO_ORDER", pair["order_claim"])
+                self.assertEqual("NONE_NO_OCO_ORDER", pair["oco_claim"])
+                self.assertFalse(pair["executable"])
+                legs = {leg["direction"]: leg for leg in pair["legs"]}
+                zone = state["zones"][0]
+                self.assertEqual(
+                    {
+                        "LONG": (
+                            "upper_bound",
+                            zone["upper_bound"],
+                            "CLOSE_GT_THRESHOLD",
+                        ),
+                        "SHORT": (
+                            "lower_bound",
+                            zone["lower_bound"],
+                            "CLOSE_LT_THRESHOLD",
+                        ),
+                    },
+                    {
+                        direction: (
+                            leg["boundary_field"],
+                            leg["threshold_value"],
+                            leg["comparator"],
+                        )
+                        for direction, leg in legs.items()
+                    },
+                )
+
+    def test_research_breakout_pair_is_system_derived_and_tamper_evident(
+        self,
+    ) -> None:
+        directional = build_v32_dynamic_action_plan_v1(**_flat_args())
+        self.assertEqual([], directional["research_breakout_trigger_pairs"])
+
+        state = _dynamic_state_with_regime("CHOPPY")
+        args = _flat_args(dynamic_state=state)
+        regime_refs = sorted(
+            state["market_regime_state"]["evidence_refs"]
+            + state["market_regime_state"]["counter_evidence_refs"]
+            + state["market_regime_state"]["transition_evidence_refs"]
+        )
+        for candidate in args["candidates"]:
+            if candidate["action_kind"] == "WAIT":
+                continue
+            candidate.update(
+                {
+                    "plan_state": "CONDITIONAL",
+                    "feasibility": "BLOCKED",
+                    "block_reason": "MARKET_REGIME_NON_DIRECTIONAL",
+                    "blocking_evidence_refs": regime_refs,
+                    "risk_tranche_id": None,
+                }
+            )
+        args["risk_tranches"] = []
+        args["reentry_obligations"] = []
+        args["selected_candidate_id"] = "wait"
+        args["alternative_candidate_rank"] = ["open-long", "open-short"]
+        document = build_v32_dynamic_action_plan_v1(**args)
+        for field, value in (
+            ("threshold_value", "999999"),
+            ("comparator", "CLOSE_GTE_THRESHOLD"),
+        ):
+            with self.subTest(field=field):
+                tampered = deepcopy(document)
+                tampered["research_breakout_trigger_pairs"][0]["legs"][0][
+                    field
+                ] = value
+                tampered = self_digest(
+                    tampered, "dynamic_action_plan_digest"
+                )
+                with self.assertRaisesRegex(
+                    V32DynamicActionPlanError,
+                    "RECONSTRUCTION_MISMATCH",
+                ):
+                    verify_v32_dynamic_action_plan_v1(
+                        tampered, dynamic_research_state=state
+                    )
+
+    def test_reference_parent_id_and_geometry_are_domain_bound(self) -> None:
+        valid = build_v32_dynamic_action_plan_v1(**_long_intent_args())
+        self.assertEqual(
+            "prior-long-tranche",
+            valid["reference_tranche_state"]["tranche_id"],
+        )
+
+        wrong_id = _long_intent_args()
+        wrong_id["reference_tranche_state"]["tranche_id"] = "invented-parent"
+        with self.assertRaisesRegex(
+            V32DynamicActionPlanError,
+            "REFERENCE_TRANCHE_CANDIDATE_BINDING_INVALID",
+        ):
+            build_v32_dynamic_action_plan_v1(**wrong_id)
+
+        wrong_geometry = _long_intent_args()
+        wrong_geometry["reference_tranche_state"]["entry_reference"] = "90"
+        wrong_geometry["reference_tranche_state"][
+            "protective_stop_reference"
+        ] = "85"
+        with self.assertRaisesRegex(
+            V32DynamicActionPlanError,
+            "REFERENCE_TRANCHE_GEOMETRY_BINDING_INVALID",
+        ):
+            build_v32_dynamic_action_plan_v1(**wrong_geometry)
+
+        reused_parent_id = _long_intent_args()
+        next(
+            row
+            for row in reused_parent_id["candidates"]
+            if row["candidate_id"] == "add-long"
+        )["risk_tranche_id"] = "prior-long-tranche"
+        next(
+            row
+            for row in reused_parent_id["risk_tranches"]
+            if row["candidate_id"] == "add-long"
+        )["tranche_id"] = "prior-long-tranche"
+        next(
+            row
+            for row in reused_parent_id["reentry_obligations"]
+            if row["obligation_id"] == "o-add"
+        )["source_tranche_id"] = "prior-long-tranche"
+        with self.assertRaisesRegex(
+            V32DynamicActionPlanError,
+            "NEW_TRANCHE_ID_MUST_DIFFER_FROM_PARENT",
+        ):
+            build_v32_dynamic_action_plan_v1(**reused_parent_id)
+
+        expired_parent = _long_intent_args()
+        expired_parent["reference_tranche_state"]["valid_until"] = AS_OF
+        with self.assertRaisesRegex(
+            V32DynamicActionPlanError,
+            "REFERENCE_TRANCHE_STATE_INVALID",
+        ):
+            build_v32_dynamic_action_plan_v1(**expired_parent)
+
+    def test_risk_candidate_cannot_smuggle_opposite_or_unclustered_hypothesis(
+        self,
+    ) -> None:
+        args = _flat_args()
+        next(
+            row
+            for row in args["candidates"]
+            if row["candidate_id"] == "open-long"
+        )["hypothesis_ids"].append("h-short")
+        with self.assertRaisesRegex(
+            V32DynamicActionPlanError,
+            "RISK_CLUSTER_HYPOTHESIS_BINDING_INVALID",
+        ):
+            build_v32_dynamic_action_plan_v1(**args)
+
+    def test_nondirectional_risk_plans_require_typed_breakout_boundary(self) -> None:
+        state = _dynamic_state_with_regime("CHOPPY", zone_role="SUPPORT")
+        args = _flat_args(dynamic_state=state)
+        regime_refs = sorted(
+            state["market_regime_state"]["evidence_refs"]
+            + state["market_regime_state"]["counter_evidence_refs"]
+            + state["market_regime_state"]["transition_evidence_refs"]
+        )
+        for candidate in args["candidates"]:
+            if candidate["action_kind"] == "WAIT":
+                continue
+            candidate.update(
+                {
+                    "plan_state": "CONDITIONAL",
+                    "feasibility": "BLOCKED",
+                    "block_reason": "MARKET_REGIME_NON_DIRECTIONAL",
+                    "blocking_evidence_refs": regime_refs,
+                    "risk_tranche_id": None,
+                }
+            )
+        args["risk_tranches"] = []
+        args["reentry_obligations"] = []
+        args["selected_candidate_id"] = "wait"
+        args["alternative_candidate_rank"] = ["open-long", "open-short"]
+        with self.assertRaisesRegex(
+            V32DynamicActionPlanError,
+            "NONDIRECTIONAL_BREAKOUT_BOUNDARY_REQUIRED",
+        ):
+            build_v32_dynamic_action_plan_v1(**args)
 
     def test_structured_range_remains_conditionally_actionable(self) -> None:
         document = build_v32_dynamic_action_plan_v1(
@@ -1424,13 +1688,19 @@ class V32DynamicActionPlanTests(unittest.TestCase):
             )
 
     def test_denominator_trap_does_not_give_lone_low_tier_full_budget(self) -> None:
-        args = _flat_args(dynamic_state=_dynamic_state(long_tier="LOW", short_tier="LOW"))
+        state = _dynamic_state_with_modifier(
+            effect="INVALIDATES_PATH",
+            modifier_id="modifier-short-geometry-owner",
+            dynamic_state=_dynamic_state(long_tier="LOW", short_tier="LOW"),
+            target_hypothesis_id="h-short",
+        )
+        args = _flat_args(dynamic_state=state)
         short = next(row for row in args["candidates"] if row["candidate_id"] == "open-short")
         short.update(
             {
                 "feasibility": "BLOCKED",
-                "block_reason": "GEOMETRY",
-                "blocking_evidence_refs": ["negative-risk-reward-receipt"],
+                "block_reason": "PATH_MODIFIER_INVALIDATION",
+                "blocking_evidence_refs": ["source:modifier-short-geometry-owner"],
                 "risk_tranche_id": None,
             }
         )
@@ -1522,6 +1792,193 @@ class V32DynamicActionPlanTests(unittest.TestCase):
             Decimal("0.5"),
         )
 
+    def test_residual_uncertainty_zero_budget_is_domain_owned_and_exact(self) -> None:
+        state = _dynamic_state(other_tier="HIGH", unknown_tier="HIGH")
+        args = _flat_args(dynamic_state=state)
+        args["risk_tranches"] = []
+        args["reentry_obligations"] = []
+        args["selected_candidate_id"] = "wait"
+        args["alternative_candidate_rank"] = ["open-long", "open-short"]
+
+        document = build_v32_dynamic_action_plan_v1(**args)
+
+        self.assertEqual(0, document["residual_uncertainty_cap_units"])
+        self.assertEqual([], document["cluster_risk_allocations"])
+        for candidate in document["candidates"]:
+            if candidate["action_kind"] in RISK_INCREASING_ACTIONS:
+                self.assertEqual("BLOCKED", candidate["feasibility"])
+                self.assertEqual(
+                    "RISK_BUDGET_BELOW_CLUSTER_QUANTUM",
+                    candidate["block_reason"],
+                )
+
+        forged = _flat_args(dynamic_state=_dynamic_state())
+        forged_long = next(
+            row
+            for row in forged["candidates"]
+            if row["candidate_id"] == "open-long"
+        )
+        forged_long.update(
+            {
+                "feasibility": "BLOCKED",
+                "block_reason": "RISK_BUDGET_BELOW_CLUSTER_QUANTUM",
+                "blocking_evidence_refs": ["source:h-long"],
+                "risk_tranche_id": None,
+            }
+        )
+        forged["risk_tranches"] = [
+            row
+            for row in forged["risk_tranches"]
+            if row["candidate_id"] != "open-long"
+        ]
+        forged["reentry_obligations"] = [
+            row
+            for row in forged["reentry_obligations"]
+            if row["obligation_id"] != "o-long"
+        ]
+        forged["selected_candidate_id"] = "open-short"
+        forged["alternative_candidate_rank"] = ["open-long", "wait"]
+        with self.assertRaisesRegex(
+            V32DynamicActionPlanError,
+            "V32_ACTION_RISK_QUANTUM_BLOCK_WITHOUT_CAUSE",
+        ):
+            build_v32_dynamic_action_plan_v1(**forged)
+
+        wrong_refs = deepcopy(args)
+        for candidate in wrong_refs["candidates"]:
+            if candidate["action_kind"] in RISK_INCREASING_ACTIONS:
+                candidate.update(
+                    {
+                        "feasibility": "BLOCKED",
+                        "block_reason": "RISK_BUDGET_BELOW_CLUSTER_QUANTUM",
+                        "blocking_unknown_ids": [],
+                        "blocking_evidence_refs": ["source:unrelated"],
+                        "risk_tranche_id": None,
+                    }
+                )
+        with self.assertRaisesRegex(
+            V32DynamicActionPlanError,
+            "V32_ACTION_RISK_QUANTUM_BLOCK_WITHOUT_CAUSE",
+        ):
+            build_v32_dynamic_action_plan_v1(**wrong_refs)
+
+        for blocked_id in ("hold-long", "reduce-long"):
+            management = _long_intent_args()
+            management["dynamic_research_state"] = state
+            blocked = next(
+                row
+                for row in management["candidates"]
+                if row["candidate_id"] == blocked_id
+            )
+            hypotheses = {
+                row["hypothesis_id"]: row for row in state["hypotheses"]
+            }
+            blocked.update(
+                {
+                    "feasibility": "BLOCKED",
+                    "block_reason": "RISK_BUDGET_BELOW_CLUSTER_QUANTUM",
+                    "blocking_evidence_refs": sorted(
+                        {
+                            ref
+                            for hypothesis_id in blocked["hypothesis_ids"]
+                            for ref in hypotheses[hypothesis_id]["source_refs"]
+                        }
+                    ),
+                }
+            )
+            management["risk_tranches"] = []
+            management["reentry_obligations"] = []
+            management["selected_candidate_id"] = (
+                "close-long" if blocked_id != "close-long" else "hold-long"
+            )
+            management["alternative_candidate_rank"] = [
+                row["candidate_id"]
+                for row in management["candidates"]
+                if row["candidate_id"]
+                != management["selected_candidate_id"]
+            ]
+            with self.subTest(blocked_management_candidate=blocked_id), self.assertRaisesRegex(
+                V32DynamicActionPlanError,
+                "V32_ACTION_RISK_QUANTUM_BLOCK_WITHOUT_CAUSE",
+            ):
+                build_v32_dynamic_action_plan_v1(**management)
+
+    def test_unowned_soft_reason_cannot_delete_one_direction(self) -> None:
+        for reason, refs in (
+            ("COST_OR_LIQUIDITY", ["agent-cost-opinion"]),
+            ("GEOMETRY", ["agent-geometry-opinion"]),
+        ):
+            args = _flat_args()
+            short = next(
+                row
+                for row in args["candidates"]
+                if row["candidate_id"] == "open-short"
+            )
+            short.update(
+                {
+                    "feasibility": "BLOCKED",
+                    "block_reason": reason,
+                    "blocking_evidence_refs": refs,
+                    "risk_tranche_id": None,
+                }
+            )
+            args["risk_tranches"] = [
+                row
+                for row in args["risk_tranches"]
+                if row["candidate_id"] != "open-short"
+            ]
+            args["reentry_obligations"] = [
+                row
+                for row in args["reentry_obligations"]
+                if row["obligation_id"] != "o-short"
+            ]
+            with self.subTest(reason=reason), self.assertRaisesRegex(
+                V32DynamicActionPlanError,
+                "V32_ACTION_UNOWNED_FEASIBILITY_BLOCK_FORBIDDEN",
+            ):
+                build_v32_dynamic_action_plan_v1(**args)
+
+    def test_no_new_evidence_is_a_typed_block_not_a_forced_entry(self) -> None:
+        args = _long_intent_args()
+        for candidate in args["candidates"]:
+            if candidate["action_kind"] not in {"ADD", "REVERSE"}:
+                continue
+            candidate.update(
+                {
+                    "feasibility": "BLOCKED",
+                    "block_reason": "NO_NEW_EVIDENCE",
+                    "blocking_evidence_refs": [
+                        "no-new-current-pit-evidence-since-predecessor"
+                    ],
+                    "blocking_unknown_ids": [],
+                    "new_evidence_refs": [],
+                    "risk_tranche_id": None,
+                }
+            )
+        args["risk_tranches"] = []
+        args["reentry_obligations"] = []
+        args["selected_candidate_id"] = "hold-long"
+        args["alternative_candidate_rank"] = [
+            "add-long",
+            "reduce-long",
+            "close-long",
+            "reverse-short",
+        ]
+
+        document = build_v32_dynamic_action_plan_v1(**args)
+
+        self.assertEqual("hold-long", document["selected_candidate_id"])
+        self.assertEqual([], document["cluster_risk_allocations"])
+        self.assertEqual("0", document["selected_candidate_reference_risk_budget"])
+        for candidate_id in ("add-long", "reverse-short"):
+            candidate = next(
+                row
+                for row in document["candidates"]
+                if row["candidate_id"] == candidate_id
+            )
+            self.assertEqual("NO_NEW_EVIDENCE", candidate["block_reason"])
+            self.assertEqual([], candidate["new_evidence_refs"])
+
     def test_multiple_low_tiers_never_sum_into_high_confidence(self) -> None:
         result = compute_v32_effective_reference_risk_v1(
             raw_reference_risk_budget="1",
@@ -1608,8 +2065,61 @@ class V32DynamicActionPlanTests(unittest.TestCase):
         self.assertLessEqual(direction_totals["SHORT"], Decimal("0.5"))
         self.assertEqual(
             direction_totals,
-            {"LONG": Decimal("0.5"), "SHORT": Decimal("0.5")},
+            {"LONG": Decimal("0.666667"), "SHORT": Decimal("0.333333")},
         )
+
+    def test_direction_allocation_is_invariant_to_same_side_cluster_count(self) -> None:
+        def direction_totals(short_cluster_count: int) -> dict[str, Decimal]:
+            clusters = {
+                "long-low": {"aggregate_tier": "LOW", "direction": "LONG"},
+                **{
+                    f"short-low-{index}": {
+                        "aggregate_tier": "LOW",
+                        "direction": "SHORT",
+                    }
+                    for index in range(short_cluster_count)
+                },
+            }
+            effective = compute_v32_effective_reference_risk_v1(
+                raw_reference_risk_budget="1",
+                eligible_cluster_tiers=["LOW"] * len(clusters),
+                eligible_cluster_directions=[
+                    "LONG",
+                    *(["SHORT"] * short_cluster_count),
+                ],
+                residual_uncertainty_cap_units=100,
+            )
+            allocations = _allocate_cluster_risk(
+                reference_risk_budget=Decimal(
+                    effective["effective_reference_risk_budget"]
+                ),
+                raw_reference_risk_budget=Decimal("1"),
+                directional_subjective_tier_cap_units=effective[
+                    "directional_subjective_tier_cap_units"
+                ],
+                cluster_ids=list(clusters),
+                clusters=clusters,
+            )
+            return {
+                direction: sum(
+                    (
+                        Decimal(row["reference_risk"])
+                        for row in allocations
+                        if clusters[row["cluster_id"]]["direction"] == direction
+                    ),
+                    Decimal("0"),
+                )
+                for direction in ("LONG", "SHORT")
+            }
+
+        baseline = direction_totals(1)
+        replicated = direction_totals(10)
+
+        self.assertEqual(
+            baseline,
+            {"LONG": Decimal("0.25"), "SHORT": Decimal("0.25")},
+        )
+        self.assertEqual(replicated, baseline)
 
     def test_support_and_residual_use_min_bottleneck(self) -> None:
         result = compute_v32_effective_reference_risk_v1(
@@ -1742,15 +2252,24 @@ class V32DynamicActionPlanTests(unittest.TestCase):
             "REENTER",
         )
 
-        same_cycle_overrun = deepcopy(args)
-        same_cycle_overrun["reentry_budget_state"][
+        same_cycle_budget = deepcopy(args)
+        same_cycle_budget["reentry_budget_state"][
             "cumulative_reference_risk"
         ] = "0.75"
-        with self.assertRaisesRegex(
-            V32DynamicActionPlanError,
-            "V32_ACTION_REENTRY_SELECTED_BUDGET_EXCEEDED",
-        ):
-            build_v32_dynamic_action_plan_v1(**same_cycle_overrun)
+        bounded_reentry = build_v32_dynamic_action_plan_v1(**same_cycle_budget)
+        self.assertEqual(
+            "0.666667",
+            bounded_reentry["selected_candidate_reference_risk_budget"],
+        )
+        self.assertLessEqual(
+            Decimal(
+                bounded_reentry["reentry_budget_state"][
+                    "cumulative_reference_risk"
+                ]
+            )
+            + Decimal(bounded_reentry["selected_candidate_reference_risk_budget"]),
+            Decimal("2"),
+        )
 
         invalid = deepcopy(args)
         next(
@@ -1760,6 +2279,51 @@ class V32DynamicActionPlanTests(unittest.TestCase):
             V32DynamicActionPlanError, "V32_ACTION_REENTRY_HISTORY_OR_BUDGET_INVALID"
         ):
             build_v32_dynamic_action_plan_v1(**invalid)
+
+        false_available_block = deepcopy(args)
+        false_available_reentry = next(
+            row
+            for row in false_available_block["candidates"]
+            if row["candidate_id"] == "reenter-long"
+        )
+        false_available_reentry.update(
+            {
+                "feasibility": "BLOCKED",
+                "block_reason": "REENTRY_COOLDOWN_OR_BUDGET",
+                "blocking_evidence_refs": ["source:h-long"],
+                "risk_tranche_id": None,
+            }
+        )
+        false_available_block["risk_tranches"] = [
+            row
+            for row in false_available_block["risk_tranches"]
+            if row["candidate_id"] != "reenter-long"
+        ]
+        false_available_block["reentry_obligations"] = [
+            row
+            for row in false_available_block["reentry_obligations"]
+            if row["obligation_id"] != "o-long"
+        ]
+        false_available_block["selected_candidate_id"] = "wait"
+        false_available_block["alternative_candidate_rank"] = [
+            "reenter-long",
+            "open-short",
+        ]
+        false_available_block["wait_assessment"] = _wait(
+            [
+                {
+                    "candidate_id": "open-short",
+                    "dominance_reason": "INFORMATION_VALUE_DOMINATES_UNTIL_DEADLINE",
+                    "evidence_refs": ["distinguishing-observation:open-short"],
+                    "rationale": "one bounded observation dominates immediate reference risk",
+                }
+            ]
+        )
+        with self.assertRaisesRegex(
+            V32DynamicActionPlanError,
+            "V32_ACTION_REENTRY_BUDGET_BLOCK_WITHOUT_CAUSE",
+        ):
+            build_v32_dynamic_action_plan_v1(**false_available_block)
 
         exhausted = deepcopy(args)
         exhausted["reentry_budget_state"].update(
@@ -1784,31 +2348,31 @@ class V32DynamicActionPlanTests(unittest.TestCase):
                 "risk_tranche_id": None,
             }
         )
-        exhausted["risk_tranches"] = [
+        exhausted_short = next(
             row
-            for row in exhausted["risk_tranches"]
-            if row["candidate_id"] != "reenter-long"
-        ]
+            for row in exhausted["candidates"]
+            if row["candidate_id"] == "open-short"
+        )
+        exhausted_short.update(
+            {
+                "feasibility": "BLOCKED",
+                "block_reason": "REENTRY_COOLDOWN_OR_BUDGET",
+                "blocking_evidence_refs": ["source:h-long"],
+                "risk_tranche_id": None,
+            }
+        )
+        exhausted["risk_tranches"] = []
         exhausted["reentry_obligations"] = [
             row
             for row in exhausted["reentry_obligations"]
-            if row["obligation_id"] != "o-long"
+            if row["obligation_id"] == "o-prior"
         ]
         exhausted["selected_candidate_id"] = "wait"
         exhausted["alternative_candidate_rank"] = [
             "reenter-long",
             "open-short",
         ]
-        exhausted["wait_assessment"] = _wait(
-            [
-                {
-                    "candidate_id": "open-short",
-                    "dominance_reason": "INFORMATION_VALUE_DOMINATES_UNTIL_DEADLINE",
-                    "evidence_refs": ["distinguishing-observation:open-short"],
-                    "rationale": "one bounded observation dominates immediate reference risk",
-                }
-            ]
-        )
+        exhausted["wait_assessment"] = _wait()
         blocked_document = build_v32_dynamic_action_plan_v1(**exhausted)
         self.assertEqual(
             "REENTRY_COOLDOWN_OR_BUDGET",
@@ -1818,6 +2382,22 @@ class V32DynamicActionPlanTests(unittest.TestCase):
                 if row["candidate_id"] == "reenter-long"
             )["block_reason"],
         )
+
+        enlarged_failure_refs = deepcopy(exhausted)
+        enlarged_reentry = next(
+            row
+            for row in enlarged_failure_refs["candidates"]
+            if row["candidate_id"] == "reenter-long"
+        )
+        enlarged_reentry["blocking_evidence_refs"] = [
+            "source:h-long",
+            "source:h-short",
+        ]
+        with self.assertRaisesRegex(
+            V32DynamicActionPlanError,
+            "V32_ACTION_INSTRUMENT_CHURN_BUDGET_MUST_BLOCK",
+        ):
+            build_v32_dynamic_action_plan_v1(**enlarged_failure_refs)
 
         too_short = deepcopy(exhausted)
         too_short["reentry_budget_state"]["cooldown_until"] = EXPIRES
@@ -1873,17 +2453,16 @@ class V32DynamicActionPlanTests(unittest.TestCase):
                     document["reentry_budget_state"]["budget_id"],
                 )
 
-            remaining_cap = deepcopy(args)
-            remaining_cap["reentry_budget_state"][
+            near_one_consumed = deepcopy(args)
+            near_one_consumed["reentry_budget_state"][
                 "cumulative_reference_risk"
             ] = "0.999999"
-            with self.subTest(
-                action_kind=action_kind, gate="REMAINING_CAP"
-            ), self.assertRaisesRegex(
-                V32DynamicActionPlanError,
-                "V32_ACTION_INSTRUMENT_CHURN_SELECTED_BUDGET_EXCEEDED",
-            ):
-                build_v32_dynamic_action_plan_v1(**remaining_cap)
+            with self.subTest(action_kind=action_kind, gate="CUMULATIVE_CAP"):
+                bounded = build_v32_dynamic_action_plan_v1(**near_one_consumed)
+                self.assertEqual(
+                    "0.333333",
+                    bounded["selected_candidate_reference_risk_budget"],
+                )
 
             cooldown = deepcopy(args)
             cooldown["reentry_budget_state"].update(
@@ -1893,7 +2472,7 @@ class V32DynamicActionPlanTests(unittest.TestCase):
                 action_kind=action_kind, gate="COOLDOWN"
             ), self.assertRaisesRegex(
                 V32DynamicActionPlanError,
-                "V32_ACTION_INSTRUMENT_CHURN_SELECTED_BUDGET_EXCEEDED",
+                "V32_ACTION_INSTRUMENT_CHURN_BUDGET_MUST_BLOCK",
             ):
                 build_v32_dynamic_action_plan_v1(**cooldown)
 
@@ -1911,9 +2490,32 @@ class V32DynamicActionPlanTests(unittest.TestCase):
                 action_kind=action_kind, gate="EXHAUSTED"
             ), self.assertRaisesRegex(
                 V32DynamicActionPlanError,
-                "V32_ACTION_INSTRUMENT_CHURN_SELECTED_BUDGET_EXCEEDED",
+                "V32_ACTION_INSTRUMENT_CHURN_BUDGET_MUST_BLOCK",
             ):
                 build_v32_dynamic_action_plan_v1(**exhausted)
+
+        selectable_variants = _flat_args()
+        selectable_variants["reentry_budget_state"] = _available_reentry_budget()
+        selectable_variants["reentry_budget_state"][
+            "cumulative_reference_risk"
+        ] = "0.6"
+        for selected, expected_risk in (
+            ("open-long", "0.666667"),
+            ("open-short", "0.333333"),
+        ):
+            variant = deepcopy(selectable_variants)
+            variant["selected_candidate_id"] = selected
+            variant["alternative_candidate_rank"] = [
+                candidate_id
+                for candidate_id in ("open-long", "open-short", "wait")
+                if candidate_id != selected
+            ]
+            with self.subTest(selected=selected, gate="VARIANT_CONSTRUCTIBLE"):
+                built = build_v32_dynamic_action_plan_v1(**variant)
+                self.assertEqual(
+                    expected_risk,
+                    built["selected_candidate_reference_risk_budget"],
+                )
 
     def test_reentry_budget_envelope_window_and_exhausted_lock_are_frozen(self) -> None:
         for arbitrary_maximum in ("0.4", "10"):
@@ -1928,6 +2530,40 @@ class V32DynamicActionPlanTests(unittest.TestCase):
                     "V32_ACTION_REENTRY_BUDGET_INVALID",
                 ):
                     build_v32_dynamic_action_plan_v1(**args)
+
+        for invalid_cumulative in ("0", "1.000001", "0.2500001"):
+            with self.subTest(invalid_cumulative=invalid_cumulative):
+                invalid_history = _flat_args()
+                invalid_history["reentry_budget_state"] = (
+                    _available_reentry_budget()
+                )
+                invalid_history["reentry_budget_state"][
+                    "cumulative_reference_risk"
+                ] = invalid_cumulative
+                with self.assertRaisesRegex(
+                    V32DynamicActionPlanError,
+                    "V32_ACTION_REENTRY_BUDGET_INVALID",
+                ):
+                    build_v32_dynamic_action_plan_v1(**invalid_history)
+
+        forged_zero_attempt_cooldown = _flat_args()
+        forged_zero_attempt_cooldown["reentry_budget_state"] = (
+            _available_reentry_budget()
+        )
+        forged_zero_attempt_cooldown["reentry_budget_state"].update(
+            {
+                "attempts_used": 0,
+                "cumulative_reference_risk": "0",
+                "consecutive_failures": 0,
+                "cooldown_until": EXPIRES,
+                "status": "COOLDOWN",
+            }
+        )
+        with self.assertRaisesRegex(
+            V32DynamicActionPlanError,
+            "V32_ACTION_REENTRY_BLOCK_STATE_INVALID",
+        ):
+            build_v32_dynamic_action_plan_v1(**forged_zero_attempt_cooldown)
 
         wrong_window = _flat_args()
         wrong_window["reentry_budget_state"] = _available_reentry_budget()
@@ -1964,34 +2600,54 @@ class V32DynamicActionPlanTests(unittest.TestCase):
                 "risk_tranche_id": None,
             }
         )
-        expired_cooldown["risk_tranches"] = [
+        opposite = next(
             row
-            for row in expired_cooldown["risk_tranches"]
-            if row["candidate_id"] != "open-long"
-        ]
-        expired_cooldown["reentry_obligations"] = [
-            row
-            for row in expired_cooldown["reentry_obligations"]
-            if row["source_tranche_id"] != "t-long"
-        ]
+            for row in expired_cooldown["candidates"]
+            if row["candidate_id"] == "open-short"
+        )
+        opposite.update(
+            {
+                "feasibility": "BLOCKED",
+                "block_reason": "REENTRY_COOLDOWN_OR_BUDGET",
+                "blocking_evidence_refs": ["source:h-long"],
+                "risk_tranche_id": None,
+            }
+        )
+        expired_cooldown["risk_tranches"] = []
+        expired_cooldown["reentry_obligations"] = []
         expired_cooldown["selected_candidate_id"] = "wait"
         expired_cooldown["alternative_candidate_rank"] = [
             "open-long",
             "open-short",
         ]
-        expired_cooldown["wait_assessment"] = _wait(
-            [
-                {
-                    "candidate_id": "open-short",
-                    "dominance_reason": "INFORMATION_VALUE_DOMINATES_UNTIL_DEADLINE",
-                    "evidence_refs": ["distinguishing-observation:open-short"],
-                    "rationale": "one bounded observation dominates immediate reference risk",
-                }
-            ]
-        )
+        expired_cooldown["wait_assessment"] = _wait()
         document = build_v32_dynamic_action_plan_v1(**expired_cooldown)
         self.assertEqual(
             "EXHAUSTED", document["reentry_budget_state"]["status"]
+        )
+
+        two_consecutive_stops = deepcopy(expired_cooldown)
+        two_consecutive_stops["reentry_budget_state"].update(
+            {
+                "rolling_window_started_at": "2026-08-06T23:00:00Z",
+                "rolling_window_expires_at": REENTRY_WINDOW_EXPIRES,
+                "attempts_used": 1,
+                "cumulative_reference_risk": "0.25",
+                "consecutive_failures": 2,
+                "cooldown_until": REENTRY_WINDOW_EXPIRES,
+                "status": "EXHAUSTED",
+            }
+        )
+        two_stop_document = build_v32_dynamic_action_plan_v1(
+            **two_consecutive_stops
+        )
+        self.assertEqual(
+            "EXHAUSTED",
+            two_stop_document["reentry_budget_state"]["status"],
+        )
+        self.assertEqual(
+            1,
+            two_stop_document["reentry_budget_state"]["attempts_used"],
         )
 
     def test_reentry_reset_cannot_reuse_the_failure_cluster(self) -> None:

@@ -1,8 +1,9 @@
-"""Exact V3.2 qualification identities and permanent failed-run tombstones.
+"""Exact V3.2 qualification identities and permanent terminal tombstones.
 
 This Domain contract owns run-identity syntax and non-reuse.  It deliberately
-contains no filesystem access: the failed identities are committed facts, so
-new qualification code never needs to open the historical failed runtime.
+contains no filesystem access: failed and expired-terminal identities are
+committed facts, so new qualification code never needs to open a historical
+runtime before rejecting reuse.
 """
 
 from __future__ import annotations
@@ -49,6 +50,12 @@ FAILED_V32_CONTEXT_CAPACITY_TARGET_RUN_ID = (
 FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID = (
     "v32-qualification-btcusdt-20260809t131915z"
 )
+EXPIRED_V32_AGENT_WINDOW_TARGET_RUN_ID = (
+    "v32-prospective-btcusdt-20260809t215807z"
+)
+EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID = (
+    "v32-qualification-btcusdt-20260809t215807z"
+)
 FAILED_V32_QUALIFICATION_PREFLIGHT_PROFILE = "QUALIFICATION_PHASE_A"
 FAILED_V32_QUALIFICATION_IDENTITY_PAIRS = frozenset(
     {
@@ -75,9 +82,21 @@ FAILED_V32_QUALIFICATION_IDENTITY_PAIRS = frozenset(
         ),
     }
 )
+EXPIRED_V32_QUALIFICATION_IDENTITY_PAIRS = frozenset(
+    {
+        (
+            EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID,
+            EXPIRED_V32_AGENT_WINDOW_TARGET_RUN_ID,
+        ),
+    }
+)
+HISTORICAL_TERMINAL_V32_QUALIFICATION_IDENTITY_PAIRS = frozenset(
+    FAILED_V32_QUALIFICATION_IDENTITY_PAIRS
+    | EXPIRED_V32_QUALIFICATION_IDENTITY_PAIRS
+)
 TOMBSTONED_V32_RUN_IDS = frozenset(
     run_id
-    for identity_pair in FAILED_V32_QUALIFICATION_IDENTITY_PAIRS
+    for identity_pair in HISTORICAL_TERMINAL_V32_QUALIFICATION_IDENTITY_PAIRS
     for run_id in identity_pair
 )
 
@@ -117,10 +136,23 @@ def is_exact_failed_v32_qualification_preflight_identity_v1(
     )
 
 
+def is_exact_historical_v32_qualification_preflight_identity_v1(
+    *, profile: Any, run_id: Any, target_run_id: Any
+) -> bool:
+    return (
+        profile == FAILED_V32_QUALIFICATION_PREFLIGHT_PROFILE
+        and (run_id, target_run_id)
+        in HISTORICAL_TERMINAL_V32_QUALIFICATION_IDENTITY_PAIRS
+    )
+
+
 __all__ = [
     "FAILED_V32_QUALIFICATION_PREFLIGHT_PROFILE",
     "FAILED_V32_QUALIFICATION_IDENTITY_PAIRS",
     "FAILED_V32_QUALIFICATION_RUN_ID",
+    "EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID",
+    "EXPIRED_V32_AGENT_WINDOW_TARGET_RUN_ID",
+    "EXPIRED_V32_QUALIFICATION_IDENTITY_PAIRS",
     "FAILED_V32_FUNDING_TIME_QUALIFICATION_RUN_ID",
     "FAILED_V32_FUNDING_TIME_TARGET_RUN_ID",
     "FAILED_V32_CONTEXT_CAPACITY_QUALIFICATION_RUN_ID",
@@ -132,9 +164,11 @@ __all__ = [
     "FAILED_V32_PUBLIC_SOURCE_QUALIFICATION_RUN_ID",
     "FAILED_V32_PUBLIC_SOURCE_TARGET_RUN_ID",
     "FAILED_V32_TARGET_RUN_ID",
+    "HISTORICAL_TERMINAL_V32_QUALIFICATION_IDENTITY_PAIRS",
     "TOMBSTONED_V32_RUN_IDS",
     "V32QualificationIdentityError",
     "is_exact_failed_v32_qualification_preflight_identity_v1",
+    "is_exact_historical_v32_qualification_preflight_identity_v1",
     "validate_v32_active_qualification_identity_v1",
     "validate_v32_run_id_syntax_v1",
 ]

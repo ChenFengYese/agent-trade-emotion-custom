@@ -1,8 +1,10 @@
 # V3.2 动态进攻系统与实验设计
 
-状态：`SIXTH_QUALIFICATION_CONTEXT_CAPACITY_FAILED_CLOSED / V3_2_5_SINGLE_PRESENTATION_AND_PRECLAIM_CAPACITY_FIX_CANDIDATE / NO_TARGET_AUTHORITY / NO_TARGET_RUN / NO_OUTCOME`
+状态：`SEVENTH_QUALIFICATION_EXPIRED_TERMINAL / V3_2_6_FIVE_TRAP_HARDENING_CANDIDATE / NO_TARGET_AUTHORITY / NO_TARGET_RUN / NO_OUTCOME`
 
-日期：2026-08-07（第六资格后修订候选）
+版本语义：正式 authority/schema 兼容字段仍为 `theory_version=3.2.1`；`V3_2_6_FIVE_TRAP_HARDENING_CANDIDATE` 只是该语义族内尚待提交和资格冻结的文档/实现修订状态。
+
+日期：2026-08-10（第七资格过期后修订候选）
 
 需求入口：`requirements/2026-07-30-theory-paper-practice.md`
 
@@ -26,7 +28,7 @@
 
 该治理修复提交为 `e0c7d3da4e0809fd21b0d241db84e0c17155d4ff` 后，第六资格 `v32-qualification-btcusdt-20260809t131915z` 的正式收据、Phase-A 和 PUBLIC_SOURCE 均通过，但 CURRENT_CODEX 材料化在 `CONTEXT_PACKAGE:PROPOSAL` 永久失败关闭。真实 packet/input=`559,522/562,654 B`，说明 `512 KiB` proposal 子门比 `1 MiB` 完整输入门更早制造了无物理依据的断崖；旧 compaction 又生成 `121` shards、约 `7.79 MB` 累计交付并在约 `306,980 B` selection 处停止。只读重建还发现旧实际返回将同一 packet 复制三次，最终 Presentation=`1,687,318 B`，并在 qualification/target 先 claim 后才形成超限对象。V3.2.5 改为单一 owning envelope，当前 pilot 固定 `INLINE_ONLY`：packet 只在 request context 出现一次；checkpoint/request/claim/control 与唯一正文表示在 enqueue/claim CAS 前共同接受 `1 MiB` 精确总门，失败零 mailbox/material/checkpoint 写入。第六现场只读重建约 `566–568 KiB`、packet 一次。`SHARDED` 只保留为未来未资格化能力；没有分段游标、逐段 ACK、重组和耐久消费收据前不得用于当前 successor。该本地 envelope 可确定性重建，但不证明 provider/transport 已接收或当前 Codex 已消费。第六 exact pair 永久 tombstone，修复只能进入全新资格。
 
-第六资格后的未提交候选进一步封闭耐久边界：request、claim、delivery/receipt、consumption/receipt 四个 mailbox 转移都允许且只允许 exact-tail 恢复，首次发布的不可变字节、时间与 predecessor 获胜，恢复只补原 checkpoint CAS。V3.2-owned durable JSON writer 先在同目录私有临时文件完成全写与 `fsync(file)`，再以不可覆盖的原子链接发布并 `fsync(parent directory)`；它只服务 V3.2-owned stores，V3.1 冻结的 `domain/contracts/canonical.py` 及其使用者保持原字节不变。CAS 成功但响应丢失时，重复 enqueue/claim/submit 只能识别并返回已提交的 `REQUESTED/CLAIMED/DELIVERED` exact successor，零第二写、零新时钟、零第二 Agent。delivery receipt 在 `current_codex_presentation_digest` 记录实际 Presentation digest；qualification full replay 从 CLAIMED 快照重建同一 Presentation 并核对 digest。最终 Agent-facing 返回就是这个 `<=1 MiB` 的 envelope，不再增加 runtime/alert 外壳；hot path 严格 `INLINE_ONLY`，超限立即在持久化/Agent 调用前失败，`SHARDED` 只保留为 future-unqualified。真实 fresh-process collector 也已在任何 Phase-A authority byte 与资格 System UTC 时钟之前接入，typed receipt 被物理绑定进 support、manifest/runtime closure 和 full loader；当前机械闭包为 `43 roots / 194 reachable paths / 194 bindings`。这些均是代码接线候选而非新资格事实；正式 fresh-process、fresh 公开来源、当前 Codex 耐久交付和固定 outcome monitor 仍为 `UNKNOWN_NOT_QUALIFIED`，第六历史 `42/192/192` 不变。
+第六资格后的耐久边界修复已进入提交 `66197c47a1281340b4226da825da0b18d8815c3e`：request、claim、delivery/receipt、consumption/receipt 四个 mailbox 转移都允许且只允许 exact-tail 恢复，首次发布的不可变字节、时间与 predecessor 获胜，恢复只补原 checkpoint CAS。V3.2-owned durable JSON writer 先在同目录私有临时文件完成全写与 `fsync(file)`，再以不可覆盖的原子链接发布并 `fsync(parent directory)`；它只服务 V3.2-owned stores，V3.1 冻结的 `domain/contracts/canonical.py` 及其使用者保持原字节不变。CAS 成功但响应丢失时，重复 enqueue/claim/submit 只能识别并返回已提交的 `REQUESTED/CLAIMED/DELIVERED` exact successor，零第二写、零新时钟、零第二 Agent。delivery receipt 在 `current_codex_presentation_digest` 记录实际 Presentation digest；qualification full replay 从 CLAIMED 快照重建同一 Presentation 并核对 digest。最终 Agent-facing 返回就是这个 `<=1 MiB` 的 envelope，不再增加 runtime/alert 外壳；hot path 严格 `INLINE_ONLY`，超限立即在持久化/Agent 调用前失败，`SHARDED` 只保留为 future-unqualified。第七资格实际完成了 Phase-A 前 fresh-process 和唯一 fresh PUBLIC_SOURCE，机械闭包为 `43 roots / 194 reachable paths / 194 bindings`；CURRENT_CODEX 因本地逐对象唤醒耗尽 reservation 窗口而未 claim，固定 outcome monitor 未开始。当前未提交候选包括有界材料 burst、第七 `EXPIRED_TERMINAL` 历史兼容，以及 zero-eligible WAIT 的 owning-cause 二次加固；完整 Codex/monitor 资格仍为 `UNKNOWN_NOT_QUALIFIED`。
 
 因此不能把 V3.1.1 的 `8 accepted + 8 outcome` authority 换个理论文件继续使用。V3.2 必须有新 schema、runtime closure、qualification、authority 和目标 run；旧失败 run 和 V3.1.1 未启动设计保留，不回写。
 
@@ -39,7 +41,7 @@
 | 大量 WAIT | 一般不确定、事实失败和风险未知未分型；probe 不在正式动作域 | typed UNKNOWN；`OPEN_PROBE` 成为一等动作；WAIT 必须证明相邻 probe 被支配 |
 | 固定止盈错失延续 | target 被实现成 episode 终局；无 runner/reentry | target 变为管理事件；partial harvest、runner 和 reentry obligation |
 | 历史形态被弱化 | 只允许 observation，未形成一等状态/机制节点 | `ReflexiveLiquidityZone` + rejection/absorption/false-break/OTHER 竞争路径 |
-| 主观分数伪精确 | 0–100 的语言判断被线性映射为风险 | 仅保留 `EXTREME_UNCERTAINTY/LOW/HIGH`，执行语义固定为 `off/probe/normal`；不公开连续数值输入，不允许插值、求和放大或冒充概率 |
+| 主观分数伪精确 | 0–100 的语言判断被线性映射为风险 | 主观输入仅保留 `EXTREME_UNCERTAINTY/LOW/HIGH`，语义固定为 `off/probe/normal`；不允许连续主观分值、插值、求和放大或冒充概率。action-evaluation 的连续 `risk_reference_units` 只是 sealed plan 派生值的 exact 回传，不是 Agent 可调旋钮 |
 | 多个故事重复放大 | dependency group 只约束证据，不约束风险分配 | `HypothesisDependencyCluster` 默认 max 聚合；多个 cluster 只切分固定总包络，不能累加放大 |
 | 固定轻仓/名义分配 | 仓位比例未按失效距离和成本比较 | 先分配 worst-case risk，再反推 reference scale/未来 quantity |
 | 确认后追价 | UNKNOWN 路径不能支持 OPEN/ADD | anticipatory/reaction/break/retest 四种 entry mode，分别设风险层级 |
@@ -51,9 +53,10 @@
 | support role 可被任意 self-digest 冒充 | key→schema/digest 未冻结 | exact support role spec；错角色、错 schema、错 digest field 全部拒绝 |
 | 磁区被误认成主力护盘 | zone 路径只在报告内竞争，外在假突破/流动性事件未横切绑定 | typed `ExternalPathModifier`，仅影响共享 zone/dependency 的假说、计划和 reentry |
 | 弱假说分母越小风险越大 | 相对归一和连续主观分值都会制造风险 | 主观档位只降低风险上限；多个 cluster 不累加总包络，HIGH/LOW 用离散 tranche 单位切分既有预算 |
-| 多空成对挤掉混沌 | 非方向状态被迫摊成 LONG/SHORT | typed `NEUTRAL/CHOPPY/VOLATILITY_WITHOUT_DIRECTION/TRANSITION/OTHER/UNKNOWN`；当前方向风险为零，仅保留未触发突破条件计划；结构化 `RANGE` 可保留有边界的条件均值回归 |
-| reentry 反复接飞刀 | observation obligation 被误写成自动重开，cluster/方向/动作改名可绕局部计数 | 每 instrument 单一全局 churn breaker；首次 probe 不计，ledger 激活后任一方向最终选中、合格、正风险的 `OPEN_PROBE/REVERSE/REENTER` 都消耗同一次数和累计风险；同向恢复仍规范化为 `REENTER`，真实反转保留语义但不免费，原窗口到期前禁止 RESET |
-| 每个子阶段重复全图验证 | 依赖闭包、材料和 acceptance prefix 被反复重算 | 普通轮的构造路径只追加新 delta；owning verifier 在当前投影的单次验证作用域内仍从累计图完整重建 evidence dependency closure，以拒绝未触及旧行的自签篡改；Proposal、Selection、acceptance 和 audit 复用该作用域/阶段的验证结果与封存材料，不重复调用 owning verifier |
+| 多空成对挤掉混沌 | 非方向状态被迫摊成 LONG/SHORT | typed `NEUTRAL/CHOPPY/VOLATILITY_WITHOUT_DIRECTION/TRANSITION/OTHER/UNKNOWN`；当前方向风险为零，只保留绑定 sealed `BREAKOUT_BOUNDARY` 的 `CONDITIONAL/BLOCKED/no-tranche` 未触发计划；Domain 派生上下 research trigger pair，命中只触发重新分析；结构化 `RANGE` 可保留有边界的条件均值回归 |
+| reentry 反复接飞刀 | observation obligation 被误写成自动重开，cluster/方向/动作改名可绕局部计数 | 每 instrument 单一全局 churn breaker；首次 probe 免费但立即单次锁，后续任一方向最终选中、合格、正风险的 `OPEN_PROBE/REVERSE/REENTER` 都消耗同一次数和累计风险；首次 stop 计一次失败，再失败一次即熔断；真实反转可计数纠偏但不免费，原窗口到期前禁止 RESET |
+| parent 血缘被改写 | 反向假说、普通支持 ref、过期 tranche 或重复 ID 可伪造失败/继续 ADD | 风险候选必须是同方向 actionable cluster 精确闭包；sole parent 持久绑定 geometry、support、zones 与绝对 validity；只有 fresh opposing/typed invalidation 可证明失败；到期退休，ADD/REVERSE 必须生成不同 tranche ID |
+| 每个子阶段重复全图验证 | 依赖闭包、材料和 acceptance prefix 被反复重算 | 普通轮的构造路径只追加新 delta；qualification bounded wake 或同一 owner-bound acceptance/public-evidence scope 内，对相同 strict snapshot 从累计图完整重建 closure 一次；append 使 snapshot key 改变并重建，成功结果不跨 wake/thread/task/process 复用 |
 | Agent view 内联完整 closure ID 列表导致真实容量失败 | fixture 只估单周期 bars，且为每条 evidence 重复复制大量 association IDs | view 逐条保留全部 evidence digest、availability、status、完整 dependency groups、exact owning closure digest 和四类 counts；完整 evidence-ref/node/association IDs 只留在 verified registry，由 Application owning verifier 重建并精确比较；固定 256 KiB cap 不上调 |
 | materializer 异常留下可重入 RUNNING/PENDING | CURRENT_CODEX 特殊材料化分支绕开 controller 的失败原子边界 | controller-owned write-once materialization failure receipt 绑定 authority、reservation、predecessor、stage/time、typed errors 和完整 material prefix；CAS 到 `FAILED_CLOSED`，以后只读重放；历史第五 exact pair 全 API tombstone |
 | 长期 WAIT 使模型休眠 | 有机会成本字段但无连续无动作监督，单一时钟又可能被普通市场变化错误重置 | 风险计划与模型适应两只耐久时钟分别触发 `INACTIVITY_REVIEW`，持续 shadow outcome 与方法重检，不强制仓位 |
@@ -212,11 +215,11 @@ full write-once originals
 
 closure shard builder、manifest 和 round-trip verifier 可以作为内部机械能力保留，但当前 pilot 的 transport shard set 必须为空；只有未来独立资格化的多段协议才可把它用于实际 Agent 交付。
 
-`StageRequiredRootPolicy` 是实验合同的一部分，不接受调用者传入任意 required member IDs。初始轮、资格、缓存失效和重大 regime 变化执行全量 closure；普通 15 分钟轮只在 pilot 有界 working set 上传播新增/失效节点，并复用由原件摘要、cluster identity、策略版本和文件物理身份共同绑定的缓存。这里没有固定 `24h` 同类证据归并器；`24h` 只属于 reentry churn ledger。每个 public-market graph registry build/verify 作用域对当前累计图完整重建 closure 一次，之后复用 verified projection/digest/closure；Proposal 与 Selection 复用同一份封存材料，不各自重算图。任何文件身份变化、谱系冲突或缓存版本不符都强制全量重放。任何 lossy summary、top-k、按档位删低项、聊天记忆或“先发部分再由第二次 Agent 补看”均禁止。
+`StageRequiredRootPolicy` 是实验合同的一部分，不接受调用者传入任意 required member IDs。初始轮、资格、缓存失效和重大 regime 变化执行全量 closure；普通 15 分钟轮只在 pilot 有界 working set 上传播新增/失效节点，并复用由原件摘要、cluster identity、策略版本和文件物理身份共同绑定的缓存。这里没有固定 `24h` 同类证据归并器；`24h` 只属于 reentry churn ledger。一个 bounded qualification wake 或 owner-bound acceptance/public-evidence verification scope 对相同 strict built-in JSON snapshot 只完整重建 closure 一次，供 projection、registry 与 Agent market-view 重建使用；内部 append 改变 snapshot key 后强制重建，失败、caller mutation、custom Mapping、scope 退出或跨 wake/thread/task/process 均不复用。Proposal 与 Selection 复用同一份封存材料，而不是共享跨阶段 verifier cache。任何文件身份变化、谱系冲突或缓存版本不符都强制全量重放。任何 lossy summary、top-k、按档位删低项、聊天记忆或“先发部分再由第二次 Agent 补看”均禁止。
 
-Current Codex actual-capability 的 `120s` 只作为 SLO；从 seal 到 run 的总耗时超过 `660s` 必须确定性失败关闭，并在资格 receipt 中记录实际耗时。当前本机完整 local cycle 在“仅本次函数调用、strict snapshot、owner-bound、成功结果”memo 下为 `111.067s`；scope 退出即清空，custom Mapping 及跨调用/wake/thread/task/process 不复用。该结果只关闭本地 deterministic 热路径，不能证明 fresh process、公开网络或当前 Codex 已满足 SLO；后者在真实资格前保持 `UNKNOWN_NOT_QUALIFIED`，不得据此缩短输入、跳过原件重放或声称已满足 15 分钟节拍。
+Current Codex actual-capability 的 `120s` 只作为 SLO；从 seal 到 run 的总耗时超过 `660s` 必须确定性失败关闭，并在资格 receipt 中记录实际耗时。`111.067s` 是较早 lifecycle-memo 下的一次本地 deterministic cycle 证据，不包含本轮 graph-scope 修复后的 fresh Codex/target/monitor 端到端资格；它只能说明当时那一调用边界，不能外推为完整 15 分钟节拍。第七资格已另行证明 fresh process 与 fresh PUBLIC_SOURCE 子门，但没有证明 Current Codex 完整交付、固定 monitor 或 15 分钟全周期 SLO。不得据此缩短输入、跳过原件重放或声称已满足完整节拍。
 
-本地旧性能证据显示，core 长测超过 `5m` 尚未完成：fixture 约 `216s`，receipt reconstruction 测试体约 `32s`，测试体发生 `59,018` 次 canonical serialization 与 `28,822,997` 次 normalize。根因是同一不可变完整对象沿 lifecycle/acceptance 反复验证，不是完整 closure 或 physical replay 应被删除。当前实现改为 request/receipt-scoped memo：key 与 verifier 使用同一递归精确内建对象快照；custom Mapping 不缓存；owner 同时绑定 thread 与 asyncio task；scope 退出清空；失败不缓存、不跨调用/线程/task/process、不信任 Agent digest。context shard 只对 growing candidate 做精确增量 size，最终对象仍完整 build/self-digest/actual-byte replay。严格修正后 affected core `73/73 PASS / 154.221s`、原慢测 `44.255s`，独立 TOCTOU/custom-Mapping/thread-task/shard 复核 `4/4 PASS / 42.327s`。这是本机测试级性能与等价性证据，不证明 fresh process/跨唤醒缓存、真实 Codex delivery、网络来源、15 分钟全周期资格、市场预测或执行可靠性；相关能力仍为 `UNKNOWN_NOT_QUALIFIED/UNKNOWN_NOT_EVALUATED`。
+本地旧性能证据显示，core 长测超过 `5m` 尚未完成：fixture 约 `216s`，receipt reconstruction 测试体约 `32s`，测试体发生 `59,018` 次 canonical serialization 与 `28,822,997` 次 normalize。根因是同一不可变完整对象沿 lifecycle/acceptance 反复验证，不是完整 closure 或 physical replay 应被删除。当前实现改为 request/receipt-scoped memo：key 与 verifier 使用同一递归精确内建对象快照；custom Mapping 不缓存；owner 同时绑定 thread 与 asyncio task；scope 退出清空；失败不缓存、不跨调用/线程/task/process、不信任 Agent digest。context shard 只对 growing candidate 做精确增量 size，最终对象仍完整 build/self-digest/actual-byte replay。严格修正后 affected core `73/73 PASS / 154.221s`、原慢测 `44.255s`，独立 TOCTOU/custom-Mapping/thread-task/shard 复核 `4/4 PASS / 42.327s`。这组局部测试自身不承担 fresh-process、网络或 Agent 交付证明；第七资格后来已单独关闭 fresh-process 与 fresh PUBLIC_SOURCE 子门。跨唤醒缓存、Current Codex 完整 delivery、固定 monitor、15 分钟全周期、市场预测和执行可靠性仍分别为 `UNKNOWN_NOT_QUALIFIED/UNKNOWN_NOT_EVALUATED`。
 
 2026-08-07 基线曾使用 `agent_market_graph_view=256 KiB`、`proposal packet=512 KiB`、`selection packet=768 KiB`、`Agent input context=1 MiB`、单次 `UTF-8 delivery=256 KiB`，以及 `unknowns/zones/hypotheses/modifiers/clusters/action candidates=32/64/256/128/256/16` 的局部硬上限。这些数字现在只是历史实现快照；最终上限必须由 `EnvironmentCapabilityProfile`、实验合同和真实 Codex qualification 共同冻结。当前 pilot 只可执行仍形成单一 INLINE packet 的确定性去重/typed 编码；完整强制根集合或最终 envelope 仍不能交付就写 `CONTEXT_CAPACITY_UNRESOLVED`，在 Agent 调用前停止并生成 DataGap/人工处理义务，不得转入 SHARDED。
 
@@ -224,9 +227,9 @@ Current Codex actual-capability 的 `120s` 只作为 SLO；从 seal 到 run 的�
 
 第五资格的小理论夹具形态曾给出 proposal/input=`472,441/475,433` bytes、selection/input=`589,786/592,787` bytes；第六资格使用完整理论后，真实 proposal/input=`559,522/562,654` bytes。后者证明 512/768 KiB stage packet 门没有独立物理意义：packet 本身不是 Agent 最终收到的对象，完整 input 才是。当前合同因此只在构造完整 INLINE candidate 后比较 `1 MiB` input hard cap；历史 stage 常量仅为兼容别名，不参与判定。随后必须构造精确 `CurrentCodexPresentationEnvelope`：INLINE 复用 request context 中唯一 packet，envelope 同时绑定完整 mailbox checkpoint、request、可选 claim 与严格标量 controls，自摘要后再受 `1 MiB` 总门。enqueue 以最大长度时间与 TARGET controls 预演最坏 claim，因此不会出现 pending request 合格、真正 claim 却超限的永久悬挂；qualification/target 在 CAS 前再次以真实时刻预演，CAS 后只接受逐字等同的 claim/checkpoint。第六旧返回为 `1,687,318 B`，新只读重建约 `566–568 KiB`。当前 pilot 明确 `INLINE_ONLY`；若完整 INLINE input 或最终 envelope 超过 `1 MiB`，必须 `CONTEXT_CAPACITY_UNRESOLVED`。`SHARDED` codec/package 只属于未来未资格化能力，必须先增加分段 transport 的确定性游标、逐段 ACK、完整重组、耐久 consumption receipt 和独立容量资格，不能在当前 pilot 靠提高单片上限或多次隐式 Agent 调用通过。
 
-当前 `prepare_v32_qualification_from_committed_workspace_v1` 已接入真实 `collect_v311_fresh_process_trace_v2`，不再把 `PRODUCTION_ROOT_PATHS` 冒充观测结果。它以固定 `/opt/homebrew/bin/python3.12 -I -c` 和随机 nonce 启动独立进程，导入完整 production roots，并校验独立 PID、nonce、空 stderr、roots 完整包含和 self-digest；该调用发生在资格 System UTC 时钟及任何 Phase-A authority byte 之前。随后 V3.2 owning composition 将 typed receipt write-once 保存到 `support/fresh-process-trace.json`，以其中 `observed_project_python_paths` 构造静态根与实际观测路径的并集 closure，并把 receipt 的语义/物理 binding 写入 runtime manifest；Q1/full loader 必须重开 receipt、时间、Python、根集合、摘要与物理 SHA-256，缺失、篡改、交换或时序倒置均失败。同一 manifest schema family 由 strict router 分为 legacy `1.0.0` 与 successor `2.0.0`：旧六棵资格树只按原 `1.0.0` 无 fresh binding 形状重放，不补造 receipt；新 prepare 只生成 `2.0.0`，后者缺少物理 fresh trace、binding 或 `trace.completed_at <= workspace.observed_at` chronology 即失败，未知版本也拒绝。当前代码接线候选的 closure 是 `43 roots / 194 reachable local paths / 194 bindings`。这关闭的是“静态清单伪装 fresh trace”的设计缺口，**不是**实际资格结果；在新 commit、post-commit receipts 和第七资格完成前，fresh-process 仍为 `UNKNOWN_NOT_QUALIFIED`。
+`prepare_v32_qualification_from_committed_workspace_v1` 已接入真实 `collect_v311_fresh_process_trace_v2`，不再把 `PRODUCTION_ROOT_PATHS` 冒充观测结果。它以固定 `/opt/homebrew/bin/python3.12 -I -c` 和随机 nonce 启动独立进程，导入完整 production roots，并校验独立 PID、nonce、空 stderr、roots 完整包含和 self-digest；该调用发生在资格 System UTC 时钟及任何 Phase-A authority byte 之前。随后 V3.2 owning composition 将 typed receipt write-once 保存到 `support/fresh-process-trace.json`，以其中 `observed_project_python_paths` 构造静态根与实际观测路径的并集 closure，并把 receipt 的语义/物理 binding 写入 runtime manifest；Q1/full loader 必须重开 receipt、时间、Python、根集合、摘要与物理 SHA-256，缺失、篡改、交换或时序倒置均失败。同一 manifest schema family 由 strict router 分为 legacy `1.0.0` 与 successor `2.0.0`：旧六棵失败资格树只按原 `1.0.0` 无 fresh binding 形状重放，不补造 receipt；新 prepare 只生成 `2.0.0`，后者缺少物理 fresh trace、binding 或 `trace.completed_at <= workspace.observed_at` chronology 即失败，未知版本也拒绝。提交 `66197c4` 与第七资格已实际证明 `43 roots / 194 reachable local paths / 194 bindings` 的 fresh-process 与 fresh PUBLIC_SOURCE 子门；当前 Codex 与 monitor 子门未完成，必须由新提交和第八资格重新关闭完整链。
 
-`verified_pit_evidence_availability_registry` 是正式接纳对象：Cycle 1 必须有当前 registry；Cycle 2+ 必须同时重放当前与前一 registry。新增证据必须满足 `available_at <= current decision_time`，且严格晚于前序 dynamic state availability cutoff 与前序 PIT availability cutoff 的较晚者；这里的 decision time 不能与由市场 `observed_at` 派生的 bundle `as_of` 混用。换 ID、改文案或附加无关引用不能伪造 freshness。
+`verified_pit_evidence_availability_registry` 是正式接纳对象：Cycle 1 必须有当前 registry；Cycle 2+ 必须同时重放当前与前一 registry。新增证据必须存在于当前 bounded view 的 `citable_evidence_records`，满足 `available_at <= current dynamic-state as_of`，并严格晚于前序 dynamic state/availability registry 共同固定的 cutoff。对 `ADD/REENTER/REVERSE`，只有候选假说显式 `supporting_refs` 中的这类 fresh positive digest 可以进入 `new_evidence_refs`；旧但上一轮漏引的证据、任意字符串、`opposing_refs`、zone ref、tier-update/renewal ref 均不能授权新增风险。无 fresh positive ref 时只允许 typed `NO_NEW_EVIDENCE`、固定 sentinel、`BLOCKED/no-tranche`。这里的 decision time 不能与由市场 `observed_at` 派生的 bundle `as_of` 混用；换 ID、改文案或附加无关引用不能伪造 freshness。
 
 十二轴投影必须绑定冻结来源 registry。当前正式 axis row 保存 `status / admission / source assessments / observed_at / available_at / raw-or-input binding / reason / missingness / dependency group / claim ceiling`；只有来源合同能验真的客观质量才可另存，不合成独立 `quality/coverage` 标量。coverage 只能由 admitted/unknown 状态确定性汇总，既不是 Agent 输入，也不进入风险缩放。图中应有十二轴和 `OTHER` 的完整节点，包括 UNKNOWN；但不得以节点数量推导 `native source coverage`。验收至少拒绝三类伪装：单次 order book 冒充 `LIQUIDITY_RESILIENCE` 直接证据、OI level 冒充 `LEVERAGE_CHANGE`、UNKNOWN 轴因存在 tombstone 节点而被计入原生覆盖。
 
@@ -342,7 +345,7 @@ qualification、source/analysis、outcome 与 recovery 的中文 narrative 分�
 
 生产代码必须实际调用 context/consumption/commit builders 并由一个 controller owner write-once；纯 builder/test 不算接线。
 
-Agent proposal 必须覆盖所有 legal actions，并为 WAIT 和每个 probe 提供机会成本比较。`CHOPPY/VOLATILITY_WITHOUT_DIRECTION` 下，方向候选只能是 blocked/conditional zero-current-risk，不得被机会成本条款强迫开仓。Selection 阶段不能看到未来 outcome，也不能更改支持档位或动作算术。
+Agent proposal 必须覆盖所有 legal actions，并为 WAIT 和每个 probe 提供机会成本比较。`CHOPPY/VOLATILITY_WITHOUT_DIRECTION` 下，方向候选只能是绑定 sealed `BREAKOUT_BOUNDARY` 的 blocked/conditional zero-current-risk/no-tranche 计划，不得被机会成本条款强迫开仓。Domain 从这些 sealed 对象确定性派生一个上下 research trigger pair：15m confirmed close、严格 `GT upper / LT lower`、最早 expiry、first-match retirement；Agent 不能修改阈值或 comparator。命中只触发 fresh reanalysis，当前没有连续 monitor、OCO 或真实订单；Selection 也不能看到未来 outcome 或更改支持档位与动作算术。
 
 ---
 
@@ -367,11 +370,11 @@ next_review_or_event
 
 ### 7.2 `RiskTranchePlan`
 
-包含 entry mode、方向、条件 zone、固定 raw envelope=`1 USDT non-account research stress`、ordinal-support/residual cap、hypothesis evidence-chain 诊断、typed regime/liquidity/cost/geometry 硬门、effective reference risk、unit loss、支持 clusters、共同/独立失效、结构/波动/时间保护、partial/runner/reentry 计划。该 `1 USDT` 只是不可执行研究比较单位，不是账户风险、订单名义或最大损失。正风险 tranche 的 `ctVal/ctMult/tickSz/lotSz/minSz` 必须来自当前市场图中 owning-verifier 已验的 PIT 合约规格；`multiplier=ctVal×ctMult`，价格对齐 tick，研究数量按 lot 向下取整且不低于 min。四项压力成本由合约暴露、该 tranche 入场价与预注册非账户 stress rate 确定性推导；真实账户费率、成交滑点和尾部最大损失继续为 UNKNOWN。任一规格缺失时，正风险失败关闭而零风险 WAIT 仍可成立。Agent 不得覆盖 envelope、合约参数或压力值，也不得提交会缩放风险的主观质量档。Agent-authored risk/action schema 只允许方向 `subjective_plausibility_tier` 与 `OTHER/UNKNOWN` 的 `residual_uncertainty_tier`；sealed builder 以方向档位上限和 residual 档位补集确定性缩放 envelope，不再暴露 `residual_uncertainty_quality` 或 `DEGRADED=50` 别名。zone/source/outcome 中由 owning verifier 产生的客观或诊断性 `quality` 不在此删除范围，且不得进入风险算术。hypothesis evidence-chain coverage 仅为可重放诊断，dynamic state 不含 source-admission coverage 时必须写 `UNKNOWN_NOT_IN_DYNAMIC_STATE`。regime、流动性、成本与 geometry 不合法即硬阻断，合法时不产生 HALF/NORMAL 吸引力标量。分配器先同时约束全局包络与 LONG/SHORT 各自档位容量，再在方向内部以 HIGH=2、LOW=1、EXTREME=0 的离散 tranche 单位切分；多个 LOW cluster 或另一方向的 HIGH 均不能抬高本方向上限。path modifier 只允许 `ZERO/HALF/NORMAL` 非膨胀 cap。
+包含 entry mode、方向、条件 zone、固定 raw envelope=`1 USDT non-account research stress`、ordinal-support/residual cap、hypothesis evidence-chain 诊断、typed regime/事实/objective-input 门、已构造 tranche geometry 验证、effective reference risk、unit loss、支持 clusters、共同/独立失效、结构/波动/时间保护、partial/runner/reentry 计划。该 `1 USDT` 只是不可执行研究比较单位，不是账户风险、订单名义或最大损失。正风险 tranche 的 `ctVal/ctMult/tickSz/lotSz/minSz` 必须来自当前市场图中 owning-verifier 已验的 PIT 合约规格；`multiplier=ctVal×ctMult`，价格对齐 tick，研究数量按 lot 向下取整且不低于 min。四项压力成本由合约暴露、该 tranche 入场价与预注册非账户 stress rate 确定性推导；真实账户费率、成交滑点和尾部最大损失继续为 dynamic-state legacy `UNKNOWN_MAX_LOSS / BLOCK_FUTURE_EXECUTION`。任一研究规格缺失时，compiler 的 objective-input 诊断使正 reference-risk 归零而零风险 WAIT 仍可成立；未来真实 max-loss 未知不得删除当前单一方向。Agent 不得覆盖 envelope、合约参数或压力值，也不得提交会缩放风险的主观质量档。Agent 主观 schema 只允许方向 `subjective_plausibility_tier` 与 `OTHER/UNKNOWN` 的 `residual_uncertainty_tier`；action-evaluation 的连续 `risk_reference_units` 仅是 sealed allocation 的 exact 派生回传，compiler 对任何漂移失败关闭。sealed builder 以方向档位上限和 residual 档位补集确定性缩放 envelope，不再暴露 `residual_uncertainty_quality` 或 `DEGRADED=50` 别名。zone/source/outcome 中由 owning verifier 产生的客观或诊断性 `quality` 不在此删除范围，且不得进入风险算术。hypothesis evidence-chain coverage 仅为可重放诊断，dynamic state 不含 source-admission coverage 时必须写 `UNKNOWN_NOT_IN_DYNAMIC_STATE`。已有 typed owner 的门不合法即零风险或拒绝计划，合法也不产生 HALF/NORMAL 吸引力标量；没有 typed owner 的流动性/成本/geometry 主观判断只进入 guard/rationale/Selection comparison，不改变 feasibility。分配器先同时约束全局包络与 LONG/SHORT 各自档位容量，再在方向内部以 HIGH=2、LOW=1、EXTREME=0 的离散 tranche 单位切分；多个 LOW cluster 或另一方向的 HIGH 均不能抬高本方向上限。path modifier 只允许 `ZERO/HALF/NORMAL` 非膨胀 cap。
 
 ### 7.3 状态而非成交
 
-当前 run 只持久化 `PLANNED/CONDITIONAL/CANCELLED/EXPIRED/SUPERSEDED`。禁止 `FILLED/OPEN_POSITION/REALIZED_PNL` 等账户事实。市场后续触及计划价只属于 outcome 评价，不改变成真实持仓。
+当前 Proposal 的 action plan 与每个 candidate 固定为 `CONDITIONAL`；Agent 不能在同一提交中把 `CANCELLED/EXPIRED/SUPERSEDED` 终态对象继续标为 eligible 或 selected。reentry obligation 仍可持久化 `PLANNED/CONDITIONAL/CANCELLED/EXPIRED/SUPERSEDED`，但其终态由对应生命周期规则重建；未来若要给 action plan 增加终态，必须使用独立 transition owner 和历史对象，不能复用当前 Proposal builder。禁止 `FILLED/OPEN_POSITION/REALIZED_PNL` 等账户事实。市场后续触及计划价只属于 outcome 评价，不改变成真实持仓。
 
 ### 7.4 期限与休眠监督
 
@@ -383,15 +386,15 @@ next_review_or_event
 
 ### 7.6 混沌、重入与未来执行隔离
 
-`MarketRegimeState` 原生覆盖 `TREND_UP/TREND_DOWN/NEUTRAL/RANGE/CHOPPY/VOLATILITY_WITHOUT_DIRECTION/TRANSITION/OTHER/UNKNOWN`。`NEUTRAL/CHOPPY/VOLATILITY_WITHOUT_DIRECTION/TRANSITION/OTHER/UNKNOWN` 令当前 directional new risk 为零，但保留突破后的条件候选；`TRANSITION` 只有通过方向转换门后才能成为 `TREND_UP/TREND_DOWN`。`RANGE` 不在强制零集合中，只有结构化边界、成本与失效条件完整时才保留条件性均值回归。当前实验不发送上下双向挂单，也不研究卖出期权。
+`MarketRegimeState` 原生覆盖 `TREND_UP/TREND_DOWN/NEUTRAL/RANGE/CHOPPY/VOLATILITY_WITHOUT_DIRECTION/TRANSITION/OTHER/UNKNOWN`。`NEUTRAL/CHOPPY/VOLATILITY_WITHOUT_DIRECTION/TRANSITION/OTHER/UNKNOWN` 令当前 directional new risk 为零；risk-increasing candidate 必须保持 `CONDITIONAL/BLOCKED/no-tranche`，且全部 zone refs 必须是 sealed `BREAKOUT_BOUNDARY`。Domain 已为再分析边界派生 typed close comparator、阈值与有效期，但 candidate trigger/guard 仍有分析文字，且没有连续监测、可执行订单或 OCO。`TRANSITION` 只有通过方向转换门后才能成为 `TREND_UP/TREND_DOWN`。`RANGE` 不在强制零集合中，只有结构化边界、成本与失效条件完整时才保留条件性均值回归。当前实验不发送上下双向挂单，也不研究卖出期权。
 
 `CHOPPY` 不是 Agent 的自由标签：必须同时封存 `DIRECTIONAL_PERSISTENCE=LOW / REVERSAL_FREQUENCY=HIGH / EXECUTION_CHURN_PRESSURE=HIGH`；`VOLATILITY_WITHOUT_DIRECTION` 必须同时封存 `DIRECTIONAL_PERSISTENCE=LOW / REALIZED_VOLATILITY=HIGH / DIRECTIONAL_IMBALANCE=BALANCED`。每项 assessment 都要引用当前 PIT，并由图闭包证明属于允许的 `PRICE_ACTION/TRADE_FLOW/ORDERBOOK_LIQUIDITY/POSITIONING/FUNDING_CROWDING` 可观测族；目标 regime 至少两个引用、两个族。转入该状态时全部 feature refs 必须属于 fresh transition refs，单一无关引用不能改变 regime。
 
-每个 instrument 只有一个耐久 `ReentryBudgetState` 全局 churn breaker。source tranche 首次退出只创建 `AVAILABLE` ledger，计数必须为 `attempts=0 / consecutive_failures=0 / cumulative=0`。当前 pilot 冻结 `rolling_window=24h`、`max_cumulative_reference_risk=1`、`max_attempts=2`，调用者不得覆盖。ledger `INACTIVE` 时的首次 `OPEN_PROBE` 不计作 reentry；一旦 ledger 激活，任一方向最终选中、合格且 reference risk 大于零的 `OPEN_PROBE/REVERSE/REENTER` 都使共享 attempts/cumulative 精确累计。同方向恢复仍必须规范化为 `REENTER`，但真正换向可以保留 `REVERSE/OPEN_PROBE` 语义，同时消耗相同预算。未选择、零风险或 blocked 候选不增加。当前选择还必须满足 `attempts_used < max_attempts`，且 selected risk 不超过 `max_cumulative_reference_risk - cumulative_reference_risk`，同一轮不能先越界、下一轮才失败。方向、cluster、regime、hypothesis ID 或 action label 改变不能建立第二预算。达到次数/累计上限后 `EXHAUSTED` 持久锁定，cooldown 精确等于原 rolling window 的绝对终点且到期不自动解锁；原窗口终点前禁止 RESET，终点后仍须实质不同的新 cluster、可验证 regime 转换和新 tranche 三门。该 ledger 是不可执行 research-plan 防重复机制，不声称 fill、position 或实盘磨损；未来执行层必须另绑定真实成交/仓位真值。
+每个 instrument 只有一个耐久 `ReentryBudgetState` 全局 churn breaker。source tranche 首次退出只创建 `AVAILABLE` ledger，计数必须为 `attempts=0 / consecutive_failures=0 / cumulative=0`。当前 pilot 冻结 `rolling_window=24h`、`per_attempt_reference_risk<=1`、`max_attempts=2`、`max_cumulative_reference_risk=2`，调用者不得覆盖；累计值按 `0.000001` 量子对齐并满足 `attempts×0.000001 <= cumulative <= attempts×1`。ledger `INACTIVE` 时的首次 `OPEN_PROBE` 不计作 reentry；一旦 ledger 激活，任一方向最终选中、合格且 reference risk 大于零的 `OPEN_PROBE/REVERSE/REENTER` 都使共享 attempts/cumulative 精确累计。同方向恢复仍必须规范化为 `REENTER`，但真正换向可以保留 `REVERSE/OPEN_PROBE` 语义，同时消耗相同预算。未选择、零风险或 blocked 候选不增加。当前选择还必须满足 `attempts_used < max_attempts`、单次 risk 不超过 `1`，且 selected risk 不超过 `max_cumulative_reference_risk - cumulative_reference_risk`，同一轮不能先越界、下一轮才失败。`COOLDOWN` 至少已有一次正风险尝试与一次失败；未耗尽时剩余额度必定至少为 `1`，不需要会制造最小量死锁的临时截断。方向、cluster、regime、hypothesis ID 或 action label 改变不能建立第二预算。达到次数或累计上限后 `EXHAUSTED` 持久锁定，cooldown 精确等于原 rolling window 的绝对终点且到期不自动解锁；原窗口终点前禁止 RESET，终点后仍须实质不同的新 cluster、可验证 regime 转换和新 tranche 三门。该 ledger 是不可执行 research-plan 防重复机制，不声称 fill、position 或实盘磨损；未来执行层必须另绑定真实成交/仓位真值。
 
 初始 `HIGH` 或 `LOW→HIGH` 至少需要两个 fresh refs、显式且当前可用的方向性反证，以及 `mechanism-distinct evidence` 门。真实 formal OKX 图的 `605/605` 条 closure 共享 `VENUE:OKX`，证明“完整 closure 必须全不相交”的旧门会令 HIGH 结构性不可达。系统不删除或缩短完整 provenance/dependency closure；仅在该门的配对判定中忽略共同 `VENUE/PROJECTION` lineage，其他物质依赖仍须不相交，并要求不同 `REQUEST` 与不同的方向性 `OBSERVABLE_FAMILY`。`TICKER/MARK/CANDLES` 统一归入 `PRICE_ACTION`，因此两个价格/K 线请求不构成双机制；`PRICE_ACTION` 与 `TRADE_FLOW/POSITIONING/FUNDING_CROWDING/ORDERBOOK_LIQUIDITY` 等实质观测机制不同的证据才可能成对，`PROVIDER_METADATA/CONTRACT_SPEC` 禁止充当方向支持或反证。这是反重复计数门，不是统计独立、因果识别或胜率证明。从非方向 regime 恢复到方向 regime 同样要求该双机制差异 fresh refs，或由系统从连续两根合格闭合 15m bar 机械判定；进入非方向 regime 可由一条 fresh hard evidence 支持。双 inactivity watchdog 在当前 pilot 精确冻结为 `8 cycles / 7200s`，genesis 与后续调用均不能覆盖。
 
-未来真实执行若另行授权，由独立 `EmergencyExecutionCapsule` 而非 Strategy Agent 负责：仅当 venue 支持原子 attached protection 时，保护才与入场同请求并独立确认；不支持该能力的执行模式默认禁止新增暴露，不能假设零持仓时先挂 reduce-only。若出现 fill→保护确认间隙，立即标记 `UNPROTECTED_EXPOSURE`、冻结新增风险，并按预授权幂等 reduce-only IOC/marketable close 与独立 position-truth reconciliation 处理；只有另行授权才允许 market fallback。venue 全不可用时记录 `EXPOSURE_UNRESOLVED_VENUE_UNAVAILABLE`、告警并转人工渠道。该设计不进入本次不可执行 authority，也不承诺保证价格、成交或最终清仓。
+未来真实执行若另行授权，只能由独立 `EmergencyExecutionCapsule` 而非 Strategy Agent 负责；它当前机器状态为 `NOT_IMPLEMENTED_NOT_QUALIFIED`，当前 read-only recovery observer 也明确 `supervisor_is_execution_risk_supervisor=false`。只有 venue 支持原子 attached protection 时，保护才可与入场同请求并独立确认；不支持该能力的执行模式默认禁止新增暴露，不能假设零持仓时先挂 reduce-only。若出现 fill→保护确认间隙，进入 `UNPROTECTED_EXPOSURE`、冻结新增风险，并按预授权幂等 reduce-only IOC/marketable close 与独立 position-truth reconciliation 处理；只有另行授权才允许 market fallback。venue 全不可用时记录 `EXPOSURE_UNRESOLVED_VENUE_UNAVAILABLE`、告警并转人工渠道。除独立授权外，还必须先资格化账户/仓位真值、原子保护、订单状态机、幂等退出/partial-fill/over-close/超时对账、冗余传输、外部告警与 chaos tests；该未来合同不进入本次不可执行 authority，也不承诺保证价格、成交或最终清仓。
 
 ---
 
@@ -525,7 +528,7 @@ Presentation:
 
 以上是职责映射，不替代冻结清单。最终 authority 必须以 production entrypoint 的机械 AST/local-import closure 和物理摘要为准；任何手写文件表都不能单独证明 production composition、formal acceptance 或 full loader 已接线。
 
-当前分层修订后的机械候选为 `43` 个 production roots、`194` 个递归可达本地路径和 `194` 个 frozen bindings；新增 fresh-process receipt 的 authority/manifest/full-loader owner 与 post-commit、增量市场图、共享公开 HTTPS route、Application capability ports、Domain attempt-progress verifier 一并处于 closure 内。第一版 commit `d5478d...` 的 `32/186`、提交 `975e7a8` 的 `42/190` 和第六资格 exact commit `e0c7d3d` 的 `42/192/192` 都只保留为各自历史提交/资格快照；当前 `43/194/194` 必须由新的 exact commit、WorkspaceFreezeReceipt、post-commit replay 和 fresh qualification 才能固定。旧 V3.1 的 `74` 个冻结路径与字节不作修改。
+提交 `66197c4` 与第七资格已把当时的 `43` 个 production roots、`194` 个递归可达本地路径和 `194` 个 frozen bindings 固定为历史 exact closure；新增 fresh-process receipt 的 authority/manifest/full-loader owner 与 post-commit、增量市场图、共享公开 HTTPS route、Application capability ports、Domain attempt-progress verifier 均在其中。第一版 commit `d5478d...` 的 `32/186`、提交 `975e7a8` 的 `42/190` 和第六资格 exact commit `e0c7d3d` 的 `42/192/192` 也只属于各自历史快照。当前 burst/WAIT 候选虽未新增 production path，但改变了受绑定字节，仍必须由新 exact commit、WorkspaceFreezeReceipt、post-commit replay 和第八资格重新冻结；不能否定或改写第七资格的历史 `43/194/194` 证据。旧 V3.1 的 `74` 个冻结路径与字节不作修改。
 
 ---
 
@@ -553,7 +556,7 @@ Presentation:
 18. CURRENT_CODEX reservation 后任一 materializer/validation/capacity exception 必须写一次物理绑定 failure receipt 并由 controller 原子进入 `FAILED_CLOSED`；crash-between-receipt-and-checkpoint 只能完成同一 terminal CAS，后续 wake 不得再次 materialize、调用 Agent 或建立 monitor。material/mailbox/probe prefix 重扫成功时标记 `VERIFIED_EXACT` 并绑定 exact inventory；重扫异常时标记 `UNKNOWN_REPLAY_FAILED` 与稳定 `*_PREFIX_REPLAY_FAILED` 代码，不得以空 inventory 冒充完整，但同一 attempt 仍须永久终止。第五 qualification/target exact identity 必须在所有固定公开 API 的 runtime/authority 访问之前拒绝。
 19. request、claim、delivery/receipt、consumption/receipt 四阶段分别注入“对象已发布、checkpoint CAS 未完成”故障；重放只补 exact tail，保留首次字节与时间，冲突 payload、第二次 Agent 或第二次 delivery 均拒绝。write-once 文件须证明完整写、file fsync、不可覆盖原子发布和 parent-directory fsync。
 20. delivery receipt 必须绑定 exact `CurrentCodexPresentationEnvelope` digest；qualification full replay 从 CLAIMED 快照重建并逐字核对。CLAIMED lost-response 重放必须零写、零新时钟；target/qualification 最终 Agent-facing 返回均直接为该 envelope，canonical bytes `<= 1 MiB` 且 pilot 只允许 `INLINE_ONLY`。
-21. 真实 fresh-process collector 必须在 Phase-A 任一 authority byte 和资格 System UTC 时钟前运行；typed receipt 被 write-once 保存并以物理 SHA-256 进入 support、manifest、runtime closure 与 Q1/full loader。当前 `43/194/194` 工作树结果只有新 exact commit 与正式第七资格可关闭，不能以静态 roots 或本地测试替代。
+21. 真实 fresh-process collector 必须在 Phase-A 任一 authority byte 和资格 System UTC 时钟前运行；typed receipt 被 write-once 保存并以物理 SHA-256 进入 support、manifest、runtime closure 与 Q1/full loader。第七资格已关闭 `43/194/194` fresh-process 与 PUBLIC_SOURCE 子门；当前调度修复和完整 Codex/monitor 链只能由新 exact commit 与正式第八资格关闭，不能以静态 roots、本地测试或第七迟到交付替代。
 
 任何使用 fixture 预制 Agent 最终语义的结果只能作为本地测试，不是当前 Codex 资格。
 
@@ -712,26 +715,26 @@ final code + docs + revision contracts
 
 ## 16. 当前状态
 
-- 理论方向与五问题裁决：V3.2.1 语义底座已完成；当前文档版本为 `3.2.5-candidate`，正在收口第六资格暴露的完整输入门、分片膨胀与实际 Presentation 三重复制；
-- 三档支持、typed 混沌、每 instrument 全局 24h reentry ledger、增量性能和 future-only 逃生合同：已进入 Domain、Agent compiler、continuity、formal acceptance 与聚焦回归；
+- 理论方向与五问题裁决：V3.2.1 语义底座已完成；当前文档版本为 `3.2.6-five-trap-hardening-candidate`，正在收口第七资格暴露的材料调度，以及五项易碎性复核发现的图重复验证、风险所有权与构造性问题；
+- 三档主观支持（连续 risk 字段仅允许 deterministic derived echo）、typed 混沌与 `BREAKOUT_BOUNDARY` 零风险条件候选、每 instrument 全局 24h/两次/累计 2 的 reentry ledger、owner-bound 图验证 scope，以及 `EmergencyExecutionCapsule=NOT_IMPLEMENTED_NOT_QUALIFIED`：已进入 Domain/Application/Infrastructure/Agent compiler 与聚焦回归；
 - 可逆 context delivery、UNKNOWN/DataGap/manual evidence、environment profile、typed-boundary 后 audit、read-only supervision、revision stores、workspace freeze：已进入 production composition、28 组件 acceptance、authority builder/runtime closure 与 full loader；
 - actual-capability 分层和 durable-binding 两次独立 P1：已修复并独立复核；Application 的 22 个 V3.2 根、48 个递归可达本地模块没有 Infrastructure/Presentation 反向依赖；
-- production closure：当前未提交候选为 43 roots / 194 recursively reachable local paths / 194 frozen bindings；第一版提交的 32/186、`975e7a8` 的 42/190 和第六资格 `e0c7d3d` 的 42/192/192 保留为历史，旧 V3.1 74 路径保持不变；
+- production closure：提交 `66197c4` 与第七资格实际使用 43 roots / 194 recursively reachable local paths / 194 frozen bindings；第一版提交的 32/186、`975e7a8` 的 42/190 和第六资格 `e0c7d3d` 的 42/192/192 保留为历史，旧 V3.1 74 路径保持不变；
 - 第一版 exact commit=`d5478d9463961a65d7167642c0c67e6c275f6ebf`；post-commit V3.2=`502/502 PASS / 984.937s`，Theory Paper V2=`1187/1187 PASS / 1256.535s`；
-- 六份资格均为历史只读树：前四份在 PUBLIC_SOURCE 永久失败；第五份 PUBLIC_SOURCE 完成后在旧 Agent view 容量/非终态边界失败；第六份 `v32-qualification-btcusdt-20260809t131915z` 在正式收据、Phase-A 与 PUBLIC_SOURCE 完成后，于 `CONTEXT_PACKAGE:PROPOSAL` revision `4` 永久 `FAILED_CLOSED`。六组 qualification/target ID 全部 tombstone，不能重试、推进、改写、删除或混配；qualification completion receipt=0，target authority/genesis=0，正式 outcome 未读取；
-- 容量/材料化与正式 post-commit 收据修复已提交到 `975e7a873e9f801594385e2feb00453586f270c3` 和 `e0c7d3da4e0809fd21b0d241db84e0c17155d4ff`；第六失败之后的 V3.2.5 单一 Presentation、完整输入总门、claim 前失败原子性、四阶段 exact-tail、file+directory fsync、Presentation-digest/full-replay、CLAIMED 零写重放、final-envelope direct return、真实 fresh-process receipt 和六组 tombstone 为当前未提交候选；
-- 当前聚焦回归已覆盖 mailbox、prospective runtime、Agent lifecycle/compiler、analysis adapter、target 与 lossless delivery；全量 V3.2/全 Theory Paper、冻结树复核、显式 staging/commit 和新 exact-pair 正式收据仍须完成。当前不能生成第七资格 authority；
+- 七份资格均为历史只读树：前四份在 PUBLIC_SOURCE 永久失败；第五份在旧 Agent view 容量/非终态边界失败；第六份在 `CONTEXT_PACKAGE:PROPOSAL` revision `4` 永久 `FAILED_CLOSED`；第七份在 fresh-process、PUBLIC_SOURCE 与 proposal request 后因 reservation 窗口耗尽成为治理 `EXPIRED_TERMINAL`，原 runtime 保持 `RUNNING/revision 3 + REQUESTED + no claim`。六个 failed pair 与一个 expired pair 共同 tombstone，不能重试、推进、改写、删除或混配；target authority/genesis=0，正式 outcome 未读取；
+- 单一 Presentation、完整输入总门、claim 前失败原子性、四阶段 exact-tail、file+directory fsync、Presentation-digest/full-replay、CLAIMED 零写重放、final-envelope direct return 与真实 fresh-process receipt 已提交到 `66197c4`；当前未提交候选增加 bounded material burst、第七历史 subject 精确重放、七组入口 tombstone，以及 zero-eligible WAIT 的 owning-cause 二次加固；
+- 当前聚焦回归已覆盖 burst、probe/controller 停止边界、历史身份与 target 入口；全量 V3.2/全 Theory Paper、冻结树复核、显式 staging/commit 和新 exact-pair 正式收据仍须完成。当前不能生成第八资格 authority；
 - V3.2 target authority/target run：未开始；
 - 正式 outcome：未读取；
 - 交易权限：零。
 
-因此，早期“一份失败资格、等待第二次 commit”的状态已经被六次资格历史 superseded。当前仍未达到 successor 资格验收：第六资格证明正式本地收据与公开来源成功仍不能替代实际 Current Codex Presentation 的完整容量资格；V3.2.5 候选已消除已知 stage 魔法门、三重复制、claim-after-capacity-failure、四类 mailbox partial tail 和静态 roots 冒充 fresh trace 的代码路径，但只有全量回归、显式提交以及新 exact-pair 固定 runner 产生两份真实本地控制器收据后，才可生成第七资格 authority。fresh-process、fresh 公开来源、当前 Codex 耐久交付与固定 outcome monitor 资格仍是 `UNKNOWN_NOT_QUALIFIED`。任何“文档已完成”、提交前测试 PASS、12/12 HTTP 200、本地可重建 envelope、collector 已接线或局部 builder 存在都不得改写为实际 Codex transport、实验或预测已经完成；后续若发现新故障，必须重新阻断。
+因此，早期“一份失败资格、等待第二次 commit”的状态已经被六次 durable failure 与第七次 expired-terminal 事实 superseded。第七资格证明正式本地收据、fresh-process 与公开来源成功，仍不能替代 Current Codex 完整耐久交付或 monitor 资格；当前 bounded-burst 候选只有在全量回归、显式提交以及第八 exact pair 固定 runner 产生真实本地控制器收据后才能启动。当前 Codex 耐久交付与固定 outcome monitor 继续为 `UNKNOWN_NOT_QUALIFIED`。任何“文档已完成”、提交前测试 PASS、12/12 HTTP 200、本地可重建 envelope 或第七 proposal 已入队都不得改写为实验或预测已经完成；后续若发现新故障，必须重新阻断。
 
 ---
 
 ## 17. 本轮提交前最终设计状态
 
-五项新质疑已形成唯一实现语义：三档支持取代连续主观数值；混沌/无方向状态为零当前方向风险；reentry 使用每 instrument 全方向共享的 24h 两次/累计上限；未来物理逃生舱与当前不可执行 pilot 隔离；依赖身份不删除，但热路径只处理有界 working set 和 delta，同一 registry build/verify 仅完整重建一次 closure。固定 24h 同类证据归并从能力声明中删除，避免把未实现窗口写成已实现事实。
+五项新质疑已形成唯一实现语义：三档支持取代连续主观输入，连续 risk 只可作为 sealed plan 的 exact 派生回传；混沌/无方向状态为零当前方向风险，且风险候选必须绑定 typed `BREAKOUT_BOUNDARY`、保持未触发/无 tranche；reentry 使用每 instrument 全方向共享的 24h、单次≤1、最多两次、累计≤2；未来物理逃生舱状态为 `NOT_IMPLEMENTED_NOT_QUALIFIED`，当前 recovery observer 不是 execution risk supervisor；依赖身份不删除，但热路径只处理有界 working set 和 delta，同一 owner-bound acceptance scope 的相同 strict snapshot 仅完整重建一次 closure。固定 24h 同类证据归并从能力声明中删除，避免把未实现窗口写成已实现事实。
 
 提交前耐久设计同时关闭以下阻断路径：
 
@@ -745,3 +748,30 @@ final code + docs + revision contracts
 当前包级 `trade_system/theory_paper_v2/v32_durable_json.py` 是唯一 shared owner；旧 Infrastructure 路径只作兼容导出。Application 不再反向导入 Infrastructure。production closure 仍为 `43 roots / 194 reachable paths / 194 bindings`，旧 V3.1 的 `74` 个冻结路径不变。
 
 提交前从零结果：V3.2 `738/738 PASS / 1705.807s`（real `1706.23s`）；全 Theory Paper `1505/1505 PASS / 2018.226s`（real `2018.83s`）。该耗时属于包含大量故障注入的资格冷路径，不能冒充普通 15 分钟分析延迟。显式提交、post-commit 固定 runner receipts、新 qualification exact pair、真实 Current Codex/monitor 资格和实际周期时延仍未完成，因此 target authority、target genesis、正式 cycle 和 outcome 继续为未开始。
+
+---
+
+## 18. 提交后第七资格：窗口耗尽与有界子阶段 burst
+
+提交 `66197c47a1281340b4226da825da0b18d8815c3e` 的固定 post-commit runner 已真实得到 V3.2 `738/738` 与全 Theory Paper `1505/1505`，网络调用为零；随后第七资格 `v32-qualification-btcusdt-20260809t215807z` 完成 Phase-A、PUBLIC_SOURCE 与提案材料。它没有重现 1 MiB 容量错误，但暴露新的调度 P0：CURRENT_CODEX 于 `23:03:47.940793Z` 预留，提案到 `23:12:49.071891Z` 才入队，claim 时已超过 reservation 起算的 `660s` 硬窗口。
+
+根因不是 Agent 分析或网络，而是 composition 把 materializer 的每个 append-only 子阶段拆成独立外部 wake；每次都重新启动进程并完整重放 authority。修复保留 materializer 的单子阶段合同，在 composition 内复用 runtime support 已冻结的 `MAX_ANALYSIS_SUBSTAGES_PER_WAKE=64`：
+
+```text
+one qualification high-level wake
+  -> up to 64 write-once/CAS material substages
+  -> stop on AWAITING_AGENT | READY | no-progress
+             | QUALIFICATION_MONITOR_PROBE_* | exception | hard cap
+```
+
+proposal/selection mailbox 等待点绝不跨越；probe schedule 是独立高层边界，写入后立即返回，下一 wake 才允许 controller 完成 CURRENT_CODEX。每个内部步骤仍从原 reservation 校验 `660s`，没有把时钟起点后移到 request，也没有扩大预算。进程中断时已写前缀仍由现有 exact-tail/failure receipt 恢复。
+
+审计输出分开记录 `burst_step_*` 与 `internal_append_only_substage_*`：前者包含终止用的只读检查，后者只包含真实内部写入且排除独立 probe 高层边界，避免以计数名称把两种边界混为一谈。
+
+第七资格不是 durable `FAILED_CLOSED`：真实控制器仍为 `RUNNING/revision 3`，mailbox 为 `REQUESTED`，claim/delivery 不存在。设计将其独立分类为治理 `EXPIRED_TERMINAL`，与六棵 durable failure 分开；两类共同进入不可复用 tombstone，且第七 Q0–Q8 原始 subject digest 仍可精确离线验证。所有 qualification 公开入口和 target 入口必须先拒绝该 exact pair，禁止迟到 claim、补 delivery、补 monitor 或 target authority。
+
+预演同时发现并关闭 zero-eligible WAIT 的相邻 P0。若 sealed evaluation 中仍有方向风险候选，Selection 继续以完整 candidate comparisons 证明 `WAIT` 的相对优势；若 `CHOPPY/NEUTRAL/UNKNOWN` 或客观硬门使方向风险候选为零，comparisons 必须为空，reason 固定为 `WAIT_NO_ELIGIBLE_RISK_BY_SEALED_EVALUATION`，refs 只能由 sealed evaluation 的 blocked rows、sealed plan 的 blocking refs 和 market-regime refs 确定性重建。Agent 不得自由填写 refs，编译器也不得虚构一个多空候选来满足 schema；reason、refs 或 comparison 集合不一致均失败关闭。
+
+候选可行性本身也属于 owning system，而不是 Agent 的自由叙事字段。当前实现对每个 `BLOCKED` 候选逐一复核，不再只在“多空全部归零”时检查：Domain hard gate、residual cap=`0 + exact hypothesis-source refs`、全 instrument churn 对 `OPEN_PROBE/REENTER/REVERSE` 的 `COOLDOWN/EXHAUSTED + exact failure refs`，以及 compiler 从正式 packet 独立证明的 objective-input 缺失是当前仅有合法来源。`AVAILABLE/RESET` 假冷却、自由 COST/GEOMETRY、别名、superset refs 或把新增风险量子理由用于 `HOLD/REDUCE/CLOSE` 均失败关闭。没有 typed owner 的 geometry/cost 判断仍可写入 trigger、guard、rationale 和 WAIT comparison，但不能静默删除一侧方向后放大另一侧仓位。
+
+生产外层 composition 接口的确定性夹具回归现要求两个 outer-wake 断言，而非私有 helper 或最多 80 次循环：reservation 后一次 wake 必须直达 proposal waiting，proposal delivery 后一次 wake 必须直达 selection waiting；两次均须 `burst_step_count>1`、controller revision 不越界且耗时小于 `660s`。该回归没有调用 fresh public network 或真实 Current Codex，只验证本地资格热路径；正式 qualification 和 target 仍须分别通过真实交付，以及 PIT、完整 graph dependency closure、跨周期 continuity 和 monitor 门。
