@@ -16,11 +16,13 @@ from trade_system.theory_paper_v2.domain.v32_outcome_tick import (
     build_v32_outcome_tail_recovery,
     build_v32_outcome_tick_attempt,
     build_v32_public_market_outcome_receipt,
+    classify_v32_outcome_schedule_time,
     verify_v32_analysis_clock_view,
     verify_v32_outcome_observation_tick,
     verify_v32_outcome_resolution_batch,
     verify_v32_outcome_resolution_batch_intent,
     verify_v32_outcome_schedule_set,
+    verify_v32_outcome_schedule,
     verify_v32_outcome_tail_recovery,
     verify_v32_outcome_tick_attempt,
     verify_v32_public_market_outcome_receipt,
@@ -182,6 +184,88 @@ class V32OutcomeTickContractTests(unittest.TestCase):
         late_raw["recorded_at"] = "2026-08-07T01:00:04Z"
         with self.assertRaisesRegex(V32OutcomeTickError, "RAW_FIRST"):
             observed_tick(self.attempt, binding=late_raw)
+
+    def test_schedule_time_classification_supports_arbitrary_microseconds(self) -> None:
+        schedules = build_v32_outcome_schedule_set(
+            run_id=RUN_ID,
+            decision_id="decision:microsecond-boundary",
+            cycle_index=1,
+            decision_time="2026-08-07T00:00:01.123456Z",
+            scheduled_at="2026-08-07T00:00:01.123456Z",
+            sealed_decision_digest="a" * 64,
+            evaluation_contract_digest="c" * 64,
+        )
+        schedule = schedules["schedules"][0]
+        self.assertEqual(
+            schedule["schedule_digest"], verify_v32_outcome_schedule(schedule)
+        )
+        self.assertEqual(
+            "FUTURE",
+            classify_v32_outcome_schedule_time(
+                schedule, now="2026-08-07T00:15:01.123455Z"
+            ),
+        )
+        self.assertEqual(
+            "DUE",
+            classify_v32_outcome_schedule_time(
+                schedule, now="2026-08-07T00:15:01.123456Z"
+            ),
+        )
+        self.assertEqual(
+            "DUE",
+            classify_v32_outcome_schedule_time(
+                schedule, now="2026-08-07T00:30:01.123456Z"
+            ),
+        )
+        self.assertEqual(
+            "EXPIRED",
+            classify_v32_outcome_schedule_time(
+                schedule, now="2026-08-07T00:30:01.123457Z"
+            ),
+        )
+
+        tampered = copy.deepcopy(schedule)
+        tampered["expires_at"] = "2026-08-07T00:30:01.123457Z"
+        with self.assertRaisesRegex(V32OutcomeTickError, "SCHEDULE_TIME_INVALID"):
+            classify_v32_outcome_schedule_time(
+                tampered, now="2026-08-07T00:15:01.123456Z"
+            )
+
+    def test_attempt_accepts_arbitrary_time_and_inclusive_grace_boundaries(self) -> None:
+        arbitrary = build_v32_outcome_tick_attempt(
+            run_id=RUN_ID,
+            tick_index=2,
+            planned_tick_at="2026-08-07T01:07:13.123456Z",
+            reserved_at="2026-08-07T01:07:13.123456Z",
+        )
+        self.assertEqual(
+            arbitrary["outcome_tick_attempt_digest"],
+            verify_v32_outcome_tick_attempt(arbitrary),
+        )
+        at_grace = build_v32_outcome_tick_attempt(
+            run_id=RUN_ID,
+            tick_index=3,
+            planned_tick_at="2026-08-07T01:07:13.123456Z",
+            reserved_at="2026-08-07T01:22:13.123456Z",
+        )
+        self.assertEqual(
+            at_grace["outcome_tick_attempt_digest"],
+            verify_v32_outcome_tick_attempt(at_grace),
+        )
+        with self.assertRaisesRegex(V32OutcomeTickError, "RESERVATION_TIME_INVALID"):
+            build_v32_outcome_tick_attempt(
+                run_id=RUN_ID,
+                tick_index=4,
+                planned_tick_at="2026-08-07T01:07:13.123456Z",
+                reserved_at="2026-08-07T01:07:13.123455Z",
+            )
+        with self.assertRaisesRegex(V32OutcomeTickError, "RESERVATION_TIME_INVALID"):
+            build_v32_outcome_tick_attempt(
+                run_id=RUN_ID,
+                tick_index=5,
+                planned_tick_at="2026-08-07T01:07:13.123456Z",
+                reserved_at="2026-08-07T01:22:13.123457Z",
+            )
 
     def test_one_tick_resolves_multiple_decisions_and_horizons(self) -> None:
         self.assertEqual(3, len(self.batch["due_schedule_ids"]))

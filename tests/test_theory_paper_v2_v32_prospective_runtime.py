@@ -36,6 +36,7 @@ from trade_system.theory_paper_v2.domain.v32_cycle_audit_narrative import (
 )
 from trade_system.theory_paper_v2.domain.v32_outcome_tick import (
     build_v32_outcome_schedule_set,
+    build_v32_outcome_tick_attempt,
 )
 from trade_system.theory_paper_v2.domain.v32_runtime_support_contracts import (
     EARLIEST_OUTCOME_GRACE_RESERVE_SECONDS,
@@ -46,8 +47,11 @@ from trade_system.theory_paper_v2.domain.v32_tick_supervisor import (
     CHECKPOINT_DIGEST_FIELD,
     PERMIT_DIGEST_FIELD,
     build_v32_analysis_tick_permit,
+    build_v32_outcome_tick_permit,
     build_v32_tick_supervisor_checkpoint,
+    build_v32_tick_supervisor_failure,
     complete_v32_analysis_tick,
+    fail_v32_tick_supervisor,
     open_v32_tick_supervisor_permit,
 )
 from trade_system.theory_paper_v2.infrastructure.v32_current_root_agent_mailbox import (
@@ -65,6 +69,24 @@ def ts(value: datetime) -> str:
 
 def digest(seed: str) -> str:
     return canonical_digest({"seed": seed})
+
+
+def prepared_source(
+    *,
+    cutoff: str,
+    admitted: str | None = None,
+    replayed: str | None = None,
+) -> dict:
+    return {
+        "run_id": RUN_ID,
+        "cycle_index": 1,
+        "source_cutoff_at": cutoff,
+        "admitted_at": admitted or cutoff,
+        "replayed_at": replayed or admitted or cutoff,
+        "source_qualification_digest": digest("source-qualification"),
+        "source_admission_digest": digest("source-admission"),
+        "durable_source_replay_receipt_digest": digest("source-replay"),
+    }
 
 
 def policy(run_id: str = RUN_ID) -> dict:
@@ -207,11 +229,18 @@ class FakeSupervisorStore:
 
     def fail_closed(self, **kwargs):
         self.fail_calls.append(deepcopy(kwargs))
-        after = deepcopy(self.checkpoint)
-        after["status"] = "FAILED_CLOSED"
-        after[CHECKPOINT_DIGEST_FIELD] = digest("failed-supervisor")
-        self.checkpoint = after
-        return deepcopy(after)
+        failure = build_v32_tick_supervisor_failure(
+            checkpoint=self.checkpoint,
+            failure_lane=kwargs["failure_lane"],
+            failure_code=kwargs["failure_code"],
+            failure_summary=kwargs["failure_summary"],
+            failure_evidence_digest=kwargs["failure_evidence_digest"],
+            occurred_at=kwargs["occurred_at"],
+        )
+        self.checkpoint = fail_v32_tick_supervisor(
+            checkpoint=self.checkpoint, failure=failure
+        )
+        return deepcopy(self.checkpoint)
 
 
 class FakeOutcomeStore:
@@ -402,10 +431,49 @@ class FakeAuditLane:
         }
 
 
+_DEFAULT_PREPARED_SOURCE = object()
+
+
 class FakeAnalysisPort:
-    def __init__(self, *, completion=None, failure=None) -> None:
+    def __init__(
+        self,
+        *,
+        completion=None,
+        failure=None,
+        prepared=_DEFAULT_PREPARED_SOURCE,
+        preparation_result=None,
+        preparation_error: Exception | None = None,
+    ) -> None:
         self.completion = completion
         self.failure = failure
+        self.prepared = (
+            prepared_source(cutoff=ts(BASE))
+            if prepared is _DEFAULT_PREPARED_SOURCE
+            else prepared
+        )
+        self.preparation_result = preparation_result or {
+            **prepared_source(cutoff=ts(BASE)),
+            "preparation_status": "SOURCE_READY",
+            "state_changed": True,
+            "internal_append_only_substage_count": 3,
+            "internal_append_only_substages": [
+                "SOURCE_QUALIFICATION_SEALED",
+                "SOURCE_ADMISSION_SEALED",
+                "SOURCE_REPLAY_SEALED",
+            ],
+            "durable_transition_digest": digest("source-replay"),
+        }
+        self.preparation_error = preparation_error
+        self.prepare_calls = []
+
+    def load_durable_prepared_source(self, **_kwargs):
+        return deepcopy(self.prepared)
+
+    def prepare_cycle_source(self, **kwargs):
+        self.prepare_calls.append(deepcopy(kwargs))
+        if self.preparation_error is not None:
+            raise self.preparation_error
+        return deepcopy(self.preparation_result)
 
     def load_durable_analysis_completion(self, *, permit):
         return deepcopy(self.completion)
@@ -481,7 +549,7 @@ class V32ProspectiveRuntimeTests(unittest.TestCase):
     def test_agent_window_accepts_one_microsecond_before_and_rejects_deadline(self) -> None:
         checkpoint, permit = active_analysis()
         deadline = datetime.fromisoformat(
-            permit["analysis_decision_at"].replace("Z", "+00:00")
+            permit["issued_at"].replace("Z", "+00:00")
         ) + timedelta(seconds=TOTAL_ANALYSIS_PHASE_BUDGET_SECONDS)
         before = ts(deadline - timedelta(microseconds=1))
         resolved = verify_v32_active_analysis_agent_window_v1(
@@ -679,6 +747,83 @@ class V32ProspectiveRuntimeTests(unittest.TestCase):
             )
         )
 
+    def test_expiry_outcome_audit_seals_shared_aggregate_once(self) -> None:
+        checkpoint, schedule_set, _acceptance = accepted_cycle()
+        schedule_by_id = {
+            row["schedule_id"]: row for row in schedule_set["schedules"]
+        }
+        checkpoint = {
+            **checkpoint,
+            "terminal_schedule_ids": sorted(schedule_by_id),
+        }
+        aggregate = self_digest(
+            {
+                "schema_id": "theory_paper_v32_outcome_window_expiry_terminal_v1",
+                "run_id": RUN_ID,
+                "rows": sorted(schedule_by_id),
+            },
+            "outcome_window_expiry_terminal_digest",
+        )
+        aggregate_binding = {
+            "relative_ref": "outcome-v32/expiry/shared.json",
+            "schema_id": aggregate["schema_id"],
+            "digest_field": "outcome_window_expiry_terminal_digest",
+            "semantic_digest": aggregate[
+                "outcome_window_expiry_terminal_digest"
+            ],
+            "physical_sha256": hashlib.sha256(
+                canonical_bytes(aggregate) + b"\n"
+            ).hexdigest(),
+        }
+        materials = []
+        for index, horizon in enumerate(("15M", "1H", "4H")):
+            schedule = next(
+                row for row in schedule_set["schedules"] if row["horizon"] == horizon
+            )
+            receipt = {
+                "schema_id": "theory_paper_v32_outcome_window_expiry_row_v1",
+                "run_id": RUN_ID,
+                "cycle_index": 1,
+                "schedule_id": schedule["schedule_id"],
+                "horizon": horizon,
+                "resolved_at": ts(BASE + timedelta(hours=5)),
+                "terminal": True,
+            }
+            binding = (
+                {
+                    "binding_kind": "EXPIRY_AGGREGATE_MEMBER",
+                    "aggregate_document": aggregate,
+                    "aggregate_binding": aggregate_binding,
+                    "member_semantic_digest": digest("member-15m"),
+                }
+                if index == 0
+                else {
+                    "binding_kind": "EXPIRY_AGGREGATE_MEMBER_REF",
+                    "aggregate_semantic_digest": aggregate_binding[
+                        "semantic_digest"
+                    ],
+                    "member_semantic_digest": digest(f"member-{horizon}"),
+                }
+            )
+            materials.append({"receipt": receipt, "receipt_binding": binding})
+        outcome_store = FakeOutcomeStore([schedule_set])
+        outcome_store.terminal_receipt_materials = materials
+        revision = FakeRevisionStore()
+        audit_lane = FakeAuditLane(revision)
+        _outcome_audit_or_next(
+            supervisor=checkpoint,
+            outcome_store=outcome_store,
+            revision_store=revision,
+            audit_lane=audit_lane,
+            cycle_audit_policy=policy(),
+            schedule_by_id=schedule_by_id,
+        )
+        self.assertEqual(1, len(audit_lane.calls[0]["sealed_sources"]))
+        self.assertEqual(
+            aggregate,
+            audit_lane.calls[0]["sealed_sources"][0]["document"],
+        )
+
     def test_genesis_binds_dynamic_outcome_timeframe_and_supervisor(self) -> None:
         dynamic = FakeDynamicStore()
         outcome = FakeOutcomeStore()
@@ -705,6 +850,62 @@ class V32ProspectiveRuntimeTests(unittest.TestCase):
         )
         self.assertEqual("e" * 64, result["timeframe_cache_digest"])
 
+    def test_ready_cycle_seals_source_before_opening_analysis_permit(self) -> None:
+        ports = common_ports(checkpoint=genesis())
+        analysis = FakeAnalysisPort(prepared=None)
+        ports["analysis_port"] = analysis
+        runner = RecordingWakeRunner()
+        result = route_v32_prospective_wake_v1(
+            **ports,
+            clock=ConstantClock(ts(BASE + timedelta(seconds=1))),
+            wake_runner=runner,
+        )
+        self.assertEqual("SOURCE_READY", result["runtime_status"])
+        self.assertEqual("SOURCE_PREPARATION_COMPLETED", result["boundary_kind"])
+        self.assertEqual("SOURCE_READY", result["source_preparation_status"])
+        self.assertEqual(3, result["internal_append_only_substage_count"])
+        self.assertEqual([], runner.calls)
+        self.assertEqual(1, len(analysis.prepare_calls))
+        self.assertFalse(result["outcome_values_read"])
+
+    def test_analysis_permit_uses_durable_source_cutoff_not_wake_clock(self) -> None:
+        cutoff = ts(BASE + timedelta(microseconds=100_000))
+        admitted = ts(BASE + timedelta(microseconds=200_000))
+        replayed = ts(BASE + timedelta(microseconds=300_000))
+        now = ts(BASE + timedelta(seconds=1, microseconds=123_456))
+        ports = common_ports(checkpoint=genesis())
+        ports["analysis_port"] = FakeAnalysisPort(
+            prepared=prepared_source(
+                cutoff=cutoff, admitted=admitted, replayed=replayed
+            )
+        )
+        runner = RecordingWakeRunner()
+        route_v32_prospective_wake_v1(
+            **ports, clock=ConstantClock(now), wake_runner=runner
+        )
+        request = runner.calls[0]["lane_requests"][0]
+        self.assertEqual("ANALYSIS", request["lane"])
+        self.assertEqual(cutoff, request["analysis_decision_at"])
+        self.assertEqual(now, request["issued_at"])
+
+    def test_stale_prepared_source_fails_closed_without_opening_permit(self) -> None:
+        ports = common_ports(checkpoint=genesis())
+        ports["analysis_port"] = FakeAnalysisPort(
+            prepared=prepared_source(cutoff=ts(BASE))
+        )
+        runner = RecordingWakeRunner()
+        result = route_v32_prospective_wake_v1(
+            **ports,
+            clock=ConstantClock(ts(BASE + timedelta(seconds=901))),
+            wake_runner=runner,
+        )
+        self.assertEqual("FAILED_CLOSED", result["runtime_status"])
+        self.assertEqual(
+            "SOURCE_CLOCK_OR_PIT_INVALID", result["failure_code"]
+        )
+        self.assertEqual([], runner.calls)
+        self.assertEqual(1, len(ports["supervisor_store"].fail_calls))
+
     def test_due_outcome_has_priority_over_missing_analysis_audit(self) -> None:
         checkpoint, schedule, acceptance = accepted_cycle()
         ports = common_ports(
@@ -721,6 +922,137 @@ class V32ProspectiveRuntimeTests(unittest.TestCase):
         self.assertEqual("OUTCOME", runner.calls[0]["lane_requests"][0]["lane"])
         self.assertEqual("OUTCOME_SUBSTAGE_ADVANCED", result["boundary_kind"])
         self.assertEqual([], ports["audit_lane"].calls)
+
+    def test_active_expiry_permit_reloads_without_legacy_attempt(self) -> None:
+        before, schedule, acceptance = accepted_cycle()
+        expires_at = datetime.fromisoformat(
+            schedule["schedules"][0]["expires_at"].replace("Z", "+00:00")
+        )
+        issued_at = ts(expires_at + timedelta(microseconds=1))
+        permit = build_v32_outcome_tick_permit(
+            checkpoint=before,
+            schedule_sets=[schedule],
+            tick_attempt=None,
+            issued_at=issued_at,
+        )
+        opened = open_v32_tick_supervisor_permit(
+            checkpoint=before,
+            permit=permit,
+            schedule_sets=[schedule],
+            updated_at=issued_at,
+        )
+        ports = common_ports(
+            checkpoint=opened,
+            permit=permit,
+            schedules=[schedule],
+            acceptance=acceptance,
+        )
+        ports["supervisor_store"].load_checkpoint_by_digest = (
+            lambda **_kwargs: deepcopy(before)
+        )
+        runner = RecordingWakeRunner()
+        result = route_v32_prospective_wake_v1(
+            **ports,
+            clock=ConstantClock(issued_at),
+            wake_runner=runner,
+        )
+        self.assertEqual("OUTCOME_SUBSTAGE_ADVANCED", result["boundary_kind"])
+        self.assertEqual("OUTCOME", runner.calls[0]["lane_requests"][0]["lane"])
+
+    def test_active_public_tick_crossing_grace_fails_before_network(self) -> None:
+        before, schedule, acceptance = accepted_cycle()
+        due_at = schedule["schedules"][0]["outcome_not_before"]
+        attempt = build_v32_outcome_tick_attempt(
+            run_id=RUN_ID,
+            tick_index=before["next_outcome_tick_index"],
+            planned_tick_at=due_at,
+            reserved_at=due_at,
+        )
+        permit = build_v32_outcome_tick_permit(
+            checkpoint=before,
+            schedule_sets=[schedule],
+            tick_attempt=attempt,
+            issued_at=due_at,
+        )
+        opened = open_v32_tick_supervisor_permit(
+            checkpoint=before,
+            permit=permit,
+            schedule_sets=[schedule],
+            updated_at=due_at,
+            tick_attempt=attempt,
+        )
+        ports = common_ports(
+            checkpoint=opened,
+            permit=permit,
+            schedules=[schedule],
+            acceptance=acceptance,
+        )
+        ports["supervisor_store"].load_checkpoint_by_digest = (
+            lambda **_kwargs: deepcopy(before)
+        )
+        runner = RecordingWakeRunner()
+        expired_at = ts(
+            datetime.fromisoformat(
+                schedule["schedules"][0]["expires_at"].replace("Z", "+00:00")
+            )
+            + timedelta(microseconds=1)
+        )
+        result = route_v32_prospective_wake_v1(
+            **ports,
+            clock=ConstantClock(expired_at),
+            wake_runner=runner,
+        )
+        self.assertEqual("FAILED_CLOSED", result["runtime_status"])
+        self.assertEqual(0, result["network_requests"])
+        self.assertEqual([], runner.calls)
+        self.assertEqual(1, len(ports["supervisor_store"].fail_calls))
+
+    def test_missing_active_permit_is_durably_failed_closed(self) -> None:
+        checkpoint, _permit = active_analysis()
+        ports = common_ports(checkpoint=checkpoint, permit=None)
+        runner = RecordingWakeRunner()
+        result = route_v32_prospective_wake_v1(
+            **ports,
+            clock=ConstantClock(ts(BASE + timedelta(minutes=1))),
+            wake_runner=runner,
+        )
+        self.assertEqual("FAILED_CLOSED", result["runtime_status"])
+        self.assertEqual("SUPERVISOR_ACTIVE_PERMIT_FAILED_CLOSED", result["boundary_kind"])
+        self.assertEqual([], runner.calls)
+        self.assertEqual(1, len(ports["supervisor_store"].fail_calls))
+
+    def test_active_permit_schedule_registry_corruption_fails_closed(self) -> None:
+        checkpoint, permit = active_analysis()
+        ports = common_ports(checkpoint=checkpoint, permit=permit)
+
+        def corrupt_registry(*, run_id):
+            raise ValueError("injected schedule registry corruption")
+
+        ports["outcome_store"].load_schedule_sets = corrupt_registry
+        runner = RecordingWakeRunner()
+        result = route_v32_prospective_wake_v1(
+            **ports,
+            clock=ConstantClock(ts(BASE + timedelta(minutes=1))),
+            wake_runner=runner,
+        )
+        self.assertEqual("FAILED_CLOSED", result["runtime_status"])
+        self.assertEqual(
+            "SUPERVISOR_ACTIVE_PERMIT_FAILED_CLOSED",
+            result["boundary_kind"],
+        )
+        self.assertEqual(0, result["network_requests"])
+        self.assertEqual([], runner.calls)
+        self.assertEqual(1, len(ports["supervisor_store"].fail_calls))
+        again = route_v32_prospective_wake_v1(
+            **ports,
+            clock=ConstantClock(ts(BASE + timedelta(minutes=2))),
+            wake_runner=runner,
+        )
+        self.assertEqual("FAILED_CLOSED", again["runtime_status"])
+        self.assertEqual("NO_MUTATION_TERMINAL_STATE", again["boundary_kind"])
+        self.assertEqual(0, again["durable_state_boundaries_this_wake"])
+        self.assertEqual(0, again["network_requests"])
+        self.assertEqual(1, len(ports["supervisor_store"].fail_calls))
 
     def test_burst_stops_at_mailbox_and_returns_complete_external_request(self) -> None:
         checkpoint, permit = active_analysis()
@@ -1137,12 +1469,12 @@ class V32ProspectiveRuntimeTests(unittest.TestCase):
         )
         self.assertEqual("ANALYSIS", runner.calls[0]["lane_requests"][0]["lane"])
         self.assertEqual("COMPLETION_SEALED", result["analysis_burst_stop_reason"])
-        self.assertEqual(ts(BASE + timedelta(minutes=15, seconds=1)), result["next_due_at"])
+        self.assertEqual(ts(BASE + timedelta(minutes=15, seconds=2)), result["next_due_at"])
         self.assertEqual(
             ts(
                 BASE
                 + timedelta(
-                    seconds=1 + TOTAL_ANALYSIS_PHASE_BUDGET_SECONDS
+                    seconds=2 + TOTAL_ANALYSIS_PHASE_BUDGET_SECONDS
                 )
             ),
             result["permit_deadline_at"],

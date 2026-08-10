@@ -30,6 +30,7 @@ from ..v32_durable_json import (
 from ..domain.v32_tick_supervisor import (
     CHECKPOINT_DIGEST_FIELD,
     CHECKPOINT_SCHEMA_ID,
+    EXPIRY_PERMIT_SCHEMA_ID,
     FAILURE_DIGEST_FIELD,
     FAILURE_SCHEMA_ID,
     PERMIT_DIGEST_FIELD,
@@ -38,6 +39,7 @@ from ..domain.v32_tick_supervisor import (
     build_v32_tick_supervisor_failure,
     complete_v32_analysis_tick,
     complete_v32_outcome_tick,
+    complete_v32_outcome_window_expiry,
     fail_v32_tick_supervisor,
     open_v32_tick_supervisor_permit,
     verify_v32_tick_supervisor_checkpoint,
@@ -46,6 +48,7 @@ from ..domain.v32_tick_supervisor import (
     verify_v32_tick_supervisor_transition,
 )
 from ..domain.v32_outcome_tick import build_v32_outcome_tick_attempt
+from ..domain.v32_outcome_window_expiry import EXPIRY_TERMINAL_DIGEST_FIELD
 
 
 class V32TickSupervisorStoreError(ValueError):
@@ -63,7 +66,7 @@ _HEX_64 = re.compile(r"^[0-9a-f]{64}$")
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, threading.RLock] = {}
 
-_ANALYSIS_COMPLETION_FIELDS = frozenset(
+_ANALYSIS_COMPLETION_FIELDS_V1 = frozenset(
     {
         "schedule_sets_before",
         "new_schedule_set",
@@ -82,6 +85,13 @@ _ANALYSIS_COMPLETION_FIELDS = frozenset(
         "completed_at",
     }
 )
+_ANALYSIS_COMPLETION_FIELDS_V2 = frozenset(
+    {
+        *_ANALYSIS_COMPLETION_FIELDS_V1,
+        "source_admission_schema_version",
+        "decision_sealed_at",
+    }
+)
 _OUTCOME_COMPLETION_FIELDS = frozenset(
     {
         "tick_attempt",
@@ -91,6 +101,14 @@ _OUTCOME_COMPLETION_FIELDS = frozenset(
         "batch_intent",
         "outcome_receipts",
         "batch_completion",
+        "new_outcome_checkpoint_digest",
+        "completed_at",
+    }
+)
+_EXPIRY_COMPLETION_FIELDS = frozenset(
+    {
+        "schedule_sets",
+        "expiry_terminal",
         "new_outcome_checkpoint_digest",
         "completed_at",
     }
@@ -177,6 +195,11 @@ def _completion_receipt(
             "V32_SUPERVISOR_STORE_BATCH_COMPLETION_INVALID",
         )
         if kind == "OUTCOME_TICK"
+        else _digest(
+            completion["expiry_terminal"][EXPIRY_TERMINAL_DIGEST_FIELD],
+            "V32_SUPERVISOR_STORE_BATCH_COMPLETION_INVALID",
+        )
+        if kind == "OUTCOME_WINDOW_EXPIRY"
         else None
     )
     substore_digest = _digest(
@@ -222,7 +245,8 @@ def verify_v32_tick_supervisor_completion(
         or set(document) != _COMPLETION_RECEIPT_FIELDS
         or document.get("schema_id") != COMPLETION_SCHEMA_ID
         or document.get("schema_version") != SCHEMA_VERSION
-        or document.get("permit_kind") not in {"ANALYSIS_TICK", "OUTCOME_TICK"}
+        or document.get("permit_kind")
+        not in {"ANALYSIS_TICK", "OUTCOME_TICK", "OUTCOME_WINDOW_EXPIRY"}
         or document.get("single_state_change_boundary") is not True
         or document.get("source_scope") != SOURCE_SCOPE
         or document.get("external_execution_authority")
@@ -246,7 +270,7 @@ def verify_v32_tick_supervisor_completion(
             document.get("accepted_state_digest") is not None
         ) or (kind == "ANALYSIS_TICK") != (
             document.get("shadow_decision_bundle_digest") is not None
-        ) or (kind == "OUTCOME_TICK") != (
+        ) or (kind in {"OUTCOME_TICK", "OUTCOME_WINDOW_EXPIRY"}) != (
             document.get("batch_completion_digest") is not None
         ):
             raise V32TickSupervisorStoreError(
@@ -545,7 +569,8 @@ class LocalV32TickSupervisorStore:
                     "V32_SUPERVISOR_STORE_PERMIT_INVALID"
                 ) from exc
             if (
-                permit.get("schema_id") != PERMIT_SCHEMA_ID
+                permit.get("schema_id")
+                not in {PERMIT_SCHEMA_ID, EXPIRY_PERMIT_SCHEMA_ID}
                 or permit.get("run_id") != run_id
                 or supplied != digest
             ):
@@ -569,10 +594,16 @@ class LocalV32TickSupervisorStore:
             raise V32TickSupervisorStoreError("V32_SUPERVISOR_STORE_CAS_CONFLICT")
         kind = permit.get("permit_kind")
         expected_fields = (
-            _ANALYSIS_COMPLETION_FIELDS
+            (
+                _ANALYSIS_COMPLETION_FIELDS_V2
+                if completion.get("source_admission_schema_version") == "2.0.0"
+                else _ANALYSIS_COMPLETION_FIELDS_V1
+            )
             if kind == "ANALYSIS_TICK"
             else _OUTCOME_COMPLETION_FIELDS
             if kind == "OUTCOME_TICK"
+            else _EXPIRY_COMPLETION_FIELDS
+            if kind == "OUTCOME_WINDOW_EXPIRY"
             else frozenset()
         )
         if not isinstance(completion, Mapping) or set(completion) != expected_fields:
@@ -584,8 +615,12 @@ class LocalV32TickSupervisorStore:
                 after = complete_v32_analysis_tick(
                     checkpoint=current, permit=permit, **completion
                 )
-            else:
+            elif kind == "OUTCOME_TICK":
                 after = complete_v32_outcome_tick(
+                    checkpoint=current, permit=permit, **completion
+                )
+            else:
+                after = complete_v32_outcome_window_expiry(
                     checkpoint=current, permit=permit, **completion
                 )
             receipt = _completion_receipt(
@@ -633,7 +668,10 @@ class LocalV32TickSupervisorStore:
         completion: Mapping[str, Any],
         expected_checkpoint_digest: str,
     ) -> Mapping[str, Any]:
-        if permit.get("permit_kind") != "OUTCOME_TICK":
+        if permit.get("permit_kind") not in {
+            "OUTCOME_TICK",
+            "OUTCOME_WINDOW_EXPIRY",
+        }:
             raise V32TickSupervisorStoreError(
                 "V32_SUPERVISOR_STORE_LANE_MISMATCH"
             )

@@ -111,6 +111,14 @@ from .v32_outcome_tick import (
     SCHEDULE_SET_SCHEMA_ID,
     verify_v32_outcome_schedule_set,
 )
+from .v32_outcome_window_expiry import (
+    EXPIRY_ROW_DIGEST_FIELD,
+    EXPIRY_ROW_SCHEMA_ID,
+    EXPIRY_TERMINAL_DIGEST_FIELD,
+    EXPIRY_TERMINAL_SCHEMA_ID,
+    verify_v32_outcome_window_expiry_row,
+    verify_v32_outcome_window_expiry_terminal_intrinsic,
+)
 from .v32_timeframe_cache import (
     DIGEST_FIELD as TIMEFRAME_DIGEST_FIELD,
     SCHEMA_ID as TIMEFRAME_SCHEMA_ID,
@@ -1175,21 +1183,105 @@ def _verify_registry(document: Mapping[str, Any], *, schema_id: str, digest_fiel
 
 
 def _verify_matured_receipts(
-    *,
-    receipts: Sequence[Mapping[str, Any]],
-    bindings: Sequence[Mapping[str, Any]],
-    run_id: str,
-    cycle_index: int,
-    decision_time: str,
-) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    *, receipts: Sequence[Mapping[str, Any]], bindings: Sequence[Mapping[str, Any]],
+    run_id: str, cycle_index: int, decision_time: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     code = "V32_AGENT_MATURED_OUTCOME_INVALID"
-    if isinstance(receipts, (str, bytes)) or not isinstance(receipts, Sequence) or isinstance(bindings, (str, bytes)) or not isinstance(bindings, Sequence) or len(receipts) != len(bindings):
+    if (
+        isinstance(receipts, (str, bytes))
+        or not isinstance(receipts, Sequence)
+        or isinstance(bindings, (str, bytes))
+        or not isinstance(bindings, Sequence)
+        or len(receipts) != len(bindings)
+    ):
         raise V32AgentLifecycleError(code)
-    normalized_receipts: list[dict[str, Any]] = []
-    normalized_bindings: list[dict[str, str]] = []
+    normalized: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    expiry_aggregates: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
     decision = _moment(decision_time, code)
     for receipt, binding in zip(receipts, bindings, strict=True):
-        if not isinstance(receipt, Mapping) or set(receipt) != _MATURED_OUTCOME_FIELDS:
+        if not isinstance(receipt, Mapping) or not isinstance(binding, Mapping):
+            raise V32AgentLifecycleError(code)
+        if receipt.get("schema_id") == EXPIRY_ROW_SCHEMA_ID:
+            try:
+                semantic = verify_v32_outcome_window_expiry_row(receipt)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise V32AgentLifecycleError(code) from exc
+            if (
+                binding.get("member_semantic_digest") != semantic
+                or receipt.get("run_id") != run_id
+                or not isinstance(receipt.get("cycle_index"), int)
+                or not 1 <= receipt["cycle_index"] < cycle_index
+                or receipt.get("terminal") is not True
+                or receipt.get("attempt_count") != 0
+                or receipt.get("raw_evidence_present") is not False
+                or receipt.get("observation_tick_present") is not False
+                or _moment(receipt.get("resolved_at"), code) > decision
+            ):
+                raise V32AgentLifecycleError(code)
+            if binding.get("binding_kind") == "EXPIRY_AGGREGATE_MEMBER":
+                if set(binding) != {
+                    "binding_kind", "aggregate_document", "aggregate_binding",
+                    "member_semantic_digest",
+                }:
+                    raise V32AgentLifecycleError(code)
+                try:
+                    aggregate = dict(binding["aggregate_document"])
+                    aggregate_semantic = (
+                        verify_v32_outcome_window_expiry_terminal_intrinsic(
+                            aggregate
+                        )
+                    )
+                    aggregate_binding = _embedded_binding(
+                        document=aggregate,
+                        binding=binding["aggregate_binding"],
+                        schema_id=EXPIRY_TERMINAL_SCHEMA_ID,
+                        digest_field=EXPIRY_TERMINAL_DIGEST_FIELD,
+                        semantic_digest=aggregate_semantic,
+                        code=code,
+                    )
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise V32AgentLifecycleError(code) from exc
+                if aggregate_semantic in expiry_aggregates:
+                    raise V32AgentLifecycleError(code)
+                expiry_aggregates[aggregate_semantic] = (
+                    aggregate,
+                    aggregate_binding,
+                )
+                normalized_binding = {
+                    "binding_kind": "EXPIRY_AGGREGATE_MEMBER",
+                    "aggregate_document": aggregate,
+                    "aggregate_binding": aggregate_binding,
+                    "member_semantic_digest": semantic,
+                }
+            elif binding.get("binding_kind") == "EXPIRY_AGGREGATE_MEMBER_REF":
+                if set(binding) != {
+                    "binding_kind", "aggregate_semantic_digest",
+                    "member_semantic_digest",
+                }:
+                    raise V32AgentLifecycleError(code)
+                aggregate_semantic = _digest(
+                    binding.get("aggregate_semantic_digest"), code
+                )
+                if aggregate_semantic not in expiry_aggregates:
+                    raise V32AgentLifecycleError(code)
+                aggregate, _ = expiry_aggregates[aggregate_semantic]
+                normalized_binding = {
+                    "binding_kind": "EXPIRY_AGGREGATE_MEMBER_REF",
+                    "aggregate_semantic_digest": aggregate_semantic,
+                    "member_semantic_digest": semantic,
+                }
+            else:
+                raise V32AgentLifecycleError(code)
+            if not any(dict(row) == dict(receipt) for row in aggregate["rows"]):
+                raise V32AgentLifecycleError(code)
+            normalized.append(
+                (
+                    dict(receipt),
+                    normalized_binding,
+                )
+            )
+            continue
+        if set(receipt) != _MATURED_OUTCOME_FIELDS:
             raise V32AgentLifecycleError(code)
         try:
             semantic = verify_self_digest(receipt, OUTCOME_RECEIPT_DIGEST_FIELD)
@@ -1208,29 +1300,35 @@ def _verify_matured_receipts(
             or receipt.get("fill_claim") is not False
             or receipt.get("position_claim") is not False
             or receipt.get("pnl_claim") is not False
-            or _moment(receipt.get("outcome_not_before"), code) > _moment(receipt.get("resolved_at"), code)
-            or _moment(receipt.get("available_at"), code) > _moment(receipt.get("resolved_at"), code)
+            or _moment(receipt.get("outcome_not_before"), code)
+            > _moment(receipt.get("resolved_at"), code)
+            or _moment(receipt.get("available_at"), code)
+            > _moment(receipt.get("resolved_at"), code)
             or _moment(receipt.get("available_at"), code) > decision
             or _moment(receipt.get("resolved_at"), code) > decision
         ):
             raise V32AgentLifecycleError(code)
         _boundary(receipt, code)
-        normalized_receipts.append(dict(receipt))
-        normalized_bindings.append(
-            _embedded_binding(
-                document=receipt,
-                binding=binding,
-                schema_id=OUTCOME_RECEIPT_SCHEMA_ID,
-                digest_field=OUTCOME_RECEIPT_DIGEST_FIELD,
-                semantic_digest=semantic,
-                code=code,
+        normalized.append(
+            (
+                dict(receipt),
+                _embedded_binding(
+                    document=receipt,
+                    binding=binding,
+                    schema_id=OUTCOME_RECEIPT_SCHEMA_ID,
+                    digest_field=OUTCOME_RECEIPT_DIGEST_FIELD,
+                    semantic_digest=semantic,
+                    code=code,
+                ),
             )
         )
-    pairs = sorted(
-        zip(normalized_receipts, normalized_bindings, strict=True),
-        key=lambda pair: (pair[0]["available_at"], pair[0]["schedule_id"]),
+    normalized.sort(
+        key=lambda pair: (
+            pair[0].get("available_at", pair[0]["resolved_at"]),
+            pair[0]["schedule_id"],
+        )
     )
-    return [pair[0] for pair in pairs], [pair[1] for pair in pairs]
+    return [pair[0] for pair in normalized], [pair[1] for pair in normalized]
 
 
 def _verify_proposal_supports(
@@ -2908,6 +3006,19 @@ def build_v32_two_stage_commit_envelope_v1(
     if (cycle == 1 and previous is not None) or (cycle > 1 and previous is None):
         raise V32AgentLifecycleError("V32_AGENT_COMMIT_PREVIOUS_INVALID")
     sealed = _time(sealed_at, "V32_AGENT_COMMIT_TIME_INVALID")
+    schedule_decision = _time(
+        outcome_schedule_set.get("decision_time"),
+        "V32_AGENT_COMMIT_TIME_INVALID",
+    )
+    legacy_schedule_time = schedule_decision == proposal_packet["decision_time"]
+    post_selection_schedule_time = (
+        _moment(
+            selection_consumption["consumed_at"],
+            "V32_AGENT_COMMIT_TIME_INVALID",
+        )
+        <= _moment(schedule_decision, "V32_AGENT_COMMIT_TIME_INVALID")
+        <= _moment(sealed, "V32_AGENT_COMMIT_TIME_INVALID")
+    )
     if (
         selection_input_context.get("run_id") != run
         or selection_input_context.get("cycle_index") != cycle
@@ -2915,7 +3026,7 @@ def build_v32_two_stage_commit_envelope_v1(
         or final_dynamic_action_plan.get("cycle_index") != cycle
         or outcome_schedule_set.get("run_id") != run
         or outcome_schedule_set.get("cycle_index") != cycle
-        or outcome_schedule_set.get("decision_time") != proposal_packet["decision_time"]
+        or not (legacy_schedule_time or post_selection_schedule_time)
         or outcome_schedule_set.get("sealed_decision_digest") != action_digest
         or outcome_schedule_set.get("evaluation_contract_digest")
         != proposal_input_context["evaluation_contract_digest"]

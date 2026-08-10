@@ -25,9 +25,11 @@ from ..domain.v32_tick_supervisor import (
     V32TickSupervisorError,
     build_v32_analysis_tick_permit,
     build_v32_outcome_tick_permit,
+    classify_v32_outcome_permit_mode,
     verify_v32_tick_supervisor_checkpoint,
     verify_v32_tick_supervisor_permit,
 )
+from ..domain.v32_outcome_window_expiry import EXPIRY_TERMINAL_DIGEST_FIELD
 from ..domain.v32_shadow_evaluation import (
     SHADOW_DECISION_BUNDLE_DIGEST_FIELD,
     SHADOW_DECISION_BUNDLE_SCHEMA_ID,
@@ -79,6 +81,22 @@ class V32AnalysisLanePort(Protocol):
     verifiers before returning.  This coordinator then checks exact digest and
     cross-document bindings without depending on an Infrastructure module.
     """
+
+    def load_durable_prepared_source(
+        self,
+        *,
+        run_id: str,
+        cycle_index: int,
+        supervisor_checkpoint: Mapping[str, Any],
+    ) -> Mapping[str, Any] | None: ...
+
+    def prepare_cycle_source(
+        self,
+        *,
+        run_id: str,
+        cycle_index: int,
+        supervisor_checkpoint: Mapping[str, Any],
+    ) -> Mapping[str, Any]: ...
 
     def advance_analysis(
         self,
@@ -184,13 +202,16 @@ _ADVANCE_RESULT_FIELDS = frozenset(
 _ADVANCE_STATUSES = frozenset(
     {"PENDING", "COMPLETION_SEALED", "FAILURE_SEALED"}
 )
-_FAILURE_ENVELOPE_FIELDS = frozenset(
+_LEGACY_FAILURE_ENVELOPE_FIELDS = frozenset(
     {
         "permit_digest",
         "failure_summary",
         "failure_evidence_digest",
         "occurred_at",
     }
+)
+_TYPED_FAILURE_ENVELOPE_FIELDS = frozenset(
+    {*_LEGACY_FAILURE_ENVELOPE_FIELDS, "failure_code"}
 )
 
 
@@ -246,6 +267,18 @@ def _build_permit(
                     "current_dynamic_state_digest"
                 ],
             )
+        mode = classify_v32_outcome_permit_mode(
+            checkpoint=checkpoint,
+            schedule_sets=schedule_sets,
+            issued_at=request["requested_at"],
+        )
+        if mode == "OUTCOME_WINDOW_EXPIRY":
+            return build_v32_outcome_tick_permit(
+                checkpoint=checkpoint,
+                schedule_sets=schedule_sets,
+                tick_attempt=None,
+                issued_at=request["requested_at"],
+            )
         attempt = build_v32_outcome_tick_attempt(
             run_id=checkpoint["run_id"],
             tick_index=checkpoint["next_outcome_tick_index"],
@@ -274,10 +307,14 @@ def _request_matches_permit(
             == request["analysis_decision_at"]
             and permit.get("issued_at") == request["issued_at"]
         )
+    kind = permit.get("permit_kind")
+    if kind == "OUTCOME_WINDOW_EXPIRY":
+        return (
+            permit.get("issued_at") == request["requested_at"]
+        )
     return (
-        permit.get("permit_kind") == "OUTCOME_TICK"
-        and permit.get("planned_outcome_tick_at")
-        == request["planned_tick_at"]
+        kind == "OUTCOME_TICK"
+        and permit.get("planned_outcome_tick_at") == request["planned_tick_at"]
         and permit.get("issued_at") == request["requested_at"]
     )
 
@@ -408,6 +445,13 @@ def _intrinsic_completion(
             raise V32CycleCompositionError(
                 "V32_CYCLE_COMPOSITION_ANALYSIS_BINDING_INVALID"
             )
+    elif kind == "OUTCOME_WINDOW_EXPIRY":
+        if envelope.get("batch_completion_digest") != completion.get(
+            "expiry_terminal", {}
+        ).get(EXPIRY_TERMINAL_DIGEST_FIELD):
+            raise V32CycleCompositionError(
+                "V32_CYCLE_COMPOSITION_EXPIRY_BINDING_INVALID"
+            )
     elif envelope.get("batch_completion_digest") != completion.get(
         "batch_completion", {}
     ).get("outcome_resolution_batch_digest"):
@@ -441,11 +485,16 @@ def _verified_advance_result(result: Mapping[str, Any]) -> Mapping[str, Any]:
 def _intrinsic_failure(
     *, permit: Mapping[str, Any], envelope: Mapping[str, Any]
 ) -> Mapping[str, Any]:
-    if not isinstance(envelope, Mapping) or set(envelope) != _FAILURE_ENVELOPE_FIELDS:
+    if (
+        not isinstance(envelope, Mapping)
+        or set(envelope)
+        not in {_LEGACY_FAILURE_ENVELOPE_FIELDS, _TYPED_FAILURE_ENVELOPE_FIELDS}
+    ):
         raise V32CycleCompositionError(
             "V32_CYCLE_COMPOSITION_FAILURE_ENVELOPE_INVALID"
         )
     evidence_digest = envelope.get("failure_evidence_digest")
+    failure_code = envelope.get("failure_code")
     if (
         envelope.get("permit_digest") != permit.get(PERMIT_DIGEST_FIELD)
         or not isinstance(envelope.get("failure_summary"), str)
@@ -456,6 +505,11 @@ def _intrinsic_failure(
         or any(character not in "0123456789abcdef" for character in evidence_digest)
         or not isinstance(envelope.get("occurred_at"), str)
         or not envelope["occurred_at"]
+        or (
+            failure_code is not None
+            and failure_code
+            not in {"COMMIT_STATE_CONFLICT", "SOURCE_STALE_AFTER_AGENT"}
+        )
     ):
         raise V32CycleCompositionError(
             "V32_CYCLE_COMPOSITION_FAILURE_ENVELOPE_INVALID"
@@ -480,14 +534,23 @@ def _fail_open_boundary(
     occurred_at: str | None = None,
     failure_summary: str | None = None,
     failure_evidence_digest: str | None = None,
+    failure_code: str | None = None,
 ) -> None:
     lane = request["lane"]
-    failure_lane = "COMMIT_LANE" if lane == "ANALYSIS" else "OUTCOME_LANE"
-    failure_code = (
-        "COMMIT_STATE_CONFLICT"
-        if lane == "ANALYSIS"
-        else "OUTCOME_SCHEMA_OR_DIGEST_INVALID"
-    )
+    if failure_code == "SOURCE_STALE_AFTER_AGENT":
+        if lane != "ANALYSIS":
+            raise V32CycleCompositionError(
+                "V32_CYCLE_COMPOSITION_FAILURE_CODE_INVALID"
+            )
+        failure_lane = "SOURCE_LANE"
+        owning_failure_code = "SOURCE_STALE_AFTER_AGENT"
+    else:
+        failure_lane = "COMMIT_LANE" if lane == "ANALYSIS" else "OUTCOME_LANE"
+        owning_failure_code = (
+            "COMMIT_STATE_CONFLICT"
+            if lane == "ANALYSIS"
+            else "OUTCOME_SCHEMA_OR_DIGEST_INVALID"
+        )
     evidence = failure_evidence_digest or canonical_digest(
         {
             "schema_id": "theory_paper_v32_cycle_composition_failure_evidence_v1",
@@ -500,7 +563,7 @@ def _fail_open_boundary(
     supervisor_store.fail_closed(
         expected_checkpoint_digest=checkpoint[CHECKPOINT_DIGEST_FIELD],
         failure_lane=failure_lane,
-        failure_code=failure_code,
+        failure_code=owning_failure_code,
         failure_summary=failure_summary or (
             "single-boundary substore did not provide one exact durable terminal state"
         ),
@@ -611,8 +674,18 @@ def run_v32_single_boundary_wake(
                 tick_attempt=tick_attempt,
             )
         except (KeyError, TypeError, ValueError) as exc:
+            _fail_open_boundary(
+                supervisor_store=supervisor_store,
+                checkpoint=current,
+                request=request,
+                error=exc,
+                failure_summary=(
+                    "active supervisor permit or its predecessor failed "
+                    "durable integrity verification"
+                ),
+            )
             raise V32CycleCompositionError(
-                "V32_CYCLE_COMPOSITION_ACTIVE_PERMIT_INVALID"
+                "V32_CYCLE_COMPOSITION_ACTIVE_PERMIT_INVALID_FAILED_CLOSED"
             ) from exc
         if not _request_matches_permit(request, permit):
             raise V32CycleCompositionError(
@@ -760,6 +833,7 @@ def run_v32_single_boundary_wake(
                 occurred_at=failure["occurred_at"],
                 failure_summary=failure["failure_summary"],
                 failure_evidence_digest=failure["failure_evidence_digest"],
+                failure_code=failure.get("failure_code"),
             )
             final = supervisor_store.load_checkpoint(run_id=run_id)
             verify_v32_tick_supervisor_checkpoint(final)

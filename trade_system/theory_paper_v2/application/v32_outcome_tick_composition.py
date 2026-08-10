@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, Protocol, Sequence
 
 from ..domain.contracts.canonical import canonical_decimal, loads_json_strict
 from ..domain.v32_runtime_support_contracts import (
@@ -37,6 +37,11 @@ from ..domain.v32_tick_supervisor import (
     verify_v32_tick_supervisor_permit,
     verify_v32_tick_supervisor_transition,
 )
+from ..domain.v32_outcome_window_expiry import (
+    EXPIRY_TERMINAL_DIGEST_FIELD,
+    build_v32_outcome_window_expiry_terminal,
+    verify_v32_outcome_window_expiry_terminal,
+)
 from .v32_outcome_tick_port import (
     COVERAGE_FAILURE_DIGEST_FIELD,
     PARSE_RECEIPT_DIGEST_FIELD,
@@ -54,6 +59,20 @@ class V32OutcomeTickCompositionError(ValueError):
     def __init__(self, failure_code: str) -> None:
         super().__init__(failure_code)
         self.failure_code = failure_code
+
+
+class V32OutcomeWindowExpiryStorePort(Protocol):
+    """Minimal persistence contract for one zero-network expiry transition."""
+
+    def resolution_guard(self, *, run_id: str): ...
+
+    def load_checkpoint(self, *, run_id: str) -> Mapping[str, Any]: ...
+
+    def load_schedule_sets(self, *, run_id: str) -> list[Mapping[str, Any]]: ...
+
+    def load_terminal_receipts(self, *, run_id: str) -> list[Mapping[str, Any]]: ...
+
+    def commit_outcome_window_expiry(self, **kwargs: Any) -> Mapping[str, Any]: ...
 
 
 _OKX_PUBLIC_MARK_PRICE_URL = (
@@ -907,6 +926,98 @@ def _run_v32_outcome_tick_locked(
     return {**result, "network_request_count": 1}
 
 
+def run_v32_outcome_window_expiry(
+    *, store: V32OutcomeWindowExpiryStorePort, run_id: str,
+    supervisor_checkpoint_before_permit: Mapping[str, Any],
+    supervisor_open_checkpoint: Mapping[str, Any],
+    supervisor_permit: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    """Commit one verified aggregate expiry without a transport capability."""
+
+    with store.resolution_guard(run_id=run_id):
+        try:
+            before_digest = verify_v32_tick_supervisor_checkpoint(
+                supervisor_checkpoint_before_permit
+            )
+            verify_v32_tick_supervisor_transition(
+                supervisor_checkpoint_before_permit, supervisor_open_checkpoint
+            )
+            schedule_sets = store.load_schedule_sets(run_id=run_id)
+            permit_digest = verify_v32_tick_supervisor_permit(
+                supervisor_permit,
+                checkpoint=supervisor_checkpoint_before_permit,
+                schedule_sets=schedule_sets,
+                tick_attempt=None,
+            )
+            current = store.load_checkpoint(run_id=run_id)
+            terminal = build_v32_outcome_window_expiry_terminal(
+                run_id=run_id,
+                classified_at=supervisor_permit["issued_at"],
+                schedule_sets=schedule_sets,
+                prior_terminal_schedule_ids=supervisor_permit[
+                    "terminal_schedule_ids"
+                ],
+                permit_digest=permit_digest,
+                supervisor_checkpoint_digest_before_permit=before_digest,
+                outcome_checkpoint_digest_before=supervisor_permit[
+                    "outcome_checkpoint_digest"
+                ],
+                experiment_contract_digest=supervisor_permit[
+                    "experiment_contract_digest"
+                ],
+                active_authority_digest=supervisor_permit[
+                    "active_authority_digest"
+                ],
+            )
+            terminal_digest = verify_v32_outcome_window_expiry_terminal(
+                terminal, schedule_sets=schedule_sets
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise V32OutcomeTickCompositionError(
+                "V32_EXPIRY_SUPERVISOR_OR_ARTIFACT_INVALID"
+            ) from exc
+        if (
+            supervisor_permit.get("permit_kind") != "OUTCOME_WINDOW_EXPIRY"
+            or supervisor_permit.get("network_requests_allowed") != 0
+            or supervisor_permit.get("tick_attempt_digest") is not None
+            or supervisor_open_checkpoint.get("active_permit_digest") != permit_digest
+            or terminal.get("terminal_schedule_ids")
+            != supervisor_permit.get("due_schedule_ids")
+        ):
+            raise V32OutcomeTickCompositionError("V32_EXPIRY_BINDING_INVALID")
+        attempts_before = list(current.get("attempt_bindings", ()))
+        try:
+            updated = store.commit_outcome_window_expiry(
+                run_id=run_id,
+                expiry_terminal=terminal,
+                expected_checkpoint_digest=supervisor_permit[
+                    "outcome_checkpoint_digest"
+                ],
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise V32OutcomeTickCompositionError(
+                "V32_EXPIRY_DURABLE_TRANSITION_INVALID"
+            ) from exc
+        if (
+            updated.get("attempt_bindings") != attempts_before
+            or terminal_digest != terminal[EXPIRY_TERMINAL_DIGEST_FIELD]
+        ):
+            raise V32OutcomeTickCompositionError("V32_EXPIRY_ZERO_NETWORK_INVALID")
+        return {
+            "run_id": run_id,
+            "runtime_status": "RESOLVED",
+            "expiry_terminal": terminal,
+            "network_request_count": 0,
+            "attempt_count": 0,
+            "raw_evidence_present": False,
+            "observation_tick_present": False,
+            "checkpoint_digest": updated["checkpoint_digest"],
+            "source_scope": "PUBLIC_NON_ACCOUNT_ONLY",
+            "external_execution_authority": "NONE_LOCAL_SIMULATION",
+            "executable": False,
+        }
+
+
 def run_v32_outcome_tick(
     *,
     store: V32OutcomeTickStorePort,
@@ -1050,7 +1161,9 @@ __all__ = [
     "parse_v32_public_mark_raw_v1",
     "V32OutcomeTickCompositionError",
     "V32OutcomeTickStorePort",
+    "V32OutcomeWindowExpiryStorePort",
     "V32PublicOutcomeCapturePort",
     "initialize_v32_outcome_tick_runtime",
     "run_v32_outcome_tick",
+    "run_v32_outcome_window_expiry",
 ]

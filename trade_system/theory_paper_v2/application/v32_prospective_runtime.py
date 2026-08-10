@@ -29,6 +29,7 @@ from ..domain.v32_outcome_tick import (
     build_v32_outcome_tick_attempt,
     verify_v32_outcome_schedule_set,
 )
+from ..domain.v32_cycle_source_admission import MAX_SOURCE_AGE_SECONDS
 from ..domain.v32_runtime_support_contracts import (
     ANALYSIS_INTERVAL_SECONDS,
     EARLIEST_OUTCOME_GRACE_RESERVE_SECONDS,
@@ -441,12 +442,10 @@ def _next_due(
 def _analysis_deadline(
     *, permit: Mapping[str, Any], by_id: Mapping[str, Mapping[str, Any]]
 ) -> tuple[str, str]:
-    decision = _moment(
-        permit["analysis_decision_at"], "V32_RUNTIME_PERMIT_TIME_INVALID"
-    )
-    synthetic_due = _moment(
-        permit["analysis_decision_at"], "V32_RUNTIME_PERMIT_TIME_INVALID"
-    ) + timedelta(seconds=ANALYSIS_INTERVAL_SECONDS)
+    # ``analysis_decision_at`` is the legacy name for the already-sealed
+    # source cutoff.  The bounded Agent phase starts when the permit opens.
+    started = _moment(permit["issued_at"], "V32_RUNTIME_PERMIT_TIME_INVALID")
+    synthetic_due = started + timedelta(seconds=ANALYSIS_INTERVAL_SECONDS)
     candidates = [synthetic_due]
     for schedule_id in permit["future_schedule_ids"]:
         if schedule_id not in by_id:
@@ -464,7 +463,7 @@ def _analysis_deadline(
     # smaller bound wins: the complete five-phase budget, or the first due
     # mark less the frozen reserve needed to schedule/capture that outcome.
     deadline = min(
-        decision + timedelta(seconds=TOTAL_ANALYSIS_PHASE_BUDGET_SECONDS),
+        started + timedelta(seconds=TOTAL_ANALYSIS_PHASE_BUDGET_SECONDS),
         next_due
         - timedelta(seconds=EARLIEST_OUTCOME_GRACE_RESERVE_SECONDS),
     )
@@ -968,19 +967,84 @@ def _outcome_audit_or_next(
         raise V32ProspectiveRuntimeError(
             "V32_RUNTIME_OUTCOME_AUDIT_RECEIPT_SET_INVALID"
         )
-    sealed_sources = [
-        {
-            "role": f"outcome_{str(material['receipt']['horizon']).lower()}",
-            "document": deepcopy(dict(material["receipt"])),
-            "binding": _public_binding(material["receipt_binding"]),
+    expiry_aggregates: dict[str, tuple[Mapping[str, Any], Mapping[str, Any]]] = {}
+    for material in materials:
+        binding = material.get("receipt_binding")
+        if (
+            isinstance(binding, Mapping)
+            and binding.get("binding_kind") == "EXPIRY_AGGREGATE_MEMBER"
+        ):
+            aggregate = binding.get("aggregate_document")
+            aggregate_binding = binding.get("aggregate_binding")
+            if not isinstance(aggregate, Mapping) or not isinstance(
+                aggregate_binding, Mapping
+            ):
+                raise V32ProspectiveRuntimeError(
+                    "V32_RUNTIME_OUTCOME_AUDIT_RECEIPT_SET_INVALID"
+                )
+            semantic = str(aggregate_binding.get("semantic_digest"))
+            if semantic in expiry_aggregates:
+                raise V32ProspectiveRuntimeError(
+                    "V32_RUNTIME_OUTCOME_AUDIT_RECEIPT_SET_INVALID"
+                )
+            expiry_aggregates[semantic] = (aggregate, aggregate_binding)
+    sealed_sources = []
+    sealed_expiry_aggregates: set[str] = set()
+    for material in sorted(
+        matching,
+        key=lambda row: _OUTCOME_HORIZON_ORDER[str(row["receipt"]["horizon"])],
+    ):
+        binding = material["receipt_binding"]
+        binding_kind = binding.get("binding_kind")
+        aggregate_member = binding_kind in {
+            "EXPIRY_AGGREGATE_MEMBER",
+            "EXPIRY_AGGREGATE_MEMBER_REF",
         }
-        for material in sorted(
-            matching,
-            key=lambda row: _OUTCOME_HORIZON_ORDER[
-                str(row["receipt"]["horizon"])
-            ],
+        if aggregate_member:
+            if binding_kind == "EXPIRY_AGGREGATE_MEMBER":
+                aggregate = binding.get("aggregate_document")
+                aggregate_binding = binding.get("aggregate_binding")
+                aggregate_semantic = str(
+                    aggregate_binding.get("semantic_digest")
+                    if isinstance(aggregate_binding, Mapping)
+                    else ""
+                )
+            else:
+                aggregate_semantic = str(
+                    binding.get("aggregate_semantic_digest")
+                )
+                aggregate, aggregate_binding = expiry_aggregates.get(
+                    aggregate_semantic, (None, None)
+                )
+            if (
+                not aggregate_semantic
+                or not isinstance(aggregate, Mapping)
+                or not isinstance(aggregate_binding, Mapping)
+            ):
+                raise V32ProspectiveRuntimeError(
+                    "V32_RUNTIME_OUTCOME_AUDIT_RECEIPT_SET_INVALID"
+                )
+            if aggregate_semantic in sealed_expiry_aggregates:
+                continue
+            sealed_expiry_aggregates.add(aggregate_semantic)
+        sealed_sources.append(
+            {
+                "role": (
+                    "outcome_expiry_" if aggregate_member else "outcome_"
+                )
+                + str(material["receipt"]["horizon"]).lower(),
+                "document": deepcopy(
+                    dict(
+                        aggregate
+                        if aggregate_member
+                        else material["receipt"]
+                    )
+                ),
+                "binding": _public_binding(
+                    aggregate_binding if aggregate_member else binding
+                ),
+            }
         )
-    ]
     boundary_sealed_at = max(
         str(material["receipt"]["resolved_at"]) for material in matching
     )
@@ -1171,6 +1235,202 @@ def _deadline_fail_closed(
     }
 
 
+def _outcome_permit_expired_fail_closed(
+    *,
+    supervisor_store: V32ProspectiveSupervisorStorePort,
+    supervisor: Mapping[str, Any],
+    permit: Mapping[str, Any],
+    now: str,
+    expired_schedule_ids: Sequence[str],
+) -> Mapping[str, Any]:
+    evidence_digest = canonical_digest(
+        {
+            "schema_id": "theory_paper_v32_active_outcome_permit_expired_v1",
+            "run_id": supervisor["run_id"],
+            "permit_digest": permit[PERMIT_DIGEST_FIELD],
+            "expired_schedule_ids": sorted(expired_schedule_ids),
+            "observed_at": now,
+            "outcome_values_read": False,
+            "network_requests": 0,
+        }
+    )
+    failed = supervisor_store.fail_closed(
+        expected_checkpoint_digest=supervisor[CHECKPOINT_DIGEST_FIELD],
+        failure_lane="OUTCOME_LANE",
+        failure_code="OUTCOME_CLOCK_CONFLICT",
+        failure_summary=(
+            "active public outcome permit crossed a bound observation grace "
+            "deadline before capture"
+        ),
+        failure_evidence_digest=evidence_digest,
+        occurred_at=now,
+    )
+    return {
+        **_base_result(
+            run_id=str(supervisor["run_id"]), status="FAILED_CLOSED", now=now
+        ),
+        "boundary_kind": "SUPERVISOR_OUTCOME_DEADLINE_FAILED_CLOSED",
+        "high_level_boundaries_completed_this_wake": 1,
+        "durable_state_boundaries_this_wake": 1,
+        "outcome_values_read": False,
+        "network_requests": 0,
+        "expired_schedule_ids": sorted(expired_schedule_ids),
+        "permit_digest": permit[PERMIT_DIGEST_FIELD],
+        "supervisor_checkpoint_digest": failed[CHECKPOINT_DIGEST_FIELD],
+    }
+
+
+def _active_permit_integrity_fail_closed(
+    *,
+    supervisor_store: V32ProspectiveSupervisorStorePort,
+    supervisor: Mapping[str, Any],
+    now: str,
+    error: Exception,
+) -> Mapping[str, Any]:
+    outcome_lane = supervisor.get("status") == "OUTCOME_TICK_OPEN"
+    evidence_digest = canonical_digest(
+        {
+            "schema_id": "theory_paper_v32_active_permit_integrity_failure_v1",
+            "run_id": supervisor["run_id"],
+            "active_permit_digest": supervisor["active_permit_digest"],
+            "observed_at": now,
+            "failure_class": type(error).__name__,
+            "failure_message": str(error)[:512],
+            "outcome_values_read": False,
+            "network_requests": 0,
+        }
+    )
+    failed = supervisor_store.fail_closed(
+        expected_checkpoint_digest=supervisor[CHECKPOINT_DIGEST_FIELD],
+        failure_lane="OUTCOME_LANE" if outcome_lane else "ANALYSIS_LANE",
+        failure_code=(
+            "OUTCOME_SCHEMA_OR_DIGEST_INVALID"
+            if outcome_lane
+            else "ANALYSIS_SCHEMA_OR_DIGEST_INVALID"
+        ),
+        failure_summary="active permit or predecessor failed integrity replay",
+        failure_evidence_digest=evidence_digest,
+        occurred_at=now,
+    )
+    return {
+        **_base_result(
+            run_id=str(supervisor["run_id"]), status="FAILED_CLOSED", now=now
+        ),
+        "boundary_kind": "SUPERVISOR_ACTIVE_PERMIT_FAILED_CLOSED",
+        "high_level_boundaries_completed_this_wake": 1,
+        "durable_state_boundaries_this_wake": 1,
+        "outcome_values_read": False,
+        "network_requests": 0,
+        "supervisor_checkpoint_digest": failed[CHECKPOINT_DIGEST_FIELD],
+    }
+
+
+def _source_preparation_fail_closed(
+    *,
+    supervisor_store: V32ProspectiveSupervisorStorePort,
+    supervisor: Mapping[str, Any],
+    now: str,
+    failure_code: str,
+    error: Exception,
+) -> Mapping[str, Any]:
+    evidence_digest = canonical_digest(
+        {
+            "schema_id": "theory_paper_v32_source_preparation_failure_evidence_v1",
+            "run_id": supervisor["run_id"],
+            "cycle_index": supervisor["next_analysis_cycle_index"],
+            "observed_at": now,
+            "failure_class": type(error).__name__,
+            "failure_message": str(error)[:512],
+            "outcome_values_read": False,
+            "retry_allowed": False,
+        }
+    )
+    failed = supervisor_store.fail_closed(
+        expected_checkpoint_digest=supervisor[CHECKPOINT_DIGEST_FIELD],
+        failure_lane="SOURCE_LANE",
+        failure_code=failure_code,
+        failure_summary="pre-permit public source preparation failed closed",
+        failure_evidence_digest=evidence_digest,
+        occurred_at=now,
+    )
+    return {
+        **_base_result(
+            run_id=str(supervisor["run_id"]),
+            status="FAILED_CLOSED",
+            now=now,
+        ),
+        "boundary_kind": "SUPERVISOR_SOURCE_PREPARATION_FAILED_CLOSED",
+        "high_level_boundaries_completed_this_wake": 1,
+        "durable_state_boundaries_this_wake": 1,
+        "outcome_values_read": False,
+        "failure_code": failure_code,
+        "supervisor_checkpoint_digest": failed[CHECKPOINT_DIGEST_FIELD],
+    }
+
+
+def _source_preparation_supervisor_failure_code(error: Exception) -> str:
+    """Map stable typed error-code tokens without inspecting prose text."""
+
+    stable_code = (str(error).strip() or type(error).__name__).split(":", 1)[0]
+    tokens = set(stable_code.split("_"))
+    if tokens & {"CLOCK", "TIME", "CHRONOLOGY", "FRESHNESS", "STALE", "PIT"}:
+        return "SOURCE_CLOCK_OR_PIT_INVALID"
+    return "SOURCE_SCHEMA_OR_DIGEST_INVALID"
+
+
+def _verify_prepared_source_projection(
+    document: Mapping[str, Any],
+    *,
+    run_id: str,
+    cycle_index: int,
+    observed_at: str,
+) -> Mapping[str, Any]:
+    fields = {
+        "run_id",
+        "cycle_index",
+        "source_cutoff_at",
+        "admitted_at",
+        "replayed_at",
+        "source_qualification_digest",
+        "source_admission_digest",
+        "durable_source_replay_receipt_digest",
+    }
+    if not isinstance(document, Mapping) or set(document) != fields:
+        raise V32ProspectiveRuntimeError(
+            "V32_RUNTIME_PREPARED_SOURCE_PROJECTION_INVALID"
+        )
+    if document.get("run_id") != run_id or document.get("cycle_index") != cycle_index:
+        raise V32ProspectiveRuntimeError(
+            "V32_RUNTIME_PREPARED_SOURCE_SCOPE_INVALID"
+        )
+    for name in (
+        "source_qualification_digest",
+        "source_admission_digest",
+        "durable_source_replay_receipt_digest",
+    ):
+        _digest(document.get(name), "V32_RUNTIME_PREPARED_SOURCE_DIGEST_INVALID")
+    cutoff = _moment(
+        document["source_cutoff_at"],
+        "V32_RUNTIME_PREPARED_SOURCE_TIME_INVALID",
+    )
+    admitted = _moment(
+        document["admitted_at"], "V32_RUNTIME_PREPARED_SOURCE_TIME_INVALID"
+    )
+    replayed = _moment(
+        document["replayed_at"], "V32_RUNTIME_PREPARED_SOURCE_TIME_INVALID"
+    )
+    observed = _moment(observed_at, "V32_RUNTIME_CLOCK_INVALID")
+    if not cutoff <= admitted <= replayed <= observed:
+        raise V32ProspectiveRuntimeError(
+            "V32_RUNTIME_PREPARED_SOURCE_TIME_INVALID"
+        )
+    if observed - cutoff > timedelta(seconds=MAX_SOURCE_AGE_SECONDS):
+        raise V32ProspectiveRuntimeError(
+            "V32_RUNTIME_PREPARED_SOURCE_STALE_BEFORE_PERMIT"
+        )
+    return deepcopy(dict(document))
+
+
 def route_v32_prospective_wake_v1(
     *,
     supervisor_store: V32ProspectiveSupervisorStorePort,
@@ -1197,10 +1457,6 @@ def route_v32_prospective_wake_v1(
         verify_v32_cycle_audit_policy_v1(cycle_audit_policy)
         supervisor = supervisor_store.load_checkpoint(run_id=run_id)
         verify_v32_tick_supervisor_checkpoint(supervisor)
-        schedule_sets = outcome_store.load_schedule_sets(run_id=run_id)
-        by_digest, by_id = _schedule_registry(
-            run_id=run_id, schedule_sets=schedule_sets
-        )
     except (TypeError, ValueError) as exc:
         if isinstance(exc, V32ProspectiveRuntimeError):
             raise
@@ -1211,6 +1467,48 @@ def route_v32_prospective_wake_v1(
         raise V32ProspectiveRuntimeError("V32_RUNTIME_AUDIT_SCOPE_INVALID")
     if supervisor.get("run_id") != run_id:
         raise V32ProspectiveRuntimeError("V32_RUNTIME_RUN_MISMATCH")
+    # A terminal failure must remain observable even when the lower outcome
+    # registry that caused it is still corrupt.  No terminal replay needs or
+    # is allowed to re-open that registry.
+    if supervisor["status"] == "FAILED_CLOSED":
+        result = {
+            **_base_result(
+                run_id=run_id, status=supervisor["status"], now=now
+            ),
+            "boundary_kind": "NO_MUTATION_TERMINAL_STATE",
+            "high_level_boundaries_completed_this_wake": 0,
+            "durable_state_boundaries_this_wake": 0,
+            "outcome_values_read": False,
+            "network_requests": 0,
+            "supervisor_checkpoint_digest": supervisor[
+                CHECKPOINT_DIGEST_FIELD
+            ],
+        }
+        return _with_alert(
+            result, run_id=run_id, alert_port=supervisor_alert_port
+        )
+    try:
+        schedule_sets = outcome_store.load_schedule_sets(run_id=run_id)
+        by_digest, by_id = _schedule_registry(
+            run_id=run_id, schedule_sets=schedule_sets
+        )
+    except (TypeError, ValueError) as exc:
+        if supervisor.get("active_permit_digest") is not None:
+            return _with_alert(
+                _active_permit_integrity_fail_closed(
+                    supervisor_store=supervisor_store,
+                    supervisor=supervisor,
+                    now=now,
+                    error=exc,
+                ),
+                run_id=run_id,
+                alert_port=supervisor_alert_port,
+            )
+        if isinstance(exc, V32ProspectiveRuntimeError):
+            raise
+        raise V32ProspectiveRuntimeError(
+            "V32_RUNTIME_STATE_LOAD_INVALID"
+        ) from exc
     if (
         supervisor["accepted_analysis_cycles"] == 0
         and revision_store.load_audit_bundle(
@@ -1223,33 +1521,43 @@ def route_v32_prospective_wake_v1(
         raise V32ProspectiveRuntimeError(
             "V32_RUNTIME_QUALIFICATION_AUDIT_REQUIRED_BEFORE_ANALYSIS"
         )
-    if supervisor["status"] == "FAILED_CLOSED":
-        result = {
-            **_base_result(
-                run_id=run_id, status=supervisor["status"], now=now
-            ),
-            "boundary_kind": "NO_MUTATION_TERMINAL_STATE",
-            "high_level_boundaries_completed_this_wake": 0,
-            "durable_state_boundaries_this_wake": 0,
-            "supervisor_checkpoint_digest": supervisor[
-                CHECKPOINT_DIGEST_FIELD
-            ],
-        }
-        return _with_alert(
-            result, run_id=run_id, alert_port=supervisor_alert_port
-        )
-
     active_permit: Mapping[str, Any] | None = None
     if supervisor["active_permit_digest"] is not None:
-        active_permit = supervisor_store.load_permit(
-            run_id=run_id,
-            permit_digest=supervisor["active_permit_digest"],
+        try:
+            active_permit = supervisor_store.load_permit(
+                run_id=run_id,
+                permit_digest=supervisor["active_permit_digest"],
+            )
+        except Exception as exc:
+            return _with_alert(
+                _active_permit_integrity_fail_closed(
+                    supervisor_store=supervisor_store,
+                    supervisor=supervisor,
+                    now=now,
+                    error=exc,
+                ),
+                run_id=run_id,
+                alert_port=supervisor_alert_port,
+            )
+    try:
+        bound_schedule_sets = _bound_schedule_sets(
+            checkpoint=supervisor,
+            permit=active_permit,
+            by_digest=by_digest,
         )
-    bound_schedule_sets = _bound_schedule_sets(
-        checkpoint=supervisor,
-        permit=active_permit,
-        by_digest=by_digest,
-    )
+    except (KeyError, TypeError, ValueError) as exc:
+        if active_permit is None:
+            raise
+        return _with_alert(
+            _active_permit_integrity_fail_closed(
+                supervisor_store=supervisor_store,
+                supervisor=supervisor,
+                now=now,
+                error=exc,
+            ),
+            run_id=run_id,
+            alert_port=supervisor_alert_port,
+        )
     active_analysis_window: Mapping[str, Any] | None = None
     if active_permit is not None:
         try:
@@ -1274,14 +1582,20 @@ def route_v32_prospective_wake_v1(
                     active_analysis_window["bound_schedule_sets"]
                 )
             else:
-                tick_attempt = build_v32_outcome_tick_attempt(
-                    run_id=run_id,
-                    tick_index=active_permit["outcome_tick_index"],
-                    planned_tick_at=active_permit[
-                        "planned_outcome_tick_at"
-                    ],
-                    reserved_at=active_permit["issued_at"],
-                )
+                tick_attempt = None
+                if active_permit.get("permit_kind") == "OUTCOME_TICK":
+                    tick_attempt = build_v32_outcome_tick_attempt(
+                        run_id=run_id,
+                        tick_index=active_permit["outcome_tick_index"],
+                        planned_tick_at=active_permit[
+                            "planned_outcome_tick_at"
+                        ],
+                        reserved_at=active_permit["issued_at"],
+                    )
+                elif active_permit.get("permit_kind") != "OUTCOME_WINDOW_EXPIRY":
+                    raise V32ProspectiveRuntimeError(
+                        "V32_RUNTIME_ACTIVE_PERMIT_INVALID"
+                    )
                 verify_v32_tick_supervisor_permit(
                     active_permit,
                     checkpoint=predecessor,
@@ -1289,11 +1603,16 @@ def route_v32_prospective_wake_v1(
                     tick_attempt=tick_attempt,
                 )
         except (KeyError, TypeError, ValueError) as exc:
-            if isinstance(exc, V32ProspectiveRuntimeError):
-                raise
-            raise V32ProspectiveRuntimeError(
-                "V32_RUNTIME_ACTIVE_PERMIT_INVALID"
-            ) from exc
+            return _with_alert(
+                _active_permit_integrity_fail_closed(
+                    supervisor_store=supervisor_store,
+                    supervisor=supervisor,
+                    now=now,
+                    error=exc,
+                ),
+                run_id=run_id,
+                alert_port=supervisor_alert_port,
+            )
 
     # Active permits are a non-preemptible recovery invariant.  Outcome
     # deadlines bound that privilege so an Agent wait cannot silently consume
@@ -1320,6 +1639,28 @@ def route_v32_prospective_wake_v1(
             }
         )
         if lane == "OUTCOME":
+            if active_permit.get("permit_kind") == "OUTCOME_TICK":
+                expired_schedule_ids = [
+                    schedule_id
+                    for schedule_id in active_permit["due_schedule_ids"]
+                    if _moment(now, "V32_RUNTIME_CLOCK_INVALID")
+                    > _moment(
+                        by_id[schedule_id]["expires_at"],
+                        "V32_RUNTIME_OUTCOME_EXPIRY_INVALID",
+                    )
+                ]
+                if expired_schedule_ids:
+                    return _with_alert(
+                        _outcome_permit_expired_fail_closed(
+                            supervisor_store=supervisor_store,
+                            supervisor=supervisor,
+                            permit=active_permit,
+                            now=now,
+                            expired_schedule_ids=expired_schedule_ids,
+                        ),
+                        run_id=run_id,
+                        alert_port=supervisor_alert_port,
+                    )
             result = wake_runner(
                 supervisor_store=supervisor_store,
                 run_id=run_id,
@@ -1735,13 +2076,165 @@ def route_v32_prospective_wake_v1(
         seconds=ANALYSIS_INTERVAL_SECONDS
     )
     if supervisor["status"] == "READY" and cadence_ready:
+        cycle_index = supervisor["next_analysis_cycle_index"]
+        load_prepared = getattr(
+            analysis_port, "load_durable_prepared_source", None
+        )
+        prepare_source = getattr(analysis_port, "prepare_cycle_source", None)
+        if not callable(load_prepared) or not callable(prepare_source):
+            error = V32ProspectiveRuntimeError(
+                "V32_RUNTIME_SOURCE_PREPARATION_PORT_INVALID"
+            )
+            result = _source_preparation_fail_closed(
+                supervisor_store=supervisor_store,
+                supervisor=supervisor,
+                now=now,
+                failure_code="SOURCE_SCHEMA_OR_DIGEST_INVALID",
+                error=error,
+            )
+            return _with_alert(
+                result, run_id=run_id, alert_port=supervisor_alert_port
+            )
+        try:
+            prepared = load_prepared(
+                run_id=run_id,
+                cycle_index=cycle_index,
+                supervisor_checkpoint=deepcopy(supervisor),
+            )
+            if prepared is None:
+                source_result = prepare_source(
+                    run_id=run_id,
+                    cycle_index=cycle_index,
+                    supervisor_checkpoint=deepcopy(supervisor),
+                )
+                if (
+                    not isinstance(source_result, Mapping)
+                    or source_result.get("state_changed") is not True
+                    or source_result.get("run_id") != run_id
+                    or source_result.get("cycle_index") != cycle_index
+                    or source_result.get("preparation_status") != "SOURCE_READY"
+                    or isinstance(
+                        source_result.get("internal_append_only_substage_count"),
+                        bool,
+                    )
+                    or not isinstance(
+                        source_result.get("internal_append_only_substage_count"),
+                        int,
+                    )
+                    or not 1
+                    <= source_result["internal_append_only_substage_count"]
+                    <= 3
+                ):
+                    raise V32ProspectiveRuntimeError(
+                        "V32_RUNTIME_SOURCE_PREPARATION_RESULT_INVALID"
+                    )
+                substage_sequence = source_result.get(
+                    "internal_append_only_substages"
+                )
+                if (
+                    not isinstance(substage_sequence, list)
+                    or tuple(substage_sequence)
+                    not in {
+                        # A fresh preparation or one of its two legal
+                        # crash-prefix continuations.
+                        (
+                            "SOURCE_QUALIFICATION_SEALED",
+                            "SOURCE_ADMISSION_SEALED",
+                            "SOURCE_REPLAY_SEALED",
+                        ),
+                        (
+                            "SOURCE_ADMISSION_SEALED",
+                            "SOURCE_REPLAY_SEALED",
+                        ),
+                        ("SOURCE_REPLAY_SEALED",),
+                    }
+                    or len(substage_sequence)
+                    != source_result["internal_append_only_substage_count"]
+                ):
+                    raise V32ProspectiveRuntimeError(
+                        "V32_RUNTIME_SOURCE_PREPARATION_RESULT_INVALID"
+                    )
+                source_ready_at = _time(
+                    clock(), "V32_RUNTIME_CLOCK_INVALID"
+                )
+                prepared = _verify_prepared_source_projection(
+                    {
+                        key: source_result[key]
+                        for key in {
+                            "run_id",
+                            "cycle_index",
+                            "source_cutoff_at",
+                            "admitted_at",
+                            "replayed_at",
+                            "source_qualification_digest",
+                            "source_admission_digest",
+                            "durable_source_replay_receipt_digest",
+                        }
+                    },
+                    run_id=run_id,
+                    cycle_index=cycle_index,
+                    observed_at=source_ready_at,
+                )
+                result = {
+                    **_base_result(
+                        run_id=run_id,
+                        status="SOURCE_READY",
+                        now=source_ready_at,
+                    ),
+                    "boundary_kind": "SOURCE_PREPARATION_COMPLETED",
+                    "high_level_boundaries_completed_this_wake": 1,
+                    "durable_state_boundaries_this_wake": 1,
+                    "outcome_values_read": False,
+                    "cycle_index": cycle_index,
+                    "source_preparation_status": source_result[
+                        "preparation_status"
+                    ],
+                    "source_cutoff_at": source_result.get(
+                        "source_cutoff_at"
+                    ),
+                    "durable_transition_digest": source_result.get(
+                        "durable_transition_digest"
+                    ),
+                    "internal_append_only_substage_count": source_result[
+                        "internal_append_only_substage_count"
+                    ],
+                    "internal_append_only_substages": list(
+                        source_result["internal_append_only_substages"]
+                    ),
+                    "next_due_at": next_due_at,
+                }
+                return _with_alert(
+                    result,
+                    run_id=run_id,
+                    alert_port=supervisor_alert_port,
+                )
+            prepared = _verify_prepared_source_projection(
+                prepared,
+                run_id=run_id,
+                cycle_index=cycle_index,
+                observed_at=now,
+            )
+        except Exception as exc:
+            failure_code = _source_preparation_supervisor_failure_code(exc)
+            result = _source_preparation_fail_closed(
+                supervisor_store=supervisor_store,
+                supervisor=supervisor,
+                now=now,
+                failure_code=failure_code,
+                error=exc,
+            )
+            return _with_alert(
+                result, run_id=run_id, alert_port=supervisor_alert_port
+            )
         result = wake_runner(
             supervisor_store=supervisor_store,
             run_id=run_id,
             lane_requests=[
                 {
                     "lane": "ANALYSIS",
-                    "analysis_decision_at": now,
+                    # Legacy field name: this is the verified source cutoff,
+                    # not admission/open/sealed decision time.
+                    "analysis_decision_at": prepared["source_cutoff_at"],
                     "issued_at": now,
                 }
             ],

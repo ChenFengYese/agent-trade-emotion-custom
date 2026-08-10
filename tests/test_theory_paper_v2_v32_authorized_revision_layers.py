@@ -11,16 +11,19 @@ from unittest import mock
 
 from trade_system.theory_paper_v2.application.v32_authorized_revision_orchestration import (
     CYCLE_REGISTRY_DIGEST_FIELD,
+    CYCLE_REGISTRY_SCHEMA_VERSION_V2,
     SUPPORT_BUNDLE_DIGEST_FIELD,
     V32AuthorizedRevisionOrchestrationError,
     build_v32_authorized_revision_cycle_registry_v1,
     build_v32_authorized_revision_support_bundle_v1,
+    build_v32_revision_input_state_v1,
     verify_v32_authorized_revision_cycle_registry_v1,
     verify_v32_authorized_revision_cycle_registry_receipt_v1,
     verify_v32_authorized_revision_support_bundle_v1,
 )
 from trade_system.theory_paper_v2.domain.contracts.canonical import (
     canonical_bytes,
+    canonical_digest,
     self_digest,
 )
 from trade_system.theory_paper_v2.domain.v32_context_compaction import (
@@ -333,6 +336,94 @@ class AuthorizedRevisionAggregateTests(unittest.TestCase):
                 environment_conformance=None,
                 recovery_traces=[],
             )
+
+    def test_v2_cycle_registry_requires_explicit_non_imputed_reader_state(self) -> None:
+        reader_binding = {
+            "reader_id": "TEST_LOCAL_REVISION_READER_V1",
+            "reader_version": "1.0.0",
+            "reader_kind": "LOCAL_EXPLICIT_NO_REVISION_INPUT",
+            "configuration_digest": canonical_digest(
+                {"revision_source_configured": False}
+            ),
+        }
+        input_state = build_v32_revision_input_state_v1(
+            run_id=RUN_ID,
+            cycle_index=1,
+            state="NO_REVISION_INPUT",
+            observed_at=T1,
+            reason="NO_LOCAL_REVISION_INPUT_SOURCE_CONFIGURED",
+            reader_binding=reader_binding,
+        )
+        inputs = {
+            "proposal_context": None,
+            "selection_context": None,
+            "unknown_tracks": [],
+            "data_gap_entries": [],
+            "manual_evidence_entries": [],
+            "environment_conformance": None,
+            "recovery_traces": [],
+            "revision_input_state": input_state,
+        }
+        registry = build_v32_authorized_revision_cycle_registry_v1(
+            registry_id="explicit-no-input-cycle-registry",
+            run_id=RUN_ID,
+            cycle_index=1,
+            created_at=T1,
+            **inputs,
+        )
+        self.assertEqual(
+            CYCLE_REGISTRY_SCHEMA_VERSION_V2, registry["schema_version"]
+        )
+        self.assertEqual("NO_REVISION_INPUT", registry["revision_input_state"]["state"])
+        self.assertFalse(registry["revision_input_state"]["zero_imputed"])
+        verify_v32_authorized_revision_cycle_registry_receipt_v1(registry)
+        verify_v32_authorized_revision_cycle_registry_v1(registry, **inputs)
+
+        unavailable = build_v32_revision_input_state_v1(
+            run_id=RUN_ID,
+            cycle_index=1,
+            state="UNKNOWN_READER_UNAVAILABLE",
+            observed_at=T1,
+            reason="REVISION_READER_CALL_FAILED",
+            reader_binding=reader_binding,
+        )
+        unavailable_inputs = {**inputs, "revision_input_state": unavailable}
+        unavailable_registry = build_v32_authorized_revision_cycle_registry_v1(
+            registry_id="unavailable-reader-cycle-registry",
+            run_id=RUN_ID,
+            cycle_index=1,
+            created_at=T1,
+            **unavailable_inputs,
+        )
+        verify_v32_authorized_revision_cycle_registry_v1(
+            unavailable_registry, **unavailable_inputs
+        )
+
+        present_without_material = build_v32_revision_input_state_v1(
+            run_id=RUN_ID,
+            cycle_index=1,
+            state="PRESENT",
+            observed_at=T1,
+            reason="READER_REPORTED_PRESENT",
+            reader_binding=reader_binding,
+        )
+        with self.assertRaises(V32AuthorizedRevisionOrchestrationError):
+            build_v32_authorized_revision_cycle_registry_v1(
+                registry_id="false-present-cycle-registry",
+                run_id=RUN_ID,
+                cycle_index=1,
+                created_at=T1,
+                **{**inputs, "revision_input_state": present_without_material},
+            )
+
+        forged = copy.deepcopy(registry)
+        forged["revision_input_state"]["zero_imputed"] = True
+        forged["revision_input_state"] = self_digest(
+            forged["revision_input_state"], "revision_input_state_digest"
+        )
+        forged = self_digest(forged, CYCLE_REGISTRY_DIGEST_FIELD)
+        with self.assertRaises(V32AuthorizedRevisionOrchestrationError):
+            verify_v32_authorized_revision_cycle_registry_receipt_v1(forged)
 
     def test_receipt_verifier_rejects_resigned_nested_and_index_tamper(self) -> None:
         package = _context_package()

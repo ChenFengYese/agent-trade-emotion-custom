@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import hashlib
 from pathlib import Path, PurePosixPath
 import re
@@ -99,6 +99,7 @@ from ..domain.v32_cycle_source_admission import (
     ACTIVE_AUTHORITY_PROJECTION_DIGEST_FIELD,
     GOVERNING_AUTHORITY_DIGEST_FIELD,
     PIT_REGISTRY_DIGEST_FIELD,
+    MAX_SOURCE_AGE_SECONDS,
     SOURCE_ADMISSION_DIGEST_FIELD,
     cycle_source_admission_ref,
     verify_v32_active_authority_projection,
@@ -207,6 +208,7 @@ _COMPLETION_FIELDS = frozenset(
 _FAILURE_FIELDS = frozenset(
     {
         "permit_digest",
+        "failure_code",
         "failure_summary",
         "failure_evidence_digest",
         "occurred_at",
@@ -243,6 +245,7 @@ _REVISION_MATERIAL_FIELDS = frozenset(
         "manual_evidence_entries",
         "environment_conformance",
         "recovery_traces",
+        "revision_input_state",
     }
 )
 
@@ -356,6 +359,7 @@ class V32AnalysisMaterialPort(Protocol):
         permit: Mapping[str, Any],
         final_dynamic_action_plan: Mapping[str, Any],
         proposal_packet: Mapping[str, Any],
+        decision_sealed_at: str,
     ) -> Mapping[str, Any]: ...
 
 
@@ -382,6 +386,10 @@ def _time(value: Any, code: str) -> str:
     ) != text:
         raise V32LocalAnalysisLaneError(code)
     return text
+
+
+def _moment(value: Any, code: str) -> datetime:
+    return datetime.fromisoformat(_time(value, code).replace("Z", "+00:00"))
 
 
 def _physical(document: Mapping[str, Any]) -> str:
@@ -1016,6 +1024,303 @@ class LocalV32AnalysisLane:
                 raise
             return None
 
+    def _validate_source_preparation_head(
+        self,
+        *,
+        run_id: str,
+        cycle: int,
+        supervisor_checkpoint: Mapping[str, Any],
+    ) -> None:
+        """Bind pre-permit source work to the exact READY run heads."""
+
+        try:
+            verify_v32_tick_supervisor_checkpoint(supervisor_checkpoint)
+            dynamic = self._dynamic.load_checkpoint(run_id=run_id)
+            outcome = self._outcome.load_checkpoint(run_id=run_id)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise V32LocalAnalysisLaneError(
+                "V32_LOCAL_SOURCE_PREPARATION_HEAD_INVALID"
+            ) from exc
+        if (
+            supervisor_checkpoint.get("run_id") != run_id
+            or supervisor_checkpoint.get("status") != "READY"
+            or supervisor_checkpoint.get("active_permit_digest") is not None
+            or supervisor_checkpoint.get("next_analysis_cycle_index") != cycle
+            or dynamic.get("status") != "READY"
+            or dynamic.get("next_analysis_cycle_index") != cycle
+            or dynamic.get(RESEARCH_CHECKPOINT_DIGEST_FIELD)
+            != supervisor_checkpoint.get("current_research_checkpoint_digest")
+            or outcome.get("checkpoint_digest")
+            != supervisor_checkpoint.get("current_outcome_checkpoint_digest")
+            or self._authority.get("authorized_run_id") != run_id
+        ):
+            raise V32LocalAnalysisLaneError(
+                "V32_LOCAL_SOURCE_PREPARATION_HEAD_INVALID"
+            )
+
+    def _prior_source_context(
+        self,
+        *,
+        run_id: str,
+        cycle: int,
+        supervisor_checkpoint: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        if cycle == 1:
+            return {}
+        previous = verify_durable_v32_cycle_source_admission(
+            run_store=self._admitted_source,
+            run_id=run_id,
+            cycle_index=cycle - 1,
+            expected_authority_projection_digest=self._authority[
+                ACTIVE_AUTHORITY_PROJECTION_DIGEST_FIELD
+            ],
+            expected_governing_authority_digest=self._authority[
+                GOVERNING_AUTHORITY_DIGEST_FIELD
+            ],
+            expected_experiment_contract_digest=self._authority[
+                "experiment_contract_digest"
+            ],
+        )
+        previous_binding = previous["cycle_source_admission_binding"]
+        if (
+            previous_binding["semantic_digest"]
+            != supervisor_checkpoint.get("last_source_admission_digest")
+            or previous_binding["physical_sha256"]
+            != supervisor_checkpoint.get(
+                "last_source_admission_physical_sha256"
+            )
+        ):
+            raise V32LocalAnalysisLaneError(
+                "V32_LOCAL_SOURCE_PREPARATION_PRIOR_BINDING_MISMATCH"
+            )
+        return {
+            "previous_cycle_source_admission_binding": previous_binding,
+            "prior_snapshot_binding": previous["current_snapshot_binding"],
+            "prior_open_interest_datum_digest": previous[
+                "current_open_interest_datum_digest"
+            ],
+            "prior_open_interest_status": previous[
+                "current_open_interest_status"
+            ],
+            "prior_open_interest_zero_imputed": False,
+        }
+
+    def _load_prepared_source_unlocked(
+        self, *, run_id: str, cycle: int
+    ) -> Mapping[str, Any] | None:
+        qualification = self._qualified_source(run_id=run_id, cycle=cycle)
+        admission = self._admission(run_id=run_id, cycle=cycle)
+        replay = self._source_replay(run_id=run_id, cycle=cycle)
+        present = tuple(
+            item is not None for item in (qualification, admission, replay)
+        )
+        if present != (True, True, True):
+            if present in {
+                (False, False, False),
+                (True, False, False),
+                (True, True, False),
+            }:
+                return None
+            raise V32LocalAnalysisLaneError(
+                "V32_LOCAL_SOURCE_PREPARATION_PREFIX_INVALID"
+            )
+        assert qualification is not None and admission is not None and replay is not None
+        admission_document = admission["cycle_source_admission"]
+        replay_document = replay["durable_source_replay_receipt"]
+        cutoff = qualification.formal_qualification["decision_time"]
+        if (
+            admission_document.get("decision_time") != cutoff
+            or admission_document.get("source_cutoff_at", cutoff) != cutoff
+            or replay_document.get("run_id") != run_id
+            or replay_document.get("cycle_index") != cycle
+        ):
+            raise V32LocalAnalysisLaneError(
+                "V32_LOCAL_SOURCE_PREPARATION_BINDING_INVALID"
+            )
+        return {
+            "run_id": run_id,
+            "cycle_index": cycle,
+            "source_cutoff_at": cutoff,
+            "admitted_at": admission_document["admitted_at"],
+            "replayed_at": replay_document["replayed_at"],
+            "source_qualification_digest": qualification.formal_qualification[
+                "formal_source_qualification_digest"
+            ],
+            "source_admission_digest": admission_document[
+                SOURCE_ADMISSION_DIGEST_FIELD
+            ],
+            "durable_source_replay_receipt_digest": replay_document[
+                SOURCE_REPLAY_DIGEST_FIELD
+            ],
+            "qualification": qualification,
+            "admission": admission,
+            "replay": replay,
+        }
+
+    def load_durable_prepared_source(
+        self,
+        *,
+        run_id: str,
+        cycle_index: int,
+        supervisor_checkpoint: Mapping[str, Any],
+    ) -> Mapping[str, Any] | None:
+        """Read and fully replay a source prefix; never call a transport."""
+
+        cycle = cycle_index
+        if (
+            isinstance(cycle, bool)
+            or not isinstance(cycle, int)
+            or not 1 <= cycle <= 16
+        ):
+            raise V32LocalAnalysisLaneError(
+                "V32_LOCAL_SOURCE_PREPARATION_CYCLE_INVALID"
+            )
+        with self._lock():
+            self._validate_source_preparation_head(
+                run_id=run_id,
+                cycle=cycle,
+                supervisor_checkpoint=supervisor_checkpoint,
+            )
+            prepared = self._load_prepared_source_unlocked(
+                run_id=run_id, cycle=cycle
+            )
+            if prepared is None:
+                return None
+            return deepcopy(
+                {
+                    key: value
+                    for key, value in prepared.items()
+                    if key not in {"qualification", "admission", "replay"}
+                }
+            )
+
+    def prepare_cycle_source(
+        self,
+        *,
+        run_id: str,
+        cycle_index: int,
+        supervisor_checkpoint: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Seal one SOURCE_READY boundary from a bounded write-once prefix.
+
+        Qualification, admission, and replay remain independently durable,
+        but they are advanced under one lane owner instead of consuming three
+        scheduler wakes.  A crash may leave only a legal prefix; the next call
+        resumes that exact prefix without repeating the public collection.
+        """
+
+        cycle = cycle_index
+        if (
+            isinstance(cycle, bool)
+            or not isinstance(cycle, int)
+            or not 1 <= cycle <= 16
+        ):
+            raise V32LocalAnalysisLaneError(
+                "V32_LOCAL_SOURCE_PREPARATION_CYCLE_INVALID"
+            )
+        context = {
+            "run_id": run_id,
+            "analysis_cycle_index": cycle,
+            "source_preparation": True,
+        }
+        with self._lock():
+            self._validate_source_preparation_head(
+                run_id=run_id,
+                cycle=cycle,
+                supervisor_checkpoint=supervisor_checkpoint,
+            )
+            prepared = self._load_prepared_source_unlocked(
+                run_id=run_id, cycle=cycle
+            )
+            if prepared is not None:
+                return {
+                    "preparation_status": "SOURCE_READY",
+                    "state_changed": False,
+                    "internal_append_only_substage_count": 0,
+                    "internal_append_only_substages": [],
+                    **{
+                        key: value
+                        for key, value in prepared.items()
+                        if key not in {"qualification", "admission", "replay"}
+                    },
+                }
+
+            completed_substages: list[str] = []
+            qualification = self._qualified_source(run_id=run_id, cycle=cycle)
+            if qualification is None:
+                qualification = self._collector.collect_and_qualify(
+                    qualification_id=self._qualification_id(
+                        run_id=run_id, cycle=cycle
+                    ),
+                    run_id=run_id,
+                    cycle_index=cycle,
+                    active_authority=self._authority,
+                )
+                completed_substages.append("SOURCE_QUALIFICATION_SEALED")
+
+            admission = self._admission(run_id=run_id, cycle=cycle)
+            if admission is None:
+                cutoff = qualification.formal_qualification["decision_time"]
+                admission = admit_fresh_v32_source_to_cycle(
+                    source_store=self._source,
+                    run_store=self._admitted_source,
+                    active_authority=self._authority,
+                    qualification_id=self._qualification_id(
+                        run_id=run_id, cycle=cycle
+                    ),
+                    run_id=run_id,
+                    cycle_index=cycle,
+                    decision_time=cutoff,
+                    admitted_at=self._timestamp("SOURCE_ADMITTED", context),
+                    **self._prior_source_context(
+                        run_id=run_id,
+                        cycle=cycle,
+                        supervisor_checkpoint=supervisor_checkpoint,
+                    ),
+                )
+                completed_substages.append("SOURCE_ADMISSION_SEALED")
+
+            replay = self._source_replay(run_id=run_id, cycle=cycle)
+            if replay is None:
+                replay = compose_and_persist_v32_durable_source_replay_receipt(
+                    public_evidence_verifier=self._public,
+                    source_store=self._source,
+                    run_store=self._admitted_source,
+                    active_authority=self._authority,
+                    qualification_id=self._qualification_id(
+                        run_id=run_id, cycle=cycle
+                    ),
+                    run_id=run_id,
+                    cycle_index=cycle,
+                    replayed_at=self._timestamp("SOURCE_REPLAYED", context),
+                )
+                completed_substages.append("SOURCE_REPLAY_SEALED")
+
+            prepared = self._load_prepared_source_unlocked(
+                run_id=run_id, cycle=cycle
+            )
+            if prepared is None or not completed_substages:
+                raise V32LocalAnalysisLaneError(
+                    "V32_LOCAL_SOURCE_PREPARATION_STATE_INVALID"
+                )
+            projection = {
+                key: value
+                for key, value in prepared.items()
+                if key not in {"qualification", "admission", "replay"}
+            }
+            return {
+                "preparation_status": "SOURCE_READY",
+                "state_changed": True,
+                "internal_append_only_substage_count": len(
+                    completed_substages
+                ),
+                "internal_append_only_substages": completed_substages,
+                "durable_transition_digest": projection[
+                    "durable_source_replay_receipt_digest"
+                ],
+                **projection,
+            }
+
     def _previous(
         self, checkpoint: Mapping[str, Any], *, cycle: int
     ) -> tuple[dict[str, Mapping[str, Any] | None], dict[str, Mapping[str, Any] | None]]:
@@ -1262,7 +1567,8 @@ class LocalV32AnalysisLane:
                     "PENDING", accepted[RESEARCH_CHECKPOINT_DIGEST_FIELD]
                 )
 
-        # The Supervisor provenance is persisted before any external source call.
+        # Source qualification/admission/replay is sealed before the permit.
+        # The lane only attaches that verified prefix to the open research cycle.
         for role, document in (
             ("supervisor_checkpoint", before),
             ("supervisor_permit", permit),
@@ -1278,91 +1584,37 @@ class LocalV32AnalysisLane:
                     permit=permit,
                 )
 
-        qualification = self._qualified_source(run_id=run_id, cycle=cycle)
-        if qualification is None:
-            qualification = self._collector.collect_and_qualify(
-                qualification_id=self._qualification_id(run_id=run_id, cycle=cycle),
-                run_id=run_id,
-                cycle_index=cycle,
-                active_authority=self._authority,
+        prepared = self._load_prepared_source_unlocked(
+            run_id=run_id, cycle=cycle
+        )
+        if prepared is None:
+            raise V32LocalAnalysisLaneError(
+                "V32_LOCAL_ANALYSIS_PREPERMIT_SOURCE_REQUIRED"
             )
-            return self._advance(
-                "PENDING",
-                qualification.formal_qualification[
-                    "formal_source_qualification_digest"
-                ],
+        qualification = prepared["qualification"]
+        admission = prepared["admission"]
+        replay = prepared["replay"]
+        if (
+            prepared["source_cutoff_at"] != permit.get("analysis_decision_at")
+            or _moment(
+                prepared["admitted_at"],
+                "V32_LOCAL_ANALYSIS_SOURCE_TIME_INVALID",
             )
-
-        admission = self._admission(run_id=run_id, cycle=cycle)
-        if admission is None:
-            prior: dict[str, Any] = {}
-            if cycle > 1:
-                previous = verify_durable_v32_cycle_source_admission(
-                    run_store=self._admitted_source,
-                    run_id=run_id,
-                    cycle_index=cycle - 1,
-                    expected_authority_projection_digest=self._authority[
-                        ACTIVE_AUTHORITY_PROJECTION_DIGEST_FIELD
-                    ],
-                    expected_governing_authority_digest=self._authority[
-                        GOVERNING_AUTHORITY_DIGEST_FIELD
-                    ],
-                    expected_experiment_contract_digest=self._authority[
-                        "experiment_contract_digest"
-                    ],
-                )
-                previous_binding = previous["cycle_source_admission_binding"]
-                if (
-                    previous_binding["semantic_digest"]
-                    != permit.get("prior_source_admission_digest")
-                    or previous_binding["physical_sha256"]
-                    != permit.get("prior_source_admission_physical_sha256")
-                ):
-                    raise V32LocalAnalysisLaneError(
-                        "V32_LOCAL_ANALYSIS_PRIOR_SOURCE_PERMIT_MISMATCH"
-                    )
-                prior = {
-                    "previous_cycle_source_admission_binding": previous_binding,
-                    "prior_snapshot_binding": previous["current_snapshot_binding"],
-                    "prior_open_interest_datum_digest": previous[
-                        "current_open_interest_datum_digest"
-                    ],
-                    "prior_open_interest_status": previous[
-                        "current_open_interest_status"
-                    ],
-                    "prior_open_interest_zero_imputed": False,
-                }
-            admission = admit_fresh_v32_source_to_cycle(
-                source_store=self._source,
-                run_store=self._admitted_source,
-                active_authority=self._authority,
-                qualification_id=self._qualification_id(run_id=run_id, cycle=cycle),
-                run_id=run_id,
-                cycle_index=cycle,
-                decision_time=permit["analysis_decision_at"],
-                admitted_at=permit["analysis_decision_at"],
-                **prior,
+            > _moment(
+                prepared["replayed_at"],
+                "V32_LOCAL_ANALYSIS_SOURCE_TIME_INVALID",
             )
-            return self._advance(
-                "PENDING",
-                admission["cycle_source_admission"][SOURCE_ADMISSION_DIGEST_FIELD],
+            or _moment(
+                prepared["replayed_at"],
+                "V32_LOCAL_ANALYSIS_SOURCE_TIME_INVALID",
             )
-
-        replay = self._source_replay(run_id=run_id, cycle=cycle)
-        if replay is None:
-            replay = compose_and_persist_v32_durable_source_replay_receipt(
-                public_evidence_verifier=self._public,
-                source_store=self._source,
-                run_store=self._admitted_source,
-                active_authority=self._authority,
-                qualification_id=self._qualification_id(run_id=run_id, cycle=cycle),
-                run_id=run_id,
-                cycle_index=cycle,
-                replayed_at=permit["issued_at"],
+            > _moment(
+                permit["issued_at"],
+                "V32_LOCAL_ANALYSIS_SOURCE_TIME_INVALID",
             )
-            return self._advance(
-                "PENDING",
-                replay["durable_source_replay_receipt"][SOURCE_REPLAY_DIGEST_FIELD],
+        ):
+            raise V32LocalAnalysisLaneError(
+                "V32_LOCAL_ANALYSIS_PREPERMIT_SOURCE_BINDING_INVALID"
             )
 
         source_roles = (
@@ -2032,6 +2284,9 @@ class LocalV32AnalysisLane:
                     "environment_conformance"
                 ],
                 recovery_traces=revision_material["recovery_traces"],
+                revision_input_state=revision_material[
+                    "revision_input_state"
+                ],
             )
             return self._persist_and_return(
                 run_id=run_id,
@@ -2042,17 +2297,40 @@ class LocalV32AnalysisLane:
             )
         schedule = self._document(dynamic, cycle=cycle, role="outcome_schedule")
         if schedule is None:
+            sealed_selection_receipt = self._document(
+                dynamic, cycle=cycle, role="selection_compile_receipt"
+            )
+            if sealed_selection_receipt is None:
+                raise V32LocalAnalysisLaneError(
+                    "V32_LOCAL_ANALYSIS_SELECTION_RECEIPT_REQUIRED"
+                )
+            decision_sealed_at = sealed_selection_receipt["compiled_at"]
+            if (
+                _moment(
+                    decision_sealed_at,
+                    "V32_LOCAL_ANALYSIS_DECISION_SEALED_TIME_INVALID",
+                )
+                - _moment(
+                    prepared["source_cutoff_at"],
+                    "V32_LOCAL_ANALYSIS_DECISION_SEALED_TIME_INVALID",
+                )
+                > timedelta(seconds=MAX_SOURCE_AGE_SECONDS)
+            ):
+                raise V32LocalAnalysisLaneError(
+                    "V32_LOCAL_ANALYSIS_SOURCE_STALE_AFTER_AGENT"
+                )
             schedule = self._material.build_outcome_schedule_set(
                 permit=permit,
                 final_dynamic_action_plan=plan,
                 proposal_packet=proposal_packet,
+                decision_sealed_at=decision_sealed_at,
             )
             verify_v32_outcome_schedule_set(schedule)
             if (
                 schedule.get("run_id") != run_id
                 or schedule.get("cycle_index") != cycle
                 or schedule.get("decision_time")
-                != permit.get("analysis_decision_at")
+                != decision_sealed_at
                 or schedule.get("sealed_decision_digest")
                 != plan[ACTION_PLAN_DIGEST_FIELD]
             ):
@@ -2378,6 +2656,20 @@ class LocalV32AnalysisLane:
             ],
             "completed_at": self._timestamp("ANALYSIS_COMPLETION_SEALED", permit),
         }
+        source_schema_version = documents["cycle_source_admission"].get(
+            "schema_version"
+        )
+        if source_schema_version == "2.0.0":
+            completion.update(
+                {
+                    "source_admission_schema_version": source_schema_version,
+                    "decision_sealed_at": selection_receipt["compiled_at"],
+                }
+            )
+        elif source_schema_version != "1.0.0":
+            raise V32LocalAnalysisLaneError(
+                "V32_LOCAL_ANALYSIS_SOURCE_ADMISSION_SCHEMA_INVALID"
+            )
         return {
             "permit_digest": permit_digest,
             "analysis_acceptance_digest": completion["accepted_state_digest"],
@@ -2424,6 +2716,7 @@ class LocalV32AnalysisLane:
         if failure_path.exists():
             evidence = self._canonical_file(failure_path)
         else:
+            occurred_at = self._timestamp("ANALYSIS_FAILURE_SEALED", permit)
             try:
                 research = self._dynamic.load_checkpoint(run_id=run_id)
                 research_digest = research[RESEARCH_CHECKPOINT_DIGEST_FIELD]
@@ -2455,7 +2748,7 @@ class LocalV32AnalysisLane:
                     "research_checkpoint_digest": research_digest,
                     "outcome_checkpoint_digest": outcome_digest,
                     "mailbox_checkpoint_digest": mailbox_digest,
-                    "occurred_at": permit["issued_at"],
+                    "occurred_at": occurred_at,
                     "retry_allowed": False,
                     "resume_allowed": False,
                     "source_scope": SOURCE_SCOPE,
@@ -2480,7 +2773,7 @@ class LocalV32AnalysisLane:
                         failure_evidence_digest=evidence[
                             FAILURE_EVIDENCE_DIGEST_FIELD
                         ],
-                        failed_at=permit["issued_at"],
+                        failed_at=occurred_at,
                     )
                 except Exception:
                     # The independent lane evidence remains terminal even when
@@ -2497,7 +2790,18 @@ class LocalV32AnalysisLane:
             )
         envelope = {
             "permit_digest": permit_digest,
-            "failure_summary": "V3.2 local analysis lane permanently failed closed",
+            "failure_code": (
+                "SOURCE_STALE_AFTER_AGENT"
+                if evidence["failure_message"]
+                == "V32_LOCAL_ANALYSIS_SOURCE_STALE_AFTER_AGENT"
+                else "COMMIT_STATE_CONFLICT"
+            ),
+            "failure_summary": (
+                "SOURCE_STALE_AFTER_AGENT"
+                if evidence["failure_message"]
+                == "V32_LOCAL_ANALYSIS_SOURCE_STALE_AFTER_AGENT"
+                else "V3.2 local analysis lane permanently failed closed"
+            ),
             "failure_evidence_digest": evidence[FAILURE_EVIDENCE_DIGEST_FIELD],
             "occurred_at": evidence["occurred_at"],
         }
@@ -2632,6 +2936,13 @@ class LocalV32AnalysisLane:
                 != durable["failure_evidence_digest"]
                 or durable["permit_digest"] != permit_digest
                 or durable["occurred_at"] != evidence["occurred_at"]
+                or durable.get("failure_code")
+                != (
+                    "SOURCE_STALE_AFTER_AGENT"
+                    if evidence["failure_message"]
+                    == "V32_LOCAL_ANALYSIS_SOURCE_STALE_AFTER_AGENT"
+                    else "COMMIT_STATE_CONFLICT"
+                )
                 or evidence["retry_allowed"] is not False
                 or evidence["resume_allowed"] is not False
             ):

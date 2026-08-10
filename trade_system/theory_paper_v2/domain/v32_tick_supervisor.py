@@ -31,12 +31,21 @@ from .v32_outcome_tick import (
     SCHEDULE_SET_DIGEST_FIELD,
     TICK_ATTEMPT_DIGEST_FIELD,
     build_v32_analysis_clock_view,
+    classify_v32_outcome_schedule_time,
     verify_v32_outcome_observation_tick,
     verify_v32_outcome_resolution_batch,
     verify_v32_outcome_resolution_batch_intent,
     verify_v32_outcome_schedule_set,
     verify_v32_outcome_tick_attempt,
     verify_v32_public_market_outcome_receipt,
+)
+from .v32_cycle_source_admission import (
+    LEGACY_SOURCE_ADMISSION_SCHEMA_VERSION,
+    SOURCE_ADMISSION_SCHEMA_VERSION,
+)
+from .v32_outcome_window_expiry import (
+    EXPIRY_TERMINAL_DIGEST_FIELD,
+    verify_v32_outcome_window_expiry_terminal,
 )
 
 
@@ -49,6 +58,9 @@ SCHEMA_VERSION = "1.0.0"
 CHECKPOINT_SCHEMA_ID = "theory_paper_v32_tick_supervisor_checkpoint_v1"
 CHECKPOINT_DIGEST_FIELD = "tick_supervisor_checkpoint_digest"
 PERMIT_SCHEMA_ID = "theory_paper_v32_tick_supervisor_permit_v1"
+EXPIRY_PERMIT_SCHEMA_ID = (
+    "theory_paper_v32_tick_supervisor_outcome_window_expiry_permit_v1"
+)
 PERMIT_DIGEST_FIELD = "tick_supervisor_permit_digest"
 FAILURE_SCHEMA_ID = "theory_paper_v32_tick_supervisor_failure_v1"
 FAILURE_DIGEST_FIELD = "tick_supervisor_failure_digest"
@@ -56,7 +68,7 @@ FAILURE_DIGEST_FIELD = "tick_supervisor_failure_digest"
 SOURCE_SCOPE = "PUBLIC_NON_ACCOUNT_ONLY"
 EXTERNAL_EXECUTION_AUTHORITY = "NONE_LOCAL_SIMULATION"
 
-TICK_KINDS = ("ANALYSIS_TICK", "OUTCOME_TICK")
+TICK_KINDS = ("ANALYSIS_TICK", "OUTCOME_TICK", "OUTCOME_WINDOW_EXPIRY")
 SUPERVISOR_STATUSES = (
     "READY",
     "ANALYSIS_TICK_OPEN",
@@ -83,6 +95,7 @@ FAILURE_CODES_BY_LANE = {
     "SOURCE_LANE": (
         "SOURCE_SCHEMA_OR_DIGEST_INVALID",
         "SOURCE_CLOCK_OR_PIT_INVALID",
+        "SOURCE_STALE_AFTER_AGENT",
     ),
     "ANALYSIS_LANE": (
         "ANALYSIS_CLOCK_CONFLICT",
@@ -659,7 +672,7 @@ def verify_v32_tick_supervisor_checkpoint(document: Mapping[str, Any]) -> str:
         expected_lanes["OUTCOME_LANE"] = "ACTIVE"
         valid = (
             terminal < scheduled
-            and active_kind == "OUTCOME_TICK"
+            and active_kind in {"OUTCOME_TICK", "OUTCOME_WINDOW_EXPIRY"}
             and lanes == expected_lanes
         )
     elif status == "OUTCOME_ONLY_TAIL":
@@ -769,6 +782,59 @@ def _schedule_partition(
     future = sorted(set(rows) - set(mature))
     mature_terminal = sorted(set(mature) & terminal)
     return mature_terminal, due, future, rows
+
+
+def _schedule_window_partition(
+    checkpoint: Mapping[str, Any],
+    schedule_sets: Sequence[Mapping[str, Any]],
+    *,
+    at: str,
+) -> tuple[list[str], list[str], list[str], list[str], dict[str, dict[str, Any]]]:
+    """Partition outstanding schedules by their fully verified grace window."""
+
+    rows = _schedule_registry(checkpoint, schedule_sets)
+    terminal = set(checkpoint["terminal_schedule_ids"])
+    mature_terminal: list[str] = []
+    due: list[str] = []
+    expired: list[str] = []
+    future: list[str] = []
+    for schedule_id, row in rows.items():
+        timing = classify_v32_outcome_schedule_time(row, now=at)
+        if schedule_id in terminal:
+            if timing != "FUTURE":
+                mature_terminal.append(schedule_id)
+            continue
+        if timing == "FUTURE":
+            future.append(schedule_id)
+        elif timing == "DUE":
+            due.append(schedule_id)
+        else:
+            expired.append(schedule_id)
+    return (
+        sorted(mature_terminal),
+        sorted(due),
+        sorted(expired),
+        sorted(future),
+        rows,
+    )
+
+
+def classify_v32_outcome_permit_mode(
+    *,
+    checkpoint: Mapping[str, Any],
+    schedule_sets: Sequence[Mapping[str, Any]],
+    issued_at: str,
+) -> str:
+    """Select the only legal outcome mode after complete schedule validation."""
+
+    _, due, expired, _, _ = _schedule_window_partition(
+        checkpoint, schedule_sets, at=issued_at
+    )
+    if expired:
+        return "OUTCOME_WINDOW_EXPIRY"
+    if due:
+        return "OUTCOME_TICK"
+    raise V32TickSupervisorError("V32_OUTCOME_PERMIT_NO_DUE_SCHEDULES")
 
 
 def _permit_id(
@@ -903,30 +969,58 @@ def build_v32_outcome_tick_permit(
     *,
     checkpoint: Mapping[str, Any],
     schedule_sets: Sequence[Mapping[str, Any]],
-    tick_attempt: Mapping[str, Any],
+    tick_attempt: Mapping[str, Any] | None,
     issued_at: str,
 ) -> dict[str, Any]:
-    """Bind one public tick attempt to the exact mature outstanding schedule set."""
+    """Build either a public-tick permit or its zero-network expiry variant."""
 
     predecessor = verify_v32_tick_supervisor_checkpoint(checkpoint)
     if checkpoint["status"] not in {"READY", "OUTCOME_ONLY_TAIL"} or checkpoint["active_permit_digest"] is not None:
         raise V32TickSupervisorError("V32_OUTCOME_PERMIT_STATE_INVALID")
-    attempt_digest = verify_v32_outcome_tick_attempt(tick_attempt)
-    if (
-        tick_attempt.get("run_id") != checkpoint.get("run_id")
-        or tick_attempt.get("tick_index") != checkpoint.get("next_outcome_tick_index")
-    ):
-        raise V32TickSupervisorError("V32_OUTCOME_PERMIT_ATTEMPT_IDENTITY_INVALID")
     issued = _moment(issued_at, "V32_OUTCOME_PERMIT_TIME_INVALID")
-    reserved = _moment(tick_attempt["reserved_at"], "V32_OUTCOME_PERMIT_TIME_INVALID")
-    if issued < reserved or issued < _moment(checkpoint["updated_at"], "V32_OUTCOME_PERMIT_TIME_INVALID"):
+    if issued < _moment(
+        checkpoint["updated_at"], "V32_OUTCOME_PERMIT_TIME_INVALID"
+    ):
         raise V32TickSupervisorError("V32_OUTCOME_PERMIT_TIME_INVALID")
-    mature_terminal, due, future, rows = _schedule_partition(
-        checkpoint, schedule_sets, at=issued_at
-    )
-    if not due:
+    if tick_attempt is None:
+        mature_terminal, due, expired, future, rows = _schedule_window_partition(
+            checkpoint, schedule_sets, at=issued_at
+        )
+        if not expired:
+            raise V32TickSupervisorError("V32_EXPIRY_PERMIT_NO_EXPIRED_SCHEDULES")
+        kind = "OUTCOME_WINDOW_EXPIRY"
+        targets = expired
+        attempt_digest = None
+        planned_at = min(rows[schedule_id]["outcome_not_before"] for schedule_id in expired)
+        unhandled = sorted([*due, *future])
+        network_requests = 0
+    else:
+        # Preserve strict replay of the frozen v1 explicit-attempt permit.  The
+        # application router selects the successor before constructing an
+        # attempt whenever a verified schedule is already expired.
+        mature_terminal, due, future, rows = _schedule_partition(
+            checkpoint, schedule_sets, at=issued_at
+        )
+        attempt_digest = verify_v32_outcome_tick_attempt(tick_attempt)
+        if (
+            tick_attempt.get("run_id") != checkpoint.get("run_id")
+            or tick_attempt.get("tick_index")
+            != checkpoint.get("next_outcome_tick_index")
+            or issued < _moment(
+                tick_attempt["reserved_at"], "V32_OUTCOME_PERMIT_TIME_INVALID"
+            )
+        ):
+            raise V32TickSupervisorError(
+                "V32_OUTCOME_PERMIT_ATTEMPT_IDENTITY_INVALID"
+            )
+        kind = "OUTCOME_TICK"
+        targets = due
+        planned_at = tick_attempt["planned_tick_at"]
+        unhandled = future
+        network_requests = 1
+    if not targets:
         raise V32TickSupervisorError("V32_OUTCOME_PERMIT_NO_DUE_SCHEDULES")
-    due_digests = [rows[schedule_id]["schedule_digest"] for schedule_id in due]
+    due_digests = [rows[schedule_id]["schedule_digest"] for schedule_id in targets]
     tick_index = _positive(
         checkpoint["next_outcome_tick_index"],
         1_000_000,
@@ -934,21 +1028,25 @@ def build_v32_outcome_tick_permit(
     )
     permit_id = _permit_id(
         predecessor_digest=predecessor,
-        kind="OUTCOME_TICK",
+        kind=kind,
         analysis_cycle=None,
         outcome_tick=tick_index,
     )
     result = self_digest(
         {
-            "schema_id": PERMIT_SCHEMA_ID,
+            "schema_id": (
+                EXPIRY_PERMIT_SCHEMA_ID
+                if kind == "OUTCOME_WINDOW_EXPIRY"
+                else PERMIT_SCHEMA_ID
+            ),
             "schema_version": SCHEMA_VERSION,
             "permit_id": permit_id,
-            "permit_kind": "OUTCOME_TICK",
+            "permit_kind": kind,
             "run_id": checkpoint["run_id"],
             "analysis_cycle_index": None,
             "outcome_tick_index": tick_index,
             "analysis_decision_at": None,
-            "planned_outcome_tick_at": tick_attempt["planned_tick_at"],
+            "planned_outcome_tick_at": planned_at,
             "issued_at": _time(issued_at, "V32_OUTCOME_PERMIT_TIME_INVALID"),
             "supervisor_checkpoint_digest_before_permit": predecessor,
             "experiment_contract_digest": checkpoint["experiment_contract_digest"],
@@ -973,9 +1071,9 @@ def build_v32_outcome_tick_permit(
             "scheduled_schedule_ids": list(checkpoint["scheduled_schedule_ids"]),
             "terminal_schedule_ids": list(checkpoint["terminal_schedule_ids"]),
             "mature_terminal_schedule_ids": mature_terminal,
-            "due_schedule_ids": due,
+            "due_schedule_ids": targets,
             "due_schedule_digests": due_digests,
-            "future_schedule_ids": future,
+            "future_schedule_ids": unhandled,
             "tick_attempt_digest": attempt_digest,
             "opened_lane": "OUTCOME_LANE",
             "single_state_change_boundary": True,
@@ -983,7 +1081,7 @@ def build_v32_outcome_tick_permit(
             "future_outcomes_block_analysis": False,
             "agent_stage_attempt_limits": {"PROPOSAL": 0, "SELECTION": 0},
             "source_collection_transactions_allowed": 0,
-            "network_requests_allowed": 1,
+            "network_requests_allowed": network_requests,
             **_boundary(),
         },
         PERMIT_DIGEST_FIELD,
@@ -999,8 +1097,13 @@ def _validate_permit_intrinsic(document: Mapping[str, Any]) -> str:
         digest = verify_self_digest(document, PERMIT_DIGEST_FIELD)
     except (TypeError, ValueError) as exc:
         raise V32TickSupervisorError("V32_SUPERVISOR_PERMIT_DIGEST_INVALID") from exc
+    expected_schema = (
+        EXPIRY_PERMIT_SCHEMA_ID
+        if document.get("permit_kind") == "OUTCOME_WINDOW_EXPIRY"
+        else PERMIT_SCHEMA_ID
+    )
     if (
-        document.get("schema_id") != PERMIT_SCHEMA_ID
+        document.get("schema_id") != expected_schema
         or document.get("schema_version") != SCHEMA_VERSION
         or document.get("permit_kind") not in TICK_KINDS
         or document.get("single_state_change_boundary") is not True
@@ -1082,6 +1185,7 @@ def _validate_permit_intrinsic(document: Mapping[str, Any]) -> str:
         _time(document.get("analysis_decision_at"), "V32_SUPERVISOR_PERMIT_TIME_INVALID")
     else:
         tick_index = document.get("outcome_tick_index")
+        expiry = document["permit_kind"] == "OUTCOME_WINDOW_EXPIRY"
         valid = (
             document.get("opened_lane") == "OUTCOME_LANE"
             and document.get("analysis_cycle_index") is None
@@ -1090,21 +1194,22 @@ def _validate_permit_intrinsic(document: Mapping[str, Any]) -> str:
             and 1 <= tick_index <= 1_000_000
             and document.get("analysis_decision_at") is None
             and document.get("planned_outcome_tick_at") is not None
-            and document.get("tick_attempt_digest") is not None
+            and (document.get("tick_attempt_digest") is None) is expiry
             and bool(document.get("due_schedule_ids"))
             and document.get("agent_stage_attempt_limits")
             == {"PROPOSAL": 0, "SELECTION": 0}
             and document.get("source_collection_transactions_allowed") == 0
-            and document.get("network_requests_allowed") == 1
+            and document.get("network_requests_allowed") == (0 if expiry else 1)
         )
         _time(
             document.get("planned_outcome_tick_at"),
             "V32_SUPERVISOR_PERMIT_TIME_INVALID",
         )
-        _digest(
-            document.get("tick_attempt_digest"),
-            "V32_SUPERVISOR_PERMIT_ATTEMPT_INVALID",
-        )
+        if not expiry:
+            _digest(
+                document.get("tick_attempt_digest"),
+                "V32_SUPERVISOR_PERMIT_ATTEMPT_INVALID",
+            )
     if not valid:
         raise V32TickSupervisorError("V32_SUPERVISOR_PERMIT_KIND_INVALID")
     expected_id = _permit_id(
@@ -1142,8 +1247,10 @@ def verify_v32_tick_supervisor_permit(
             prior_dynamic_state_digest=document["prior_dynamic_state_digest"],
         )
     else:
-        if tick_attempt is None:
-            raise V32TickSupervisorError("V32_SUPERVISOR_PERMIT_ATTEMPT_REQUIRED")
+        if (document["permit_kind"] == "OUTCOME_TICK") != (
+            tick_attempt is not None
+        ):
+            raise V32TickSupervisorError("V32_SUPERVISOR_PERMIT_ATTEMPT_MISMATCH")
         rebuilt = build_v32_outcome_tick_permit(
             checkpoint=checkpoint,
             schedule_sets=schedule_sets,
@@ -1255,6 +1362,10 @@ def complete_v32_analysis_tick(
     new_timeframe_cache_digest: str,
     new_dynamic_state_digest: str,
     completed_at: str,
+    source_admission_schema_version: str = (
+        LEGACY_SOURCE_ADMISSION_SCHEMA_VERSION
+    ),
+    decision_sealed_at: str | None = None,
 ) -> dict[str, Any]:
     """Accept one analysis cycle and its exact three-schedule identity."""
 
@@ -1275,10 +1386,51 @@ def complete_v32_analysis_tick(
         set_digest = verify_v32_outcome_schedule_set(new_schedule_set)
     except (TypeError, ValueError) as exc:
         raise V32TickSupervisorError("V32_ANALYSIS_SCHEDULE_SET_INVALID") from exc
+    source_schema_version = _text(
+        source_admission_schema_version,
+        "V32_ANALYSIS_SOURCE_ADMISSION_SCHEMA_VERSION_INVALID",
+    )
+    if source_schema_version == LEGACY_SOURCE_ADMISSION_SCHEMA_VERSION:
+        if decision_sealed_at is not None:
+            raise V32TickSupervisorError(
+                "V32_ANALYSIS_DECISION_SEALED_TIME_INVALID"
+            )
+        effective_decision_at = permit["analysis_decision_at"]
+    elif source_schema_version == SOURCE_ADMISSION_SCHEMA_VERSION:
+        if decision_sealed_at is None:
+            raise V32TickSupervisorError(
+                "V32_ANALYSIS_DECISION_SEALED_TIME_INVALID"
+            )
+        effective_decision_at = _time(
+            decision_sealed_at,
+            "V32_ANALYSIS_DECISION_SEALED_TIME_INVALID",
+        )
+        if (
+            _moment(
+                effective_decision_at,
+                "V32_ANALYSIS_DECISION_SEALED_TIME_INVALID",
+            )
+            < _moment(
+                permit["issued_at"],
+                "V32_ANALYSIS_DECISION_SEALED_TIME_INVALID",
+            )
+            or _moment(
+                effective_decision_at,
+                "V32_ANALYSIS_DECISION_SEALED_TIME_INVALID",
+            )
+            > completed
+        ):
+            raise V32TickSupervisorError(
+                "V32_ANALYSIS_DECISION_SEALED_TIME_INVALID"
+            )
+    else:
+        raise V32TickSupervisorError(
+            "V32_ANALYSIS_SOURCE_ADMISSION_SCHEMA_VERSION_INVALID"
+        )
     if (
         new_schedule_set.get("run_id") != checkpoint["run_id"]
         or new_schedule_set.get("cycle_index") != cycle
-        or new_schedule_set.get("decision_time") != permit["analysis_decision_at"]
+        or new_schedule_set.get("decision_time") != effective_decision_at
         or len(new_schedule_set.get("schedules", ())) != 3
     ):
         raise V32TickSupervisorError("V32_ANALYSIS_SCHEDULE_SET_IDENTITY_INVALID")
@@ -1329,27 +1481,38 @@ def complete_v32_analysis_tick(
     dynamic_digest = _digest(
         new_dynamic_state_digest, "V32_ANALYSIS_DYNAMIC_STATE_DIGEST_INVALID"
     )
-    completion_binding_digest = canonical_digest(
-        {
-            "schema_id": "theory_paper_v32_analysis_completion_binding_v1",
-            "run_id": checkpoint["run_id"],
-            "cycle_index": cycle,
-            "analysis_decision_at": permit["analysis_decision_at"],
-            "source_admission_digest": source_digest,
-            "source_admission_physical_sha256": source_physical,
-            "proposal_lifecycle_digest": proposal_digest,
-            "selection_lifecycle_digest": selection_digest,
-            "final_action_plan_digest": action_plan_digest,
-            "commit_envelope_digest": commit_digest,
-            "shadow_decision_bundle_digest": shadow_digest,
-            "accepted_state_digest": accepted_digest,
-            "outcome_schedule_set_digest": set_digest,
-            "new_research_checkpoint_digest": research_digest,
-            "new_outcome_checkpoint_digest": outcome_digest,
-            "new_timeframe_cache_digest": cache_digest,
-            "new_dynamic_state_digest": dynamic_digest,
-        }
-    )
+    completion_binding = {
+        "schema_id": (
+            "theory_paper_v32_analysis_completion_binding_v1"
+            if source_schema_version == LEGACY_SOURCE_ADMISSION_SCHEMA_VERSION
+            else "theory_paper_v32_analysis_completion_binding_v2"
+        ),
+        "run_id": checkpoint["run_id"],
+        "cycle_index": cycle,
+        "analysis_decision_at": permit["analysis_decision_at"],
+        "source_admission_digest": source_digest,
+        "source_admission_physical_sha256": source_physical,
+        "proposal_lifecycle_digest": proposal_digest,
+        "selection_lifecycle_digest": selection_digest,
+        "final_action_plan_digest": action_plan_digest,
+        "commit_envelope_digest": commit_digest,
+        "shadow_decision_bundle_digest": shadow_digest,
+        "accepted_state_digest": accepted_digest,
+        "outcome_schedule_set_digest": set_digest,
+        "new_research_checkpoint_digest": research_digest,
+        "new_outcome_checkpoint_digest": outcome_digest,
+        "new_timeframe_cache_digest": cache_digest,
+        "new_dynamic_state_digest": dynamic_digest,
+    }
+    if source_schema_version == SOURCE_ADMISSION_SCHEMA_VERSION:
+        completion_binding.update(
+            {
+                "source_admission_schema_version": source_schema_version,
+                "source_cutoff_at": permit["analysis_decision_at"],
+                "decision_sealed_at": effective_decision_at,
+            }
+        )
+    completion_binding_digest = canonical_digest(completion_binding)
     candidate = _successor_base(checkpoint, updated_at=completed_at)
     accepted_count = cycle
     status = "READY" if accepted_count < TOTAL_ANALYSIS_CYCLES else "OUTCOME_ONLY_TAIL"
@@ -1380,7 +1543,7 @@ def complete_v32_analysis_tick(
             "current_outcome_checkpoint_digest": outcome_digest,
             "current_timeframe_cache_digest": cache_digest,
             "current_dynamic_state_digest": dynamic_digest,
-            "last_analysis_decision_at": permit["analysis_decision_at"],
+            "last_analysis_decision_at": effective_decision_at,
             "last_source_admission_digest": source_digest,
             "last_source_admission_physical_sha256": source_physical,
             "last_proposal_lifecycle_digest": proposal_digest,
@@ -1397,6 +1560,56 @@ def complete_v32_analysis_tick(
             "lane_states": _ready_lane_states(
                 tail=accepted_count == TOTAL_ANALYSIS_CYCLES
             ),
+        }
+    )
+    result = self_digest(candidate, CHECKPOINT_DIGEST_FIELD)
+    verify_v32_tick_supervisor_transition(checkpoint, result)
+    return result
+
+
+def _complete_outcome_transition(
+    checkpoint: Mapping[str, Any], *, permit: Mapping[str, Any],
+    terminal_schedule_ids: Sequence[str], evidence_digest: str,
+    new_outcome_checkpoint_digest: str, completed_at: str,
+    attempt_advanced: bool,
+) -> dict[str, Any]:
+    added = _sorted_unique_texts(
+        terminal_schedule_ids, "V32_OUTCOME_COMPLETE_TERMINAL_SET_INVALID"
+    )
+    terminal_ids = sorted([*checkpoint["terminal_schedule_ids"], *added])
+    if len(terminal_ids) != len(set(terminal_ids)):
+        raise V32TickSupervisorError("V32_OUTCOME_COMPLETE_DUPLICATE_TERMINAL")
+    terminal_count = len(terminal_ids)
+    accepted = checkpoint["accepted_analysis_cycles"]
+    terminal_run = (
+        accepted == TOTAL_ANALYSIS_CYCLES
+        and terminal_count == TOTAL_OUTCOME_SCHEDULES
+    )
+    tail = accepted == TOTAL_ANALYSIS_CYCLES and not terminal_run
+    candidate = _successor_base(checkpoint, updated_at=completed_at)
+    candidate.update(
+        {
+            "status": (
+                "TERMINAL_COMPLETE" if terminal_run else "OUTCOME_ONLY_TAIL" if tail else "READY"
+            ),
+            "terminal_outcomes": terminal_count,
+            "terminal_schedule_ids": terminal_ids,
+            "next_outcome_tick_index": (
+                None
+                if terminal_run
+                else checkpoint["next_outcome_tick_index"] + (1 if attempt_advanced else 0)
+            ),
+            "current_outcome_checkpoint_digest": _digest(
+                new_outcome_checkpoint_digest,
+                "V32_OUTCOME_CHECKPOINT_DIGEST_INVALID",
+            ),
+            "last_outcome_batch_digest": _digest(
+                evidence_digest, "V32_OUTCOME_COMPLETE_EVIDENCE_DIGEST_INVALID"
+            ),
+            "active_permit_kind": None,
+            "active_permit_digest": None,
+            "lane_states": _ready_lane_states(tail=tail, terminal=terminal_run),
+            "resume_allowed": not terminal_run,
         }
     )
     result = self_digest(candidate, CHECKPOINT_DIGEST_FIELD)
@@ -1495,46 +1708,61 @@ def complete_v32_outcome_tick(
         )
     ):
         raise V32TickSupervisorError("V32_OUTCOME_COMPLETE_TIME_INVALID")
-    outcome_head = _digest(
-        new_outcome_checkpoint_digest,
-        "V32_OUTCOME_CHECKPOINT_DIGEST_INVALID",
+    return _complete_outcome_transition(
+        checkpoint,
+        permit=permit,
+        terminal_schedule_ids=due_ids,
+        evidence_digest=batch_digest,
+        new_outcome_checkpoint_digest=new_outcome_checkpoint_digest,
+        completed_at=completed_at,
+        attempt_advanced=True,
     )
-    terminal_ids = sorted([*checkpoint["terminal_schedule_ids"], *due_ids])
-    terminal_count = len(terminal_ids)
-    accepted = checkpoint["accepted_analysis_cycles"]
-    if accepted == TOTAL_ANALYSIS_CYCLES and terminal_count == TOTAL_OUTCOME_SCHEDULES:
-        status = "TERMINAL_COMPLETE"
-        next_tick = None
-        lanes = _ready_lane_states(terminal=True)
-        resume_allowed = False
-    elif accepted == TOTAL_ANALYSIS_CYCLES:
-        status = "OUTCOME_ONLY_TAIL"
-        next_tick = checkpoint["next_outcome_tick_index"] + 1
-        lanes = _ready_lane_states(tail=True)
-        resume_allowed = True
-    else:
-        status = "READY"
-        next_tick = checkpoint["next_outcome_tick_index"] + 1
-        lanes = _ready_lane_states()
-        resume_allowed = True
-    candidate = _successor_base(checkpoint, updated_at=completed_at)
-    candidate.update(
-        {
-            "status": status,
-            "terminal_outcomes": terminal_count,
-            "terminal_schedule_ids": terminal_ids,
-            "next_outcome_tick_index": next_tick,
-            "current_outcome_checkpoint_digest": outcome_head,
-            "last_outcome_batch_digest": batch_digest,
-            "active_permit_kind": None,
-            "active_permit_digest": None,
-            "lane_states": lanes,
-            "resume_allowed": resume_allowed,
-        }
+
+
+def complete_v32_outcome_window_expiry(
+    *, checkpoint: Mapping[str, Any], permit: Mapping[str, Any],
+    schedule_sets: Sequence[Mapping[str, Any]],
+    expiry_terminal: Mapping[str, Any],
+    new_outcome_checkpoint_digest: str, completed_at: str,
+) -> dict[str, Any]:
+    """Close one aggregate zero-network terminal via the common transition."""
+
+    _assert_active_permit(checkpoint, permit, kind="OUTCOME_WINDOW_EXPIRY")
+    try:
+        terminal_digest = verify_v32_outcome_window_expiry_terminal(
+            expiry_terminal, schedule_sets=schedule_sets
+        )
+    except (TypeError, ValueError) as exc:
+        raise V32TickSupervisorError("V32_EXPIRY_COMPLETE_EVIDENCE_INVALID") from exc
+    target_ids = list(permit["due_schedule_ids"])
+    if (
+        expiry_terminal.get("permit_digest") != permit[PERMIT_DIGEST_FIELD]
+        or expiry_terminal.get("supervisor_checkpoint_digest_before_permit")
+        != permit["supervisor_checkpoint_digest_before_permit"]
+        or expiry_terminal.get("outcome_checkpoint_digest_before")
+        != permit["outcome_checkpoint_digest"]
+        or expiry_terminal.get("experiment_contract_digest")
+        != permit["experiment_contract_digest"]
+        or expiry_terminal.get("active_authority_digest")
+        != permit["active_authority_digest"]
+        or expiry_terminal.get("prior_terminal_schedule_ids")
+        != list(checkpoint["terminal_schedule_ids"])
+        or expiry_terminal.get("terminal_schedule_ids") != target_ids
+        or [row["schedule_digest"] for row in expiry_terminal["rows"]]
+        != list(permit["due_schedule_digests"])
+        or _moment(completed_at, "V32_EXPIRY_COMPLETE_TIME_INVALID")
+        < _moment(expiry_terminal["classified_at"], "V32_EXPIRY_COMPLETE_TIME_INVALID")
+    ):
+        raise V32TickSupervisorError("V32_EXPIRY_COMPLETE_BINDING_MISMATCH")
+    return _complete_outcome_transition(
+        checkpoint,
+        permit=permit,
+        terminal_schedule_ids=target_ids,
+        evidence_digest=terminal_digest,
+        new_outcome_checkpoint_digest=new_outcome_checkpoint_digest,
+        completed_at=completed_at,
+        attempt_advanced=False,
     )
-    result = self_digest(candidate, CHECKPOINT_DIGEST_FIELD)
-    verify_v32_tick_supervisor_transition(checkpoint, result)
-    return result
 
 
 def build_v32_tick_supervisor_failure(
@@ -1826,6 +2054,7 @@ __all__ = [
     "FAILURE_CODES_BY_LANE",
     "FAILURE_DIGEST_FIELD",
     "FAILURE_SCHEMA_ID",
+    "EXPIRY_PERMIT_SCHEMA_ID",
     "LANES",
     "PERMIT_DIGEST_FIELD",
     "PERMIT_SCHEMA_ID",
@@ -1834,10 +2063,12 @@ __all__ = [
     "V32TickSupervisorError",
     "build_v32_analysis_tick_permit",
     "build_v32_outcome_tick_permit",
+    "classify_v32_outcome_permit_mode",
     "build_v32_tick_supervisor_checkpoint",
     "build_v32_tick_supervisor_failure",
     "complete_v32_analysis_tick",
     "complete_v32_outcome_tick",
+    "complete_v32_outcome_window_expiry",
     "fail_v32_tick_supervisor",
     "open_v32_tick_supervisor_permit",
     "verify_v32_tick_supervisor_checkpoint",

@@ -111,9 +111,11 @@ from ..domain.v32_agent_market_graph_view import (
 from ..domain.v32_cycle_source_admission import (
     ACTIVE_AUTHORITY_PROJECTION_DIGEST_FIELD,
     GOVERNING_AUTHORITY_DIGEST_FIELD,
+    LEGACY_SOURCE_ADMISSION_SCHEMA_VERSION,
     SNAPSHOT_DIGEST_FIELD,
     SNAPSHOT_SCHEMA_ID,
     SOURCE_ADMISSION_DIGEST_FIELD,
+    SOURCE_ADMISSION_SCHEMA_VERSION,
     SOURCE_ADMISSION_SCHEMA_ID,
     AUTHORITY_PROJECTION_SCHEMA_ID,
     V32CycleSourceAdmissionError,
@@ -1235,7 +1237,35 @@ def _cross_validate(
         permit.get("analysis_decision_at"),
         "V32_CYCLE_ACCEPTANCE_DECISION_TIME_INVALID",
     )
+    decision_sealed_at = _time(
+        selection_receipt.get("compiled_at"),
+        "V32_CYCLE_ACCEPTANCE_DECISION_SEALED_TIME_INVALID",
+    )
     accepted = _time(accepted_at, "V32_CYCLE_ACCEPTANCE_TIME_INVALID")
+    if not (
+        _moment(decision_time, "V32_CYCLE_ACCEPTANCE_DECISION_TIME_INVALID")
+        <= _moment(
+            decision_sealed_at,
+            "V32_CYCLE_ACCEPTANCE_DECISION_SEALED_TIME_INVALID",
+        )
+        <= _moment(accepted, "V32_CYCLE_ACCEPTANCE_TIME_INVALID")
+    ):
+        raise V32CycleAcceptanceError(
+            "V32_CYCLE_ACCEPTANCE_DECISION_SEALED_TIME_INVALID"
+        )
+    source_schema_version = source.get("schema_version")
+    if source_schema_version == LEGACY_SOURCE_ADMISSION_SCHEMA_VERSION:
+        expected_schedule_decision_time = decision_time
+    elif source_schema_version == SOURCE_ADMISSION_SCHEMA_VERSION:
+        if source.get("source_cutoff_at") != decision_time:
+            raise V32CycleAcceptanceError(
+                "V32_CYCLE_ACCEPTANCE_SOURCE_CUTOFF_INVALID"
+            )
+        expected_schedule_decision_time = decision_sealed_at
+    else:
+        raise V32CycleAcceptanceError(
+            "V32_CYCLE_ACCEPTANCE_SOURCE_SCHEMA_VERSION_INVALID"
+        )
     expected_horizons = [horizon for horizon, _ in HORIZON_POLICY]
     actual_horizons = [row.get("horizon") for row in schedule.get("schedules", ())]
     previous_digest: str | None = None
@@ -1493,7 +1523,7 @@ def _cross_validate(
         != digests["outcome_schedule_set"]
         or schedule.get("run_id") != run_id
         or schedule.get("cycle_index") != cycle
-        or schedule.get("decision_time") != decision_time
+        or schedule.get("decision_time") != expected_schedule_decision_time
         or schedule.get("sealed_decision_digest")
         != digests["final_dynamic_action_plan"]
         or watchdog.get("max_wait_cycles_before_review")

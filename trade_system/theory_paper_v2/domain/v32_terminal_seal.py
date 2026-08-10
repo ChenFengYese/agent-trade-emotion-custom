@@ -313,11 +313,35 @@ def build_v32_terminal_receipt_v1(
         != supervisor_checkpoint.get("current_research_checkpoint_digest")
     ):
         raise V32TerminalSealError("V32_TERMINAL_DYNAMIC_INVALID")
+    legacy_receipts = outcome_checkpoint.get("outcome_receipt_bindings", ())
+    expiry_terminals = outcome_checkpoint.get("expiry_terminal_bindings", [])
+    if (
+        not isinstance(legacy_receipts, list)
+        or not isinstance(expiry_terminals, list)
+        or any(not isinstance(binding, Mapping) for binding in legacy_receipts)
+        or any(not isinstance(binding, Mapping) for binding in expiry_terminals)
+    ):
+        raise V32TerminalSealError("V32_TERMINAL_OUTCOME_INVALID")
+    terminal_schedule_ids = [
+        _text(binding.get("schedule_id"), "V32_TERMINAL_OUTCOME_INVALID")
+        for binding in legacy_receipts
+    ]
+    for binding in expiry_terminals:
+        ids = binding.get("terminal_schedule_ids")
+        if isinstance(ids, (str, bytes)) or not isinstance(ids, Sequence):
+            raise V32TerminalSealError("V32_TERMINAL_OUTCOME_INVALID")
+        terminal_schedule_ids.extend(
+            _text(schedule_id, "V32_TERMINAL_OUTCOME_INVALID")
+            for schedule_id in ids
+        )
     if (
         outcome_checkpoint.get("run_id") != run
         or outcome_checkpoint.get("status") != "TERMINAL"
         or len(outcome_checkpoint.get("schedule_set_bindings", ())) != TOTAL_ANALYSIS_CYCLES
-        or len(outcome_checkpoint.get("outcome_receipt_bindings", ())) != TOTAL_OUTCOMES
+        or len(terminal_schedule_ids) != TOTAL_OUTCOMES
+        or len(set(terminal_schedule_ids)) != TOTAL_OUTCOMES
+        or set(terminal_schedule_ids)
+        != set(supervisor_checkpoint["terminal_schedule_ids"])
     ):
         raise V32TerminalSealError("V32_TERMINAL_OUTCOME_INVALID")
     if any(

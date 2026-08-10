@@ -13,6 +13,7 @@ from ..domain.v32_cycle_source_admission import (
     CAPTURE_SCHEMA_ID,
     FULL_LOADER_DIGEST_FIELD,
     GOVERNING_AUTHORITY_DIGEST_FIELD,
+    LEGACY_SOURCE_ADMISSION_SCHEMA_VERSION,
     PIT_REGISTRY_DIGEST_FIELD,
     PIT_REGISTRY_SCHEMA_ID,
     QUALIFICATION_DIGEST_FIELD,
@@ -21,6 +22,7 @@ from ..domain.v32_cycle_source_admission import (
     SNAPSHOT_SCHEMA_ID,
     SOURCE_ADMISSION_DIGEST_FIELD,
     SOURCE_ADMISSION_SCHEMA_ID,
+    SOURCE_ADMISSION_SCHEMA_VERSION,
     V32CycleSourceAdmissionError,
     build_v32_cycle_source_full_loader_receipt,
     cycle_source_admission_ref,
@@ -205,6 +207,8 @@ def _validate_bundle_for_cycle(
     authority: Mapping[str, Any],
     run_id: str,
     cycle_index: int,
+    schema_version: str,
+    source_cutoff_at: str | None,
     decision_time: str,
     admitted_at: str,
     experiment_contract_digest: str,
@@ -224,6 +228,45 @@ def _validate_bundle_for_cycle(
     completed = _time(qualification["completed_at"], "V32_SOURCE_QUALIFICATION_TIME_INVALID")
     admitted = _time(admitted_at, "V32_SOURCE_ADMISSION_TIME_INVALID")
     decision = _time(decision_time, "V32_SOURCE_ADMISSION_TIME_INVALID")
+    if schema_version == LEGACY_SOURCE_ADMISSION_SCHEMA_VERSION:
+        if source_cutoff_at is not None:
+            raise V32CycleSourceAdmissionWorkflowError(
+                "V32_SOURCE_CYCLE_SCHEMA_VERSION_INVALID"
+            )
+        qualification_cutoff = decision_time
+        freshness_clock = decision
+        chronology_valid = (
+            authority_time
+            < started
+            <= capture_started
+            <= received
+            <= completed
+            <= admitted
+            <= decision
+        )
+    elif schema_version == SOURCE_ADMISSION_SCHEMA_VERSION:
+        cutoff = _time(
+            source_cutoff_at, "V32_SOURCE_CUTOFF_TIME_INVALID"
+        )
+        if decision_time != source_cutoff_at:
+            raise V32CycleSourceAdmissionWorkflowError(
+                "V32_SOURCE_CUTOFF_ALIAS_INVALID"
+            )
+        qualification_cutoff = str(source_cutoff_at)
+        freshness_clock = cutoff
+        chronology_valid = (
+            authority_time
+            < started
+            <= capture_started
+            <= received
+            <= completed
+            <= cutoff
+            <= admitted
+        )
+    else:
+        raise V32CycleSourceAdmissionWorkflowError(
+            "V32_SOURCE_CYCLE_SCHEMA_VERSION_INVALID"
+        )
     snapshot_as_of = _time(snapshot["as_of"], "V32_SOURCE_PIT_TIME_INVALID")
     available = _time(snapshot["available_at"], "V32_SOURCE_PIT_TIME_INVALID")
     closed = _time(snapshot["closed_bar_as_of"], "V32_SOURCE_CLOSED_BAR_INVALID")
@@ -237,7 +280,7 @@ def _validate_bundle_for_cycle(
         or capture.get("cycle_index") != cycle_index
         or snapshot.get("cycle_index") != cycle_index
         or pit.get("cycle_index") != cycle_index
-        or qualification.get("decision_time") != decision_time
+        or qualification.get("decision_time") != qualification_cutoff
         or qualification.get(ACTIVE_AUTHORITY_PROJECTION_DIGEST_FIELD)
         != authority_projection_digest
         or qualification.get(GOVERNING_AUTHORITY_DIGEST_FIELD)
@@ -255,12 +298,12 @@ def _validate_bundle_for_cycle(
             "V32_SOURCE_CYCLE_IDENTITY_OR_BINDING_MISMATCH"
         )
     if not (
-        authority_time < started <= capture_started <= received <= completed <= admitted <= decision
+        chronology_valid
         and snapshot_as_of <= available <= completed
         and snapshot_as_of <= pit_as_of <= completed
         and closed <= snapshot_as_of
-        and decision - received <= timedelta(seconds=900)
-        and decision - closed <= timedelta(seconds=1800)
+        and freshness_clock - received <= timedelta(seconds=900)
+        and freshness_clock - closed <= timedelta(seconds=1800)
     ):
         raise V32CycleSourceAdmissionWorkflowError(
             "V32_SOURCE_CYCLE_CHRONOLOGY_OR_FRESHNESS_INVALID"
@@ -443,6 +486,12 @@ def _validate_durable_bundle_links(
         authority=authority_projection,
         run_id=str(full["run_id"]),
         cycle_index=int(full["cycle_index"]),
+        schema_version=str(full["schema_version"]),
+        source_cutoff_at=(
+            str(full["source_cutoff_at"])
+            if full["schema_version"] == SOURCE_ADMISSION_SCHEMA_VERSION
+            else None
+        ),
         decision_time=str(full["decision_time"]),
         admitted_at=str(full["admitted_at"]),
         experiment_contract_digest=expected_experiment_contract_digest,
@@ -556,8 +605,13 @@ def verify_durable_v32_cycle_source_admission(
         != target_bindings.get("SOURCE_CAPTURE")
         or admission.get("current_snapshot_binding") != target_bindings.get("MARKET_SNAPSHOT")
         or admission.get("pit_registry_binding") != target_bindings.get("PIT_REGISTRY")
+        or admission.get("schema_version") != full.get("schema_version")
         or admission.get("decision_time") != full.get("decision_time")
         or admission.get("admitted_at") != full.get("admitted_at")
+        or (
+            admission.get("schema_version") == SOURCE_ADMISSION_SCHEMA_VERSION
+            and admission.get("source_cutoff_at") != full.get("source_cutoff_at")
+        )
         or admission.get("full_loader_receipt_binding") != full_binding
         or admission.get("current_open_interest_datum_digest")
         != full.get("current_open_interest_datum_digest")
@@ -659,11 +713,14 @@ def admit_fresh_v32_source_to_cycle(
         bundle = _load_qualified_bundle(
             source_store=source_store, qualification_id=qualification_id
         )
+        source_cutoff_at = str(bundle["qualification"]["decision_time"])
         _validate_bundle_for_cycle(
             bundle=bundle,
             authority=active_authority,
             run_id=run_id,
             cycle_index=cycle_index,
+            schema_version=SOURCE_ADMISSION_SCHEMA_VERSION,
+            source_cutoff_at=source_cutoff_at,
             decision_time=decision_time,
             admitted_at=admitted_at,
             experiment_contract_digest=contract_digest,
@@ -789,6 +846,7 @@ def admit_fresh_v32_source_to_cycle(
             cycle_index=cycle_index,
             admitted_at=admitted_at,
             decision_time=decision_time,
+            source_cutoff_at=source_cutoff_at,
             active_authority_projection_digest=authority_projection_digest,
             governing_authority_digest=governing_authority_digest,
             active_authority_recorded_at=str(active_authority["recorded_at"]),
@@ -824,6 +882,7 @@ def admit_fresh_v32_source_to_cycle(
             run_id=run_id,
             cycle_index=cycle_index,
             decision_time=decision_time,
+            source_cutoff_at=source_cutoff_at,
             admitted_at=admitted_at,
             current_snapshot_binding=target_bindings["MARKET_SNAPSHOT"],
             pit_registry_binding=target_bindings["PIT_REGISTRY"],

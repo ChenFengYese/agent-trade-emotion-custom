@@ -781,7 +781,7 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
             )
             run_root.mkdir(parents=True)
             dependencies = _temporal_agent_mocks(entry_kind="CLAIM")
-            deadline = "2026-08-08T00:11:01Z"
+            deadline = "2026-08-08T00:11:02Z"
             with (
                 mock.patch.object(
                     composition,
@@ -823,8 +823,8 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
     def test_pre_cas_deadline_boundary_writes_nothing_for_claim_and_submit(
         self,
     ) -> None:
-        deadline = "2026-08-08T00:11:01Z"
-        before = "2026-08-08T00:11:00.999999Z"
+        deadline = "2026-08-08T00:11:02Z"
+        before = "2026-08-08T00:11:01.999999Z"
         for entry_kind in ("CLAIM", "SUBMIT"):
             with self.subTest(entry_kind=entry_kind):
                 self._assert_temporal_agent_failure(
@@ -2349,12 +2349,15 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
                         return_value=replay,
                     )
                 )
+                material_constructor = None
                 for attribute, return_value in replacements.items():
-                    stack.enter_context(
+                    constructor = stack.enter_context(
                         mock.patch.object(
                             composition, attribute, return_value=return_value
                         )
                     )
+                    if attribute == "LocalV32AnalysisMaterialAdapter":
+                        material_constructor = constructor
                 stack.enter_context(
                     mock.patch.object(
                         composition,
@@ -2385,6 +2388,15 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
             self.assertIs(routed["analysis_port"], sentinels["analysis"])
             self.assertIs(routed["outcome_port"], sentinels["outcome_lane"])
             self.assertIs(routed["clock"], clock)
+            self.assertIsNotNone(material_constructor)
+            material_kwargs = material_constructor.call_args.kwargs
+            self.assertIs(
+                material_kwargs["strategy_revision_observation_clock"], clock
+            )
+            self.assertIsInstance(
+                material_kwargs["strategy_revision_material_reader"],
+                composition.LocalV32NoRevisionInputMaterialReader,
+            )
             self.assertNotIn("wake_runner", routed)
             self.assertEqual(
                 source_store_constructor.call_args_list,

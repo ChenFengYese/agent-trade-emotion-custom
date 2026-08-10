@@ -106,10 +106,136 @@ SUPPORT_BUNDLE_SCHEMA_ID = "theory_paper_v32_authorized_revision_support_bundle_
 SUPPORT_BUNDLE_DIGEST_FIELD = "authorized_revision_support_bundle_digest"
 CYCLE_REGISTRY_SCHEMA_ID = "theory_paper_v32_authorized_revision_cycle_registry_v1"
 CYCLE_REGISTRY_DIGEST_FIELD = "authorized_revision_cycle_registry_digest"
+CYCLE_REGISTRY_SCHEMA_VERSION_V1 = SCHEMA_VERSION
+CYCLE_REGISTRY_SCHEMA_VERSION_V2 = "2.0.0"
+REVISION_INPUT_STATE_SCHEMA_ID = "theory_paper_v32_revision_input_state_v1"
+REVISION_INPUT_STATE_DIGEST_FIELD = "revision_input_state_digest"
+REVISION_INPUT_STATES = frozenset(
+    {"PRESENT", "NO_REVISION_INPUT", "UNKNOWN_READER_UNAVAILABLE"}
+)
+_REVISION_READER_BINDING_FIELDS = frozenset(
+    {"reader_id", "reader_version", "reader_kind", "configuration_digest"}
+)
 
 
 class V32AuthorizedRevisionOrchestrationError(ValueError):
     """An aggregate admitted an unverified, misbound, or cross-cycle artifact."""
+
+
+def _revision_reader_binding(value: Any, code: str) -> dict[str, str]:
+    if not isinstance(value, Mapping) or set(value) != _REVISION_READER_BINDING_FIELDS:
+        raise V32AuthorizedRevisionOrchestrationError(code)
+    normalized = {
+        "reader_id": text(value["reader_id"], code),
+        "reader_version": text(value["reader_version"], code),
+        "reader_kind": text(value["reader_kind"], code),
+        "configuration_digest": digest(value["configuration_digest"], code),
+    }
+    if normalized["reader_version"] != SCHEMA_VERSION:
+        raise V32AuthorizedRevisionOrchestrationError(code)
+    return normalized
+
+
+def build_v32_revision_input_state_v1(
+    *,
+    run_id: str,
+    cycle_index: int,
+    state: str,
+    observed_at: str,
+    reason: str,
+    reader_binding: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build the explicit result of one local revision-material read.
+
+    This state distinguishes an observed absence from an unavailable reader.
+    It is not a revision item and cannot zero-impute a missing observation.
+    """
+
+    status = text(state, "V32_REVISION_INPUT_STATE_STATUS_INVALID")
+    if status not in REVISION_INPUT_STATES:
+        raise V32AuthorizedRevisionOrchestrationError(
+            "V32_REVISION_INPUT_STATE_STATUS_INVALID"
+        )
+    document = {
+        "schema_id": REVISION_INPUT_STATE_SCHEMA_ID,
+        "schema_version": SCHEMA_VERSION,
+        "run_id": text(run_id, "V32_REVISION_INPUT_STATE_RUN_INVALID"),
+        "cycle_index": integer(
+            cycle_index,
+            "V32_REVISION_INPUT_STATE_CYCLE_INVALID",
+            minimum=1,
+            maximum=16,
+        ),
+        "state": status,
+        "observed_at": time(
+            observed_at, "V32_REVISION_INPUT_STATE_OBSERVED_AT_INVALID"
+        ),
+        "reason": text(reason, "V32_REVISION_INPUT_STATE_REASON_INVALID"),
+        "zero_imputed": False,
+        "reader_binding": _revision_reader_binding(
+            reader_binding, "V32_REVISION_INPUT_STATE_READER_BINDING_INVALID"
+        ),
+        **boundary(),
+    }
+    return self_digest(document, REVISION_INPUT_STATE_DIGEST_FIELD)
+
+
+_REVISION_INPUT_STATE_FIELDS = frozenset(
+    {
+        "schema_id",
+        "schema_version",
+        "run_id",
+        "cycle_index",
+        "state",
+        "observed_at",
+        "reason",
+        "zero_imputed",
+        "reader_binding",
+        *boundary().keys(),
+        REVISION_INPUT_STATE_DIGEST_FIELD,
+    }
+)
+
+
+def verify_v32_revision_input_state_v1(
+    document: Mapping[str, Any],
+    *,
+    expected_run_id: str | None = None,
+    expected_cycle_index: int | None = None,
+    expected_observed_at: str | None = None,
+    expected_reader_binding: Mapping[str, Any] | None = None,
+) -> str:
+    code = "V32_REVISION_INPUT_STATE_INVALID"
+    try:
+        if not isinstance(document, Mapping) or set(document) != _REVISION_INPUT_STATE_FIELDS:
+            raise V32AuthorizedRevisionOrchestrationError(code)
+        supplied = verify_self_digest(document, REVISION_INPUT_STATE_DIGEST_FIELD)
+        verify_boundary(document, code)
+        run = text(document["run_id"], code)
+        cycle = integer(document["cycle_index"], code, minimum=1, maximum=16)
+        observed = time(document["observed_at"], code)
+        status = text(document["state"], code)
+        reader = _revision_reader_binding(document["reader_binding"], code)
+        text(document["reason"], code)
+        if (
+            document["schema_id"] != REVISION_INPUT_STATE_SCHEMA_ID
+            or document["schema_version"] != SCHEMA_VERSION
+            or status not in REVISION_INPUT_STATES
+            or document["zero_imputed"] is not False
+            or (expected_run_id is not None and run != expected_run_id)
+            or (expected_cycle_index is not None and cycle != expected_cycle_index)
+            or (expected_observed_at is not None and observed != time(expected_observed_at, code))
+            or (
+                expected_reader_binding is not None
+                and reader != _revision_reader_binding(expected_reader_binding, code)
+            )
+        ):
+            raise V32AuthorizedRevisionOrchestrationError(code)
+    except (KeyError, TypeError, ValueError) as exc:
+        if isinstance(exc, V32AuthorizedRevisionOrchestrationError):
+            raise
+        raise V32AuthorizedRevisionOrchestrationError(code) from exc
+    return supplied
 
 
 def _physical(document: Mapping[str, Any]) -> str:
@@ -1051,8 +1177,13 @@ def build_v32_authorized_revision_cycle_registry_v1(
     manual_evidence_entries: Sequence[Mapping[str, Any]],
     environment_conformance: Mapping[str, Any] | None,
     recovery_traces: Sequence[Mapping[str, Any]],
+    revision_input_state: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Aggregate one cycle while replaying every owned nested contract."""
+    """Aggregate one cycle while replaying every owned nested contract.
+
+    Omitting ``revision_input_state`` preserves the exact historical 1.0.0
+    artifact.  New production callers supply it and emit strict 2.0.0.
+    """
 
     try:
         run = text(run_id, "V32_REVISION_CYCLE_REGISTRY_RUN_INVALID")
@@ -1151,6 +1282,30 @@ def build_v32_authorized_revision_cycle_registry_v1(
             raise V32AuthorizedRevisionOrchestrationError(
                 "V32_REVISION_CYCLE_RECOVERY_DUPLICATE"
             )
+        normalized_revision_input_state = None
+        if revision_input_state is not None:
+            normalized_revision_input_state = dict(revision_input_state)
+            verify_v32_revision_input_state_v1(
+                normalized_revision_input_state,
+                expected_run_id=run,
+                expected_cycle_index=cycle,
+            )
+            _not_after(
+                normalized_revision_input_state["observed_at"],
+                created,
+                "V32_REVISION_CYCLE_INPUT_STATE_AFTER_REGISTRY",
+            )
+            reader_item_count = len(unknown_rows) + len(manual_rows) + len(recovery_rows)
+            if (
+                normalized_revision_input_state["state"] == "PRESENT"
+                and reader_item_count == 0
+            ) or (
+                normalized_revision_input_state["state"] != "PRESENT"
+                and reader_item_count != 0
+            ):
+                raise V32AuthorizedRevisionOrchestrationError(
+                    "V32_REVISION_CYCLE_INPUT_STATE_MATERIAL_MISMATCH"
+                )
         component_view = {
             "proposal_context": proposal,
             "selection_context": selection,
@@ -1160,10 +1315,16 @@ def build_v32_authorized_revision_cycle_registry_v1(
             "environment_conformance": environment,
             "recovery_traces": recovery_rows,
         }
+        if normalized_revision_input_state is not None:
+            component_view["revision_input_state"] = normalized_revision_input_state
         component_digests = _semantic_digests(component_view)
         document = {
             "schema_id": CYCLE_REGISTRY_SCHEMA_ID,
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": (
+                CYCLE_REGISTRY_SCHEMA_VERSION_V1
+                if normalized_revision_input_state is None
+                else CYCLE_REGISTRY_SCHEMA_VERSION_V2
+            ),
             "registry_id": text(
                 registry_id, "V32_REVISION_CYCLE_REGISTRY_ID_INVALID"
             ),
@@ -1200,7 +1361,7 @@ def build_v32_authorized_revision_cycle_registry_v1(
     return self_digest(document, CYCLE_REGISTRY_DIGEST_FIELD)
 
 
-_CYCLE_REGISTRY_FIELDS = frozenset(
+_CYCLE_REGISTRY_FIELDS_V1 = frozenset(
     {
         "schema_id",
         "schema_version",
@@ -1232,6 +1393,9 @@ _CYCLE_REGISTRY_FIELDS = frozenset(
         *boundary().keys(),
         CYCLE_REGISTRY_DIGEST_FIELD,
     }
+)
+_CYCLE_REGISTRY_FIELDS_V2 = frozenset(
+    {*_CYCLE_REGISTRY_FIELDS_V1, "revision_input_state"}
 )
 _CONTEXT_REGISTRY_ENTRY_FIELDS = frozenset(
     {
@@ -1678,13 +1842,24 @@ def verify_v32_authorized_revision_cycle_registry_receipt_v1(
 
     code = "V32_REVISION_CYCLE_REGISTRY_RECEIPT_INVALID"
     try:
-        if not isinstance(document, Mapping) or set(document) != _CYCLE_REGISTRY_FIELDS:
+        if not isinstance(document, Mapping):
+            raise V32AuthorizedRevisionOrchestrationError(code)
+        schema_version = document.get("schema_version")
+        expected_fields = {
+            CYCLE_REGISTRY_SCHEMA_VERSION_V1: _CYCLE_REGISTRY_FIELDS_V1,
+            CYCLE_REGISTRY_SCHEMA_VERSION_V2: _CYCLE_REGISTRY_FIELDS_V2,
+        }.get(schema_version)
+        if expected_fields is None or set(document) != expected_fields:
             raise V32AuthorizedRevisionOrchestrationError(code)
         supplied = verify_self_digest(document, CYCLE_REGISTRY_DIGEST_FIELD)
         verify_boundary(document, code)
         if (
             document["schema_id"] != CYCLE_REGISTRY_SCHEMA_ID
-            or document["schema_version"] != SCHEMA_VERSION
+            or schema_version
+            not in {
+                CYCLE_REGISTRY_SCHEMA_VERSION_V1,
+                CYCLE_REGISTRY_SCHEMA_VERSION_V2,
+            }
         ):
             raise V32AuthorizedRevisionOrchestrationError(code)
         text(document["registry_id"], code)
@@ -1704,6 +1879,30 @@ def verify_v32_authorized_revision_cycle_registry_receipt_v1(
         )
         _verify_environment_registry_receipt(document["environment_conformance"])
         _verify_recovery_registry_receipts(document["recovery_traces"])
+        if schema_version == CYCLE_REGISTRY_SCHEMA_VERSION_V2:
+            verify_v32_revision_input_state_v1(
+                document["revision_input_state"],
+                expected_run_id=document["run_id"],
+                expected_cycle_index=cycle,
+            )
+            _not_after(
+                document["revision_input_state"]["observed_at"],
+                document["created_at"],
+                code,
+            )
+            reader_item_count = (
+                len(document["unknown_tracks"])
+                + len(document["manual_evidence_entries"])
+                + len(document["recovery_traces"])
+            )
+            if (
+                document["revision_input_state"]["state"] == "PRESENT"
+                and reader_item_count == 0
+            ) or (
+                document["revision_input_state"]["state"] != "PRESENT"
+                and reader_item_count != 0
+            ):
+                raise V32AuthorizedRevisionOrchestrationError(code)
         if (
             document["unknown_track_count"] != len(document["unknown_tracks"])
             or document["data_gap_count"] != len(document["data_gap_entries"])
@@ -1721,6 +1920,10 @@ def verify_v32_authorized_revision_cycle_registry_receipt_v1(
             "environment_conformance": document["environment_conformance"],
             "recovery_traces": document["recovery_traces"],
         }
+        if schema_version == CYCLE_REGISTRY_SCHEMA_VERSION_V2:
+            component_view["revision_input_state"] = document[
+                "revision_input_state"
+            ]
         component_digests = document["component_semantic_digests"]
         if (
             not isinstance(component_digests, list)
@@ -1757,6 +1960,7 @@ def verify_v32_authorized_revision_cycle_registry_v1(
     manual_evidence_entries: Sequence[Mapping[str, Any]],
     environment_conformance: Mapping[str, Any] | None,
     recovery_traces: Sequence[Mapping[str, Any]],
+    revision_input_state: Mapping[str, Any] | None = None,
 ) -> str:
     try:
         supplied = verify_v32_authorized_revision_cycle_registry_receipt_v1(
@@ -1774,6 +1978,7 @@ def verify_v32_authorized_revision_cycle_registry_v1(
             manual_evidence_entries=manual_evidence_entries,
             environment_conformance=environment_conformance,
             recovery_traces=recovery_traces,
+            revision_input_state=revision_input_state,
         )
     except (KeyError, TypeError, ValueError) as exc:
         if isinstance(exc, V32AuthorizedRevisionOrchestrationError):
@@ -1815,6 +2020,11 @@ def compose_v32_authorized_revision_cycle_registry_v1(
 __all__ = [
     "CYCLE_REGISTRY_DIGEST_FIELD",
     "CYCLE_REGISTRY_SCHEMA_ID",
+    "CYCLE_REGISTRY_SCHEMA_VERSION_V1",
+    "CYCLE_REGISTRY_SCHEMA_VERSION_V2",
+    "REVISION_INPUT_STATE_DIGEST_FIELD",
+    "REVISION_INPUT_STATE_SCHEMA_ID",
+    "REVISION_INPUT_STATES",
     "SUPPORT_BUNDLE_DIGEST_FIELD",
     "SUPPORT_BUNDLE_SCHEMA_ID",
     "V32AuthorizedRevisionStorePort",
@@ -1822,6 +2032,7 @@ __all__ = [
     "admit_v32_manual_public_evidence_revision_v1",
     "build_v32_authorized_revision_cycle_registry_v1",
     "build_v32_authorized_revision_support_bundle_v1",
+    "build_v32_revision_input_state_v1",
     "compact_and_select_v32_agent_context_v1",
     "compose_v32_authorized_revision_cycle_registry_v1",
     "compose_v32_cycle_audit_narrative_v1",
@@ -1832,4 +2043,5 @@ __all__ = [
     "verify_v32_authorized_revision_cycle_registry_v1",
     "verify_v32_authorized_revision_cycle_registry_receipt_v1",
     "verify_v32_authorized_revision_support_bundle_v1",
+    "verify_v32_revision_input_state_v1",
 ]

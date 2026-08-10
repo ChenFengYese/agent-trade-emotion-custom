@@ -13,8 +13,14 @@ from trade_system.theory_paper_v2.application.v32_outcome_tick_composition impor
     initialize_v32_outcome_tick_runtime,
 )
 from trade_system.theory_paper_v2.domain.contracts.canonical import canonical_bytes
+from trade_system.theory_paper_v2.domain.v32_agent_lifecycle import (
+    _verify_matured_receipts,
+)
 from trade_system.theory_paper_v2.domain.v32_outcome_tick import (
     build_v32_outcome_schedule_set,
+)
+from trade_system.theory_paper_v2.domain.v32_outcome_window_expiry import (
+    build_v32_outcome_window_expiry_terminal,
 )
 from trade_system.theory_paper_v2.domain.v32_tick_supervisor import (
     CHECKPOINT_DIGEST_FIELD,
@@ -28,6 +34,7 @@ from trade_system.theory_paper_v2.infrastructure.v32_local_outcome_lane import (
 )
 from trade_system.theory_paper_v2.infrastructure.v32_outcome_tick_store import (
     LocalV32OutcomeTickStore,
+    V32OutcomeTickStoreError,
     build_v32_outcome_tick_checkpoint,
 )
 from trade_system.theory_paper_v2.infrastructure.v32_okx_public_outcome_adapter import (
@@ -68,7 +75,7 @@ def _raw_mark() -> bytes:
                     "instType": "SWAP",
                     "instId": "BTC-USDT-SWAP",
                     "markPx": "65000.1",
-                    "ts": "1786064401000",
+                    "ts": "1786061701000",
                 }
             ],
         },
@@ -81,7 +88,7 @@ class CapturePort:
         self,
         raw: bytes | None = None,
         *,
-        received_at: str = "2026-08-07T01:00:02Z",
+        received_at: str = "2026-08-07T00:15:02Z",
     ) -> None:
         self.raw = _raw_mark() if raw is None else raw
         self.received_at = received_at
@@ -114,6 +121,19 @@ class CrashAfterFirstReceiptStore(LocalV32OutcomeTickStore):
         if self.crash_once:
             self.crash_once = False
             raise InjectedCrash("crash after one durable outcome receipt")
+        return result
+
+
+class CrashAfterExpiryCommitStore(LocalV32OutcomeTickStore):
+    def __init__(self, run_root: Path) -> None:
+        super().__init__(run_root)
+        self.crash_once = True
+
+    def commit_outcome_window_expiry(self, **kwargs):
+        result = super().commit_outcome_window_expiry(**kwargs)
+        if self.crash_once:
+            self.crash_once = False
+            raise InjectedCrash("crash after durable expiry aggregate commit")
         return result
 
 
@@ -198,8 +218,8 @@ class V32LocalOutcomeLaneTests(unittest.TestCase):
         self.schedule_sets = self.outcome_store.load_schedule_sets(run_id=RUN_ID)
         self.request = {
             "lane": "OUTCOME",
-            "planned_tick_at": "2026-08-07T01:00:00Z",
-            "requested_at": "2026-08-07T01:00:01Z",
+            "planned_tick_at": "2026-08-07T00:15:00Z",
+            "requested_at": "2026-08-07T00:15:01Z",
         }
 
     def _wake(self, lane):
@@ -244,8 +264,8 @@ class V32LocalOutcomeLaneTests(unittest.TestCase):
         self.assertEqual("SUPERVISOR_OUTCOME_COMPLETED", completed["boundary_kind"])
         self.assertEqual("COMPLETED", completed["runtime_status"])
         checkpoint = self.supervisor_store.load_checkpoint(run_id=RUN_ID)
-        self.assertEqual(2, checkpoint["terminal_outcomes"])
-        self.assertEqual(2, len(verified["completion"]["outcome_receipts"]))
+        self.assertEqual(1, checkpoint["terminal_outcomes"])
+        self.assertEqual(1, len(verified["completion"]["outcome_receipts"]))
 
     def test_crash_reentry_replays_prefix_without_second_network_request(self) -> None:
         # Rebuild the same authorized state on a crash-injecting concrete store.
@@ -357,7 +377,7 @@ class V32LocalOutcomeLaneTests(unittest.TestCase):
         permit = self.supervisor_store.load_permit(
             run_id=RUN_ID, permit_digest=active["active_permit_digest"]
         )
-        self.assertEqual(1, len(permit["future_schedule_ids"]))
+        self.assertEqual(2, len(permit["future_schedule_ids"]))
         future_id = permit["future_schedule_ids"][0]
         self._wake(lane)
         envelope = lane.load_durable_outcome_completion(permit=permit)
@@ -434,6 +454,227 @@ class V32LocalOutcomeLaneTests(unittest.TestCase):
         self.assertEqual("PENDING", repeated["lane_advance_status"])
         self.assertEqual([1], runner_calls)
         self.assertEqual(0, capture.calls)
+
+    def test_expired_window_is_zero_network_durable_and_idempotent(self) -> None:
+        self.request = {
+            "lane": "OUTCOME",
+            "planned_tick_at": "2026-08-07T00:15:00Z",
+            "requested_at": "2026-08-07T04:15:00.000001Z",
+        }
+        capture = CapturePort()
+        lane = LocalV32OutcomeLane(
+            store=self.outcome_store, capture_port=capture
+        )
+        outcome_before = self.outcome_store.load_checkpoint(run_id=RUN_ID)
+
+        opened = self._wake(lane)
+        self.assertEqual("SUPERVISOR_PERMIT_OPENED", opened["boundary_kind"])
+        active = self.supervisor_store.load_checkpoint(run_id=RUN_ID)
+        permit = self.supervisor_store.load_permit(
+            run_id=RUN_ID, permit_digest=active["active_permit_digest"]
+        )
+        self.assertEqual("OUTCOME_WINDOW_EXPIRY", permit["permit_kind"])
+        self.assertEqual(0, permit["network_requests_allowed"])
+        self.assertIsNone(permit["tick_attempt_digest"])
+
+        advanced = self._wake(lane)
+        self.assertEqual("OUTCOME_SUBSTAGE_ADVANCED", advanced["boundary_kind"])
+        self.assertEqual("COMPLETION_SEALED", advanced["lane_advance_status"])
+        self.assertEqual(0, capture.calls)
+        outcome_after = self.outcome_store.load_checkpoint(run_id=RUN_ID)
+        self.assertEqual(
+            outcome_before["attempt_bindings"], outcome_after["attempt_bindings"]
+        )
+        self.assertEqual(1, len(outcome_after["expiry_terminal_bindings"]))
+        terminal_receipts = self.outcome_store.load_terminal_receipts(
+            run_id=RUN_ID
+        )
+        self.assertEqual(3, len(terminal_receipts))
+        self.assertTrue(
+            all(
+                receipt["resolution_status"] == "UNKNOWN_COVERAGE_LOSS"
+                and receipt["coverage_loss_reason"]
+                == "OBSERVATION_WINDOW_MISSED"
+                and receipt["attempt_count"] == 0
+                for receipt in terminal_receipts
+            )
+        )
+        materials = self.outcome_store.load_terminal_receipt_materials(
+            run_id=RUN_ID
+        )
+        self.assertEqual(3, len(materials))
+        self.assertEqual(
+            "EXPIRY_AGGREGATE_MEMBER",
+            materials[0]["receipt_binding"]["binding_kind"],
+        )
+        self.assertEqual(
+            1,
+            sum(
+                "aggregate_document" in material["receipt_binding"]
+                for material in materials
+            ),
+        )
+        matured, matured_bindings = _verify_matured_receipts(
+            receipts=[material["receipt"] for material in materials],
+            bindings=[material["receipt_binding"] for material in materials],
+            run_id=RUN_ID,
+            cycle_index=2,
+            decision_time="2026-08-07T04:15:00.000001Z",
+        )
+        self.assertEqual(terminal_receipts, matured)
+        self.assertEqual(
+            "EXPIRY_AGGREGATE_MEMBER",
+            matured_bindings[0]["binding_kind"],
+        )
+        self.assertTrue(
+            all(
+                binding["binding_kind"] == "EXPIRY_AGGREGATE_MEMBER_REF"
+                for binding in matured_bindings[1:]
+            )
+        )
+
+        predecessor = self.supervisor_store.load_checkpoint_by_digest(
+            run_id=RUN_ID,
+            checkpoint_digest=active["predecessor_checkpoint_digest"],
+        )
+        repeated = lane.advance_outcome(
+            permit=permit,
+            supervisor_checkpoint_before_permit=predecessor,
+            supervisor_open_checkpoint=active,
+        )
+        self.assertEqual("COMPLETION_SEALED", repeated["advance_status"])
+        self.assertEqual(0, capture.calls)
+        replayed_outcome = self.outcome_store.load_checkpoint(run_id=RUN_ID)
+        self.assertEqual(
+            outcome_after["checkpoint_digest"], replayed_outcome["checkpoint_digest"]
+        )
+        self.assertEqual(1, len(replayed_outcome["expiry_terminal_bindings"]))
+
+        wrong_cas = "f" * 64
+        second_terminal = build_v32_outcome_window_expiry_terminal(
+            run_id=RUN_ID,
+            classified_at="2026-08-07T01:15:00.000001Z",
+            schedule_sets=self.schedule_sets,
+            prior_terminal_schedule_ids=[],
+            permit_digest=permit["tick_supervisor_permit_digest"],
+            supervisor_checkpoint_digest_before_permit=active[
+                CHECKPOINT_DIGEST_FIELD
+            ],
+            outcome_checkpoint_digest_before=wrong_cas,
+            experiment_contract_digest=permit["experiment_contract_digest"],
+            active_authority_digest=permit["active_authority_digest"],
+        )
+        with self.assertRaisesRegex(
+            V32OutcomeTickStoreError, "V32_TICK_STORE_CAS_CONFLICT"
+        ):
+            self.outcome_store.commit_outcome_window_expiry(
+                run_id=RUN_ID,
+                expiry_terminal=second_terminal,
+                expected_checkpoint_digest=wrong_cas,
+            )
+        cas_failed_outcome = self.outcome_store.load_checkpoint(run_id=RUN_ID)
+        self.assertEqual(
+            outcome_after["checkpoint_digest"],
+            cas_failed_outcome["checkpoint_digest"],
+        )
+        self.assertEqual(1, len(cas_failed_outcome["expiry_terminal_bindings"]))
+        self.assertEqual(0, capture.calls)
+
+        completed = self._wake(lane)
+        self.assertEqual("SUPERVISOR_OUTCOME_COMPLETED", completed["boundary_kind"])
+        self.assertEqual("COMPLETED", completed["runtime_status"])
+        supervisor_after = self.supervisor_store.load_checkpoint(run_id=RUN_ID)
+        self.assertEqual(3, supervisor_after["terminal_outcomes"])
+        self.assertEqual(1, supervisor_after["next_outcome_tick_index"])
+        self.assertEqual(0, capture.calls)
+
+    def test_expiry_commit_reloads_after_process_interrupt_without_second_write(
+        self,
+    ) -> None:
+        self.root = Path(self.directory.name) / "expiry-crash-runtime"
+        self.root.mkdir()
+        self._initialize(CrashAfterExpiryCommitStore)
+        self.request = {
+            "lane": "OUTCOME",
+            "planned_tick_at": "2026-08-07T00:15:00Z",
+            "requested_at": "2026-08-07T04:15:00.000001Z",
+        }
+        first_capture = CapturePort()
+        first_lane = LocalV32OutcomeLane(
+            store=self.outcome_store, capture_port=first_capture
+        )
+        self._wake(first_lane)
+        supervisor_open = self.supervisor_store.load_checkpoint(run_id=RUN_ID)
+        permit = self.supervisor_store.load_permit(
+            run_id=RUN_ID,
+            permit_digest=supervisor_open["active_permit_digest"],
+        )
+        with self.assertRaises(InjectedCrash):
+            self._wake(first_lane)
+        self.assertEqual(0, first_capture.calls)
+
+        committed = self.outcome_store.load_checkpoint(run_id=RUN_ID)
+        self.assertEqual(1, len(committed["expiry_terminal_bindings"]))
+        aggregate_binding = committed["expiry_terminal_bindings"][0]
+        aggregate_path = self.root / aggregate_binding["relative_ref"]
+        checkpoint_path = self.root / "outcome-v32/checkpoint.json"
+        aggregate_bytes = aggregate_path.read_bytes()
+        checkpoint_bytes = checkpoint_path.read_bytes()
+        aggregate_mtime = aggregate_path.stat().st_mtime_ns
+        checkpoint_mtime = checkpoint_path.stat().st_mtime_ns
+        completion_path = (
+            self.root
+            / STORE_ROOT
+            / "permits"
+            / permit["tick_supervisor_permit_digest"]
+            / "completion-envelope.json"
+        )
+        self.assertFalse(completion_path.exists())
+
+        self.outcome_store = LocalV32OutcomeTickStore(self.root)
+        self.supervisor_store = LocalV32TickSupervisorStore(self.root)
+        self.schedule_sets = self.outcome_store.load_schedule_sets(run_id=RUN_ID)
+        second_capture = CapturePort()
+        recovered_lane = LocalV32OutcomeLane(
+            store=self.outcome_store, capture_port=second_capture
+        )
+        history_root = self.root / "v32-tick-supervisor-v1/checkpoints"
+        history_before_recovery = sorted(history_root.glob("*.json"))
+
+        recovered = self._wake(recovered_lane)
+        self.assertEqual("OUTCOME_SUBSTAGE_ADVANCED", recovered["boundary_kind"])
+        self.assertEqual("COMPLETION_SEALED", recovered["lane_advance_status"])
+        self.assertEqual(0, second_capture.calls)
+        replayed = self.outcome_store.load_checkpoint(run_id=RUN_ID)
+        self.assertEqual(committed["checkpoint_digest"], replayed["checkpoint_digest"])
+        self.assertEqual(1, len(replayed["expiry_terminal_bindings"]))
+        self.assertEqual(aggregate_bytes, aggregate_path.read_bytes())
+        self.assertEqual(checkpoint_bytes, checkpoint_path.read_bytes())
+        self.assertEqual(aggregate_mtime, aggregate_path.stat().st_mtime_ns)
+        self.assertEqual(checkpoint_mtime, checkpoint_path.stat().st_mtime_ns)
+        self.assertTrue(completion_path.is_file())
+        self.assertEqual(history_before_recovery, sorted(history_root.glob("*.json")))
+
+        before_terminal = self.supervisor_store.load_checkpoint(run_id=RUN_ID)
+        completed = self._wake(recovered_lane)
+        self.assertEqual("SUPERVISOR_OUTCOME_COMPLETED", completed["boundary_kind"])
+        self.assertEqual("COMPLETED", completed["runtime_status"])
+        after_terminal = self.supervisor_store.load_checkpoint(run_id=RUN_ID)
+        self.assertEqual(before_terminal["revision"] + 1, after_terminal["revision"])
+        self.assertEqual(3, after_terminal["terminal_outcomes"])
+        self.assertIsNone(after_terminal["active_permit_digest"])
+        self.assertEqual(
+            len(history_before_recovery) + 1,
+            len(list(history_root.glob("*.json"))),
+        )
+        reloaded_terminal = LocalV32TickSupervisorStore(self.root).load_checkpoint(
+            run_id=RUN_ID
+        )
+        self.assertEqual(
+            after_terminal[CHECKPOINT_DIGEST_FIELD],
+            reloaded_terminal[CHECKPOINT_DIGEST_FIELD],
+        )
+        self.assertEqual(0, second_capture.calls)
 
 
 if __name__ == "__main__":

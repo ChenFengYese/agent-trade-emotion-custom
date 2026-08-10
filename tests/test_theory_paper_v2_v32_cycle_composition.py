@@ -39,6 +39,7 @@ from trade_system.theory_paper_v2.domain.v32_outcome_tick import (
 from trade_system.theory_paper_v2.domain.contracts.canonical import (
     canonical_bytes,
     canonical_digest,
+    load_json_strict,
     self_digest,
 )
 from trade_system.theory_paper_v2.domain.v32_shadow_evaluation import (
@@ -101,7 +102,7 @@ def _formal_public_chain(root: Path) -> dict:
         run_id=RUN_ID,
         cycle_index=1,
         decision_time=collected.formal_qualification["decision_time"],
-        admitted_at=ts(BASE + timedelta(seconds=5, microseconds=500_000)),
+        admitted_at=ts(BASE + timedelta(seconds=6, microseconds=500_000)),
     )
     replay = compose_and_persist_v32_durable_source_replay_receipt(
         public_evidence_verifier=V32InfrastructurePublicEvidenceVerifier(),
@@ -148,11 +149,13 @@ class AnalysisPort:
         *,
         completion_after: int = 1,
         failure_after: int | None = None,
+        failure_code: str | None = None,
         crash_after_commit: bool = False,
     ) -> None:
         self.chain = chain
         self.completion_after = completion_after
         self.failure_after = failure_after
+        self.failure_code = failure_code
         self.crash_after_commit = crash_after_commit
         self.advance_calls = 0
         self.envelope = None
@@ -259,6 +262,8 @@ class AnalysisPort:
                 "failure_evidence_digest": digest("analysis-lane-failure"),
                 "occurred_at": "2026-08-07T00:15:02Z",
             }
+            if self.failure_code is not None:
+                self.failure["failure_code"] = self.failure_code
             status = "FAILURE_SEALED"
         elif self.advance_calls >= self.completion_after:
             self._seal_completion(permit)
@@ -469,6 +474,44 @@ class V32CycleCompositionTests(unittest.TestCase):
         self.assertEqual("FAILED_CLOSED", failed["supervisor_status"])
         self.assertEqual(1, port.advance_calls)
 
+    def test_source_stale_after_agent_keeps_its_typed_supervisor_owner(self) -> None:
+        port = AnalysisPort(
+            self.chain,
+            failure_after=1,
+            failure_code="SOURCE_STALE_AFTER_AGENT",
+        )
+        run_v32_single_boundary_wake(
+            supervisor_store=self.store,
+            run_id=RUN_ID,
+            lane_requests=[self.request],
+            schedule_sets=[],
+            analysis_port=port,
+        )
+        run_v32_single_boundary_wake(
+            supervisor_store=self.store,
+            run_id=RUN_ID,
+            lane_requests=[self.request],
+            schedule_sets=[],
+            analysis_port=port,
+        )
+        failed = run_v32_single_boundary_wake(
+            supervisor_store=self.store,
+            run_id=RUN_ID,
+            lane_requests=[self.request],
+            schedule_sets=[],
+            analysis_port=port,
+        )
+        checkpoint = self.store.load_checkpoint(run_id=RUN_ID)
+        self.assertEqual("FAILED_CLOSED", failed["runtime_status"])
+        self.assertEqual("SOURCE_LANE", checkpoint["failure_lane"])
+        failure = load_json_strict(
+            Path(self.temp.name)
+            / "v32-tick-supervisor-v1"
+            / "failures"
+            / f"{checkpoint['failure_digest']}.json"
+        )
+        self.assertEqual("SOURCE_STALE_AFTER_AGENT", failure["failure_code"])
+
     def test_same_wake_cannot_request_two_boundaries(self) -> None:
         with self.assertRaisesRegex(
             V32CycleCompositionError, "EXACTLY_ONE_LANE_REQUIRED"
@@ -667,6 +710,47 @@ class V32CycleCompositionTests(unittest.TestCase):
         self.assertEqual("SUPERVISOR_OUTCOME_FAILED_CLOSED", failed["boundary_kind"])
         self.assertEqual("FAILED_CLOSED", failed["runtime_status"])
         self.assertEqual(1, outcome_port.advance_calls)
+
+
+class V32ActivePermitIntegrityTests(unittest.TestCase):
+    def test_corrupt_active_permit_is_durably_failed_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = LocalV32TickSupervisorStore(Path(temporary))
+            store.initialize_checkpoint(checkpoint=_genesis())
+            request = {
+                "lane": "ANALYSIS",
+                "analysis_decision_at": "2026-08-07T00:15:00Z",
+                "issued_at": "2026-08-07T00:15:01Z",
+            }
+            run_v32_single_boundary_wake(
+                supervisor_store=store,
+                run_id=RUN_ID,
+                lane_requests=[request],
+                schedule_sets=[],
+                analysis_port=object(),
+            )
+            load_permit = store.load_permit
+
+            def tampered_permit(**kwargs):
+                permit = load_permit(**kwargs)
+                permit["active_authority_digest"] = "f" * 64
+                return permit
+
+            store.load_permit = tampered_permit
+            with self.assertRaisesRegex(
+                V32CycleCompositionError,
+                "ACTIVE_PERMIT_INVALID_FAILED_CLOSED",
+            ):
+                run_v32_single_boundary_wake(
+                    supervisor_store=store,
+                    run_id=RUN_ID,
+                    lane_requests=[request],
+                    schedule_sets=[],
+                    analysis_port=object(),
+                )
+            self.assertEqual(
+                "FAILED_CLOSED", store.load_checkpoint(run_id=RUN_ID)["status"]
+            )
 
 
 if __name__ == "__main__":

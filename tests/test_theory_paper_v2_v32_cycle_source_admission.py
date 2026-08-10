@@ -20,18 +20,23 @@ from trade_system.theory_paper_v2.domain.v32_cycle_source_admission import (
     ACTIVE_AUTHORITY_PROJECTION_DIGEST_FIELD,
     CAPTURE_DIGEST_FIELD,
     FULL_LOADER_DIGEST_FIELD,
+    FULL_LOADER_SCHEMA_ID,
     GOVERNING_AUTHORITY_DIGEST_FIELD,
     QUALIFICATION_DIGEST_FIELD,
     SNAPSHOT_DIGEST_FIELD,
     SOURCE_ADMISSION_DIGEST_FIELD,
+    SOURCE_ADMISSION_SCHEMA_VERSION,
     V32CycleSourceAdmissionError,
     build_v32_active_authority_projection,
+    build_v32_cycle_source_full_loader_receipt,
     build_v32_formal_source_qualification,
     build_v32_pit_evidence_registry,
     build_v32_public_market_snapshot,
     build_v32_public_source_capture,
     qualification_ref,
+    seal_v32_cycle_source_admission,
     verify_v32_cycle_source_admission,
+    verify_v32_cycle_source_full_loader_receipt,
 )
 from trade_system.theory_paper_v2.infrastructure.v32_cycle_source_admission_store import (
     LocalV32CycleSourceAdmissionStore,
@@ -89,7 +94,7 @@ def write_source_bundle(
         capture_started = decision - timedelta(seconds=100)
         received = decision - timedelta(seconds=90)
         completed = decision - timedelta(seconds=60)
-    admitted = decision - timedelta(seconds=30)
+    admitted = decision + timedelta(seconds=30)
     raw_ref = f"qualifications/{qid}/raw/public-market-bundle.body"
     raw = f"public BTC-USDT-SWAP cycle={cycle} q={qid}".encode()
     raw_sha = store.write_raw(relative_ref=raw_ref, payload=raw)["physical_sha256"]
@@ -205,6 +210,86 @@ def prior_kwargs(result: dict) -> dict:
     }
 
 
+def rewrite_cycle_one_as_legacy_v1(
+    *, root: Path, result: dict
+) -> tuple[dict, dict]:
+    """Replace a generated cycle-one head with an exact historical v1 pair."""
+
+    full_v2 = result["full_loader_receipt"]
+    cutoff = datetime.fromisoformat(
+        full_v2["source_cutoff_at"].replace("Z", "+00:00")
+    )
+    legacy_admitted_at = ts(cutoff - timedelta(seconds=30))
+    full_v1 = build_v32_cycle_source_full_loader_receipt(
+        run_id=full_v2["run_id"],
+        cycle_index=full_v2["cycle_index"],
+        admitted_at=legacy_admitted_at,
+        decision_time=full_v2["decision_time"],
+        active_authority_projection_digest=full_v2[
+            ACTIVE_AUTHORITY_PROJECTION_DIGEST_FIELD
+        ],
+        governing_authority_digest=full_v2[GOVERNING_AUTHORITY_DIGEST_FIELD],
+        active_authority_recorded_at=full_v2["active_authority_recorded_at"],
+        experiment_contract_digest=full_v2["experiment_contract_digest"],
+        qualification_binding=full_v2["qualification_binding"],
+        capture_binding=full_v2["capture_binding"],
+        current_snapshot_binding=full_v2["current_snapshot_binding"],
+        pit_registry_binding=full_v2["pit_registry_binding"],
+        qualification_started_at=full_v2["qualification_started_at"],
+        qualification_completed_at=full_v2["qualification_completed_at"],
+        earliest_capture_started_at=full_v2["earliest_capture_started_at"],
+        latest_capture_received_at=full_v2["latest_capture_received_at"],
+        closed_bar_as_of=full_v2["closed_bar_as_of"],
+        current_open_interest_datum_digest=full_v2[
+            "current_open_interest_datum_digest"
+        ],
+        current_open_interest_status=full_v2["current_open_interest_status"],
+        previous_source_context=full_v2["previous_source_context"],
+        artifact_copies=full_v2["artifact_copies"],
+    )
+    full_payload = canonical_bytes(full_v1) + b"\n"
+    full_binding = dict(result["full_loader_receipt_binding"])
+    full_binding.update(
+        {
+            "schema_id": FULL_LOADER_SCHEMA_ID,
+            "semantic_digest": full_v1[FULL_LOADER_DIGEST_FIELD],
+            "physical_sha256": hashlib.sha256(full_payload).hexdigest(),
+        }
+    )
+    (root / full_binding["relative_ref"]).write_bytes(full_payload)
+
+    admission_v2 = result["cycle_source_admission"]
+    admission_v1 = seal_v32_cycle_source_admission(
+        run_id=admission_v2["run_id"],
+        cycle_index=admission_v2["cycle_index"],
+        decision_time=admission_v2["decision_time"],
+        admitted_at=legacy_admitted_at,
+        current_snapshot_binding=admission_v2["current_snapshot_binding"],
+        pit_registry_binding=admission_v2["pit_registry_binding"],
+        previous_source_context=admission_v2["previous_source_context"],
+        full_loader_receipt_binding=full_binding,
+        active_authority_projection_digest=admission_v2[
+            ACTIVE_AUTHORITY_PROJECTION_DIGEST_FIELD
+        ],
+        governing_authority_digest=admission_v2[
+            GOVERNING_AUTHORITY_DIGEST_FIELD
+        ],
+        experiment_contract_digest=admission_v2["experiment_contract_digest"],
+        qualification_binding=admission_v2["qualification_binding"],
+        capture_binding=admission_v2["capture_binding"],
+        current_open_interest_datum_digest=admission_v2[
+            "current_open_interest_datum_digest"
+        ],
+        current_open_interest_status=admission_v2[
+            "current_open_interest_status"
+        ],
+    )
+    admission_payload = canonical_bytes(admission_v1) + b"\n"
+    admission_ref = result["cycle_source_admission_binding"]["relative_ref"]
+    (root / admission_ref).write_bytes(admission_payload)
+    return full_v1, admission_v1
+
+
 class V32CycleSourceAdmissionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -237,6 +322,9 @@ class V32CycleSourceAdmissionTests(unittest.TestCase):
         result = self.admit(1)
         admission = result["cycle_source_admission"]
         self.assertEqual("theory_paper_v32_cycle_source_admission_v1", admission["schema_id"])
+        self.assertEqual(SOURCE_ADMISSION_SCHEMA_VERSION, admission["schema_version"])
+        self.assertEqual(admission["decision_time"], admission["source_cutoff_at"])
+        self.assertLess(admission["source_cutoff_at"], admission["admitted_at"])
         self.assertEqual(
             admission[SOURCE_ADMISSION_DIGEST_FIELD],
             verify_v32_cycle_source_admission(admission),
@@ -244,6 +332,9 @@ class V32CycleSourceAdmissionTests(unittest.TestCase):
         self.assertEqual(1, result["source_collection_transactions"])
         self.assertFalse(result["cycle_started"])
         full = result["full_loader_receipt"]
+        self.assertEqual(SOURCE_ADMISSION_SCHEMA_VERSION, full["schema_version"])
+        self.assertEqual(admission["source_cutoff_at"], full["source_cutoff_at"])
+        self.assertEqual(admission["admitted_at"], full["admitted_at"])
         self.assertTrue(full["single_source_collection_transaction"])
         self.assertEqual(1, full["attempt_count"])
         self.assertFalse(full["retry_allowed"])
@@ -320,6 +411,110 @@ class V32CycleSourceAdmissionTests(unittest.TestCase):
         context = second["cycle_source_admission"]["previous_source_context"]
         self.assertEqual(first["cycle_source_admission_binding"], context["previous_cycle_source_admission_binding"])
         self.assertFalse(context["prior_open_interest_zero_imputed"])
+
+    def test_v1_durable_head_replays_and_can_precede_a_new_v2_cycle(self) -> None:
+        generated = self.admit(1)
+        full_v1, admission_v1 = rewrite_cycle_one_as_legacy_v1(
+            root=self.run_root, result=generated
+        )
+        self.assertEqual("1.0.0", full_v1["schema_version"])
+        self.assertEqual("1.0.0", admission_v1["schema_version"])
+        self.assertNotIn("source_cutoff_at", full_v1)
+        self.assertNotIn("source_cutoff_at", admission_v1)
+        verify_v32_cycle_source_full_loader_receipt(full_v1)
+        verify_v32_cycle_source_admission(admission_v1)
+        previous = verify_durable_v32_cycle_source_admission(
+            run_store=self.run_store,
+            run_id=RUN_ID,
+            cycle_index=1,
+            expected_authority_projection_digest=self.authority[
+                ACTIVE_AUTHORITY_PROJECTION_DIGEST_FIELD
+            ],
+            expected_governing_authority_digest=self.authority[
+                GOVERNING_AUTHORITY_DIGEST_FIELD
+            ],
+            expected_experiment_contract_digest=CONTRACT_DIGEST,
+        )
+        second = self.admit(2, previous)
+        self.assertEqual(
+            SOURCE_ADMISSION_SCHEMA_VERSION,
+            second["cycle_source_admission"]["schema_version"],
+        )
+        self.assertEqual(
+            previous["cycle_source_admission_binding"],
+            second["cycle_source_admission"]["previous_source_context"][
+                "previous_cycle_source_admission_binding"
+            ],
+        )
+
+    def test_v2_cutoff_alias_and_admission_order_fail_closed(self) -> None:
+        decision = BASE + timedelta(minutes=15)
+        qid, _ = write_source_bundle(
+            self.source_store,
+            cycle=1,
+            decision=decision,
+            qid="bad-v2-cutoff-order",
+        )
+        with self.assertRaisesRegex(
+            V32CycleSourceAdmissionWorkflowError,
+            "CHRONOLOGY_OR_FRESHNESS_INVALID",
+        ):
+            admit_fresh_v32_source_to_cycle(
+                source_store=self.source_store,
+                run_store=self.run_store,
+                active_authority=self.authority,
+                qualification_id=qid,
+                run_id=RUN_ID,
+                cycle_index=1,
+                decision_time=ts(decision),
+                admitted_at=ts(decision - timedelta(seconds=1)),
+            )
+
+        other_store = LocalV32CycleSourceAdmissionStore(
+            Path(self.temp.name) / "alias-run"
+        )
+        with self.assertRaisesRegex(
+            V32CycleSourceAdmissionWorkflowError, "CUTOFF_ALIAS_INVALID"
+        ):
+            admit_fresh_v32_source_to_cycle(
+                source_store=self.source_store,
+                run_store=other_store,
+                active_authority=self.authority,
+                qualification_id=qid,
+                run_id=RUN_ID,
+                cycle_index=1,
+                decision_time=ts(decision + timedelta(seconds=1)),
+                admitted_at=ts(decision + timedelta(seconds=30)),
+            )
+
+    def test_schema_version_dispatch_rejects_unknown_or_malformed_v2(self) -> None:
+        result = self.admit(1)
+        for mutation in ("unknown", "missing-cutoff", "wrong-alias"):
+            admission = dict(result["cycle_source_admission"])
+            if mutation == "unknown":
+                admission["schema_version"] = "3.0.0"
+            elif mutation == "missing-cutoff":
+                admission.pop("source_cutoff_at")
+            else:
+                admission["source_cutoff_at"] = ts(
+                    BASE + timedelta(minutes=15, seconds=1)
+                )
+            admission = self_digest(admission, SOURCE_ADMISSION_DIGEST_FIELD)
+            with self.assertRaises(V32CycleSourceAdmissionError):
+                verify_v32_cycle_source_admission(admission)
+
+            full = dict(result["full_loader_receipt"])
+            if mutation == "unknown":
+                full["schema_version"] = "3.0.0"
+            elif mutation == "missing-cutoff":
+                full.pop("source_cutoff_at")
+            else:
+                full["source_cutoff_at"] = ts(
+                    BASE + timedelta(minutes=15, seconds=1)
+                )
+            full = self_digest(full, FULL_LOADER_DIGEST_FIELD)
+            with self.assertRaises(V32CycleSourceAdmissionError):
+                verify_v32_cycle_source_full_loader_receipt(full)
 
     def test_cycle_sixteen_allowed_cycle_seventeen_rejected(self) -> None:
         previous = None

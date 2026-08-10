@@ -25,6 +25,8 @@ class V32CycleSourceAdmissionError(ValueError):
 
 
 SCHEMA_VERSION = "1.0.0"
+LEGACY_SOURCE_ADMISSION_SCHEMA_VERSION = "1.0.0"
+SOURCE_ADMISSION_SCHEMA_VERSION = "2.0.0"
 SOURCE_ADMISSION_SCHEMA_ID = "theory_paper_v32_cycle_source_admission_v1"
 SOURCE_ADMISSION_DIGEST_FIELD = "cycle_source_admission_digest"
 PIT_REGISTRY_SCHEMA_ID = "theory_paper_v32_verified_pit_evidence_registry_v1"
@@ -202,7 +204,7 @@ _COPY_FIELDS = frozenset(
         "readback_verified",
     }
 )
-_FULL_LOADER_FIELDS = frozenset(
+_FULL_LOADER_V1_FIELDS = frozenset(
     {
         "schema_id",
         "schema_version",
@@ -242,7 +244,8 @@ _FULL_LOADER_FIELDS = frozenset(
         FULL_LOADER_DIGEST_FIELD,
     }
 )
-_ADMISSION_FIELDS = frozenset(
+_FULL_LOADER_V2_FIELDS = frozenset({*_FULL_LOADER_V1_FIELDS, "source_cutoff_at"})
+_ADMISSION_V1_FIELDS = frozenset(
     {
         "schema_id",
         "schema_version",
@@ -274,6 +277,7 @@ _ADMISSION_FIELDS = frozenset(
         SOURCE_ADMISSION_DIGEST_FIELD,
     }
 )
+_ADMISSION_V2_FIELDS = frozenset({*_ADMISSION_V1_FIELDS, "source_cutoff_at"})
 
 
 def _text(value: Any, code: str) -> str:
@@ -930,7 +934,15 @@ def build_v32_cycle_source_full_loader_receipt(
     current_open_interest_status: str,
     previous_source_context: Mapping[str, Any],
     artifact_copies: Sequence[Mapping[str, Any]],
+    source_cutoff_at: str | None = None,
 ) -> dict[str, Any]:
+    """Build v2 when a cutoff is supplied; omission is reserved for legacy v1."""
+
+    schema_version = (
+        LEGACY_SOURCE_ADMISSION_SCHEMA_VERSION
+        if source_cutoff_at is None
+        else SOURCE_ADMISSION_SCHEMA_VERSION
+    )
     cycle = _cycle(cycle_index)
     authority_time = _moment(
         active_authority_recorded_at, "V32_CYCLE_SOURCE_CHRONOLOGY_INVALID"
@@ -948,22 +960,58 @@ def build_v32_cycle_source_full_loader_receipt(
         qualification_completed_at, "V32_CYCLE_SOURCE_CHRONOLOGY_INVALID"
     )
     admitted = _moment(admitted_at, "V32_CYCLE_SOURCE_CHRONOLOGY_INVALID")
-    decision = _moment(decision_time, "V32_CYCLE_SOURCE_CHRONOLOGY_INVALID")
+    decision_text = _time(
+        decision_time, "V32_CYCLE_SOURCE_CHRONOLOGY_INVALID"
+    )
+    decision = _moment(decision_text, "V32_CYCLE_SOURCE_CHRONOLOGY_INVALID")
     closed = _moment(closed_bar_as_of, "V32_CYCLE_SOURCE_CHRONOLOGY_INVALID")
-    if not (
-        authority_time
-        < qualification_start
-        <= capture_start
-        <= capture_end
-        <= qualification_end
-        <= admitted
-        <= decision
-    ):
+    if schema_version == LEGACY_SOURCE_ADMISSION_SCHEMA_VERSION:
+        if source_cutoff_at is not None:
+            raise V32CycleSourceAdmissionError(
+                "V32_CYCLE_SOURCE_SCHEMA_VERSION_INVALID"
+            )
+        chronology_valid = (
+            authority_time
+            < qualification_start
+            <= capture_start
+            <= capture_end
+            <= qualification_end
+            <= admitted
+            <= decision
+        )
+        freshness_clock = decision
+        source_cutoff_text = None
+    elif schema_version == SOURCE_ADMISSION_SCHEMA_VERSION:
+        source_cutoff_text = _time(
+            source_cutoff_at, "V32_CYCLE_SOURCE_CHRONOLOGY_INVALID"
+        )
+        source_cutoff = _moment(
+            source_cutoff_text, "V32_CYCLE_SOURCE_CHRONOLOGY_INVALID"
+        )
+        if decision_text != source_cutoff_text:
+            raise V32CycleSourceAdmissionError(
+                "V32_CYCLE_SOURCE_CUTOFF_ALIAS_INVALID"
+            )
+        chronology_valid = (
+            authority_time
+            < qualification_start
+            <= capture_start
+            <= capture_end
+            <= qualification_end
+            <= source_cutoff
+            <= admitted
+        )
+        freshness_clock = source_cutoff
+    else:
+        raise V32CycleSourceAdmissionError(
+            "V32_CYCLE_SOURCE_SCHEMA_VERSION_INVALID"
+        )
+    if not chronology_valid:
         raise V32CycleSourceAdmissionError("V32_CYCLE_SOURCE_CHRONOLOGY_INVALID")
     if (
-        decision - capture_end > timedelta(seconds=MAX_SOURCE_AGE_SECONDS)
+        freshness_clock - capture_end > timedelta(seconds=MAX_SOURCE_AGE_SECONDS)
         or not closed <= capture_end
-        or decision - closed > timedelta(seconds=MAX_CLOSED_BAR_AGE_SECONDS)
+        or freshness_clock - closed > timedelta(seconds=MAX_CLOSED_BAR_AGE_SECONDS)
     ):
         raise V32CycleSourceAdmissionError("V32_CYCLE_SOURCE_FRESHNESS_INVALID")
     if current_open_interest_status not in {"OBSERVED", "UNKNOWN"}:
@@ -993,14 +1041,13 @@ def build_v32_cycle_source_full_loader_receipt(
             or row["source_physical_sha256"] != normalized["physical_sha256"]
         ):
             raise V32CycleSourceAdmissionError("V32_CYCLE_SOURCE_BINDING_INVALID")
-    return self_digest(
-        {
+    body = {
             "schema_id": FULL_LOADER_SCHEMA_ID,
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": schema_version,
             "run_id": _text(run_id, "V32_CYCLE_SOURCE_IDENTITY_INVALID"),
             "cycle_index": cycle,
             "admitted_at": _time(admitted_at, "V32_CYCLE_SOURCE_CHRONOLOGY_INVALID"),
-            "decision_time": _time(decision_time, "V32_CYCLE_SOURCE_CHRONOLOGY_INVALID"),
+            "decision_time": decision_text,
             ACTIVE_AUTHORITY_PROJECTION_DIGEST_FIELD: _digest(
                 active_authority_projection_digest,
                 "V32_CYCLE_SOURCE_AUTHORITY_INVALID",
@@ -1036,17 +1083,28 @@ def build_v32_cycle_source_full_loader_receipt(
             "cas_predecessor_admission_digest": predecessor,
             "qualification_is_start_authority": False,
             **_boundary(),
-        },
-        FULL_LOADER_DIGEST_FIELD,
-    )
+        }
+    if source_cutoff_text is not None:
+        body["source_cutoff_at"] = source_cutoff_text
+    return self_digest(body, FULL_LOADER_DIGEST_FIELD)
 
 
 def verify_v32_cycle_source_full_loader_receipt(document: Mapping[str, Any]) -> str:
-    if not isinstance(document, Mapping) or set(document) != _FULL_LOADER_FIELDS:
+    if not isinstance(document, Mapping):
+        raise V32CycleSourceAdmissionError("V32_CYCLE_SOURCE_FULL_LOADER_INVALID")
+    version = document.get("schema_version")
+    if version == LEGACY_SOURCE_ADMISSION_SCHEMA_VERSION:
+        fields = _FULL_LOADER_V1_FIELDS
+    elif version == SOURCE_ADMISSION_SCHEMA_VERSION:
+        fields = _FULL_LOADER_V2_FIELDS
+    else:
+        raise V32CycleSourceAdmissionError("V32_CYCLE_SOURCE_FULL_LOADER_INVALID")
+    if set(document) != fields:
         raise V32CycleSourceAdmissionError("V32_CYCLE_SOURCE_FULL_LOADER_INVALID")
     try:
         supplied = verify_self_digest(document, FULL_LOADER_DIGEST_FIELD)
         rebuilt = build_v32_cycle_source_full_loader_receipt(
+            source_cutoff_at=document.get("source_cutoff_at"),
             run_id=document["run_id"], cycle_index=document["cycle_index"], admitted_at=document["admitted_at"],
             decision_time=document["decision_time"],
             active_authority_projection_digest=document[
@@ -1092,23 +1150,50 @@ def seal_v32_cycle_source_admission(
     capture_binding: Mapping[str, Any],
     current_open_interest_datum_digest: str,
     current_open_interest_status: str,
+    source_cutoff_at: str | None = None,
 ) -> dict[str, Any]:
-    """Build the sole formal V3.2 admission schema after full-loader verification."""
+    """Seal v2 when a cutoff is supplied; omission is reserved for legacy v1."""
 
+    schema_version = (
+        LEGACY_SOURCE_ADMISSION_SCHEMA_VERSION
+        if source_cutoff_at is None
+        else SOURCE_ADMISSION_SCHEMA_VERSION
+    )
     cycle = _cycle(cycle_index)
-    decision = _moment(decision_time, "V32_CYCLE_SOURCE_ADMISSION_TIME_INVALID")
+    decision_text = _time(
+        decision_time, "V32_CYCLE_SOURCE_ADMISSION_TIME_INVALID"
+    )
+    decision = _moment(
+        decision_text, "V32_CYCLE_SOURCE_ADMISSION_TIME_INVALID"
+    )
     admitted = _moment(admitted_at, "V32_CYCLE_SOURCE_ADMISSION_TIME_INVALID")
-    if admitted > decision:
+    if schema_version == LEGACY_SOURCE_ADMISSION_SCHEMA_VERSION:
+        if source_cutoff_at is not None or admitted > decision:
+            raise V32CycleSourceAdmissionError(
+                "V32_CYCLE_SOURCE_ADMISSION_TIME_INVALID"
+            )
+        source_cutoff_text = None
+    elif schema_version == SOURCE_ADMISSION_SCHEMA_VERSION:
+        source_cutoff_text = _time(
+            source_cutoff_at, "V32_CYCLE_SOURCE_ADMISSION_TIME_INVALID"
+        )
+        source_cutoff = _moment(
+            source_cutoff_text, "V32_CYCLE_SOURCE_ADMISSION_TIME_INVALID"
+        )
+        if decision_text != source_cutoff_text or source_cutoff > admitted:
+            raise V32CycleSourceAdmissionError(
+                "V32_CYCLE_SOURCE_ADMISSION_TIME_INVALID"
+            )
+    else:
         raise V32CycleSourceAdmissionError("V32_CYCLE_SOURCE_ADMISSION_TIME_INVALID")
     if current_open_interest_status not in {"OBSERVED", "UNKNOWN"}:
         raise V32CycleSourceAdmissionError("V32_CYCLE_SOURCE_ADMISSION_OI_INVALID")
-    return self_digest(
-        {
+    body = {
             "schema_id": SOURCE_ADMISSION_SCHEMA_ID,
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": schema_version,
             "run_id": _text(run_id, "V32_CYCLE_SOURCE_ADMISSION_INVALID"),
             "cycle_index": cycle,
-            "decision_time": _time(decision_time, "V32_CYCLE_SOURCE_ADMISSION_TIME_INVALID"),
+            "decision_time": decision_text,
             "admitted_at": _time(admitted_at, "V32_CYCLE_SOURCE_ADMISSION_TIME_INVALID"),
             ACTIVE_AUTHORITY_PROJECTION_DIGEST_FIELD: _digest(
                 active_authority_projection_digest,
@@ -1137,19 +1222,30 @@ def seal_v32_cycle_source_admission(
             "exact_bytes_copied_and_read_back": True,
             "qualification_is_start_authority": False,
             **_boundary(),
-        },
-        SOURCE_ADMISSION_DIGEST_FIELD,
-    )
+        }
+    if source_cutoff_text is not None:
+        body["source_cutoff_at"] = source_cutoff_text
+    return self_digest(body, SOURCE_ADMISSION_DIGEST_FIELD)
 
 
 def verify_v32_cycle_source_admission(document: Mapping[str, Any]) -> str:
     """Reject V3.1, simplified projections, and arbitrary self-digested wrappers."""
 
-    if not isinstance(document, Mapping) or set(document) != _ADMISSION_FIELDS:
+    if not isinstance(document, Mapping):
+        raise V32CycleSourceAdmissionError("V32_CYCLE_SOURCE_ADMISSION_INVALID")
+    version = document.get("schema_version")
+    if version == LEGACY_SOURCE_ADMISSION_SCHEMA_VERSION:
+        fields = _ADMISSION_V1_FIELDS
+    elif version == SOURCE_ADMISSION_SCHEMA_VERSION:
+        fields = _ADMISSION_V2_FIELDS
+    else:
+        raise V32CycleSourceAdmissionError("V32_CYCLE_SOURCE_ADMISSION_INVALID")
+    if set(document) != fields:
         raise V32CycleSourceAdmissionError("V32_CYCLE_SOURCE_ADMISSION_INVALID")
     try:
         supplied = verify_self_digest(document, SOURCE_ADMISSION_DIGEST_FIELD)
         rebuilt = seal_v32_cycle_source_admission(
+            source_cutoff_at=document.get("source_cutoff_at"),
             run_id=document["run_id"], cycle_index=document["cycle_index"], decision_time=document["decision_time"], admitted_at=document["admitted_at"],
             current_snapshot_binding=document["current_snapshot_binding"], pit_registry_binding=document["pit_registry_binding"],
             previous_source_context=document["previous_source_context"], full_loader_receipt_binding=document["full_loader_receipt_binding"],
@@ -1176,10 +1272,12 @@ def verify_v32_cycle_source_admission(document: Mapping[str, Any]) -> str:
 __all__ = [
     "ACTIVE_AUTHORITY_PROJECTION_DIGEST_FIELD", "AUTHORITY_PROJECTION_SCHEMA_ID",
     "GOVERNING_AUTHORITY_DIGEST_FIELD", "CAPTURE_DIGEST_FIELD", "CAPTURE_SCHEMA_ID",
-    "FULL_LOADER_DIGEST_FIELD", "FULL_LOADER_SCHEMA_ID", "INSTRUMENT", "MAX_SOURCE_AGE_SECONDS",
+    "FULL_LOADER_DIGEST_FIELD", "FULL_LOADER_SCHEMA_ID", "INSTRUMENT",
+    "LEGACY_SOURCE_ADMISSION_SCHEMA_VERSION", "MAX_SOURCE_AGE_SECONDS",
     "PIT_REGISTRY_DIGEST_FIELD", "PIT_REGISTRY_SCHEMA_ID", "QUALIFICATION_DIGEST_FIELD",
     "QUALIFICATION_SCHEMA_ID", "SNAPSHOT_DIGEST_FIELD", "SNAPSHOT_SCHEMA_ID",
-    "SOURCE_ADMISSION_DIGEST_FIELD", "SOURCE_ADMISSION_SCHEMA_ID", "V32CycleSourceAdmissionError",
+    "SOURCE_ADMISSION_DIGEST_FIELD", "SOURCE_ADMISSION_SCHEMA_ID",
+    "SOURCE_ADMISSION_SCHEMA_VERSION", "V32CycleSourceAdmissionError",
     "build_v32_active_authority_projection", "build_v32_cycle_source_full_loader_receipt",
     "build_v32_formal_source_qualification", "build_v32_pit_evidence_registry",
     "build_v32_public_market_snapshot", "build_v32_public_source_capture",

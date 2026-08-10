@@ -238,6 +238,87 @@ def outcome_tick(
 
 
 class V32TickSupervisorTests(unittest.TestCase):
+    def test_successor_analysis_completion_uses_sealed_decision_clock(self) -> None:
+        checkpoint = bootstrap()
+        permit = build_v32_analysis_tick_permit(
+            checkpoint=checkpoint,
+            schedule_sets=[],
+            analysis_decision_at="2026-08-07T00:00:00.123000Z",
+            issued_at="2026-08-07T00:00:01.456000Z",
+            research_checkpoint_digest=checkpoint[
+                "current_research_checkpoint_digest"
+            ],
+            outcome_checkpoint_digest=checkpoint[
+                "current_outcome_checkpoint_digest"
+            ],
+            timeframe_cache_digest=checkpoint["current_timeframe_cache_digest"],
+            prior_dynamic_state_digest=None,
+        )
+        opened = open_v32_tick_supervisor_permit(
+            checkpoint=checkpoint,
+            permit=permit,
+            schedule_sets=[],
+            updated_at=permit["issued_at"],
+        )
+        sealed_at = "2026-08-07T00:00:07.789000Z"
+        schedule = build_v32_outcome_schedule_set(
+            run_id=RUN_ID,
+            decision_id="decision:0001:successor",
+            cycle_index=1,
+            decision_time=sealed_at,
+            scheduled_at=sealed_at,
+            sealed_decision_digest="8" * 64,
+            evaluation_contract_digest="9" * 64,
+        )
+        kwargs = {
+            "checkpoint": opened,
+            "permit": permit,
+            "schedule_sets_before": [],
+            "new_schedule_set": schedule,
+            "accepted_state_digest": "1" * 64,
+            "source_admission_digest": "2" * 64,
+            "source_admission_physical_sha256": "a" * 64,
+            "proposal_lifecycle_digest": "b" * 64,
+            "selection_lifecycle_digest": "c" * 64,
+            "final_action_plan_digest": "d" * 64,
+            "commit_envelope_digest": "3" * 64,
+            "shadow_decision_bundle_digest": "0" * 64,
+            "new_research_checkpoint_digest": "4" * 64,
+            "new_outcome_checkpoint_digest": "7" * 64,
+            "new_timeframe_cache_digest": "5" * 64,
+            "new_dynamic_state_digest": "6" * 64,
+            "completed_at": "2026-08-07T00:00:08.001000Z",
+            "source_admission_schema_version": "2.0.0",
+            "decision_sealed_at": sealed_at,
+        }
+        completed = complete_v32_analysis_tick(**kwargs)
+        self.assertEqual(sealed_at, completed["last_analysis_decision_at"])
+
+        wrong_schedule = build_v32_outcome_schedule_set(
+            run_id=RUN_ID,
+            decision_id="decision:0001:wrong-clock",
+            cycle_index=1,
+            decision_time=permit["analysis_decision_at"],
+            scheduled_at=sealed_at,
+            sealed_decision_digest="8" * 64,
+            evaluation_contract_digest="9" * 64,
+        )
+        with self.assertRaisesRegex(
+            V32TickSupervisorError, "SCHEDULE_SET_IDENTITY_INVALID"
+        ):
+            complete_v32_analysis_tick(
+                **{**kwargs, "new_schedule_set": wrong_schedule}
+            )
+        with self.assertRaisesRegex(
+            V32TickSupervisorError, "DECISION_SEALED_TIME_INVALID"
+        ):
+            complete_v32_analysis_tick(
+                **{
+                    **kwargs,
+                    "decision_sealed_at": "2026-08-07T00:00:01.455000Z",
+                }
+            )
+
     def test_pending_future_outcomes_do_not_block_next_analysis(self) -> None:
         checkpoint = bootstrap()
         schedules: list[dict] = []

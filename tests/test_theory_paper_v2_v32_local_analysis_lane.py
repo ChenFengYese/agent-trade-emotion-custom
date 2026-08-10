@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -16,8 +16,10 @@ from trade_system.theory_paper_v2.application.v32_agent_semantic_compiler import
 )
 from trade_system.theory_paper_v2.application.v32_authorized_revision_orchestration import (
     build_v32_authorized_revision_cycle_registry_v1,
+    build_v32_revision_input_state_v1,
 )
 from trade_system.theory_paper_v2.domain.contracts.canonical import (
+    canonical_digest,
     load_json_strict,
     self_digest,
     verify_self_digest,
@@ -37,6 +39,7 @@ from trade_system.theory_paper_v2.domain.v32_outcome_tick import (
     build_v32_outcome_schedule_set,
 )
 from trade_system.theory_paper_v2.domain.v32_tick_supervisor import (
+    CHECKPOINT_DIGEST_FIELD as SUPERVISOR_CHECKPOINT_DIGEST_FIELD,
     build_v32_analysis_tick_permit,
     build_v32_tick_supervisor_checkpoint,
     open_v32_tick_supervisor_permit,
@@ -60,7 +63,11 @@ from trade_system.theory_paper_v2.infrastructure.v32_local_analysis_lane import 
 from trade_system.theory_paper_v2.infrastructure.v32_outcome_tick_store import (
     LocalV32OutcomeTickStore,
 )
+from trade_system.theory_paper_v2.infrastructure.v32_tick_supervisor_store import (
+    LocalV32TickSupervisorStore,
+)
 from trade_system.theory_paper_v2.infrastructure.v32_public_source_collector import (
+    V32PublicSourceCollectorError,
     V32RawFirstOkxPublicBundleCollector,
     verify_durable_v32_public_source_qualification,
 )
@@ -73,17 +80,27 @@ class _KeyedClock:
         "PROPOSAL_COMPILED": "2026-08-07T00:16:40Z",
         "SELECTION_PACKET_PREPARED": "2026-08-07T00:16:45Z",
         "SELECTION_CONTEXT_CREATED": "2026-08-07T00:16:50Z",
-        "SELECTION_COMPILED": "2026-08-07T00:17:30Z",
+        "SELECTION_COMPILED": "2026-08-07T00:17:30.654321Z",
         "SHADOW_BUNDLE_CREATED": "2026-08-07T00:17:35Z",
         "COMMIT_SEALED": "2026-08-07T00:17:50Z",
         "RESEARCH_CYCLE_ACCEPTED": "2026-08-07T00:18:00Z",
         "OUTCOME_SCHEDULE_REGISTERED": "2026-08-07T00:18:00Z",
-        "ANALYSIS_COMPLETION_SEALED": "2026-08-07T00:18:00Z",
+        "ANALYSIS_COMPLETION_SEALED": "2026-08-07T00:18:00.987654Z",
+        "ANALYSIS_FAILURE_SEALED": "2026-08-07T00:18:00Z",
     }
 
     def timestamp(self, *, boundary: str, permit: dict) -> str:
         del permit
         return self.VALUES[boundary]
+
+
+class _StaleAfterAgentClock(_KeyedClock):
+    VALUES = {
+        **_KeyedClock.VALUES,
+        "RESEARCH_ARTIFACT_RECORDED": "2026-08-07T00:31:00Z",
+        "SELECTION_COMPILED": "2026-08-07T00:31:00Z",
+        "ANALYSIS_FAILURE_SEALED": "2026-08-07T00:31:01Z",
+    }
 
 
 class _NoClock:
@@ -94,6 +111,15 @@ class _NoClock:
         del boundary, permit
         self.calls += 1
         raise AssertionError("orphan recovery must not read a new clock")
+
+
+class _SourcePreparationClock:
+    def timestamp(self, *, boundary: str, permit: dict) -> str:
+        del permit
+        offsets = {"SOURCE_ADMITTED": 7, "SOURCE_REPLAYED": 8}
+        return collector_fixture.ts(
+            collector_fixture.BASE + timedelta(seconds=offsets[boundary])
+        )
 
 
 class _SimulatedProcessCrash(BaseException):
@@ -207,6 +233,21 @@ class _FixtureMaterial:
             "manual_evidence_entries": [],
             "environment_conformance": environment_conformance,
             "recovery_traces": [],
+            "revision_input_state": build_v32_revision_input_state_v1(
+                run_id=run_id,
+                cycle_index=permit["analysis_cycle_index"],
+                state="NO_REVISION_INPUT",
+                observed_at="2026-08-07T00:17:40Z",
+                reason="TEST_FIXTURE_HAS_NO_REVISION_INPUT",
+                reader_binding={
+                    "reader_id": "TEST_V32_LANE_NO_INPUT_READER_V1",
+                    "reader_version": "1.0.0",
+                    "reader_kind": "TEST_LOCAL_EXPLICIT_NO_REVISION_INPUT",
+                    "configuration_digest": canonical_digest(
+                        {"revision_source_configured": False}
+                    ),
+                },
+            ),
         }
         registry = build_v32_authorized_revision_cycle_registry_v1(
             registry_id="v32-analysis-lane-test-registry",
@@ -223,13 +264,18 @@ class _FixtureMaterial:
             raise AssertionError("this fixture exercises the direct context path")
 
     def build_outcome_schedule_set(
-        self, *, permit, final_dynamic_action_plan, proposal_packet
+        self,
+        *,
+        permit,
+        final_dynamic_action_plan,
+        proposal_packet,
+        decision_sealed_at,
     ):
         return build_v32_outcome_schedule_set(
             run_id=permit["run_id"],
             decision_id="decision:v32:analysis-lane:0001",
             cycle_index=permit["analysis_cycle_index"],
-            decision_time=permit["analysis_decision_at"],
+            decision_time=decision_sealed_at,
             scheduled_at="2026-08-07T00:17:35Z",
             sealed_decision_digest=final_dynamic_action_plan[
                 "dynamic_action_plan_digest"
@@ -339,6 +385,7 @@ class V32LocalAnalysisLaneTests(unittest.TestCase):
             authority_digest=source["governing_authority_digest"],
             research_digest=research[RESEARCH_CHECKPOINT_DIGEST_FIELD],
             outcome_digest=outcome_checkpoint["checkpoint_digest"],
+            issued_at="2026-08-07T00:15:03Z",
         )
         mailbox = LocalV32CurrentRootAgentMailbox(self.root)
         collector = _NeverCollector()
@@ -576,6 +623,51 @@ class V32LocalAnalysisLaneTests(unittest.TestCase):
         self.assertEqual(len(outcome.load_schedule_sets(run_id=permit["run_id"])), 1)
         completion = lane.load_durable_analysis_completion(permit=permit)
         self.assertIsNotNone(completion)
+        supervisor = LocalV32TickSupervisorStore(self.root)
+        supervisor.initialize_checkpoint(checkpoint=before)
+        supervisor_open = supervisor.open_permit(
+            permit=permit,
+            schedule_sets=[],
+            expected_checkpoint_digest=before[SUPERVISOR_CHECKPOINT_DIGEST_FIELD],
+            opened_at=permit["issued_at"],
+        )
+        supervisor_ready = supervisor.complete_analysis_tick(
+            permit=permit,
+            completion=completion["completion"],
+            expected_checkpoint_digest=supervisor_open[
+                SUPERVISOR_CHECKPOINT_DIGEST_FIELD
+            ],
+        )
+        self.assertEqual("READY", supervisor_ready["status"])
+        self.assertEqual(
+            _KeyedClock.VALUES["SELECTION_COMPILED"],
+            supervisor_ready["last_analysis_decision_at"],
+        )
+        self.assertNotEqual(
+            permit["analysis_decision_at"],
+            supervisor_ready["last_analysis_decision_at"],
+        )
+        source_admission = cached["admission"]["cycle_source_admission"]
+        four_times = [
+            datetime.fromisoformat(
+                permit["analysis_decision_at"].replace("Z", "+00:00")
+            ),
+            datetime.fromisoformat(
+                source_admission["admitted_at"].replace("Z", "+00:00")
+            ),
+            datetime.fromisoformat(permit["issued_at"].replace("Z", "+00:00")),
+            datetime.fromisoformat(
+                supervisor_ready["last_analysis_decision_at"].replace(
+                    "Z", "+00:00"
+                )
+            ),
+        ]
+        self.assertEqual(four_times, sorted(set(four_times)))
+        self.assertNotEqual(0, four_times[-1].microsecond)
+        self.assertEqual(
+            _KeyedClock.VALUES["SELECTION_COMPILED"],
+            completion["completion"]["new_schedule_set"]["decision_time"],
+        )
         with (
             self._cached_source_patches(cached),
             mock.patch.object(
@@ -608,6 +700,49 @@ class V32LocalAnalysisLaneTests(unittest.TestCase):
             )
         self.assertEqual(again["advance_status"], "COMPLETION_SEALED")
         self.assertEqual(collector.calls, 0)
+
+    def test_post_agent_stale_seals_typed_failure_once(self):
+        (
+            lane,
+            _,
+            outcome,
+            mailbox,
+            collector,
+            before,
+            permit,
+            opened,
+            cached,
+        ) = self._full_lane()
+        lane._clock = _StaleAfterAgentClock()
+        deliveries: list[str] = []
+        with self._cached_source_patches(cached):
+            for _ in range(96):
+                result = lane.advance_analysis(
+                    permit=permit,
+                    supervisor_checkpoint_before_permit=before,
+                    supervisor_open_checkpoint=opened,
+                )
+                delivered = self._deliver_requested_agent_stage(mailbox, permit)
+                if delivered is not None:
+                    deliveries.append(delivered)
+                if result["advance_status"] == "FAILURE_SEALED":
+                    break
+        self.assertEqual("FAILURE_SEALED", result["advance_status"])
+        self.assertEqual(["PROPOSAL", "SELECTION"], deliveries)
+        failure = lane.load_durable_analysis_failure(permit=permit)
+        self.assertEqual("SOURCE_STALE_AFTER_AGENT", failure["failure_code"])
+        self.assertEqual("SOURCE_STALE_AFTER_AGENT", failure["failure_summary"])
+        self.assertEqual("2026-08-07T00:31:01Z", failure["occurred_at"])
+        self.assertEqual([], outcome.load_schedule_sets(run_id=permit["run_id"]))
+        self.assertEqual(0, collector.calls)
+        lane._clock = _NoClock()
+        with self._cached_source_patches(cached):
+            replay = lane.advance_analysis(
+                permit=permit,
+                supervisor_checkpoint_before_permit=before,
+                supervisor_open_checkpoint=opened,
+            )
+        self.assertEqual("FAILURE_SEALED", replay["advance_status"])
 
     def test_proposal_input_file_pre_cas_crash_is_attached_without_new_clock(self):
         (
@@ -841,9 +976,18 @@ class V32LocalAnalysisLaneTests(unittest.TestCase):
         source = collector_fixture.RecordingStore(self.root / "source")
         admitted = LocalV32CycleSourceAdmissionStore(self.root / "admitted")
         transport = collector_fixture.BundleTransport(None, fail=True)
+        source_times = iter(
+            [
+                collector_fixture.ts(
+                    collector_fixture.BASE
+                    + timedelta(seconds=offset, microseconds=123_456)
+                )
+                for offset in (1, 2, 4, 5, 6)
+            ]
+        )
         collector = V32RawFirstOkxPublicBundleCollector(
             transport=transport,
-            clock=collector_fixture.SequenceClock(),
+            clock=source_times.__next__,
             store=source,
         )
         dynamic = LocalV32DynamicStore(self.root)
@@ -858,7 +1002,8 @@ class V32LocalAnalysisLaneTests(unittest.TestCase):
             run_id=run_id, created_at=collector_fixture.ts(collector_fixture.BASE)
         )
         decision = collector_fixture.ts(
-            collector_fixture.BASE + timedelta(seconds=6)
+            collector_fixture.BASE
+            + timedelta(seconds=6, microseconds=123_456)
         )
         issued = collector_fixture.ts(
             collector_fixture.BASE + timedelta(seconds=7)
@@ -884,28 +1029,21 @@ class V32LocalAnalysisLaneTests(unittest.TestCase):
             clock=_KeyedClock(),
             material_port=_UnusedMaterial(),
         )
-        for _ in range(8):
-            failed = lane.advance_analysis(
-                permit=permit,
-                supervisor_checkpoint_before_permit=before,
-                supervisor_open_checkpoint=opened,
+        del permit, opened
+        with self.assertRaises(V32PublicSourceCollectorError):
+            lane.prepare_cycle_source(
+                run_id=run_id,
+                cycle_index=1,
+                supervisor_checkpoint=before,
             )
-            if failed["advance_status"] == "FAILURE_SEALED":
-                break
-        self.assertEqual(failed["advance_status"], "FAILURE_SEALED")
         self.assertEqual(transport.calls, 1)
-        again = lane.advance_analysis(
-            permit=permit,
-            supervisor_checkpoint_before_permit=before,
-            supervisor_open_checkpoint=opened,
-        )
-        self.assertEqual(again, failed)
+        with self.assertRaises(V32PublicSourceCollectorError):
+            lane.prepare_cycle_source(
+                run_id=run_id,
+                cycle_index=1,
+                supervisor_checkpoint=before,
+            )
         self.assertEqual(transport.calls, 1)
-        evidence = lane.verify_durable_analysis_failure(
-            permit=permit,
-            failure_envelope=lane.load_durable_analysis_failure(permit=permit),
-        )
-        self.assertFalse(evidence is None)
 
     def test_successful_source_collection_is_one_transport_boundary(self):
         run_id = collector_fixture.RUN_ID
@@ -935,7 +1073,7 @@ class V32LocalAnalysisLaneTests(unittest.TestCase):
             collector_fixture.BASE + timedelta(seconds=6)
         )
         issued = collector_fixture.ts(
-            collector_fixture.BASE + timedelta(seconds=7)
+            collector_fixture.BASE + timedelta(seconds=9)
         )
         before, permit, opened = self._supervisor(
             run_id=run_id,
@@ -956,19 +1094,50 @@ class V32LocalAnalysisLaneTests(unittest.TestCase):
             mailbox=LocalV32CurrentRootAgentMailbox(self.root),
             active_authority_projection=authority,
             qualification_id_factory=lambda **kwargs: qid,
-            clock=_KeyedClock(),
+            clock=_SourcePreparationClock(),
             material_port=_UnusedMaterial(),
         )
-        for _ in range(8):
-            result = lane.advance_analysis(
-                permit=permit,
-                supervisor_checkpoint_before_permit=before,
-                supervisor_open_checkpoint=opened,
-            )
-            if transport.calls:
-                break
-        self.assertEqual(result["advance_status"], "PENDING")
+        with mock.patch(
+            "trade_system.theory_paper_v2.infrastructure.v32_local_analysis_lane."
+            "admit_fresh_v32_source_to_cycle",
+            side_effect=_SimulatedProcessCrash(),
+        ):
+            with self.assertRaises(_SimulatedProcessCrash):
+                lane.prepare_cycle_source(
+                    run_id=run_id,
+                    cycle_index=1,
+                    supervisor_checkpoint=before,
+                )
         self.assertEqual(transport.calls, 1)
+        with mock.patch(
+            "trade_system.theory_paper_v2.infrastructure.v32_local_analysis_lane."
+            "compose_and_persist_v32_durable_source_replay_receipt",
+            side_effect=_SimulatedProcessCrash(),
+        ):
+            with self.assertRaises(_SimulatedProcessCrash):
+                lane.prepare_cycle_source(
+                    run_id=run_id,
+                    cycle_index=1,
+                    supervisor_checkpoint=before,
+                )
+        self.assertEqual(transport.calls, 1)
+        prepared_result = lane.prepare_cycle_source(
+            run_id=run_id,
+            cycle_index=1,
+            supervisor_checkpoint=before,
+        )
+        self.assertEqual(prepared_result["preparation_status"], "SOURCE_READY")
+        self.assertEqual(
+            prepared_result["internal_append_only_substages"],
+            ["SOURCE_REPLAY_SEALED"],
+        )
+        self.assertEqual(transport.calls, 1)
+        prepared = lane.load_durable_prepared_source(
+            run_id=run_id,
+            cycle_index=1,
+            supervisor_checkpoint=before,
+        )
+        self.assertEqual(prepared["source_cutoff_at"], decision)
         qualified = verify_durable_v32_public_source_qualification(
             store=source,
             qualification_id=qid,

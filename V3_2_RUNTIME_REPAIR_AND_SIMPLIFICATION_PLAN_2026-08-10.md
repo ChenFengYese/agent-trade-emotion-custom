@@ -1,6 +1,6 @@
 # V3.2 运行时修复、简化与实验恢复计划
 
-状态：DESIGN_FROZEN / IMPLEMENTATION_NOT_STARTED / EXPERIMENT_PAUSED
+状态：DESIGN_FROZEN / IMPLEMENTATION_RELEASE_READY / EXPERIMENT_PAUSED_AWAITING_POSTCOMMIT_GATE
 
 日期：2026-08-10
 
@@ -68,7 +68,8 @@ V3.2 理论基线在第一份正式实验结果前保持冻结，既有 oppositi
 - outcome horizon 从 decision_sealed_at 起算，不从 source cutoff 或 permit opening 起算；否则 Agent 尚未完成时 15m 结果可能已经开始甚至到期。
 - outcome schedule 在 selection compile 后、shadow/commit/acceptance 前构造；schedule、commit envelope 和 acceptance 必须逐层绑定同一 decision_sealed_at，不能在 acceptance 后补造。
 - 若旧 permit 字段 analysis_decision_at 为兼容必须保留，只允许精确回显 source_cutoff_at，并明确它不是 admitted_at、permit_opened_at 或 decision_sealed_at，不能再用于 outcome schedule。
-- freshness 分两处处理：打开 ANALYSIS permit 前若 source 已过旧，可终止 prepared source 并在尚未消耗 Agent attempt 时进入下一次 source preparation；selection compile 后若在 decision_sealed_at 已过旧，该 cycle 必须封存 `SOURCE_STALE_AFTER_AGENT / FAILED_CLOSED`，不得重新采源、重跑 Proposal/Selection 或复用已消费的 Agent attempt。任何分支都不得回拨、刷新或改写原对象。
+- collect→qualify→admit→replay 在一个 `SOURCE_READY` 外层边界内作为有界 append-only burst 完成；可从合法 partial prefix 续接，但不得拆成多个五分钟外部 wake。下一次外部边界才打开 ANALYSIS permit。
+- freshness 分两处处理：正常路径在 SOURCE_READY 后的下一次唤醒开 permit。若进程长时间中断使已封存 prepared source 在 permit 前过旧，当前 Phase 1 零 Agent、零第二网络失败关闭；不得在固定 per-cycle write-once admission 身份下静默替换 source。selection compile 后若在 decision_sealed_at 已过旧，该 cycle 必须封存 `SOURCE_STALE_AFTER_AGENT / FAILED_CLOSED`，不得重新采源、重跑 Proposal/Selection 或复用已消费的 Agent attempt。任何分支都不得回拨、刷新或改写原对象。只有实际实验表明 pre-permit stale 高频发生时，才单独设计 source-generation successor。
 
 单一 owner：现有 Application prospective router/cycle composition 负责流程；PreparedCycleSource 的纯 verifier 负责合法关系；现有 OKX collector 只提供真实 capture/qualification 时间。
 
@@ -266,7 +267,7 @@ sequenceDiagram
     participant OUT as 现有 outcome lane
 
     API->>APP: wake
-    APP->>SRC: collect qualify admit replay once
+    APP->>SRC: bounded collect qualify admit replay burst
     SRC-->>APP: PreparedCycleSource
     APP->>SRC: commit SOURCE_READY
     Note over APP,SRC: 外部边界 1 结束
@@ -457,7 +458,7 @@ Cycle 1 后可另立 receipt v2 迁移。它必须是 v1 的严格超集，完�
 6. 进程重建和重复 wake 不产生第二写或第二网络；
 7. revision reader 缺失表现为 typed UNKNOWN，而非空事实；
 8. read_status 多次读取无文件变化、无时钟变化、无网络。
-9. permit 前 stale 可在零 Agent attempt 下准备新 source；selection 后 stale 只写一次 `SOURCE_STALE_AFTER_AGENT`，零第二 Agent、零自动重采。
+9. qualification/admission/replay 在单次 SOURCE_READY 外层 wake 内完成且仅一次网络；合法 partial prefix 可续接。长中断导致 permit 前 stale 时只写一次 owning failure，零 Agent、零第二网络；selection 后 stale 只写一次 `SOURCE_STALE_AFTER_AGENT`，零第二 Agent、零自动重采。
 
 ### 12.4 qualification 前停止门
 
@@ -550,13 +551,17 @@ Cycle 1 后可另立 receipt v2 迁移。它必须是 v1 的严格超集，完�
 - 本修复设计和需求边界冻结；
 - 独立设计复核已关闭 source 四时钟、coverage-loss 限域、opposition 冻结、receipt 范围、最小切片和 post-Agent stale 的全部 P0/P1 阻断；
 - 旧 commit 9f5dba4 的一次性回归自然完成并隔离，未进入 qualification。
+- Phase 1 候选已实现：SOURCE_READY 单边界、source-admission v2、selection-sealed outcome 时钟、任意秒 horizon、零网络 expiry terminal、显式 revision input、严格只读 status。
+- 已关闭随后暴露的同族缺口：active permit 的 registry/permit 损坏耐久失败关闭、跨 grace 后网络前阻断、FAILED_CLOSED 在损坏 registry 前幂等短路、`SOURCE_STALE_AFTER_AGENT` typed owner，以及 aggregate-commit 后进程重启恢复。
+- 分层本地验证已覆盖真实两阶段 Agent、四时钟严格顺序、非整刻 selection sealed time、Supervisor READY、48-row 容量投影、零第二网络/写入和 mutable-head 双读。慢速 local-analysis 最近一次完整为 8/8 PASS；正式全量门尚未运行。
+- 提交前静态边界已完成：34 个变更 Python 文件可解析，diff 格式与敏感正向能力扫描通过，用户副本字节和 SHA-256 不变且明确排除在提交之外。
 
 尚未完成：
 
-- 任何 Phase 1 代码；
-- 修复版本测试/提交；
+- 提交后的 write-once 正式双 suite；
+- 标准系统网络栈的一次 transport smoke；
 - fresh qualification；
 - target authority、target genesis、Cycle 1 或 outcome monitor；
 - 市场预测增量、概率校准、成本后收益和跨 regime 泛化评价。
 
-推荐唯一下一步：按 Phase 1 一个 release slice 实施并提交。若这个切片仍无法走到 Agent request/outcome，则停止热修补，再扩大到 analysis lane 的第二阶段迁移；在此之前不修改理论，也不要求用户获取数据。
+推荐唯一下一步：以本提交冻结 Phase 1 release slice；随后只运行一次 write-once 正式双 suite 和一次标准系统 transport smoke。两者都通过才创建 fresh qualification；在此之前不修改理论，也不要求用户获取数据。

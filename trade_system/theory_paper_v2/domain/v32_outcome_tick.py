@@ -595,15 +595,100 @@ def verify_v32_outcome_schedule_set(document: Mapping[str, Any]) -> str:
         if isinstance(exc, V32OutcomeTickError):
             raise
         raise V32OutcomeTickError("V32_OUTCOME_SCHEDULE_SET_INVALID") from exc
-    if any(
-        not isinstance(row, Mapping) or set(row) != _SCHEDULE_FIELDS
-        for row in document.get("schedules", ())
-    ):
-        raise V32OutcomeTickError("V32_OUTCOME_SCHEDULE_SCHEMA_INVALID")
+    for row in document.get("schedules", ()):
+        verify_v32_outcome_schedule(row)
     if dict(document) != rebuilt or supplied != rebuilt[SCHEDULE_SET_DIGEST_FIELD]:
         raise V32OutcomeTickError("V32_OUTCOME_SCHEDULE_SET_RECONSTRUCTION_MISMATCH")
     _assert_boundary(document, "V32_OUTCOME_SCHEDULE_AUTHORITY_INVALID")
     return supplied
+
+
+def verify_v32_outcome_schedule(document: Mapping[str, Any]) -> str:
+    """Verify one complete schedule row without trusting its parent set."""
+
+    if not isinstance(document, Mapping) or set(document) != _SCHEDULE_FIELDS:
+        raise V32OutcomeTickError("V32_OUTCOME_SCHEDULE_SCHEMA_INVALID")
+    run_id = _text(document.get("run_id"), "V32_OUTCOME_SCHEDULE_IDENTITY_INVALID")
+    decision_id = _text(
+        document.get("decision_id"), "V32_OUTCOME_SCHEDULE_IDENTITY_INVALID"
+    )
+    cycle_index = _positive_int(
+        document.get("cycle_index"), "V32_OUTCOME_SCHEDULE_IDENTITY_INVALID"
+    )
+    horizon = _text(
+        document.get("horizon"), "V32_OUTCOME_SCHEDULE_HORIZON_INVALID"
+    )
+    horizon_by_name = dict(HORIZON_POLICY)
+    if horizon not in horizon_by_name:
+        raise V32OutcomeTickError("V32_OUTCOME_SCHEDULE_HORIZON_INVALID")
+    horizon_seconds = _positive_int(
+        document.get("horizon_seconds"),
+        "V32_OUTCOME_SCHEDULE_HORIZON_INVALID",
+    )
+    if horizon_seconds != horizon_by_name[horizon]:
+        raise V32OutcomeTickError("V32_OUTCOME_SCHEDULE_HORIZON_INVALID")
+
+    decision = _moment(
+        document.get("decision_time"), "V32_OUTCOME_SCHEDULE_TIME_INVALID"
+    )
+    not_before = _moment(
+        document.get("outcome_not_before"), "V32_OUTCOME_SCHEDULE_TIME_INVALID"
+    )
+    expires = _moment(
+        document.get("expires_at"), "V32_OUTCOME_SCHEDULE_TIME_INVALID"
+    )
+    if (
+        not_before != decision + timedelta(seconds=horizon_seconds)
+        or expires != not_before + timedelta(seconds=OUTCOME_GRACE_SECONDS)
+    ):
+        raise V32OutcomeTickError("V32_OUTCOME_SCHEDULE_TIME_INVALID")
+
+    if (
+        document.get("schedule_id")
+        != _schedule_identity(
+            run_id=run_id,
+            decision_id=decision_id,
+            cycle_index=cycle_index,
+            horizon=horizon,
+        )
+        or document.get("observable_ref") != OBSERVABLE_REF
+        or document.get("instrument_id") != INSTRUMENT_ID
+        or document.get("observation_semantics")
+        != "FIRST_SHARED_PUBLIC_MARK_TICK_AT_OR_AFTER_HORIZON_WITHIN_GRACE"
+        or document.get("stop_trigger_semantics")
+        != "PUBLIC_PRICE_CONDITION_ONLY_NOT_ORDER_NOT_FILL"
+        or document.get("fill_claim") is not False
+        or document.get("pnl_claim") is not False
+    ):
+        raise V32OutcomeTickError("V32_OUTCOME_SCHEDULE_BOUNDARY_INVALID")
+
+    supplied_digest = _digest(
+        document.get("schedule_digest"), "V32_OUTCOME_SCHEDULE_DIGEST_INVALID"
+    )
+    intrinsic = {
+        key: value for key, value in document.items() if key != "schedule_digest"
+    }
+    if supplied_digest != canonical_digest(intrinsic):
+        raise V32OutcomeTickError("V32_OUTCOME_SCHEDULE_DIGEST_INVALID")
+    return str(supplied_digest)
+
+
+def classify_v32_outcome_schedule_time(
+    schedule: Mapping[str, Any], *, now: str
+) -> str:
+    """Classify a fully verified schedule at one explicit observation time."""
+
+    verify_v32_outcome_schedule(schedule)
+    target = _moment(
+        schedule["outcome_not_before"], "V32_OUTCOME_SCHEDULE_TIME_INVALID"
+    )
+    expires = _moment(schedule["expires_at"], "V32_OUTCOME_SCHEDULE_TIME_INVALID")
+    observed = _moment(now, "V32_OUTCOME_SCHEDULE_CLASSIFICATION_TIME_INVALID")
+    if observed < target:
+        return "FUTURE"
+    if observed <= expires:
+        return "DUE"
+    return "EXPIRED"
 
 
 def build_v32_outcome_tick_attempt(
@@ -619,12 +704,6 @@ def build_v32_outcome_tick_attempt(
     index = _positive_int(tick_index, "V32_TICK_INDEX_INVALID")
     planned = _moment(planned_tick_at, "V32_TICK_PLANNED_TIME_INVALID")
     reserved = _moment(reserved_at, "V32_TICK_RESERVED_TIME_INVALID")
-    if (
-        planned.second != 0
-        or planned.microsecond != 0
-        or planned.minute not in (0, 15, 30, 45)
-    ):
-        raise V32OutcomeTickError("V32_TICK_ALIGNMENT_INVALID")
     if not planned <= reserved <= planned + timedelta(seconds=OUTCOME_GRACE_SECONDS):
         raise V32OutcomeTickError("V32_TICK_RESERVATION_TIME_INVALID")
     attempt_id = canonical_digest(
@@ -967,6 +1046,39 @@ def _validate_receipt_intrinsic(document: Mapping[str, Any]) -> str:
     return supplied
 
 
+def _validate_terminal_receipt_intrinsic(
+    document: Mapping[str, Any],
+) -> tuple[str, str, str]:
+    """Validate one durable terminal receipt without conflating its evidence mode.
+
+    The legacy receipt remains strict and observation-backed.  The only
+    successor accepted here is the zero-network expiry receipt; it contributes
+    terminal schedule identity but never a market value or observation tick.
+    """
+
+    if document.get("schema_id") == OUTCOME_RECEIPT_SCHEMA_ID:
+        return (
+            _validate_receipt_intrinsic(document),
+            OUTCOME_RECEIPT_DIGEST_FIELD,
+            str(document["available_at"]),
+        )
+    # Lazy import avoids a module cycle: the aggregate expiry contract reuses
+    # this module's fully verified schedule classifier.
+    from .v32_outcome_window_expiry import (  # noqa: PLC0415
+        EXPIRY_ROW_DIGEST_FIELD,
+        EXPIRY_ROW_SCHEMA_ID,
+        verify_v32_outcome_window_expiry_row,
+    )
+
+    if document.get("schema_id") != EXPIRY_ROW_SCHEMA_ID:
+        raise V32OutcomeTickError("V32_OUTCOME_RECEIPT_SCHEMA_INVALID")
+    return (
+        verify_v32_outcome_window_expiry_row(document),
+        EXPIRY_ROW_DIGEST_FIELD,
+        str(document["resolved_at"]),
+    )
+
+
 def _prior_terminal_schedule_ids(
     receipts: Sequence[Mapping[str, Any]], *, run_id: str
 ) -> set[str]:
@@ -974,7 +1086,7 @@ def _prior_terminal_schedule_ids(
         raise V32OutcomeTickError("V32_BATCH_PRIOR_RECEIPTS_INVALID")
     seen: set[str] = set()
     for receipt in receipts:
-        _validate_receipt_intrinsic(receipt)
+        _validate_terminal_receipt_intrinsic(receipt)
         if receipt.get("run_id") != run_id:
             raise V32OutcomeTickError("V32_BATCH_RUN_MISMATCH")
         schedule_id = receipt.get("schedule_id")
@@ -1032,10 +1144,6 @@ def build_v32_outcome_resolution_batch_intent(
         prior_reserved.update(prior["due_schedule_ids"])
 
     created = _moment(created_at, "V32_BATCH_CREATED_AT_INVALID")
-    tick_observed = _moment(
-        observation_tick["raw_evidence_binding"]["recorded_at"],
-        "V32_TICK_RAW_EVIDENCE_INVALID",
-    )
     normalized = _moment(
         observation_tick["normalized_at"], "V32_TICK_NORMALIZED_AT_INVALID"
     )
@@ -1047,16 +1155,16 @@ def build_v32_outcome_resolution_batch_intent(
     for schedule_id, (schedule, set_digest) in schedule_map.items():
         if schedule_id in terminal_ids:
             continue
-        not_before = _moment(
-            schedule["outcome_not_before"], "V32_BATCH_SCHEDULE_TIME_INVALID"
+        timing_state = classify_v32_outcome_schedule_time(
+            schedule,
+            now=observation_tick["raw_evidence_binding"]["recorded_at"],
         )
-        if tick_observed < not_before:
+        if timing_state == "FUTURE":
             future_ids.append(schedule_id)
             continue
         if schedule_id in prior_reserved:
             raise V32OutcomeTickError("V32_BATCH_SCHEDULE_ATTEMPT_DUPLICATE")
-        expires = _moment(schedule["expires_at"], "V32_BATCH_SCHEDULE_TIME_INVALID")
-        overdue = tick_observed > expires
+        overdue = timing_state == "EXPIRED"
         observed = observation_tick["status"] == "OBSERVED_PUBLIC_MARK"
         if overdue:
             timing_class = "OVERDUE_AFTER_GRACE"
@@ -1475,15 +1583,22 @@ def build_v32_analysis_clock_view(
     decision = _moment(decision_time, "V32_ANALYSIS_CLOCK_TIME_INVALID")
     schedule_map, _ = _flatten_schedules(schedule_sets, run_id=run)
     receipt_by_schedule: dict[str, Mapping[str, Any]] = {}
+    receipt_digests: dict[str, str] = {}
     for receipt in terminal_outcome_receipts:
-        digest = _validate_receipt_intrinsic(receipt)
+        digest, _, available_at = _validate_terminal_receipt_intrinsic(receipt)
         schedule_id = receipt["schedule_id"]
         if receipt.get("run_id") != run or schedule_id not in schedule_map:
+            raise V32OutcomeTickError("V32_ANALYSIS_CLOCK_RECEIPT_IDENTITY_INVALID")
+        schedule, schedule_set_digest = schedule_map[schedule_id]
+        if receipt.get("schema_id") != OUTCOME_RECEIPT_SCHEMA_ID and (
+            receipt.get("schedule_digest") != schedule["schedule_digest"]
+            or receipt.get("schedule_set_digest") != schedule_set_digest
+        ):
             raise V32OutcomeTickError("V32_ANALYSIS_CLOCK_RECEIPT_IDENTITY_INVALID")
         if schedule_id in receipt_by_schedule:
             raise V32OutcomeTickError("V32_ANALYSIS_CLOCK_DUPLICATE_RECEIPT")
         if (
-            _moment(receipt["available_at"], "V32_ANALYSIS_CLOCK_TIME_INVALID")
+            _moment(available_at, "V32_ANALYSIS_CLOCK_TIME_INVALID")
             > decision
             or _moment(receipt["resolved_at"], "V32_ANALYSIS_CLOCK_TIME_INVALID")
             > decision
@@ -1492,11 +1607,15 @@ def build_v32_analysis_clock_view(
         if not digest:
             raise V32OutcomeTickError("V32_ANALYSIS_CLOCK_RECEIPT_INVALID")
         receipt_by_schedule[schedule_id] = receipt
+        receipt_digests[schedule_id] = digest
     mature_terminal: list[str] = []
     mature_unresolved: list[str] = []
     future: list[str] = []
     for schedule_id, (schedule, _) in schedule_map.items():
-        if _moment(schedule["outcome_not_before"], "V32_ANALYSIS_CLOCK_TIME_INVALID") > decision:
+        timing_state = classify_v32_outcome_schedule_time(
+            schedule, now=decision_time
+        )
+        if timing_state == "FUTURE":
             if schedule_id in receipt_by_schedule:
                 raise V32OutcomeTickError(
                     "V32_ANALYSIS_CLOCK_FUTURE_RECEIPT_FORBIDDEN"
@@ -1508,9 +1627,7 @@ def build_v32_analysis_clock_view(
             mature_unresolved.append(schedule_id)
     allowed = not mature_unresolved
     available_digests = sorted(
-        receipt[OUTCOME_RECEIPT_DIGEST_FIELD]
-        for receipt in receipt_by_schedule.values()
-        if receipt["schedule_id"] in mature_terminal
+        receipt_digests[schedule_id] for schedule_id in mature_terminal
     )
     return self_digest(
         {
@@ -1707,6 +1824,7 @@ __all__ = [
     "TICK_ATTEMPT_DIGEST_FIELD",
     "V32OutcomeTickError",
     "V32PublicTransportUnavailableError",
+    "classify_v32_outcome_schedule_time",
     "build_v32_analysis_clock_view",
     "build_v32_outcome_observation_tick",
     "build_v32_outcome_resolution_batch",
@@ -1720,6 +1838,7 @@ __all__ = [
     "verify_v32_outcome_resolution_batch",
     "verify_v32_outcome_resolution_batch_intent",
     "verify_v32_outcome_schedule_set",
+    "verify_v32_outcome_schedule",
     "verify_v32_outcome_tail_recovery",
     "verify_v32_outcome_tick_attempt",
     "verify_v32_public_market_outcome_receipt",

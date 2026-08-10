@@ -16,7 +16,7 @@
 6. 本地开发验证分层运行，不在每个局部修改后跑全量。为避免本轮再扩大 qualification 协议，修复提交仍只执行一次现有 write-once 双 suite 正式门；测试 ID 分区去重作为 Cycle 1 后的独立严格超集迁移，不与三个 P0 同批实现。
 7. 新代码提交后先做一次非授权、标准系统网络栈的真实 transport smoke；失败即停止并报告。只有本地组合链、transport smoke、fresh qualification 全部通过后才可创建 target run。
 8. 理论继续允许 Agent 动态新增、削弱、替换和到期假说，选择多、空、中性、混沌、WAIT 或条件 probe；硬限制只保留事实时间、权限隔离、单写者/幂等耐久性和研究风险上限。
-9. source 在 Agent attempt 前过旧可终止 prepared source 并重新准备；selection compile 后才发现过旧必须 `SOURCE_STALE_AFTER_AGENT / FAILED_CLOSED`，不得自动重采、重跑或消费第二次 Agent attempt。
+9. collect→qualify→admit→replay 必须在同一个 `SOURCE_READY` 外层边界内有界推进，保留 write-once 子阶段和 partial-prefix 恢复，但不得拆成多个五分钟唤醒消耗 900 秒 freshness。正常下一次唤醒再开 ANALYSIS permit。若进程长时间中断使已经封存的 prepared source 在 permit 前过旧，当前 Phase 1 必须零 Agent、零第二网络失败关闭；不得在同一 cycle 的固定 write-once admission 身份下偷偷替换 source。selection compile 后才发现过旧同样必须 `SOURCE_STALE_AFTER_AGENT / FAILED_CLOSED`，不得自动重采、重跑或消费第二次 Agent attempt。
 
 ### 当前范围与明确不做
 
@@ -31,13 +31,19 @@
 | 已完成 | 只读映射 target 主链、三项 P0、P1、巨石模块、冻结闭包和测试重复成本；形成最小 strangler（旁路替换）方案。 |
 | 已完成 | commit `9f5dba41fefd3759810af305b23865998110552a` 的一次性旧门回归：V3.2 `785/785`、全 Theory `1552/1552` PASS、零网络；总历时约 59m53s。该收据只证明旧提交，不得进入新资格。 |
 | 已完成 | 完整修复设计已冻结到 `V3_2_RUNTIME_REPAIR_AND_SIMPLIFICATION_PLAN_2026-08-10.md`，并同步系统入口和实施日志。 |
-| 未开始 | 实施修复、分层测试、新提交、一次现有正式双 suite 门、非授权 transport smoke、fresh qualification、target Cycle 1。 |
+| 已完成 | 三个原始 P0、revision-input P1 与只读 status 候选实现；并关闭 active permit registry/permit 损坏、跨 grace 网络闸门、terminal reload、typed post-Agent stale 与 aggregate crash-reload 等同族缺口。 |
+| 已完成 | 分层本地验证：source partial-prefix 仅一次网络；local-analysis 8/8；Supervisor/cycle 25/25；prospective runtime 28/28；read-status 4/4；非整刻四时钟经真实两阶段 Agent 后到 Supervisor READY；expiry 新实例重载零第二写/网络。 |
+| 已完成 | 提交前静态边界：34 个变更 Python 文件均可解析，`git diff --check` 通过，未发现冲突标记、凭据或正向账户/订单/可执行交易开关；用户副本保持 `63,676` bytes、SHA-256=`91ce66f9a17e98ec8989d16f0a4c8133644001c8d2b500cea6dc88f9eb156b3c` 且不进入 staging。本次提交用于冻结该 release slice。 |
+| 未开始 | 提交后一次现有正式双 suite 门、非授权 transport smoke、fresh qualification、target Cycle 1。 |
 | 受阻 | 无人工阻塞。人工数据不是 baseline 前置条件；可选 FRED key、Google Trends/CFTC 文件只能在 importer 与 revision reader 完成后接入未来 cycle。 |
 
 ### 需求变更记录
 
 - 2026-08-10：用户要求停止以资格运行充当调试器，先完整设计；减少层层耦合和重复验证；外部设施连续失败时停止、人工协助或换方向；理论在正式实验前保持宽松和 Agent 自主。
 - 2026-08-10：正式实验继续暂停。已启动但尚未进入 qualification 的 post-commit runner 自然完成后被隔离为旧提交测试事实；没有调用 prepare/advance/finalize，没有创建 target authority、target genesis、cycle 或 outcome monitor。
+- 2026-08-10：实现复核发现第一版候选又把 qualification、admission、replay 拆成三次外部 wake，五分钟 cadence 会在第四次开 permit 前耗尽 900 秒 freshness；同时 Supervisor 仍要求 successor schedule decision 等于 legacy source cutoff。修复收敛为一个 SOURCE_READY bounded burst，并对 admission v1/v2 显式分派 legacy/source-cutoff 与 successor/decision-sealed 时钟。没有采用同 cycle 自动重采：现有 admission 路径按 cycle 固定且 write-once，加入多代 source 身份会扩张整条 acceptance/continuity/runtime closure；Phase 1 对罕见的长中断 stale prefix 保持零 Agent、零第二网络失败关闭，未来只有真实实验证明高频发生时才设计 generation successor。
+- 2026-08-10：Phase 1 候选完成分层验证。Outcome expiry 使用一个聚合 typed terminal，而非复制 intent/receipt/batch 第二套框架；48 个 expiry row 的共享材料投影约 126 KB，与现有 cycle-2 packet 粗合并约 458 KB，低于 1 MiB。active permit 若损坏、跨宽限期或绑定 registry 损坏，均在网络前一次失败关闭；后续 wake 在读取损坏 registry 前返回既有终态。read-status 不实例化会落锁的 stores，而是双读所有 mutable heads，变化即 `BUSY_UNSTABLE`。正式实验仍未开始。
+- 2026-08-10：提交前静态边界完成；本次只冻结 Phase 1 最小修复及相邻回归，不修改理论，不纳入用户副本，不创建 qualification/target，也不访问网络、账户或订单。提交后的唯一下一门是 write-once 双 suite。
 
 完整设计入口：`V3_2_RUNTIME_REPAIR_AND_SIMPLIFICATION_PLAN_2026-08-10.md`。
 

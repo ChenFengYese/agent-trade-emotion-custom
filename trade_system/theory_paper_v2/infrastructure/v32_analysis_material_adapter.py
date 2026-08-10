@@ -8,7 +8,8 @@ executable trading instruction.
 
 Subjective UNKNOWN packages, manual evidence revisions, and deterministic
 recovery traces may enter only through an injected durable Strategy-Agent
-reader.  The default reader returns explicit empty registries.
+reader.  Production composition injects an explicit local reader; omission is
+never interpreted as an observed empty revision input.
 """
 
 from __future__ import annotations
@@ -21,9 +22,11 @@ import re
 from typing import Any, Mapping, Protocol, Sequence
 
 from ..application.v32_authorized_revision_orchestration import (
+    build_v32_revision_input_state_v1,
     build_v32_authorized_revision_cycle_registry_v1,
     verify_v32_authorized_revision_cycle_registry_v1,
     verify_v32_authorized_revision_support_bundle_v1,
+    verify_v32_revision_input_state_v1,
 )
 from ..domain.contracts.canonical import (
     canonical_bytes,
@@ -149,6 +152,8 @@ class V32AnalysisMaterialAdapterError(ValueError):
 class V32StrategyRevisionMaterialReader(Protocol):
     """Read Agent-authored revision packages without changing durable state."""
 
+    reader_binding: Mapping[str, str]
+
     def read_cycle_revision_material(
         self,
         *,
@@ -156,18 +161,56 @@ class V32StrategyRevisionMaterialReader(Protocol):
         cycle_index: int,
         proposal_packet: Mapping[str, Any],
         selection_packet: Mapping[str, Any],
-    ) -> Mapping[str, Sequence[Mapping[str, Any]]]: ...
+        observed_at: str,
+    ) -> Mapping[str, Any]: ...
 
 
-class EmptyV32StrategyRevisionMaterialReader:
-    """Explicit no-material reader; it never invents a subjective UNKNOWN."""
+_NO_REVISION_INPUT_CONFIGURATION = {
+    "revision_source_configured": False,
+    "filesystem_read_performed": False,
+    "implicit_empty_material_allowed": False,
+}
 
-    def read_cycle_revision_material(self, **_: Any) -> Mapping[str, Sequence[Any]]:
+
+class LocalV32NoRevisionInputMaterialReader:
+    """Explicit local no-input reader used until a file importer is configured."""
+
+    reader_binding = {
+        "reader_id": "LOCAL_V32_NO_REVISION_INPUT_READER_V1",
+        "reader_version": "1.0.0",
+        "reader_kind": "LOCAL_EXPLICIT_NO_REVISION_INPUT",
+        "configuration_digest": canonical_digest(
+            _NO_REVISION_INPUT_CONFIGURATION
+        ),
+    }
+
+    def read_cycle_revision_material(
+        self,
+        *,
+        run_id: str,
+        cycle_index: int,
+        proposal_packet: Mapping[str, Any],
+        selection_packet: Mapping[str, Any],
+        observed_at: str,
+    ) -> Mapping[str, Any]:
+        del proposal_packet, selection_packet
         return {
+            "revision_input_state": build_v32_revision_input_state_v1(
+                run_id=run_id,
+                cycle_index=cycle_index,
+                state="NO_REVISION_INPUT",
+                observed_at=observed_at,
+                reason="NO_LOCAL_REVISION_INPUT_SOURCE_CONFIGURED",
+                reader_binding=self.reader_binding,
+            ),
             "unknown_tracks": [],
             "manual_evidence_entries": [],
             "recovery_traces": [],
         }
+
+
+class EmptyV32StrategyRevisionMaterialReader(LocalV32NoRevisionInputMaterialReader):
+    """Compatibility alias; it is explicit-only and is never a default."""
 
 
 _HEX_64 = re.compile(r"^[0-9a-f]{64}$")
@@ -211,7 +254,15 @@ _REVISION_COMPONENT_NAMES = (
     "environment_capability_profile",
 )
 _REVISION_READER_FIELDS = frozenset(
-    {"unknown_tracks", "manual_evidence_entries", "recovery_traces"}
+    {
+        "revision_input_state",
+        "unknown_tracks",
+        "manual_evidence_entries",
+        "recovery_traces",
+    }
+)
+_REVISION_READER_BINDING_FIELDS = frozenset(
+    {"reader_id", "reader_version", "reader_kind", "configuration_digest"}
 )
 
 
@@ -241,6 +292,21 @@ def _time(value: Any, code: str) -> str:
 
 def _moment(value: Any, code: str) -> datetime:
     return datetime.fromisoformat(_time(value, code).replace("Z", "+00:00"))
+
+
+def _revision_reader_binding(value: Any) -> dict[str, str]:
+    code = "V32_ANALYSIS_MATERIAL_REVISION_READER_BINDING_INVALID"
+    if not isinstance(value, Mapping) or set(value) != _REVISION_READER_BINDING_FIELDS:
+        raise V32AnalysisMaterialAdapterError(code)
+    normalized = {
+        "reader_id": _text(value["reader_id"], code),
+        "reader_version": _text(value["reader_version"], code),
+        "reader_kind": _text(value["reader_kind"], code),
+        "configuration_digest": _digest(value["configuration_digest"], code),
+    }
+    if normalized["reader_version"] != "1.0.0":
+        raise V32AnalysisMaterialAdapterError(code)
+    return normalized
 
 
 def _relative(value: Any, code: str) -> str:
@@ -710,6 +776,7 @@ class LocalV32AnalysisMaterialAdapter:
         strategy_revision_material_reader: (
             V32StrategyRevisionMaterialReader | None
         ) = None,
+        strategy_revision_observation_clock: Any | None = None,
     ) -> None:
         run_id, support_scope, context_profile, authority_documents = _verify_full_loader_projection(
             verified_target_authority_bundle,
@@ -725,13 +792,22 @@ class LocalV32AnalysisMaterialAdapter:
                 support_bindings=frozen_support_bindings,
             )
         )
-        reader = strategy_revision_material_reader or (
-            EmptyV32StrategyRevisionMaterialReader()
-        )
-        if not callable(getattr(reader, "read_cycle_revision_material", None)):
+        reader = strategy_revision_material_reader
+        if reader is not None and not callable(
+            getattr(reader, "read_cycle_revision_material", None)
+        ):
             raise V32AnalysisMaterialAdapterError(
                 "V32_ANALYSIS_MATERIAL_REVISION_READER_INVALID"
             )
+        if reader is not None and not callable(strategy_revision_observation_clock):
+            raise V32AnalysisMaterialAdapterError(
+                "V32_ANALYSIS_MATERIAL_REVISION_READER_CLOCK_INVALID"
+            )
+        reader_binding = (
+            None
+            if reader is None
+            else _revision_reader_binding(getattr(reader, "reader_binding", None))
+        )
         self._run_id = run_id
         self._context_profile = context_profile
         self._authority_documents = authority_documents
@@ -743,6 +819,8 @@ class LocalV32AnalysisMaterialAdapter:
         self._supports = support_documents
         self._support_bindings = support_bindings
         self._revision_reader = reader
+        self._revision_reader_binding = reader_binding
+        self._revision_observation_clock = strategy_revision_observation_clock
 
     def build_timeframe_context(
         self,
@@ -1265,24 +1343,74 @@ class LocalV32AnalysisMaterialAdapter:
             raise V32AnalysisMaterialAdapterError(
                 "V32_ANALYSIS_MATERIAL_REVISION_SCOPE_INVALID"
             )
-        supplied = self._revision_reader.read_cycle_revision_material(
-            run_id=run_id,
-            cycle_index=cycle,
-            proposal_packet=deepcopy(dict(proposal_packet)),
-            selection_packet=deepcopy(dict(selection_packet)),
+        if (
+            self._revision_reader is None
+            or self._revision_reader_binding is None
+            or not callable(self._revision_observation_clock)
+        ):
+            raise V32AnalysisMaterialAdapterError(
+                "V32_ANALYSIS_MATERIAL_REVISION_READER_REQUIRED"
+            )
+        observed_at = _time(
+            self._revision_observation_clock(),
+            "V32_ANALYSIS_MATERIAL_REVISION_OBSERVED_AT_INVALID",
         )
+        try:
+            supplied = self._revision_reader.read_cycle_revision_material(
+                run_id=run_id,
+                cycle_index=cycle,
+                proposal_packet=deepcopy(dict(proposal_packet)),
+                selection_packet=deepcopy(dict(selection_packet)),
+                observed_at=observed_at,
+            )
+        except Exception:
+            supplied = {
+                "revision_input_state": build_v32_revision_input_state_v1(
+                    run_id=run_id,
+                    cycle_index=cycle,
+                    state="UNKNOWN_READER_UNAVAILABLE",
+                    observed_at=observed_at,
+                    reason="REVISION_READER_CALL_FAILED",
+                    reader_binding=self._revision_reader_binding,
+                ),
+                "unknown_tracks": [],
+                "manual_evidence_entries": [],
+                "recovery_traces": [],
+            }
         if not isinstance(supplied, Mapping) or set(supplied) != _REVISION_READER_FIELDS:
             raise V32AnalysisMaterialAdapterError(
                 "V32_ANALYSIS_MATERIAL_REVISION_READER_RESULT_INVALID"
             )
+        revision_input_state = deepcopy(dict(supplied["revision_input_state"]))
+        try:
+            verify_v32_revision_input_state_v1(
+                revision_input_state,
+                expected_run_id=run_id,
+                expected_cycle_index=cycle,
+                expected_observed_at=observed_at,
+                expected_reader_binding=self._revision_reader_binding,
+            )
+        except (TypeError, ValueError) as exc:
+            raise V32AnalysisMaterialAdapterError(
+                "V32_ANALYSIS_MATERIAL_REVISION_INPUT_STATE_INVALID"
+            ) from exc
         reader_material: dict[str, list[Mapping[str, Any]]] = {}
-        for name in sorted(_REVISION_READER_FIELDS):
+        for name in sorted(_REVISION_READER_FIELDS - {"revision_input_state"}):
             value = supplied[name]
             if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
                 raise V32AnalysisMaterialAdapterError(
                     "V32_ANALYSIS_MATERIAL_REVISION_READER_RESULT_INVALID"
                 )
             reader_material[name] = [deepcopy(dict(row)) for row in value]
+        reader_item_count = sum(len(rows) for rows in reader_material.values())
+        if (
+            revision_input_state["state"] == "PRESENT" and reader_item_count == 0
+        ) or (
+            revision_input_state["state"] != "PRESENT" and reader_item_count != 0
+        ):
+            raise V32AnalysisMaterialAdapterError(
+                "V32_ANALYSIS_MATERIAL_REVISION_INPUT_STATE_MATERIAL_MISMATCH"
+            )
 
         data_gap_entries = []
         for index, escalation in enumerate(required_data_gap_escalations):
@@ -1332,12 +1460,13 @@ class LocalV32AnalysisMaterialAdapter:
                 ),
             },
             "recovery_traces": reader_material["recovery_traces"],
+            "revision_input_state": revision_input_state,
         }
         registry = build_v32_authorized_revision_cycle_registry_v1(
             registry_id=f"v32-authorized-revision:{run_id}:{cycle:04d}",
             run_id=run_id,
             cycle_index=cycle,
-            created_at=selection_packet["prepared_at"],
+            created_at=observed_at,
             **inputs,
         )
         verify_v32_authorized_revision_cycle_registry_v1(registry, **inputs)
@@ -1349,8 +1478,13 @@ class LocalV32AnalysisMaterialAdapter:
         permit: Mapping[str, Any],
         final_dynamic_action_plan: Mapping[str, Any],
         proposal_packet: Mapping[str, Any],
+        decision_sealed_at: str,
     ) -> Mapping[str, Any]:
-        run_id, cycle, decision_time = _permit_identity(permit)
+        run_id, cycle, source_cutoff_at = _permit_identity(permit)
+        decision_time = _time(
+            decision_sealed_at,
+            "V32_ANALYSIS_MATERIAL_DECISION_SEALED_TIME_INVALID",
+        )
         try:
             verify_v32_proposal_canonical_packet_v1(proposal_packet)
             plan_digest = verify_self_digest(
@@ -1365,6 +1499,8 @@ class LocalV32AnalysisMaterialAdapter:
             or proposal_packet.get("cycle_index") != cycle
             or final_dynamic_action_plan.get("run_id") != run_id
             or final_dynamic_action_plan.get("cycle_index") != cycle
+            or _moment(decision_time, "V32_ANALYSIS_MATERIAL_DECISION_SEALED_TIME_INVALID")
+            < _moment(source_cutoff_at, "V32_ANALYSIS_MATERIAL_DECISION_SEALED_TIME_INVALID")
         ):
             raise V32AnalysisMaterialAdapterError(
                 "V32_ANALYSIS_MATERIAL_SCHEDULE_SCOPE_INVALID"
@@ -1501,6 +1637,7 @@ def read_current_v32_strategy_agent_request_v1(
 
 __all__ = [
     "EmptyV32StrategyRevisionMaterialReader",
+    "LocalV32NoRevisionInputMaterialReader",
     "LocalV32AnalysisMaterialAdapter",
     "V32AnalysisMaterialAdapterError",
     "V32StrategyRevisionMaterialReader",

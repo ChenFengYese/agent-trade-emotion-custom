@@ -73,6 +73,11 @@ from ..domain.v32_outcome_tick import (
     verify_v32_outcome_tick_attempt,
     verify_v32_public_market_outcome_receipt,
 )
+from ..domain.v32_outcome_window_expiry import (
+    EXPIRY_ROW_DIGEST_FIELD,
+    EXPIRY_TERMINAL_DIGEST_FIELD,
+    verify_v32_outcome_window_expiry_terminal,
+)
 from ..domain.v32_runtime_support_contracts import (
     MAX_PROVIDER_CLOCK_AHEAD_MILLISECONDS,
 )
@@ -94,6 +99,8 @@ OKX_PUBLIC_MARK_PRICE_URL = (
     "?instType=SWAP&instId=BTC-USDT-SWAP"
 )
 EXTERNAL_EXECUTION_AUTHORITY = "NONE_LOCAL_SIMULATION"
+CHECKPOINT_SCHEMA_ID_V2 = "theory_paper_v32_outcome_tick_checkpoint_v2"
+CHECKPOINT_SCHEMA_VERSION_V2 = "2.0.0"
 
 _HEX_64 = re.compile(r"^[0-9a-f]{64}$")
 _THREAD_LOCKS_GUARD = threading.Lock()
@@ -128,6 +135,10 @@ _CHECKPOINT_FIELDS = frozenset(
         "checkpoint_digest",
     }
 )
+_EXPIRY_CHECKPOINT_FIELDS = frozenset(
+    {"expiry_terminal_bindings"}
+)
+_CHECKPOINT_FIELDS_V2 = _CHECKPOINT_FIELDS | _EXPIRY_CHECKPOINT_FIELDS
 
 
 class V32OutcomeTickStoreError(V32OutcomeTickPersistenceError):
@@ -851,6 +862,13 @@ class LocalV32OutcomeTickStore:
     def _tick_root(tick_index: int) -> str:
         return f"outcome-v32/ticks/{_positive_int(tick_index, 'V32_TICK_STORE_TICK_INVALID', maximum=MAX_TICKS):04d}"
 
+    @staticmethod
+    def _expiry_ref(terminal_digest: str) -> str:
+        digest = _digest(
+            terminal_digest, "V32_EXPIRY_STORE_TERMINAL_DIGEST_INVALID"
+        )
+        return f"outcome-v32/expiry/{digest}.json"
+
     def initialize_checkpoint(
         self, *, run_id: str, created_at: str
     ) -> Mapping[str, Any]:
@@ -900,6 +918,16 @@ class LocalV32OutcomeTickStore:
             raise V32OutcomeTickStoreError(
                 "V32_TICK_STORE_CHECKPOINT_DIGEST_INVALID"
             ) from exc
+        is_v1 = (
+            checkpoint.get("schema_id") == CHECKPOINT_SCHEMA_ID
+            and checkpoint.get("schema_version") == CHECKPOINT_SCHEMA_VERSION
+            and set(checkpoint) == _CHECKPOINT_FIELDS
+        )
+        is_v2 = (
+            checkpoint.get("schema_id") == CHECKPOINT_SCHEMA_ID_V2
+            and checkpoint.get("schema_version") == CHECKPOINT_SCHEMA_VERSION_V2
+            and set(checkpoint) == _CHECKPOINT_FIELDS_V2
+        )
         list_fields = (
             "schedule_set_bindings",
             "attempt_bindings",
@@ -909,11 +937,10 @@ class LocalV32OutcomeTickStore:
             "batch_intent_bindings",
             "outcome_receipt_bindings",
             "batch_completion_bindings",
+            *(("expiry_terminal_bindings",) if is_v2 else ()),
         )
         if (
-            set(checkpoint) != _CHECKPOINT_FIELDS
-            or checkpoint.get("schema_id") != CHECKPOINT_SCHEMA_ID
-            or checkpoint.get("schema_version") != CHECKPOINT_SCHEMA_VERSION
+            not (is_v1 or is_v2)
             or checkpoint.get("run_id") != run_id
             or checkpoint.get("status") not in {"ACTIVE", "TERMINAL", "FAILED_CLOSED"}
             or checkpoint.get("total_cycles") != TOTAL_CYCLES
@@ -1009,6 +1036,13 @@ class LocalV32OutcomeTickStore:
         receipt_documents = self._load_receipt_documents(
             checkpoint["outcome_receipt_bindings"]
         )
+        expiry_terminals = self._load_expiry_terminals(
+            checkpoint=checkpoint,
+            schedule_sets=schedule_documents,
+        )
+        all_expiry_receipts = [
+            row for terminal in expiry_terminals for row in terminal["rows"]
+        ]
         batch_documents: list[Mapping[str, Any]] = []
         for index, binding in enumerate(batches, start=1):
             prior_receipts = [
@@ -1020,6 +1054,18 @@ class LocalV32OutcomeTickStore:
                 {key: value for key, value in receipt.items() if key != "_binding_tick_index"}
                 for receipt in prior_receipts
             ]
+            batch_preview = self._read_generic_binding(binding)
+            clean_prior.extend(
+                receipt
+                for receipt in all_expiry_receipts
+                if _moment(
+                    receipt["resolved_at"], "V32_TICK_STORE_TIME_INVALID"
+                )
+                <= _moment(
+                    batch_preview["created_at"], "V32_TICK_STORE_TIME_INVALID"
+                )
+            )
+            clean_prior.sort(key=lambda receipt: str(receipt["schedule_id"]))
             batch_documents.append(
                 self._verify_batch_binding(
                     binding,
@@ -1077,6 +1123,15 @@ class LocalV32OutcomeTickStore:
                 batch_documents[tick - 1]["due_schedule_ids"]
             ):
                 raise V32OutcomeTickStoreError("V32_TICK_STORE_COMPLETION_PREMATURE")
+        expiry_schedule_ids: set[str] = set()
+        for terminal in expiry_terminals:
+            for receipt in terminal["rows"]:
+                schedule_id = str(receipt["schedule_id"])
+                if schedule_id in seen_schedules or schedule_id in expiry_schedule_ids:
+                    raise V32OutcomeTickStoreError(
+                        "V32_TICK_STORE_DUPLICATE_TERMINAL_RECEIPT"
+                    )
+                expiry_schedule_ids.add(schedule_id)
         failure_binding = checkpoint.get("failure_binding")
         if checkpoint["status"] == "FAILED_CLOSED":
             if not isinstance(failure_binding, Mapping):
@@ -1087,7 +1142,7 @@ class LocalV32OutcomeTickStore:
         if checkpoint["status"] == "TERMINAL":
             if not (
                 len(schedules) == TOTAL_CYCLES
-                and len(seen_schedules) == TOTAL_SCHEDULES
+                and len(seen_schedules | expiry_schedule_ids) == TOTAL_SCHEDULES
                 and len(completions) == len(attempts)
             ):
                 raise V32OutcomeTickStoreError("V32_TICK_STORE_TERMINAL_INVALID")
@@ -1108,9 +1163,19 @@ class LocalV32OutcomeTickStore:
         payload.pop("checkpoint_digest", None)
         if payload.get("revision") != int(current["revision"]) + 1:
             raise V32OutcomeTickStoreError("V32_TICK_STORE_REVISION_INVALID")
+        current_is_v1 = current.get("schema_id") == CHECKPOINT_SCHEMA_ID
+        payload_is_v2 = payload.get("schema_id") == CHECKPOINT_SCHEMA_ID_V2
+        schema_transition_valid = (
+            payload.get("schema_id") == current.get("schema_id")
+            and payload.get("schema_version") == current.get("schema_version")
+        ) or (
+            current_is_v1
+            and payload_is_v2
+            and payload.get("schema_version") == CHECKPOINT_SCHEMA_VERSION_V2
+        )
+        if not schema_transition_valid:
+            raise V32OutcomeTickStoreError("V32_TICK_STORE_SCHEMA_TRANSITION_INVALID")
         immutable = {
-            "schema_id",
-            "schema_version",
             "run_id",
             "total_cycles",
             "total_schedules",
@@ -1145,6 +1210,24 @@ class LocalV32OutcomeTickStore:
                 raise V32OutcomeTickStoreError(
                     "V32_TICK_STORE_APPEND_ONLY_TRANSITION_INVALID"
                 )
+        expiry_append_fields = ("expiry_terminal_bindings",)
+        if payload_is_v2:
+            for field in expiry_append_fields:
+                before = current.get(field, [])
+                after = payload.get(field)
+                if (
+                    not isinstance(before, list)
+                    or not isinstance(after, list)
+                    or after[: len(before)] != before
+                    or len(after) - len(before) not in {0, 1}
+                ):
+                    raise V32OutcomeTickStoreError(
+                        "V32_TICK_STORE_EXPIRY_APPEND_ONLY_TRANSITION_INVALID"
+                    )
+        elif any(field in payload for field in expiry_append_fields):
+            raise V32OutcomeTickStoreError(
+                "V32_TICK_STORE_EXPIRY_SCHEMA_REQUIRED"
+            )
         if current.get("failure_binding") is not None and payload.get(
             "failure_binding"
         ) != current.get("failure_binding"):
@@ -1215,6 +1298,84 @@ class LocalV32OutcomeTickStore:
                 "V32_TICK_STORE_BINDING_INVALID"
             ) from exc
         return document
+
+    def _load_expiry_terminals(
+        self, *, checkpoint: Mapping[str, Any],
+        schedule_sets: Sequence[Mapping[str, Any]],
+    ) -> list[Mapping[str, Any]]:
+        if checkpoint.get("schema_id") == CHECKPOINT_SCHEMA_ID:
+            return []
+        bindings = checkpoint.get("expiry_terminal_bindings")
+        if not isinstance(bindings, list) or len(bindings) > TOTAL_SCHEDULES:
+            raise V32OutcomeTickStoreError("V32_EXPIRY_STORE_PREFIX_INVALID")
+        sets_by_digest = {
+            str(schedule_set[SCHEDULE_SET_DIGEST_FIELD]): schedule_set
+            for schedule_set in schedule_sets
+        }
+        old_receipts = [
+            {key: value for key, value in receipt.items() if key != "_binding_tick_index"}
+            for receipt in self._load_receipt_documents(
+                checkpoint["outcome_receipt_bindings"]
+            )
+        ]
+        terminals: list[Mapping[str, Any]] = []
+        prior_expiry_ids: set[str] = set()
+        for index, binding in enumerate(bindings, start=1):
+            if (
+                not isinstance(binding, Mapping)
+                or set(binding)
+                != {
+                    "relative_ref", "schema_id", "digest_field", "semantic_digest",
+                    "physical_sha256", "expiry_index", "checkpoint_digest_before",
+                    "terminal_schedule_ids",
+                }
+                or binding.get("expiry_index") != index
+            ):
+                raise V32OutcomeTickStoreError("V32_EXPIRY_STORE_BINDING_INVALID")
+            terminal = self._read_generic_binding(binding)
+            digest = _digest(
+                terminal.get(EXPIRY_TERMINAL_DIGEST_FIELD),
+                "V32_EXPIRY_STORE_BINDING_INVALID",
+            )
+            bound_sets = terminal.get("outcome_schedule_set_digests")
+            if (
+                binding.get("relative_ref") != self._expiry_ref(digest)
+                or binding.get("semantic_digest") != digest
+                or binding.get("checkpoint_digest_before")
+                != terminal.get("outcome_checkpoint_digest_before")
+                or binding.get("terminal_schedule_ids")
+                != terminal.get("terminal_schedule_ids")
+                or not isinstance(bound_sets, list)
+                or any(item not in sets_by_digest for item in bound_sets)
+            ):
+                raise V32OutcomeTickStoreError("V32_EXPIRY_STORE_BINDING_INVALID")
+            try:
+                verified = verify_v32_outcome_window_expiry_terminal(
+                    terminal,
+                    schedule_sets=[sets_by_digest[item] for item in bound_sets],
+                )
+            except (TypeError, ValueError) as exc:
+                raise V32OutcomeTickStoreError(
+                    "V32_EXPIRY_STORE_TERMINAL_INVALID"
+                ) from exc
+            classified = _moment(
+                terminal["classified_at"], "V32_EXPIRY_STORE_TIME_INVALID"
+            )
+            expected_prior = {
+                str(receipt["schedule_id"])
+                for receipt in old_receipts
+                if _moment(receipt["resolved_at"], "V32_EXPIRY_STORE_TIME_INVALID")
+                <= classified
+            } | prior_expiry_ids
+            if (
+                verified != digest
+                or set(terminal["prior_terminal_schedule_ids"]) != expected_prior
+                or set(terminal["terminal_schedule_ids"]) & expected_prior
+            ):
+                raise V32OutcomeTickStoreError("V32_EXPIRY_STORE_PREFIX_INVALID")
+            prior_expiry_ids.update(terminal["terminal_schedule_ids"])
+            terminals.append(terminal)
+        return terminals
 
     def register_schedule_set(
         self, *, schedule_set: Mapping[str, Any], registered_at: str
@@ -2447,20 +2608,166 @@ class LocalV32OutcomeTickStore:
             schedule_sets=schedule_sets,
         )
 
+    def commit_outcome_window_expiry(
+        self, *, run_id: str, expiry_terminal: Mapping[str, Any],
+        expected_checkpoint_digest: str,
+    ) -> Mapping[str, Any]:
+        """Write one aggregate expiry artifact and one checkpoint binding."""
+
+        run = _text(run_id, "V32_EXPIRY_STORE_RUN_ID_INVALID")
+        with self._lock():
+            current = self.load_checkpoint(run_id=run, _already_locked=True)
+            schedule_sets = [
+                self._verify_schedule_binding(binding, expected_cycle=index)
+                for index, binding in enumerate(
+                    current["schedule_set_bindings"], start=1
+                )
+            ]
+            try:
+                terminal_digest = verify_v32_outcome_window_expiry_terminal(
+                    expiry_terminal, schedule_sets=schedule_sets
+                )
+            except (TypeError, ValueError) as exc:
+                raise V32OutcomeTickStoreError(
+                    "V32_EXPIRY_STORE_TERMINAL_INVALID"
+                ) from exc
+            if (
+                expiry_terminal.get("run_id") != run
+                or expiry_terminal.get("outcome_checkpoint_digest_before")
+                != expected_checkpoint_digest
+            ):
+                raise V32OutcomeTickStoreError("V32_EXPIRY_STORE_BINDING_INVALID")
+            for existing in self._load_expiry_terminals(
+                checkpoint=current, schedule_sets=schedule_sets
+            ):
+                if existing.get(EXPIRY_TERMINAL_DIGEST_FIELD) == terminal_digest:
+                    if dict(existing) != dict(expiry_terminal):
+                        raise V32OutcomeTickStoreError(
+                            "V32_EXPIRY_STORE_WRITE_ONCE_CONFLICT"
+                        )
+                    return current
+            if current["checkpoint_digest"] != expected_checkpoint_digest:
+                raise V32OutcomeTickStoreError("V32_TICK_STORE_CAS_CONFLICT")
+            if current["status"] != "ACTIVE":
+                raise V32OutcomeTickStoreError(
+                    "V32_EXPIRY_STORE_CHECKPOINT_NOT_ACTIVE"
+                )
+            prior_ids = sorted(
+                str(receipt["schedule_id"])
+                for receipt in self._terminal_receipt_documents_from_checkpoint(
+                    current
+                )
+            )
+            if prior_ids != list(expiry_terminal["prior_terminal_schedule_ids"]):
+                raise V32OutcomeTickStoreError(
+                    "V32_EXPIRY_STORE_PRIOR_TERMINAL_SET_INVALID"
+                )
+            if _moment(
+                expiry_terminal["classified_at"], "V32_EXPIRY_STORE_TIME_INVALID"
+            ) < _moment(current["updated_at"], "V32_EXPIRY_STORE_TIME_INVALID"):
+                raise V32OutcomeTickStoreError("V32_TICK_STORE_TIME_ROLLBACK")
+            base = self._write_document(
+                relative_ref=self._expiry_ref(terminal_digest),
+                document=expiry_terminal,
+                digest_field=EXPIRY_TERMINAL_DIGEST_FIELD,
+            )
+            binding = {
+                **base,
+                "expiry_index": len(current.get("expiry_terminal_bindings", ())) + 1,
+                "checkpoint_digest_before": expected_checkpoint_digest,
+                "terminal_schedule_ids": list(
+                    expiry_terminal["terminal_schedule_ids"]
+                ),
+            }
+            terminal_ids = {
+                *prior_ids, *map(str, expiry_terminal["terminal_schedule_ids"])
+            }
+            all_schedule_ids = {
+                str(schedule["schedule_id"])
+                for schedule_set in schedule_sets
+                for schedule in schedule_set["schedules"]
+            }
+            candidate = {
+                **current,
+                "schema_id": CHECKPOINT_SCHEMA_ID_V2,
+                "schema_version": CHECKPOINT_SCHEMA_VERSION_V2,
+                "revision": int(current["revision"]) + 1,
+                "status": (
+                    "TERMINAL"
+                    if len(schedule_sets) == TOTAL_CYCLES
+                    and terminal_ids == all_schedule_ids
+                    else "ACTIVE"
+                ),
+                "expiry_terminal_bindings": [
+                    *current.get("expiry_terminal_bindings", ()), binding
+                ],
+                "updated_at": expiry_terminal["classified_at"],
+            }
+            return self._replace_checkpoint(
+                run_id=run,
+                expected_checkpoint_digest=expected_checkpoint_digest,
+                candidate=candidate,
+            )
+
     def _terminal_receipt_documents_from_checkpoint(
         self, checkpoint: Mapping[str, Any]
     ) -> list[Mapping[str, Any]]:
-        return [
-            {key: value for key, value in document.items() if key != "_binding_tick_index"}
-            for document in self._load_receipt_documents(
+        old = [
+            {key: value for key, value in receipt.items() if key != "_binding_tick_index"}
+            for receipt in self._load_receipt_documents(
                 checkpoint["outcome_receipt_bindings"]
             )
         ]
+        if checkpoint.get("schema_id") == CHECKPOINT_SCHEMA_ID:
+            return old
+        schedule_sets = [
+            self._verify_schedule_binding(binding, expected_cycle=index)
+            for index, binding in enumerate(
+                checkpoint["schedule_set_bindings"], start=1
+            )
+        ]
+        rows = [
+            row
+            for terminal in self._load_expiry_terminals(
+                checkpoint=checkpoint, schedule_sets=schedule_sets
+            )
+            for row in terminal["rows"]
+        ]
+        return sorted(
+            [*old, *rows],
+            key=lambda receipt: (
+                str(receipt["resolved_at"]), str(receipt["schedule_id"])
+            ),
+        )
 
     def load_terminal_receipts(self, *, run_id: str) -> list[Mapping[str, Any]]:
         with self._lock():
             checkpoint = self.load_checkpoint(run_id=run_id, _already_locked=True)
             return self._terminal_receipt_documents_from_checkpoint(checkpoint)
+
+    def load_outcome_window_expiry(
+        self, *, run_id: str, expiry_terminal_digest: str
+    ) -> Mapping[str, Any] | None:
+        digest = _digest(
+            expiry_terminal_digest, "V32_EXPIRY_STORE_TERMINAL_DIGEST_INVALID"
+        )
+        with self._lock():
+            checkpoint = self.load_checkpoint(run_id=run_id, _already_locked=True)
+            schedule_sets = [
+                self._verify_schedule_binding(binding, expected_cycle=index)
+                for index, binding in enumerate(
+                    checkpoint["schedule_set_bindings"], start=1
+                )
+            ]
+            for terminal in self._load_expiry_terminals(
+                checkpoint=checkpoint, schedule_sets=schedule_sets
+            ):
+                if terminal.get(EXPIRY_TERMINAL_DIGEST_FIELD) == digest:
+                    return {
+                        "expiry_terminal": dict(terminal),
+                        "checkpoint_digest": checkpoint["checkpoint_digest"],
+                    }
+            return None
 
     def load_terminal_receipt_materials(
         self, *, run_id: str
@@ -2518,6 +2825,56 @@ class LocalV32OutcomeTickStore:
                         },
                     }
                 )
+            if checkpoint.get("schema_id") == CHECKPOINT_SCHEMA_ID_V2:
+                schedule_sets = [
+                    self._verify_schedule_binding(binding, expected_cycle=index)
+                    for index, binding in enumerate(
+                        checkpoint["schedule_set_bindings"], start=1
+                    )
+                ]
+                terminals = self._load_expiry_terminals(
+                    checkpoint=checkpoint, schedule_sets=schedule_sets
+                )
+                for terminal, durable_binding in zip(
+                    terminals,
+                    checkpoint["expiry_terminal_bindings"],
+                    strict=True,
+                ):
+                    aggregate_binding = {
+                        field: durable_binding[field] for field in public_fields
+                    }
+                    for row_index, row in enumerate(terminal["rows"]):
+                        if row_index == 0:
+                            member_binding = {
+                                "binding_kind": "EXPIRY_AGGREGATE_MEMBER",
+                                "aggregate_document": dict(terminal),
+                                "aggregate_binding": aggregate_binding,
+                                "member_semantic_digest": row[
+                                    EXPIRY_ROW_DIGEST_FIELD
+                                ],
+                            }
+                        else:
+                            member_binding = {
+                                "binding_kind": "EXPIRY_AGGREGATE_MEMBER_REF",
+                                "aggregate_semantic_digest": terminal[
+                                    EXPIRY_TERMINAL_DIGEST_FIELD
+                                ],
+                                "member_semantic_digest": row[
+                                    EXPIRY_ROW_DIGEST_FIELD
+                                ],
+                            }
+                        materials.append(
+                            {
+                                "receipt": dict(row),
+                                "receipt_binding": member_binding,
+                            }
+                        )
+            materials.sort(
+                key=lambda material: (
+                    str(material["receipt"]["resolved_at"]),
+                    str(material["receipt"]["schedule_id"]),
+                )
+            )
             return materials
 
     def load_tick_receipts(
@@ -2566,7 +2923,8 @@ class LocalV32OutcomeTickStore:
             receipts = [
                 receipt
                 for receipt in self._terminal_receipt_documents_from_checkpoint(current)
-                if receipt["batch_intent_digest"] == batch[BATCH_INTENT_DIGEST_FIELD]
+                if receipt.get("batch_intent_digest")
+                == batch[BATCH_INTENT_DIGEST_FIELD]
             ]
             digest = verify_v32_outcome_resolution_batch(
                 batch_completion,

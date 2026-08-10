@@ -29,6 +29,7 @@ from ..application.v32_prospective_runtime import (
 from ..domain.contracts.canonical import load_json_strict, verify_self_digest
 from ..domain.governance.v32_authorization import (
     AUTHORITY_DIGEST_FIELD,
+    RUNTIME_MANIFEST_DIGEST_FIELD,
     THEORY_SEMANTIC_DOCUMENT_DIGEST_FIELD,
     THEORY_SEMANTIC_DOCUMENT_SCHEMA_ID,
 )
@@ -56,6 +57,7 @@ from ..domain.v32_tick_supervisor import (
 )
 from ..infrastructure.v32_analysis_material_adapter import (
     LocalV32AnalysisMaterialAdapter,
+    LocalV32NoRevisionInputMaterialReader,
 )
 from ..infrastructure.v32_authorized_revision_store import (
     LocalV32AuthorizedRevisionStore,
@@ -86,6 +88,9 @@ from ..infrastructure.v32_public_source_collector import (
 )
 from ..infrastructure.v32_recovery_supervision_store import (
     LocalV32RecoverySupervisionStore,
+)
+from ..infrastructure.v32_read_only_status import (
+    read_v32_read_only_status_snapshot_v1,
 )
 from ..infrastructure.v32_run_control_store import LocalV32RunControlStore
 from ..infrastructure.v32_runtime_clock import build_v32_system_clock_v1
@@ -1406,6 +1411,38 @@ def run_v32_target_wake_v1(
         )
 
 
+def read_v32_target_status_v1(
+    *, project_root: Path, expected_run_id: str
+) -> Mapping[str, Any]:
+    """Read the sole target status with full authority replay and zero writes."""
+
+    _, replay, run_root = _load_verified_target_context(
+        project_root=project_root,
+        expected_run_id=expected_run_id,
+    )
+    manifest = replay["authority_projection"]["manifest"]
+    clock = build_v32_system_clock_v1()
+    result = read_v32_read_only_status_snapshot_v1(
+        run_root=run_root,
+        run_id=expected_run_id,
+        observed_at=str(clock()),
+    )
+    return {
+        **dict(result),
+        "qualification_run_id": manifest["qualification_run_id"],
+        "engine_version": {
+            "theory": "V3.2",
+            "runtime_manifest_id": manifest["manifest_id"],
+            "runtime_manifest_schema_version": manifest["schema_version"],
+            "runtime_manifest_digest": manifest[
+                RUNTIME_MANIFEST_DIGEST_FIELD
+            ],
+        },
+        "full_authority_and_genesis_replayed": True,
+        "production_clock_adapter": clock.adapter_id,
+    }
+
+
 def _run_v32_target_wake_under_guard(
     *,
     project: Path,
@@ -1452,6 +1489,10 @@ def _run_v32_target_wake_under_guard(
         ],
         frozen_support_documents=materials["support_documents"],
         frozen_support_bindings=materials["support_bindings"],
+        strategy_revision_material_reader=(
+            LocalV32NoRevisionInputMaterialReader()
+        ),
+        strategy_revision_observation_clock=clock,
     )
     analysis_lane = LocalV32AnalysisLane(
         dynamic_store=dynamic_store,
@@ -1541,6 +1582,7 @@ def _run_v32_target_wake_under_guard(
 __all__ = [
     "V32TargetWakeCompositionError",
     "read_and_claim_v32_target_agent_request_v1",
+    "read_v32_target_status_v1",
     "run_v32_target_wake_v1",
     "submit_v32_target_agent_delivery_v1",
 ]

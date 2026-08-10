@@ -23,7 +23,10 @@ import re
 import threading
 from typing import Any, Callable, Mapping
 
-from ..application.v32_outcome_tick_composition import run_v32_outcome_tick
+from ..application.v32_outcome_tick_composition import (
+    run_v32_outcome_tick,
+    run_v32_outcome_window_expiry,
+)
 from ..domain.contracts.canonical import (
     canonical_bytes,
     canonical_digest,
@@ -46,8 +49,15 @@ from ..domain.v32_outcome_tick import (
     verify_v32_public_market_outcome_receipt,
 )
 from ..domain.v32_tick_supervisor import PERMIT_DIGEST_FIELD
+from ..domain.v32_outcome_window_expiry import (
+    EXPIRY_TERMINAL_DIGEST_FIELD,
+    build_v32_outcome_window_expiry_terminal,
+    verify_v32_outcome_window_expiry_terminal,
+)
 from .v32_okx_public_outcome_adapter import V32OkxPublicMarkCaptureAdapter
 from .v32_outcome_tick_store import (
+    CHECKPOINT_SCHEMA_ID,
+    CHECKPOINT_SCHEMA_VERSION,
     EXTERNAL_EXECUTION_AUTHORITY,
     FAILURE_DIGEST_FIELD as OUTCOME_FAILURE_DIGEST_FIELD,
     FAILURE_SCHEMA_ID as OUTCOME_FAILURE_SCHEMA_ID,
@@ -246,13 +256,15 @@ class LocalV32OutcomeLane:
             permit.get("run_id"), "V32_LOCAL_OUTCOME_PERMIT_INVALID"
         )
         tick = permit.get("outcome_tick_index")
+        kind = permit.get("permit_kind")
+        expected_network = 0 if kind == "OUTCOME_WINDOW_EXPIRY" else 1
         if (
-            permit.get("permit_kind") != "OUTCOME_TICK"
+            kind not in {"OUTCOME_TICK", "OUTCOME_WINDOW_EXPIRY"}
             or isinstance(tick, bool)
             or not isinstance(tick, int)
             or tick < 1
             or permit.get("opened_lane") != "OUTCOME_LANE"
-            or permit.get("network_requests_allowed") != 1
+            or permit.get("network_requests_allowed") != expected_network
             or permit.get("source_collection_transactions_allowed") != 0
             or permit.get("future_outcomes_readable") is not False
             or permit.get("source_scope") != SOURCE_SCOPE
@@ -263,6 +275,13 @@ class LocalV32OutcomeLane:
             or permit.get("order_submission") is not False
             or permit.get("fill_claim") is not False
             or permit.get("pnl_claim") is not False
+        ):
+            raise V32LocalOutcomeLaneError(
+                "V32_LOCAL_OUTCOME_PERMIT_BOUNDARY_INVALID"
+            )
+        if kind == "OUTCOME_WINDOW_EXPIRY" and (
+            permit.get("tick_attempt_digest") is not None
+            or not permit.get("due_schedule_ids")
         ):
             raise V32LocalOutcomeLaneError(
                 "V32_LOCAL_OUTCOME_PERMIT_BOUNDARY_INVALID"
@@ -718,6 +737,8 @@ class LocalV32OutcomeLane:
     def _build_completion_envelope(
         self, *, permit: Mapping[str, Any]
     ) -> Mapping[str, Any]:
+        if permit.get("permit_kind") == "OUTCOME_WINDOW_EXPIRY":
+            return self._build_expiry_completion_envelope(permit=permit)
         run_id, permit_digest, tick = self._permit_identity(permit)
         checkpoint = self._store.load_checkpoint(run_id=run_id)
         prefix = self._store.tick_prefix(run_id=run_id, tick_index=tick)
@@ -827,6 +848,52 @@ class LocalV32OutcomeLane:
             "completion": completion,
         }
 
+    def _build_expiry_completion_envelope(
+        self, *, permit: Mapping[str, Any]
+    ) -> Mapping[str, Any]:
+        run_id, permit_digest, tick = self._permit_identity(permit)
+        schedule_sets = self._store.load_schedule_sets(run_id=run_id)
+        terminal = build_v32_outcome_window_expiry_terminal(
+            run_id=run_id,
+            classified_at=permit["issued_at"],
+            schedule_sets=schedule_sets,
+            prior_terminal_schedule_ids=permit["terminal_schedule_ids"],
+            permit_digest=permit_digest,
+            supervisor_checkpoint_digest_before_permit=permit[
+                "supervisor_checkpoint_digest_before_permit"
+            ],
+            outcome_checkpoint_digest_before=permit["outcome_checkpoint_digest"],
+            experiment_contract_digest=permit["experiment_contract_digest"],
+            active_authority_digest=permit["active_authority_digest"],
+        )
+        terminal_digest = verify_v32_outcome_window_expiry_terminal(
+            terminal, schedule_sets=schedule_sets
+        )
+        durable = self._store.load_outcome_window_expiry(
+            run_id=run_id, expiry_terminal_digest=terminal_digest
+        )
+        checkpoint = self._store.load_checkpoint(run_id=run_id)
+        if (
+            durable is None
+            or dict(durable["expiry_terminal"]) != terminal
+            or terminal["terminal_schedule_ids"] != permit["due_schedule_ids"]
+            or durable["checkpoint_digest"] != checkpoint["checkpoint_digest"]
+            or len(checkpoint.get("attempt_bindings", ())) != tick - 1
+        ):
+            raise V32LocalOutcomeLaneError(
+                "V32_LOCAL_EXPIRY_COMPLETION_BINDING_MISMATCH"
+            )
+        return {
+            "permit_digest": permit_digest,
+            "batch_completion_digest": terminal_digest,
+            "completion": {
+                "schedule_sets": schedule_sets,
+                "expiry_terminal": terminal,
+                "new_outcome_checkpoint_digest": checkpoint["checkpoint_digest"],
+                "completed_at": terminal["classified_at"],
+            },
+        }
+
     def _historical_checkpoint_digest(
         self,
         *,
@@ -878,6 +945,48 @@ class LocalV32OutcomeLane:
             and isinstance(binding.get("tick_index"), int)
             and binding["tick_index"] <= tick
         ]
+        expiry_count = 0
+        expiry_receipt_ids: set[str] = set()
+        if current_checkpoint.get("schema_id") == (
+            "theory_paper_v32_outcome_tick_checkpoint_v2"
+        ):
+            expiry_bindings = current_checkpoint.get("expiry_terminal_bindings")
+            if not isinstance(expiry_bindings, list):
+                raise V32LocalOutcomeLaneError(
+                    "V32_LOCAL_OUTCOME_HISTORICAL_CHECKPOINT_INVALID"
+                )
+            batch_completed = datetime.fromisoformat(
+                _time(
+                    batch_completion["completed_at"],
+                    "V32_LOCAL_OUTCOME_HISTORICAL_CHECKPOINT_INVALID",
+                ).replace("Z", "+00:00")
+            )
+            for expiry_binding in expiry_bindings:
+                durable = self._store.load_outcome_window_expiry(
+                    run_id=permit["run_id"],
+                    expiry_terminal_digest=expiry_binding["semantic_digest"],
+                )
+                if durable is None:
+                    raise V32LocalOutcomeLaneError(
+                        "V32_LOCAL_OUTCOME_HISTORICAL_CHECKPOINT_INVALID"
+                    )
+                expiry_completed = datetime.fromisoformat(
+                    _time(
+                        durable["expiry_terminal"]["classified_at"],
+                        "V32_LOCAL_OUTCOME_HISTORICAL_CHECKPOINT_INVALID",
+                    ).replace("Z", "+00:00")
+                )
+                if expiry_completed <= batch_completed:
+                    expiry_count += 1
+                    expiry_receipt_ids.update(
+                        str(receipt["schedule_id"])
+                        for receipt in durable["expiry_terminal"]["rows"]
+                    )
+            candidate["expiry_terminal_bindings"] = expiry_bindings[:expiry_count]
+            if expiry_count == 0:
+                candidate["schema_id"] = CHECKPOINT_SCHEMA_ID
+                candidate["schema_version"] = CHECKPOINT_SCHEMA_VERSION
+                candidate.pop("expiry_terminal_bindings")
         resolved_at_prefix = {
             receipt["schedule_id"]
             for receipt in all_terminal_receipts
@@ -886,7 +995,7 @@ class LocalV32OutcomeLane:
                 binding.get("schedule_id")
                 for binding in candidate["outcome_receipt_bindings"]
             }
-        }
+        } | expiry_receipt_ids
         scheduled_at_prefix = {
             schedule["schedule_id"]
             for schedule_set in schedule_sets[:schedule_count]
@@ -910,7 +1019,8 @@ class LocalV32OutcomeLane:
         )
         candidate.update(
             {
-                "revision": sum(len(candidate[field]) for field in append_fields),
+                "revision": sum(len(candidate[field]) for field in append_fields)
+                + expiry_count,
                 "status": "TERMINAL" if terminal else "ACTIVE",
                 "failure_binding": None,
                 "updated_at": batch_completion["completed_at"],
@@ -926,6 +1036,8 @@ class LocalV32OutcomeLane:
             == schedule_count
             and len(current_checkpoint.get("batch_completion_bindings", ()))
             == tick
+            and len(current_checkpoint.get("expiry_terminal_bindings", ()))
+            == expiry_count
             and current_checkpoint.get("status") != "FAILED_CLOSED"
             and historical["checkpoint_digest"]
             != current_checkpoint.get("checkpoint_digest")
@@ -1042,6 +1154,29 @@ class LocalV32OutcomeLane:
                 checkpoint = self._store.load_checkpoint(run_id=run_id)
                 if checkpoint.get("status") == "FAILED_CLOSED":
                     return self._seal_failure_from_store(permit=permit)
+                if permit.get("permit_kind") == "OUTCOME_WINDOW_EXPIRY":
+                    result = run_v32_outcome_window_expiry(
+                        store=self._store,
+                        run_id=run_id,
+                        supervisor_checkpoint_before_permit=(
+                            supervisor_checkpoint_before_permit
+                        ),
+                        supervisor_open_checkpoint=supervisor_open_checkpoint,
+                        supervisor_permit=permit,
+                    )
+                    if (
+                        not isinstance(result, Mapping)
+                        or result.get("runtime_status")
+                        != "RESOLVED"
+                        or result.get("network_request_count") != 0
+                        or result.get("attempt_count") != 0
+                        or result.get("raw_evidence_present") is not False
+                        or result.get("observation_tick_present") is not False
+                    ):
+                        raise V32LocalOutcomeLaneError(
+                            "V32_LOCAL_EXPIRY_RESULT_INVALID"
+                        )
+                    return self._seal_completion(permit=permit)
                 if len(checkpoint.get("batch_completion_bindings", ())) >= tick:
                     return self._seal_completion(permit=permit)
                 result = self._transaction_runner(

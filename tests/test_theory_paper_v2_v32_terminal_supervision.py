@@ -90,7 +90,8 @@ def terminal_checkpoints() -> tuple[dict, dict, dict]:
                 {"cycle": cycle} for cycle in range(1, 17)
             ],
             "outcome_receipt_bindings": [
-                {"outcome": index} for index in range(1, 49)
+                {"outcome": index, "schedule_id": f"schedule-{index:02d}"}
+                for index in range(1, 49)
             ],
             "updated_at": T1,
         },
@@ -223,6 +224,76 @@ class TerminalContractTests(unittest.TestCase):
                 supervisor_observation_bindings=[],
                 deterministic_recovery_receipt_bindings=[],
             )
+
+    def test_receipt_counts_typed_expiry_rows_as_terminal_schedules(self) -> None:
+        supervisor, dynamic, legacy_outcome = terminal_checkpoints()
+        outcome_payload = {
+            key: deepcopy(value)
+            for key, value in legacy_outcome.items()
+            if key != "checkpoint_digest"
+        }
+        outcome_payload["schema_id"] = (
+            "theory_paper_v32_outcome_tick_checkpoint_v2"
+        )
+        outcome_payload["schema_version"] = "2.0.0"
+        outcome_payload["outcome_receipt_bindings"] = outcome_payload[
+            "outcome_receipt_bindings"
+        ][:-1]
+        outcome_payload["expiry_terminal_bindings"] = [
+            {"terminal_schedule_ids": ["schedule-48"]}
+        ]
+        outcome = self_digest(outcome_payload, "checkpoint_digest")
+        supervisor_payload = {
+            key: deepcopy(value)
+            for key, value in supervisor.items()
+            if key != "tick_supervisor_checkpoint_digest"
+        }
+        supervisor_payload["current_outcome_checkpoint_digest"] = outcome[
+            "checkpoint_digest"
+        ]
+        supervisor = self_digest(
+            supervisor_payload, "tick_supervisor_checkpoint_digest"
+        )
+        dynamic_payload = {
+            key: deepcopy(value)
+            for key, value in dynamic.items()
+            if key != "dynamic_research_checkpoint_digest"
+        }
+        dynamic_payload["terminal_outcome_checkpoint_digest"] = outcome[
+            "checkpoint_digest"
+        ]
+        dynamic = self_digest(
+            dynamic_payload, "dynamic_research_checkpoint_digest"
+        )
+        receipt = build_v32_terminal_receipt_v1(
+            run_id=RUN_ID,
+            sealed_at=T2,
+            run_genesis_binding=evidence_binding("genesis/run-genesis.json", "genesis"),
+            active_genesis_pointer_binding=evidence_binding(
+                "current-target-run.json", "active"
+            ),
+            supervisor_checkpoint=supervisor,
+            supervisor_checkpoint_binding=binding(
+                supervisor,
+                "tick_supervisor_checkpoint_digest",
+                "v32-tick-supervisor-v1/checkpoint.json",
+            ),
+            dynamic_checkpoint=dynamic,
+            dynamic_checkpoint_binding=binding(
+                dynamic,
+                "dynamic_research_checkpoint_digest",
+                "v32-dynamic-cycle-v1/checkpoint.json",
+            ),
+            outcome_checkpoint=outcome,
+            outcome_checkpoint_binding=binding(
+                outcome, "checkpoint_digest", "outcome-v32/checkpoint.json"
+            ),
+            required_audit_directory_bindings=required_audit_bindings(),
+            recovery_audit_directory_bindings=[],
+            supervisor_observation_bindings=[],
+            deterministic_recovery_receipt_bindings=[],
+        )
+        self.assertEqual(48, receipt["terminal_outcomes"])
 
 
 class SupervisionStoreTests(unittest.TestCase):

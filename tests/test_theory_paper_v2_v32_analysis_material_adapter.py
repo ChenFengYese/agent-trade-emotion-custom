@@ -16,6 +16,7 @@ from tests.test_theory_paper_v2_v32_current_research_authority import (
 )
 from trade_system.theory_paper_v2.domain.contracts.canonical import (
     canonical_bytes,
+    canonical_digest,
     load_json_strict,
     self_digest,
     verify_self_digest,
@@ -44,6 +45,7 @@ from trade_system.theory_paper_v2.infrastructure.authority.v32_current_research 
 )
 from trade_system.theory_paper_v2.infrastructure.v32_analysis_material_adapter import (
     LocalV32AnalysisMaterialAdapter,
+    LocalV32NoRevisionInputMaterialReader,
     V32AnalysisMaterialAdapterError,
     read_current_v32_strategy_agent_request_v1,
 )
@@ -86,6 +88,137 @@ def _binding(relative_ref: str, document: dict) -> dict[str, str]:
             canonical_bytes(document) + b"\n"
         ).hexdigest(),
     }
+
+
+class V32RevisionInputReaderStateTests(unittest.TestCase):
+    permit = {
+        "permit_kind": "ANALYSIS_TICK",
+        "run_id": TARGET_RUN,
+        "analysis_cycle_index": 1,
+        "analysis_decision_at": "2026-08-07T00:15:00Z",
+        "source_scope": "PUBLIC_NON_ACCOUNT_ONLY",
+        "external_execution_authority": "NONE_LOCAL_SIMULATION",
+        "executable": False,
+        "account_access": False,
+        "order_submission": False,
+    }
+    proposal = {"run_id": TARGET_RUN, "cycle_index": 1}
+    selection = {
+        "run_id": TARGET_RUN,
+        "cycle_index": 1,
+        "prepared_at": "2026-08-07T00:15:45Z",
+    }
+
+    def _adapter(self, *, reader=...):
+        kwargs = {}
+        if reader is not ...:
+            kwargs = {
+                "strategy_revision_material_reader": reader,
+                "strategy_revision_observation_clock": (
+                    lambda: "2026-08-07T00:16:00Z"
+                ),
+            }
+        with patch(
+            "trade_system.theory_paper_v2.infrastructure."
+            "v32_analysis_material_adapter._verify_full_loader_projection",
+            return_value=(TARGET_RUN, TARGET_RUN, "TARGET", {}),
+        ), patch(
+            "trade_system.theory_paper_v2.infrastructure."
+            "v32_analysis_material_adapter._verify_static_supports",
+            return_value=(
+                {},
+                {},
+                {"environment_capability_profile": {}},
+                {"environment_capability_profile": {}},
+            ),
+        ):
+            return LocalV32AnalysisMaterialAdapter(
+                verified_target_authority_bundle={},
+                active_authority_projection={},
+                theory_semantic_document={},
+                theory_semantic_document_binding={},
+                frozen_support_documents={},
+                frozen_support_bindings={},
+                **kwargs,
+            )
+
+    def _build(self, adapter):
+        registry = self_digest(
+            {
+                "schema_id": "test_v32_authorized_revision_registry_v2",
+                "run_id": TARGET_RUN,
+                "cycle_index": 1,
+            },
+            "authorized_revision_cycle_registry_digest",
+        )
+        with patch(
+            "trade_system.theory_paper_v2.infrastructure."
+            "v32_analysis_material_adapter."
+            "verify_v32_proposal_canonical_packet_v1"
+        ), patch(
+            "trade_system.theory_paper_v2.infrastructure."
+            "v32_analysis_material_adapter."
+            "verify_v32_selection_canonical_packet_v1"
+        ), patch(
+            "trade_system.theory_paper_v2.infrastructure."
+            "v32_analysis_material_adapter."
+            "build_v32_authorized_revision_cycle_registry_v1",
+            return_value=registry,
+        ) as build_registry, patch(
+            "trade_system.theory_paper_v2.infrastructure."
+            "v32_analysis_material_adapter."
+            "verify_v32_authorized_revision_cycle_registry_v1"
+        ):
+            material = adapter.build_authorized_revision_cycle_registry(
+                permit=self.permit,
+                proposal_packet=self.proposal,
+                proposal_context_package=None,
+                selection_packet=self.selection,
+                selection_context_package=None,
+                required_data_gap_escalations=[],
+            )
+        return material, build_registry.call_args.kwargs
+
+    def test_explicit_local_no_input_is_not_silent_empty(self):
+        material, built = self._build(
+            self._adapter(reader=LocalV32NoRevisionInputMaterialReader())
+        )
+        state = material["revision_input_state"]
+        self.assertEqual("NO_REVISION_INPUT", state["state"])
+        self.assertFalse(state["zero_imputed"])
+        self.assertEqual("2026-08-07T00:16:00Z", state["observed_at"])
+        self.assertEqual(state, built["revision_input_state"])
+        self.assertEqual("2026-08-07T00:16:00Z", built["created_at"])
+
+    def test_omitted_reader_is_rejected_at_revision_boundary(self):
+        with self.assertRaisesRegex(
+            V32AnalysisMaterialAdapterError,
+            "V32_ANALYSIS_MATERIAL_REVISION_READER_REQUIRED",
+        ):
+            self._build(self._adapter())
+
+    def test_reader_failure_becomes_typed_unknown_without_items(self):
+        class FailingReader:
+            reader_binding = {
+                "reader_id": "TEST_FAILING_LOCAL_READER_V1",
+                "reader_version": "1.0.0",
+                "reader_kind": "LOCAL_TEST_READER",
+                "configuration_digest": canonical_digest(
+                    {"configured": True, "failure_mode": "READ_ERROR"}
+                ),
+            }
+
+            def read_cycle_revision_material(self, **_):
+                raise OSError("unavailable")
+
+        material, _ = self._build(self._adapter(reader=FailingReader()))
+        self.assertEqual(
+            "UNKNOWN_READER_UNAVAILABLE",
+            material["revision_input_state"]["state"],
+        )
+        self.assertEqual([], material["unknown_tracks"])
+        self.assertEqual([], material["manual_evidence_entries"])
+        self.assertEqual([], material["recovery_traces"])
 
 
 class V32AnalysisMaterialAdapterTests(unittest.TestCase):
@@ -154,6 +287,12 @@ class V32AnalysisMaterialAdapterTests(unittest.TestCase):
             ],
             frozen_support_documents=cls.support_documents,
             frozen_support_bindings=cls.support_bindings,
+            strategy_revision_material_reader=(
+                LocalV32NoRevisionInputMaterialReader()
+            ),
+            strategy_revision_observation_clock=(
+                lambda: "2026-08-07T00:16:00Z"
+            ),
         )
         cls.market = lifecycle_fixture._formal_market_chain(
             run_id=TARGET_RUN,
@@ -633,6 +772,7 @@ class V32AnalysisMaterialAdapterTests(unittest.TestCase):
             permit=self.permit,
             final_dynamic_action_plan=plan,
             proposal_packet=self.proposal,
+            decision_sealed_at=selection_stub["prepared_at"],
         )
         self.assertEqual(
             [row["horizon"] for row in schedule["schedules"]],
@@ -641,9 +781,9 @@ class V32AnalysisMaterialAdapterTests(unittest.TestCase):
         self.assertEqual(
             [row["outcome_not_before"] for row in schedule["schedules"]],
             [
-                "2026-08-07T00:30:00Z",
-                "2026-08-07T01:15:00Z",
-                "2026-08-07T04:15:00Z",
+                "2026-08-07T00:30:45Z",
+                "2026-08-07T01:15:45Z",
+                "2026-08-07T04:15:45Z",
             ],
         )
         self.assertFalse(schedule["executable"])

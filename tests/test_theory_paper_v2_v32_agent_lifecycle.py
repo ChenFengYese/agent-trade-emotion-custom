@@ -611,7 +611,7 @@ def _formal_market_chain(
         run_id=run_id,
         cycle_index=cycle,
         decision_time=decision_time,
-        admitted_at=(decision - timedelta(microseconds=500_000))
+        admitted_at=(decision + timedelta(microseconds=500_000))
         .astimezone(UTC)
         .isoformat()
         .replace("+00:00", "Z"),

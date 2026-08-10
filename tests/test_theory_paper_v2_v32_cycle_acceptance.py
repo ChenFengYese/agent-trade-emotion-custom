@@ -331,7 +331,7 @@ def _legacy_fixture_unused() -> dict:
         run_id=run_id,
         decision_id="decision:v32:0001",
         cycle_index=1,
-        decision_time=decision_time,
+        decision_time=semantic["selection_receipt"]["compiled_at"],
         scheduled_at="2026-08-07T00:17:35Z",
         sealed_decision_digest=final_plan["dynamic_action_plan_digest"],
         evaluation_contract_digest=proposal_packet["support_documents"][
@@ -554,7 +554,7 @@ def _fixture() -> dict:
         run_id=run_id,
         decision_id="decision:v32:0001",
         cycle_index=1,
-        decision_time=decision_time,
+        decision_time=semantic["selection_receipt"]["compiled_at"],
         scheduled_at="2026-08-07T00:17:35Z",
         sealed_decision_digest=final_plan["dynamic_action_plan_digest"],
         evaluation_contract_digest=support_documents["experiment_contract"]
