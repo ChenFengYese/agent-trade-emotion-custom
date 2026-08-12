@@ -42,7 +42,7 @@ _LEGACY_OUTPUT_SCHEMA_VERSION = "1.2.0"
 _OUTPUT_CONTRACT_SCHEMA_ID = (
     "agent-trade-emotion.paper-execution-intent-output-contract"
 )
-_OUTPUT_CONTRACT_SCHEMA_VERSION = "1.0.0"
+_OUTPUT_CONTRACT_SCHEMA_VERSION = "1.1.0"
 _CANONICAL_ENCODING = (
     "RFC8259_CANONICAL_COMPACT_UTF8_SORTED_KEYS_PLUS_ONE_NEWLINE"
 )
@@ -213,6 +213,33 @@ def _paper_output_contract(
         "schema_id": _OUTPUT_CONTRACT_SCHEMA_ID,
         "schema_version": _OUTPUT_CONTRACT_SCHEMA_VERSION,
         "canonical_encoding": _CANONICAL_ENCODING,
+        "write_semantics": {
+            "mode": "CREATE_ONCE_NO_REWRITE",
+            "instruction": (
+                "Build and validate the complete canonical bytes before "
+                "creating output_relative_path; create it exclusively once "
+                "and never truncate, replace, append to, or rewrite it."
+            ),
+        },
+        "canonical_decimal_format": {
+            "json_type": "STRING_NOT_JSON_NUMBER",
+            "algorithm": (
+                "Parse a finite base-10 decimal, render fixed-point without "
+                "an exponent, strip trailing fractional zeros and then a "
+                "trailing decimal point, and normalize every zero including "
+                "negative zero to exactly 0; the rendered value must equal "
+                "the input string."
+            ),
+            "valid_examples": ["0", "56.06", "-80", "0.1"],
+            "invalid_examples": [
+                "56.060",
+                "56.0",
+                "056.06",
+                "+56.06",
+                "5.606E1",
+                "-0",
+            ],
+        },
         "output_relative_path": _INTENT_PATH.as_posix(),
         "exact_fields": list(_INTENT_FIELDS_13),
         "fixed_values": {
@@ -561,9 +588,11 @@ class LocalPaperExecutionIntentMailbox:
             "output_schema_version": _FRESH_OUTPUT_SCHEMA_VERSION,
             "output_relative_path": _INTENT_PATH.as_posix(),
             "instructions": (
-                "Read output_contract and write exactly one canonical "
-                "Agent-owned intent. The system may permit or block it but "
-                "must not choose its action or size."
+                "Read output_contract, construct and validate all final bytes "
+                "before creating the target, then create exactly one "
+                "canonical Agent-owned intent without rewriting it. The "
+                "system may permit or block it but must not choose its action "
+                "or size."
             ),
         }
         document["output_contract"] = _paper_output_contract(

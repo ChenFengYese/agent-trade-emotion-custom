@@ -143,8 +143,21 @@ class V332PaperActionOutputContractTests(unittest.TestCase):
             )
             contract = issued.document["output_contract"]
             self.assertEqual("1.3.0", issued.document["output_schema_version"])
+            self.assertEqual("1.1.0", contract["schema_version"])
             self.assertEqual(
                 "1.3.0", contract["fixed_values"]["schema_version"]
+            )
+            self.assertEqual(
+                "CREATE_ONCE_NO_REWRITE",
+                contract["write_semantics"]["mode"],
+            )
+            self.assertIn(
+                "56.06",
+                contract["canonical_decimal_format"]["valid_examples"],
+            )
+            self.assertIn(
+                "56.060",
+                contract["canonical_decimal_format"]["invalid_examples"],
             )
             self.assertEqual(
                 "paper-cost-v1",

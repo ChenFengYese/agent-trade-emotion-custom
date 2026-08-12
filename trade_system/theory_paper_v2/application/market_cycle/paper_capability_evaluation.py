@@ -710,7 +710,7 @@ def _verify_intent_request(
         isinstance(output_contract, Mapping)
         and output_contract.get("schema_id")
         == "agent-trade-emotion.paper-execution-intent-output-contract"
-        and output_contract.get("schema_version") == "1.0.0"
+        and output_contract.get("schema_version") in {"1.0.0", "1.1.0"}
     )
     if (
         document.get("schema_id")
