@@ -502,6 +502,56 @@ def _verify_attention_scheduling_sidecars(
     context = evidence.paper_context
     pre = evidence.pre_ledger_head
     cycle_id = evidence.snapshot.cycle_id
+    output_contract = issued.get("output_contract")
+    legacy_output_contract = (
+        "trade_system.theory_paper_v2.domain.market_cycle.attention."
+        "AttentionRequest"
+    )
+    structured_output_contract_valid = bool(
+        isinstance(output_contract, Mapping)
+        and output_contract.get("schema_id")
+        == "agent-trade-emotion.attention-decision-output-contract"
+        and output_contract.get("schema_version") == "1.0.0"
+        and output_contract.get("canonical_encoding")
+        == "RFC8259_CANONICAL_COMPACT_UTF8_SORTED_KEYS_PLUS_ONE_NEWLINE"
+        and output_contract.get("output_relative_path")
+        == "transport/attention-decision.json"
+        and output_contract.get("fixed_values")
+        == {
+            "logical_agent_id": current.logical_agent_id,
+            "agent_generation": current.generation,
+            "continuity_nonce": current.continuity_nonce,
+            "symbol": policy.instrument_id,
+            "hypothesis_or_episode_ref": cycle_id,
+            "position_and_open_order_ref": paper_policy["account_id"],
+            "data_cursor": attention.data_cursor,
+            "supersedes": attention.supersedes,
+        }
+        and isinstance(output_contract.get("exact_fields"), list)
+        and set(output_contract["exact_fields"])
+        == {
+            "request_id",
+            "logical_agent_id",
+            "agent_generation",
+            "continuity_nonce",
+            "symbol",
+            "mode",
+            "issued_at",
+            "continue_until",
+            "earliest_wake_at",
+            "latest_useful_at",
+            "reason_summary",
+            "requested_focus",
+            "hypothesis_or_episode_ref",
+            "position_and_open_order_ref",
+            "data_cursor",
+            "supersedes",
+        }
+        and len(output_contract["exact_fields"]) == 16
+        and isinstance(output_contract.get("field_constraints"), Mapping)
+        and isinstance(output_contract.get("mode_constraints"), Mapping)
+        and isinstance(output_contract.get("global_constraints"), list)
+    )
     if (
         not isinstance(issued, Mapping)
         or frozenset(issued) != _ATTENTION_DECISION_REQUEST_FIELDS
@@ -569,10 +619,9 @@ def _verify_attention_scheduling_sidecars(
         or issued.get("required_supersedes") != attention.supersedes
         or type(issued.get("attention_revision")) is not int
         or issued.get("attention_revision", -1) < 0
-        or issued.get("output_contract")
-        != (
-            "trade_system.theory_paper_v2.domain.market_cycle.attention."
-            "AttentionRequest"
+        or (
+            output_contract != legacy_output_contract
+            and not structured_output_contract_valid
         )
         or issued.get("output_relative_path")
         != "transport/attention-decision.json"
@@ -656,6 +705,13 @@ def _verify_intent_request(
         )
     request_document_bytes = canonical_bytes(evidence.request_document) + b"\n"
     intent_request_bytes = canonical_bytes(document) + b"\n"
+    output_contract = document.get("output_contract")
+    fresh_output_contract_valid = (
+        isinstance(output_contract, Mapping)
+        and output_contract.get("schema_id")
+        == "agent-trade-emotion.paper-execution-intent-output-contract"
+        and output_contract.get("schema_version") == "1.0.0"
+    )
     if (
         document.get("schema_id")
         != "agent-trade-emotion.paper-execution-intent-request"
@@ -680,7 +736,17 @@ def _verify_intent_request(
         or intent.action not in document.get("allowed_actions", ())
         or document.get("output_schema_id")
         != "agent-trade-emotion.paper-execution-intent"
-        or document.get("output_schema_version") != "1.2.0"
+        or document.get("output_schema_version")
+        != intent.wire_schema_version
+        or intent.wire_schema_version not in {"1.2.0", "1.3.0"}
+        or (
+            intent.wire_schema_version == "1.3.0"
+            and not fresh_output_contract_valid
+        )
+        or (
+            intent.wire_schema_version == "1.2.0"
+            and output_contract is not None
+        )
     ):
         raise PaperCapabilityEvaluationError(
             "execution intent request does not bind the Agent intent"
@@ -748,11 +814,21 @@ def _verify_intent_and_heads(
         raise PaperCapabilityEvaluationError(
             "execution intent exceeds or disagrees with the paper account state"
         )
-    if intent.command is not None and intent.command.cost_model_id != paper_policy[
-        "cost_model"
-    ]["model_id"]:
+    commands = (
+        ()
+        if intent.command is None
+        else (
+            intent.bracket.commands
+            if intent.bracket is not None
+            else (intent.command,)
+        )
+    )
+    if any(
+        command.cost_model_id != paper_policy["cost_model"]["model_id"]
+        for command in commands
+    ):
         raise PaperCapabilityEvaluationError(
-            "execution intent command does not bind the frozen cost model"
+            "execution intent commands do not bind the frozen cost model"
         )
     if not isinstance(pre, PaperLedgerRecordV1) or not isinstance(
         post, PaperLedgerRecordV1

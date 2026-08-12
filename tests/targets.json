@@ -917,16 +917,23 @@
         "trade_system/theory_paper_v2/infrastructure/market_cycle/runtime.py",
         "trade_system/theory_paper_v2/infrastructure/market_cycle/paper_runtime.py",
         "tests/test_theory_paper_v2_v332_execution_intent.py",
-        "tests/test_theory_paper_v2_v332_attention_decision.py"
+        "tests/test_theory_paper_v2_v332_attention_decision.py",
+        "tests/test_theory_paper_v2_v332_paper_action_output_contracts.py"
       ],
       "selectors": [
         "tests.test_theory_paper_v2_v332_execution_intent.V332PaperExecutionIntentTests.test_write_once_agent_intent_gets_one_trusted_receipt_time",
         "tests.test_theory_paper_v2_v332_execution_intent.V332PaperExecutionIntentTests.test_intent_binds_every_command_field_and_transition_semantics",
         "tests.test_theory_paper_v2_v332_execution_intent.V332PaperExecutionIntentTests.test_intent_required_service_rejects_direct_command_and_replays_intent",
         "tests.test_theory_paper_v2_v332_execution_intent.V332PaperExecutionIntentTests.test_non_executable_wait_is_persisted_without_order_or_fill",
+        "tests.test_theory_paper_v2_v332_execution_intent.V332PaperExecutionIntentTests.test_bracket_13_round_trip_rejects_invalid_geometry_and_preserves_12",
+        "tests.test_theory_paper_v2_v332_execution_intent.V332PaperExecutionIntentTests.test_bracket_entry_activates_exits_then_stop_cancels_targets",
+        "tests.test_theory_paper_v2_v332_execution_intent.V332PaperExecutionIntentTests.test_zero_fill_bracket_expiry_cancels_held_exits",
         "tests.test_theory_paper_v2_v332_attention_decision.V332AttentionDecisionMailboxTests.test_agent_owned_decision_is_hash_bound_and_replays_after_submit",
         "tests.test_theory_paper_v2_v332_attention_decision.V332AttentionDecisionMailboxTests.test_wrong_cursor_stale_state_and_write_once_conflicts_fail_closed",
-        "tests.test_theory_paper_v2_v332_attention_decision.V332AttentionDecisionMailboxTests.test_trusted_receipt_time_bounds_admission_and_replays"
+        "tests.test_theory_paper_v2_v332_attention_decision.V332AttentionDecisionMailboxTests.test_trusted_receipt_time_bounds_admission_and_replays",
+        "tests.test_theory_paper_v2_v332_paper_action_output_contracts.V332PaperActionOutputContractTests.test_attention_contract_is_complete_without_python_source_lookup",
+        "tests.test_theory_paper_v2_v332_paper_action_output_contracts.V332PaperActionOutputContractTests.test_fresh_execution_request_publishes_13_command_and_bracket_contract",
+        "tests.test_theory_paper_v2_v332_paper_action_output_contracts.V332PaperActionOutputContractTests.test_mailbox_recomputes_and_rejects_a_tampered_output_contract"
       ],
       "budget_seconds": 15,
       "use_when": "修改 Agent authored attention/intent sidecar、可信接收或 durable WAIT 时运行。",
@@ -967,6 +974,9 @@
         "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_action_window_rejects_request_and_receipt_at_outcome_hard_stop",
         "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_paper_action_worker_has_exact_sidecar_boundary_and_same_agent",
         "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_runtime_funding_uses_admitted_slice_and_is_idempotent",
+        "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_linear_perp_short_bracket_is_atomic_held_and_forward_only",
+        "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_short_bracket_modeled_loss_over_policy_is_zero_write",
+        "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_sidecar_issuance_owns_time_and_retry_reuses_sealed_time",
         "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_extra_worker_result_field_is_rejected_before_delivery",
         "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_valid_worker_result_is_admitted_then_delivered_and_completed"
       ],

@@ -4,8 +4,10 @@ from dataclasses import replace
 from pathlib import Path
 from datetime import datetime, timedelta
 import hashlib
+import inspect
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tests.test_theory_paper_v2_v332_experiment_runtime import (
     _V332_PACKAGE,
@@ -37,6 +39,7 @@ from trade_system.theory_paper_v2.domain.market_cycle.attention import (
     AttentionRequest,
 )
 from trade_system.theory_paper_v2.domain.market_cycle.paper import (
+    PaperBracketV1,
     PaperCommandV1,
     PaperExecutionIntentV1,
 )
@@ -77,6 +80,7 @@ from trade_system.theory_paper_v2.infrastructure.market_data.okx_transport impor
     MARK_PRICE_PATH,
     SERVER_TIME_PATH,
     FUNDING_RATE_HISTORY_PATH,
+    ORDER_BOOK_PATH,
 )
 from trade_system.theory_paper_v2.infrastructure.market_data.raw_capture import (
     FileRawCaptureStore,
@@ -340,7 +344,6 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
             issued_attention = self.paper.issue_attention_decision_request(
                 attention_mailbox,
                 decision_cycle_id=cycle_id,
-                issued_at="2026-08-13T12:00:25+00:00",
                 valid_until="2026-08-13T12:01:01+00:00",
             )
             if not bind_attention:
@@ -447,13 +450,95 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
             clock=lambda: "2026-08-13T12:00:27+00:00",
         )
 
+    def _short_bracket_intent(
+        self,
+        cycle_id: str,
+        *,
+        intent_request_sha256: str,
+        stop_price: str = "43.125",
+        maximum_loss: str = "50",
+    ) -> PaperExecutionIntentV1:
+        base = self._intent(
+            cycle_id, intent_request_sha256=intent_request_sha256
+        )
+        assert base.command is not None
+        common = {
+            "account_id": base.account_id,
+            "logical_agent_id": base.logical_agent_id,
+            "agent_generation": base.agent_generation,
+            "decision_cycle_id": base.decision_cycle_id,
+            "decision_sha256": base.decision_sha256,
+            "expected_account_version": base.expected_account_version,
+            "symbol": base.symbol,
+            "submitted_at": base.authored_at,
+            "expires_at": None,
+            "cost_model_id": base.command.cost_model_id,
+        }
+        entry = PaperCommandV1(
+            command_id="hype-short-bracket-001",
+            command_type="LIMIT",
+            side="SELL",
+            quantity="2",
+            limit_price="43.1",
+            trigger_price=None,
+            target_order_id=None,
+            reduce_only=False,
+            time_in_force="GTC",
+            **common,
+        )
+        stop = PaperCommandV1(
+            command_id="hype-short-bracket-stop-001",
+            command_type="STOP_LOSS",
+            side="BUY",
+            quantity="2",
+            limit_price=None,
+            trigger_price=stop_price,
+            target_order_id=None,
+            reduce_only=True,
+            time_in_force="GTC",
+            **common,
+        )
+        target = PaperCommandV1(
+            command_id="hype-short-bracket-target-001",
+            command_type="TAKE_PROFIT",
+            side="BUY",
+            quantity="2",
+            limit_price=None,
+            trigger_price="43",
+            target_order_id=None,
+            reduce_only=True,
+            time_in_force="GTC",
+            **common,
+        )
+        bracket = PaperBracketV1(
+            bracket_id=entry.command_id,
+            entry=entry,
+            protective_stop=stop,
+            take_profits=(target,),
+        )
+        return replace(
+            base,
+            intent_id=entry.command_id,
+            transition_id="hype-short-bracket-transition-001",
+            tranche_id="hype-short-bracket-tranche-001",
+            target_state={"signed_quantity": "-2"},
+            position_delta={"signed_quantity_change": "-2"},
+            risk_budget={
+                "maximum_loss": maximum_loss,
+                "notional_cap": "1000",
+                "max_observed_drawdown": "500",
+            },
+            command=entry,
+            bracket=bracket,
+            wire_schema_version="1.3.0",
+        )
+
     def _issue_intent_request(self, cycle_id: str):
         self.clock.current = "2026-08-13T12:00:25.500000+00:00"
         mailbox = self._mailbox()
         issued = self.paper.issue_execution_intent_request(
             mailbox,
             decision_cycle_id=cycle_id,
-            issued_at="2026-08-13T12:00:25.500000+00:00",
             valid_until="2026-08-13T12:01:01+00:00",
         )
         return mailbox, issued
@@ -722,6 +807,94 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
             )
         self.assertEqual(1, self.paper.status()["ledger_revision"])
 
+    def test_linear_perp_short_bracket_is_atomic_held_and_forward_only(self) -> None:
+        self._setup_account()
+        cycle_id = self._seal_decision("hype-short-bracket-runtime")
+        mailbox, issued = self._issue_intent_request(cycle_id)
+        intent = self._short_bracket_intent(
+            cycle_id, intent_request_sha256=issued.request_sha256
+        )
+        self._write_intent(mailbox, intent)
+
+        accepted = self.paper.receive_and_submit_intent(
+            mailbox, decision_cycle_id=cycle_id
+        )
+        self.assertEqual(
+            ["OPEN", "HELD", "HELD"],
+            [item.state for item in accepted.orders],
+        )
+        self.assertEqual(
+            [item.command_id for item in intent.bracket.commands],
+            list(accepted.applied_command_ids),
+        )
+
+        entry_cycle = "hype-short-bracket-entry-quote"
+        _seal_execution_book(self.raw_store, cycle_id=entry_cycle)
+        entry_filled = self.paper.observe_latest(
+            cycle_id=entry_cycle, granularity="QUOTE"
+        )
+        self.assertEqual("-2", entry_filled.positions[0].quantity)
+        self.assertEqual(
+            ["FILLED", "OPEN", "OPEN"],
+            [item.state for item in entry_filled.orders],
+        )
+
+        forward_cycle = "hype-short-bracket-forward-stop-quote"
+        _seal_core(self.raw_store, cycle_id=forward_cycle)
+        _seal(
+            self.raw_store,
+            cycle_id=forward_cycle,
+            capture_id="order-book",
+            component_id="ORDER_BOOK",
+            path=ORDER_BOOK_PATH,
+            query={"instId": HYPE_OKX_INSTRUMENT_ID, "sz": "20"},
+            body=_json(
+                {
+                    "code": "0",
+                    "msg": "",
+                    "data": [
+                        {
+                            "asks": [["43.13", "10", "0", "1"]],
+                            "bids": [["43.12", "8", "0", "1"]],
+                            "ts": _ms(_BASE + timedelta(seconds=70)),
+                            "seqId": "102",
+                            "prevSeqId": "101",
+                        }
+                    ],
+                }
+            ),
+            start_offset=70,
+        )
+        stopped = self.paper.observe_latest(
+            cycle_id=forward_cycle, granularity="QUOTE"
+        )
+        self.assertEqual("0", stopped.positions[0].quantity)
+        self.assertEqual(
+            ["FILLED", "FILLED", "CANCELLED"],
+            [item.state for item in stopped.orders],
+        )
+
+    def test_short_bracket_modeled_loss_over_policy_is_zero_write(self) -> None:
+        self._setup_account()
+        cycle_id = self._seal_decision("hype-short-bracket-over-policy")
+        mailbox, issued = self._issue_intent_request(cycle_id)
+        intent = self._short_bracket_intent(
+            cycle_id,
+            intent_request_sha256=issued.request_sha256,
+            stop_price="600",
+            maximum_loss="100",
+        )
+        self._write_intent(mailbox, intent)
+
+        with self.assertRaisesRegex(
+            V332PaperRuntimeError,
+            "BRACKET_MODELED_LOSS_CAP_EXCEEDED",
+        ):
+            self.paper.receive_and_submit_intent(
+                mailbox, decision_cycle_id=cycle_id
+            )
+        self.assertEqual(1, self.paper.status()["ledger_revision"])
+
     def test_action_window_rejects_request_and_receipt_at_outcome_hard_stop(self) -> None:
         self._setup_account()
         cycle_id = self._seal_decision()
@@ -733,7 +906,6 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
             self.paper.issue_execution_intent_request(
                 mailbox,
                 decision_cycle_id=cycle_id,
-                issued_at=self.clock.current,
                 valid_until=(
                     datetime.fromisoformat(plan["outcome_due_at"])
                     + timedelta(seconds=1)
@@ -757,6 +929,101 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
             )
         self.assertFalse(mailbox.receipt_path(cycle_id).exists())
         self.assertEqual(1, self.paper.status()["ledger_revision"])
+
+    def test_sidecar_issuance_owns_time_and_retry_reuses_sealed_time(self) -> None:
+        self.assertNotIn(
+            "issued_at",
+            inspect.signature(
+                self.paper.issue_attention_decision_request
+            ).parameters,
+        )
+        self.assertNotIn(
+            "issued_at",
+            inspect.signature(
+                self.paper.issue_execution_intent_request
+            ).parameters,
+        )
+        self._setup_account()
+        cycle_id = self._seal_decision(seal_plan=False)
+        self.assertEqual(
+            "PLAN_SEALED",
+            self.runtime.service.run_next(cycle_id).state.stage,
+        )
+
+        attention_mailbox = LocalAttentionDecisionMailbox(
+            self.runtime_root / "cycles",
+            cycle_repository=self.runtime.repository,
+            attention=AttentionService(
+                FileAttentionRepository(self.runtime_root / "attention")
+            ),
+            clock=lambda: "2026-08-13T12:00:27+00:00",
+        )
+        self.clock.current = "2026-08-13T12:00:25+00:00"
+        trusted_now = self.runtime.controller_state.trusted_now
+        with patch.object(
+            self.runtime.controller_state,
+            "trusted_now",
+            side_effect=trusted_now,
+        ) as attention_clock:
+            first_attention = self.paper.issue_attention_decision_request(
+                attention_mailbox,
+                decision_cycle_id=cycle_id,
+                valid_until="2026-08-13T12:01:01+00:00",
+            )
+        self.assertEqual(1, attention_clock.call_count)
+        self.assertEqual(
+            "2026-08-13T12:00:25+00:00",
+            first_attention.document["issued_at"],
+        )
+
+        self.clock.current = "2026-08-13T12:00:25.250000+00:00"
+        trusted_now = self.runtime.controller_state.trusted_now
+        with patch.object(
+            self.runtime.controller_state,
+            "trusted_now",
+            side_effect=trusted_now,
+        ) as attention_retry_clock:
+            retried_attention = self.paper.issue_attention_decision_request(
+                attention_mailbox,
+                decision_cycle_id=cycle_id,
+                valid_until="2026-08-13T12:01:01+00:00",
+            )
+        self.assertEqual(1, attention_retry_clock.call_count)
+        self.assertEqual(first_attention, retried_attention)
+
+        self.clock.current = "2026-08-13T12:00:25.500000+00:00"
+        intent_mailbox = self._mailbox()
+        trusted_now = self.runtime.controller_state.trusted_now
+        with patch.object(
+            self.runtime.controller_state,
+            "trusted_now",
+            side_effect=trusted_now,
+        ) as intent_clock:
+            first_intent = self.paper.issue_execution_intent_request(
+                intent_mailbox,
+                decision_cycle_id=cycle_id,
+                valid_until="2026-08-13T12:01:01+00:00",
+            )
+        self.assertEqual(1, intent_clock.call_count)
+        self.assertEqual(
+            "2026-08-13T12:00:25.500000+00:00",
+            first_intent.document["issued_at"],
+        )
+
+        self.clock.current = "2026-08-13T12:00:25.750000+00:00"
+        trusted_now = self.runtime.controller_state.trusted_now
+        with patch.object(
+            self.runtime.controller_state,
+            "trusted_now",
+            side_effect=trusted_now,
+        ) as retry_clock:
+            retried_intent = self.paper.issue_execution_intent_request(
+                intent_mailbox,
+                decision_cycle_id=cycle_id,
+                valid_until="2026-08-13T12:01:01+00:00",
+            )
+        self.assertEqual(1, retry_clock.call_count)
+        self.assertEqual(first_intent, retried_intent)
 
     def test_paper_action_worker_has_exact_sidecar_boundary_and_same_agent(self) -> None:
         self._setup_account()

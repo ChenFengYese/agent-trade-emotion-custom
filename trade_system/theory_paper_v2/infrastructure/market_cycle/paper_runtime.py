@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Any, Mapping
 
 from ...application.market_cycle.agent_session import AgentSessionService
@@ -17,6 +18,7 @@ from ...application.market_cycle.paper import (
     PaperTradingService,
     replay_paper_account,
 )
+from ...domain.contracts.canonical import loads_json_strict
 from ...domain.market_cycle.attention import AgentRegistry, AttentionRequest
 from ...domain.market_cycle.paper import (
     FundingSettlementModelV1,
@@ -305,7 +307,6 @@ class V332HypePaperRuntime:
         self,
         decision_cycle_id: str,
         *,
-        issued_at: str | None = None,
         valid_until: str | None = None,
         received_at: str | None = None,
     ) -> str:
@@ -315,8 +316,6 @@ class V332HypePaperRuntime:
         stop = _moment(hard_stop, code="V332_PAPER_ACTION_HARD_STOP_INVALID")
         if now >= stop:
             raise V332PaperRuntimeError("V332_PAPER_ACTION_WINDOW_EXPIRED")
-        if issued_at is not None and issued_at != trusted_now:
-            raise V332PaperRuntimeError("V332_PAPER_CALLER_TIME_FORBIDDEN")
         if valid_until is not None and _moment(
             valid_until, code="V332_PAPER_ACTION_WINDOW_INVALID"
         ) > stop:
@@ -325,7 +324,39 @@ class V332HypePaperRuntime:
             received_at, code="V332_PAPER_RECEIPT_TIME_INVALID"
         ) >= stop:
             raise V332PaperRuntimeError("V332_PAPER_ACTION_RECEIVED_AFTER_HARD_STOP")
-        return hard_stop
+        return trusted_now
+
+    @staticmethod
+    def _recover_issued_at(
+        request_path: Path,
+        *,
+        decision_cycle_id: str,
+        valid_until: str,
+        invalid_code: str,
+    ) -> str | None:
+        """Recover create-once request chronology without trusting a caller.
+
+        A restarted issuer must reproduce the existing immutable document, so
+        it reuses only the issued_at already sealed beside the same cycle and
+        requested expiry.  The owning mailbox performs the complete contract
+        and canonical-file validation when issue_request is called below.
+        """
+
+        if not request_path.exists():
+            return None
+        try:
+            document = loads_json_strict(request_path.read_bytes())
+        except (OSError, ValueError) as exc:
+            raise V332PaperRuntimeError(invalid_code) from exc
+        issued_at = document.get("issued_at")
+        if (
+            document.get("cycle_id") != decision_cycle_id
+            or document.get("valid_until") != valid_until
+            or not isinstance(issued_at, str)
+        ):
+            raise V332PaperRuntimeError(invalid_code)
+        _moment(issued_at, code=invalid_code)
+        return issued_at
 
     def _require_account(
         self, account: PaperAccountVersionV1 | None = None
@@ -451,18 +482,12 @@ class V332HypePaperRuntime:
         mailbox: LocalAttentionDecisionMailbox,
         *,
         decision_cycle_id: str,
-        issued_at: str,
         valid_until: str,
     ) -> IssuedAttentionDecisionRequest:
         """Freeze facts for the Agent without choosing its attention policy."""
 
         self._require_account()
         self._require_decision_worker_identity(decision_cycle_id)
-        self._require_action_window(
-            decision_cycle_id,
-            issued_at=issued_at,
-            valid_until=valid_until,
-        )
         expected_root = (
             self._runtime.runtime_root / "cycles" / decision_cycle_id / "transport"
         )
@@ -474,6 +499,18 @@ class V332HypePaperRuntime:
             raise V332PaperRuntimeError(
                 "V332_PAPER_ATTENTION_MAILBOX_SCOPE_MISMATCH"
             )
+        request_path = mailbox.decision_request_path(decision_cycle_id)
+        recovered_issued_at = self._recover_issued_at(
+            request_path,
+            decision_cycle_id=decision_cycle_id,
+            valid_until=valid_until,
+            invalid_code="V332_PAPER_ATTENTION_REQUEST_INVALID",
+        )
+        trusted_now = self._require_action_window(
+            decision_cycle_id,
+            valid_until=valid_until,
+        )
+        issued_at = recovered_issued_at or trusted_now
         replay = self._profiles.replay(
             HYPE_OKX_PROFILE_ID, cycle_id=decision_cycle_id
         )
@@ -582,7 +619,6 @@ class V332HypePaperRuntime:
         mailbox: LocalPaperExecutionIntentMailbox,
         *,
         decision_cycle_id: str,
-        issued_at: str,
         valid_until: str,
     ) -> IssuedPaperExecutionIntentRequest:
         """Freeze the mailbox-owned request after the BehaviorPlan is sealed."""
@@ -590,11 +626,6 @@ class V332HypePaperRuntime:
         account = self._require_account()
         physical_task_id = self._require_decision_worker_identity(
             decision_cycle_id
-        )
-        self._require_action_window(
-            decision_cycle_id,
-            issued_at=issued_at,
-            valid_until=valid_until,
         )
         expected_root = (
             self._runtime.runtime_root / "cycles" / decision_cycle_id / "transport"
@@ -605,6 +636,18 @@ class V332HypePaperRuntime:
             != expected_root / "paper-execution-intent-request.json"
         ):
             raise V332PaperRuntimeError("V332_PAPER_INTENT_MAILBOX_SCOPE_MISMATCH")
+        request_path = mailbox.intent_request_path(decision_cycle_id)
+        recovered_issued_at = self._recover_issued_at(
+            request_path,
+            decision_cycle_id=decision_cycle_id,
+            valid_until=valid_until,
+            invalid_code="V332_PAPER_INTENT_REQUEST_INVALID",
+        )
+        trusted_now = self._require_action_window(
+            decision_cycle_id,
+            valid_until=valid_until,
+        )
+        issued_at = recovered_issued_at or trusted_now
         try:
             hypothesis = self._runtime.repository.load_artifact(
                 decision_cycle_id, "HypothesisRecord"
@@ -678,15 +721,24 @@ class V332HypePaperRuntime:
                 raise V332PaperRuntimeError("V332_PAPER_EXECUTION_INTENT_CONFLICT")
             return account
         command = execution_intent.command
+        commands = (
+            ()
+            if command is None
+            else (
+                execution_intent.bracket.commands
+                if execution_intent.bracket is not None
+                else (command,)
+            )
+        )
         if (
             execution_intent.account_id != self.account_id
             or execution_intent.logical_agent_id != self.logical_agent_id
             or execution_intent.agent_generation != self.agent_generation
             or execution_intent.expected_account_version != account.version
             or execution_intent.symbol != HYPE_OKX_INSTRUMENT_ID
-            or (
-                command is not None
-                and command.cost_model_id != self._cost_model.model_id
+            or any(
+                item.cost_model_id != self._cost_model.model_id
+                for item in commands
             )
         ):
             raise V332PaperRuntimeError("V332_PAPER_EXECUTION_POLICY_MISMATCH")
@@ -790,10 +842,13 @@ class V332HypePaperRuntime:
         )
         if pre_quantity != actual_quantity:
             raise V332PaperRuntimeError("V332_PAPER_RISK_PRE_STATE_STALE")
-        if target_quantity < min(actual_quantity, Decimal("0")):
-            # Without a verified protective-stop/bracket fill model, newly
-            # increasing net-short exposure has no finite loss bound.  A short
-            # may only be reduced or closed in this first paper probe.
+        increases_exposure = abs(target_quantity) > abs(actual_quantity)
+        if (
+            target_quantity < min(actual_quantity, Decimal("0"))
+            and execution_intent.bracket is None
+        ):
+            # A newly increased net short remains forbidden unless the exact
+            # intent also carries the verified atomic protective bracket.
             raise V332PaperRuntimeError(
                 "V332_PAPER_UNBOUNDED_SHORT_RISK_FORBIDDEN"
             )
@@ -811,7 +866,73 @@ class V332HypePaperRuntime:
             raise V332PaperRuntimeError(
                 "V332_PAPER_RECOMPUTED_NOTIONAL_CAP_EXCEEDED"
             )
-        if abs(target_quantity) > abs(actual_quantity):
+        if increases_exposure and execution_intent.bracket is not None:
+            bracket = execution_intent.bracket
+            entry = bracket.entry
+            stop = bracket.protective_stop
+            quantity = _decimal(
+                entry.quantity,
+                code="V332_PAPER_BRACKET_QUANTITY_INVALID",
+            )
+            entry_price = _decimal(
+                entry.limit_price,
+                code="V332_PAPER_BRACKET_ENTRY_PRICE_INVALID",
+            )
+            stop_price = _decimal(
+                stop.trigger_price,
+                code="V332_PAPER_BRACKET_STOP_PRICE_INVALID",
+            )
+            impact_rate = _decimal(
+                self._cost_model.market_impact_bps,
+                code="V332_PAPER_BRACKET_IMPACT_INVALID",
+            ) / Decimal("10000")
+            fee_rate = _decimal(
+                self._cost_model.taker_fee_bps,
+                code="V332_PAPER_BRACKET_FEE_INVALID",
+            ) / Decimal("10000")
+            entry_execution = entry_price * (
+                Decimal("1") + impact_rate
+                if entry.side == "BUY"
+                else Decimal("1") - impact_rate
+            )
+            stop_execution = stop_price * (
+                Decimal("1") + impact_rate
+                if stop.side == "BUY"
+                else Decimal("1") - impact_rate
+            )
+            price_loss_per_unit = (
+                stop_execution - entry_execution
+                if entry.side == "SELL"
+                else entry_execution - stop_execution
+            )
+            modeled_price_loss = (
+                max(price_loss_per_unit, Decimal("0"))
+                * quantity
+                * multiplier
+            )
+            modeled_fees = (
+                (entry_execution + stop_execution)
+                * quantity
+                * multiplier
+                * fee_rate
+            )
+            modeled_loss = modeled_price_loss + modeled_fees
+            maximum_loss = _decimal(
+                execution_intent.risk_budget.get("maximum_loss"),
+                code="V332_PAPER_RISK_INVALID",
+            )
+            policy_loss_cap = _decimal(
+                self._account_policy["max_decision_loss"],
+                code="V332_PAPER_POLICY_RISK_INVALID",
+            )
+            # This is a frozen local-paper stress using the declared entry and
+            # stop plus the existing fee/impact model.  It is not a claim that
+            # a real stop has a hard maximum loss under gaps or missing fills.
+            if modeled_loss > min(maximum_loss, policy_loss_cap):
+                raise V332PaperRuntimeError(
+                    "V332_PAPER_BRACKET_MODELED_LOSS_CAP_EXCEEDED"
+                )
+        elif increases_exposure:
             maximum_loss = _decimal(
                 execution_intent.risk_budget.get("maximum_loss"),
                 code="V332_PAPER_RISK_INVALID",

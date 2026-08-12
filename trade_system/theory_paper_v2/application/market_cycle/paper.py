@@ -20,6 +20,7 @@ from ...domain.market_cycle.paper import (
     PaperCommandV1,
     PaperContractError,
     PaperCostModelV1,
+    PaperBracketV1,
     PaperExecutionIntentV1,
     PaperLedgerRecordV1,
     PaperMarketSliceV1,
@@ -292,8 +293,21 @@ def replay_paper_account(
             if type(generation) is not int or generation < owner_agent_generation:
                 raise PaperTradingError("PAPER_AGENT_GENERATION_REGRESSION")
             owner_agent_generation = generation
-            if command["command_id"] not in applied_commands:
-                applied_commands.append(command["command_id"])
+            commands_payload = payload.get("commands", (command,))
+            if not isinstance(commands_payload, tuple) or not all(
+                isinstance(item, Mapping) for item in commands_payload
+            ):
+                raise PaperTradingError("PAPER_COMMAND_EVENT_INVALID")
+            for accepted_command in commands_payload:
+                parsed_command = PaperCommandV1.from_dict(accepted_command)
+                if (
+                    parsed_command.account_id != account_id
+                    or parsed_command.logical_agent_id != owner
+                    or parsed_command.symbol != permitted_symbol
+                ):
+                    raise PaperTradingError("PAPER_COMMAND_EVENT_INVALID")
+                if parsed_command.command_id not in applied_commands:
+                    applied_commands.append(parsed_command.command_id)
             if intent_payload is not None:
                 if not isinstance(intent_payload, Mapping):
                     raise PaperTradingError("PAPER_EXECUTION_INTENT_EVENT_INVALID")
@@ -345,6 +359,8 @@ def replay_paper_account(
             last_market_source_sha256 = source_sha256
         if record.event_type in {
             "ORDER_OPENED",
+            "ORDER_HELD",
+            "ORDER_ACTIVATED",
             "ORDER_UPDATED",
             "ORDER_CANCELLED",
             "ORDER_REJECTED",
@@ -778,6 +794,11 @@ class PaperTradingService:
                 execution_intent,
                 received_at=trusted_received_at,
             )
+        if execution_intent.bracket is not None:
+            return self._submit_bracket(
+                execution_intent,
+                accepted_at=trusted_received_at,
+            )
         return self._submit(
             execution_intent.command,
             execution_intent=execution_intent,
@@ -855,6 +876,163 @@ class PaperTradingService:
             ),
         )
         return self.load_account(execution_intent.account_id)
+
+    def _submit_bracket(
+        self,
+        execution_intent: PaperExecutionIntentV1,
+        *,
+        accepted_at: str,
+    ) -> PaperAccountVersionV1:
+        """Atomically accept one flat-entry bracket and hold every exit leg."""
+
+        bracket = execution_intent.bracket
+        if bracket is None or execution_intent.command != bracket.entry:
+            raise PaperTradingError("PAPER_BRACKET_INVALID")
+        command = bracket.entry
+        records = self._ledger.load_records(command.account_id)
+        state = replay_paper_account(records)
+        prior = next(
+            (
+                record
+                for record in records
+                if record.event_type == "COMMAND_ACCEPTED"
+                and isinstance(record.payload.get("execution_intent"), Mapping)
+                and record.payload["execution_intent"].get("intent_id")
+                == execution_intent.intent_id
+            ),
+            None,
+        )
+        if prior is not None:
+            expected_payload = {
+                "command": command.to_dict(),
+                "commands": tuple(item.to_dict() for item in bracket.commands),
+                "execution_intent": execution_intent.to_dict(),
+                "accepted_at": accepted_at,
+            }
+            if prior.payload != expected_payload or prior.occurred_at != accepted_at:
+                raise PaperTradingError("PAPER_EXECUTION_INTENT_ID_CONFLICT")
+            return state
+        if any(
+            item.command_id in state.applied_command_ids for item in bracket.commands
+        ):
+            raise PaperTradingError("PAPER_COMMAND_ID_CONFLICT")
+        if state.version != command.expected_account_version:
+            raise PaperTradingError("PAPER_ACCOUNT_VERSION_CONFLICT")
+        if command.logical_agent_id != state.owner_logical_agent_id:
+            raise PaperTradingError("PAPER_AGENT_ACCOUNT_OWNERSHIP_MISMATCH")
+        if self._decision_authority is None:
+            raise PaperTradingError("PAPER_DECISION_AUTHORITY_UNCONFIGURED")
+        current_generation = self._decision_authority.current_generation(
+            command.logical_agent_id
+        )
+        if current_generation is None or command.agent_generation != current_generation:
+            raise PaperTradingError("PAPER_AGENT_GENERATION_NOT_CURRENT")
+        if not all(
+            self._decision_authority.verifies_decision(item)
+            for item in bracket.commands
+        ):
+            raise PaperTradingError("PAPER_DECISION_REFERENCE_UNVERIFIED")
+        verifier = getattr(
+            self._decision_authority, "verifies_execution_intent", None
+        )
+        if not callable(verifier) or not verifier(execution_intent):
+            raise PaperTradingError("PAPER_EXECUTION_INTENT_CONTEXT_UNVERIFIED")
+        if _dt(accepted_at) < _dt(command.submitted_at):
+            raise PaperTradingError("PAPER_COMMAND_ACCEPTED_BEFORE_AUTHORED")
+        if _dt(accepted_at) < _dt(state.last_fact_at):
+            raise PaperTradingError("PAPER_COMMAND_TIME_REGRESSION")
+        if command.symbol != state.permitted_symbol:
+            raise PaperTradingError("PAPER_ACCOUNT_SYMBOL_MISMATCH")
+        if state.account_mode == "CASH_SPOT" and command.side == "SELL":
+            raise PaperTradingError("PAPER_CASH_SPOT_SHORT_FORBIDDEN")
+        if command.cost_model_id not in self._cost_models:
+            raise PaperTradingError("PAPER_COST_MODEL_UNKNOWN")
+        model = self._cost_models[command.cost_model_id]
+        if model.effective_from is not None and _dt(accepted_at) < _dt(
+            model.effective_from
+        ):
+            raise PaperTradingError("PAPER_COST_MODEL_NOT_YET_EFFECTIVE")
+        if model.effective_to is not None and _dt(accepted_at) >= _dt(
+            model.effective_to
+        ):
+            raise PaperTradingError("PAPER_COST_MODEL_EXPIRED")
+
+        multiplier = Decimal(state.instrument_spec.contract_multiplier)
+        entry_quantity = Decimal(command.quantity or "0")
+        entry_price = Decimal(command.limit_price or "0")
+        stop_price = Decimal(bracket.protective_stop.trigger_price or "0")
+        entry_notional = entry_quantity * entry_price * multiplier
+        planned_stop_loss = abs(stop_price - entry_price) * entry_quantity * multiplier
+        if entry_notional > Decimal(execution_intent.risk_budget["notional_cap"]):
+            raise PaperTradingError("PAPER_INTENT_NOTIONAL_CAP_EXCEEDED")
+        if planned_stop_loss > Decimal(execution_intent.risk_budget["maximum_loss"]):
+            raise PaperTradingError("PAPER_INTENT_PLANNED_STOP_LOSS_EXCEEDED")
+
+        accepted_payload: dict[str, Any] = {
+            "command": command.to_dict(),
+            "commands": tuple(item.to_dict() for item in bracket.commands),
+            "execution_intent": execution_intent.to_dict(),
+            "accepted_at": accepted_at,
+        }
+        events: list[Mapping[str, Any]] = [
+            {
+                "event_id": _event_id("command-accepted", accepted_payload),
+                "event_type": "COMMAND_ACCEPTED",
+                "occurred_at": accepted_at,
+                "payload": accepted_payload,
+            }
+        ]
+        for index, item in enumerate(bracket.commands):
+            order = OrderTruthV1(
+                order_id=item.command_id,
+                command_id=item.command_id,
+                account_id=item.account_id,
+                logical_agent_id=item.logical_agent_id,
+                symbol=item.symbol,
+                command_type=item.command_type,
+                side=item.side,
+                original_quantity=item.quantity,
+                filled_quantity="0",
+                remaining_quantity=item.quantity,
+                limit_price=item.limit_price,
+                trigger_price=item.trigger_price,
+                reduce_only=item.reduce_only,
+                time_in_force=item.time_in_force,
+                expires_at=item.expires_at,
+                cost_model_id=item.cost_model_id,
+                cost_model_digest=model.model_digest,
+                state="OPEN" if index == 0 else "HELD",
+                created_at=accepted_at,
+                updated_at=accepted_at,
+                resolution_reason=(None if index == 0 else "BRACKET_ENTRY_NOT_FILLED"),
+            )
+            event_type = "ORDER_OPENED" if index == 0 else "ORDER_HELD"
+            events.append(
+                {
+                    "event_id": _event_id(
+                        event_type.lower().replace("_", "-"),
+                        {"order": order.to_dict()},
+                    ),
+                    "event_type": event_type,
+                    "occurred_at": accepted_at,
+                    "payload": {"order": order.to_dict()},
+                }
+            )
+
+        projected: tuple[PaperLedgerRecordV1, ...] = tuple(records)
+        for event in events:
+            projected = _project_event(
+                projected,
+                account_id=command.account_id,
+                event=event,
+            )
+        replay_paper_account(projected)
+        self._ledger.append_many(
+            account_id=command.account_id,
+            expected_revision=state.version,
+            events=tuple(events),
+        )
+        return self.load_account(command.account_id)
 
     def _submit(
         self,
@@ -974,6 +1152,32 @@ class PaperTradingService:
                 "occurred_at": accepted_at,
                 "payload": {"order": cancelled.to_dict()},
             }
+            order_events: list[Mapping[str, Any]] = [order_event]
+            bracket = self._brackets_by_order(records).get(order.order_id)
+            if (
+                bracket is not None
+                and order.order_id == bracket.entry.command_id
+                and Decimal(order.filled_quantity) == 0
+                and Decimal(
+                    _position_by_symbol(state.positions, order.symbol).quantity
+                )
+                == 0
+            ):
+                working = self._with_order(state, cancelled)
+                sibling_events, _ = self._cancel_bracket_orders(
+                    state=working,
+                    bracket=bracket,
+                    order_ids={
+                        item.command_id
+                        for item in (
+                            bracket.protective_stop,
+                            *bracket.take_profits,
+                        )
+                    },
+                    occurred_at=accepted_at,
+                    reason="BRACKET_ENTRY_CANCELLED_WITHOUT_FILL",
+                )
+                order_events.extend(sibling_events)
         else:
             rejection_reason = self._pretrade_rejection(state, command)
             order = OrderTruthV1(
@@ -1006,10 +1210,11 @@ class PaperTradingService:
                 "occurred_at": accepted_at,
                 "payload": {"order": order.to_dict()},
             }
+            order_events = [order_event]
         self._ledger.append_many(
             account_id=command.account_id,
             expected_revision=state.version,
-            events=(accepted, order_event),
+            events=(accepted, *order_events),
         )
         return self.load_account(command.account_id)
 
@@ -1442,7 +1647,8 @@ class PaperTradingService:
         expected_account_version: int,
         market: PaperMarketSliceV1,
     ) -> PaperAccountVersionV1:
-        state = self.load_account(account_id)
+        records = self._ledger.load_records(account_id)
+        state = replay_paper_account(records)
         if state.version != expected_account_version:
             raise PaperTradingError("PAPER_ACCOUNT_VERSION_CONFLICT")
         if self._market_evidence is None:
@@ -1479,6 +1685,12 @@ class PaperTradingService:
             }
         ]
         unresolved_ids = self._unordered_protective_conflicts(open_orders, market)
+        bracket_by_order = self._brackets_by_order(records)
+        bracket_exit_ids = {
+            item.command_id
+            for bracket in set(bracket_by_order.values())
+            for item in (bracket.protective_stop, *bracket.take_profits)
+        }
         working = state
         visible_by_side: dict[str, Decimal | None] = {
             "BUY": (
@@ -1494,6 +1706,8 @@ class PaperTradingService:
         }
         for order in sorted(open_orders, key=lambda item: (item.created_at, item.order_id)):
             order = next(item for item in working.orders if item.order_id == order.order_id)
+            if order.state not in {"OPEN", "PARTIALLY_FILLED"}:
+                continue
             if order.expires_at is not None and _dt(market.available_at) >= _dt(order.expires_at):
                 expired = replace(
                     order,
@@ -1581,6 +1795,19 @@ class PaperTradingService:
                 updated = next(
                     item for item in working.orders if item.order_id == order.order_id
                 )
+                bracket = bracket_by_order.get(order.order_id)
+                if bracket is not None:
+                    bracket_events, working = self._after_bracket_fill(
+                        state=working,
+                        filled_order=updated,
+                        bracket=bracket,
+                        market=market,
+                    )
+                    events.extend(bracket_events)
+                    updated = next(
+                        item for item in working.orders
+                        if item.order_id == order.order_id
+                    )
                 if Decimal(updated.remaining_quantity) > 0:
                     terminal: OrderTruthV1 | None = None
                     event_type: str | None = None
@@ -1607,6 +1834,7 @@ class PaperTradingService:
                         event_type = "ORDER_UNRESOLVED"
                     elif (
                         updated.reduce_only
+                        and updated.order_id not in bracket_exit_ids
                         and self._runtime_reduce_reason(working, updated) is not None
                     ):
                         terminal = replace(
@@ -1619,12 +1847,168 @@ class PaperTradingService:
                     if terminal is not None and event_type is not None:
                         events.append(self._order_fact(event_type, terminal, market))
                         working = self._with_order(working, terminal)
+        for bracket in {item for item in bracket_by_order.values()}:
+            entry = next(
+                item for item in working.orders
+                if item.order_id == bracket.entry.command_id
+            )
+            if (
+                entry.state in PAPER_TERMINAL_ORDER_STATES
+                and Decimal(entry.filled_quantity) == 0
+                and Decimal(
+                    _position_by_symbol(working.positions, entry.symbol).quantity
+                )
+                == 0
+            ):
+                sibling_events, working = self._cancel_bracket_orders(
+                    state=working,
+                    bracket=bracket,
+                    order_ids={
+                        item.command_id
+                        for item in (
+                            bracket.protective_stop,
+                            *bracket.take_profits,
+                        )
+                    },
+                    occurred_at=market.available_at,
+                    reason="BRACKET_ENTRY_TERMINAL_WITHOUT_FILL",
+                    source_sha256=market.source_sha256,
+                )
+                events.extend(sibling_events)
+        projected: tuple[PaperLedgerRecordV1, ...] = tuple(records)
+        for event in events:
+            projected = _project_event(
+                projected,
+                account_id=account_id,
+                event=event,
+            )
+        replay_paper_account(projected)
         self._ledger.append_many(
             account_id=account_id,
             expected_revision=state.version,
             events=tuple(events),
         )
         return self.load_account(account_id)
+
+    @staticmethod
+    def _brackets_by_order(
+        records: Sequence[PaperLedgerRecordV1],
+    ) -> dict[str, PaperBracketV1]:
+        result: dict[str, PaperBracketV1] = {}
+        for record in records:
+            if record.event_type != "COMMAND_ACCEPTED":
+                continue
+            value = record.payload.get("execution_intent")
+            if not isinstance(value, Mapping):
+                continue
+            intent = PaperExecutionIntentV1.from_dict(value)
+            if intent.bracket is None:
+                continue
+            for command in intent.bracket.commands:
+                result[command.command_id] = intent.bracket
+        return result
+
+    def _after_bracket_fill(
+        self,
+        *,
+        state: PaperAccountVersionV1,
+        filled_order: OrderTruthV1,
+        bracket: PaperBracketV1,
+        market: PaperMarketSliceV1,
+    ) -> tuple[list[Mapping[str, Any]], PaperAccountVersionV1]:
+        events: list[Mapping[str, Any]] = []
+        working = state
+        if filled_order.order_id == bracket.entry.command_id:
+            for command in (
+                bracket.protective_stop,
+                *bracket.take_profits,
+            ):
+                order = next(
+                    item for item in working.orders
+                    if item.order_id == command.command_id
+                )
+                if order.state != "HELD":
+                    continue
+                activated = replace(
+                    order,
+                    state="OPEN",
+                    updated_at=market.available_at,
+                    resolution_reason=None,
+                )
+                events.append(self._order_fact("ORDER_ACTIVATED", activated, market))
+                working = self._with_order(working, activated)
+            return events, working
+
+        is_stop = filled_order.order_id == bracket.protective_stop.command_id
+        remaining_position = Decimal(
+            _position_by_symbol(working.positions, filled_order.symbol).quantity
+        )
+        cancel_ids = {bracket.entry.command_id}
+        if is_stop:
+            cancel_ids.update(
+                item.command_id for item in bracket.take_profits
+            )
+        if remaining_position == 0:
+            cancel_ids.update(
+                item.command_id
+                for item in (
+                    bracket.protective_stop,
+                    *bracket.take_profits,
+                )
+            )
+        sibling_events, working = self._cancel_bracket_orders(
+            state=working,
+            bracket=bracket,
+            order_ids=cancel_ids,
+            occurred_at=market.available_at,
+            reason=(
+                "BRACKET_STOP_OCO"
+                if is_stop
+                else "BRACKET_EXPOSURE_CLOSED"
+            ),
+            source_sha256=market.source_sha256,
+        )
+        events.extend(sibling_events)
+        return events, working
+
+    @staticmethod
+    def _cancel_bracket_orders(
+        *,
+        state: PaperAccountVersionV1,
+        bracket: PaperBracketV1,
+        order_ids: set[str],
+        occurred_at: str,
+        reason: str,
+        source_sha256: str | None = None,
+    ) -> tuple[list[Mapping[str, Any]], PaperAccountVersionV1]:
+        events: list[Mapping[str, Any]] = []
+        working = state
+        known_ids = {item.command_id for item in bracket.commands}
+        if not order_ids.issubset(known_ids):
+            raise PaperTradingError("PAPER_BRACKET_CANCEL_SCOPE_INVALID")
+        for order_id in sorted(order_ids):
+            order = next(item for item in working.orders if item.order_id == order_id)
+            if order.state in PAPER_TERMINAL_ORDER_STATES:
+                continue
+            cancelled = replace(
+                order,
+                state="CANCELLED",
+                updated_at=occurred_at,
+                resolution_reason=reason,
+            )
+            payload: dict[str, Any] = {"order": cancelled.to_dict()}
+            if source_sha256 is not None:
+                payload["source_sha256"] = source_sha256
+            events.append(
+                {
+                    "event_id": _event_id("order-cancelled", payload),
+                    "event_type": "ORDER_CANCELLED",
+                    "occurred_at": occurred_at,
+                    "payload": payload,
+                }
+            )
+            working = PaperTradingService._with_order(working, cancelled)
+        return events, working
 
     @staticmethod
     def _runtime_reduce_reason(

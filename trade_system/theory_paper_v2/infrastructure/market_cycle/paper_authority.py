@@ -150,13 +150,33 @@ class SealedCyclePaperDecisionAuthority:
     ) -> bool:
         """Bind the exact intent to the exact decision request and paper head."""
 
-        if (
-            not isinstance(execution_intent, PaperExecutionIntentV1)
-            or not self._verifies_intent_decision(execution_intent)
-            or (
-                execution_intent.command is not None
-                and not self.verifies_decision(execution_intent.command)
+        if not isinstance(execution_intent, PaperExecutionIntentV1):
+            return False
+        commands = (
+            ()
+            if execution_intent.command is None
+            else (
+                execution_intent.bracket.commands
+                if execution_intent.bracket is not None
+                else (execution_intent.command,)
             )
+        )
+        if (
+            not self._verifies_intent_decision(execution_intent)
+            or any(
+                command.account_id != execution_intent.account_id
+                or command.logical_agent_id != execution_intent.logical_agent_id
+                or command.agent_generation != execution_intent.agent_generation
+                or command.decision_cycle_id
+                != execution_intent.decision_cycle_id
+                or command.decision_sha256 != execution_intent.decision_sha256
+                or command.expected_account_version
+                != execution_intent.expected_account_version
+                or command.symbol != execution_intent.symbol
+                or command.submitted_at != execution_intent.authored_at
+                for command in commands
+            )
+            or any(not self.verifies_decision(command) for command in commands)
         ):
             return False
         try:
@@ -317,10 +337,7 @@ class SealedCyclePaperDecisionAuthority:
             and account.get("owner_agent_generation")
             == execution_intent.agent_generation
             and account.get("permitted_symbol") == execution_intent.symbol
-            and (
-                execution_intent.command is None
-                or execution_intent.command.cost_model_id == cost_model_id
-            )
+            and all(command.cost_model_id == cost_model_id for command in commands)
             and (
                 cost_effective_from is None
                 or _moment(str(cost_effective_from))

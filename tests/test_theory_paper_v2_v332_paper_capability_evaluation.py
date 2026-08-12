@@ -480,6 +480,7 @@ def _evidence(
             "stress_note": "Modeled spread, impact and fee; funding remains UNKNOWN.",
         },
         command=None,
+        wire_schema_version="1.2.0",
     )
     post_head = PaperLedgerRecordV1.create(
         account_id=_ACCOUNT,

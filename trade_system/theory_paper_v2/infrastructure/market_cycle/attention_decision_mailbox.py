@@ -25,6 +25,7 @@ from ...domain.contracts.canonical import (
     loads_json_strict,
 )
 from ...domain.market_cycle.attention import (
+    ATTENTION_MODES,
     AttentionContractError,
     AttentionRequest,
 )
@@ -53,6 +54,35 @@ _AGENT_REQUEST_SCHEMA_ID = (
 _AGENT_REQUEST_SCHEMA_VERSION = "1.0.0"
 _PAPER_CONTEXT_SCHEMA_ID = "agent-trade-emotion.v332-paper-decision-context"
 _PAPER_CONTEXT_SCHEMA_VERSION = "1.1.0"
+_OUTPUT_CONTRACT_SCHEMA_ID = (
+    "agent-trade-emotion.attention-decision-output-contract"
+)
+_OUTPUT_CONTRACT_SCHEMA_VERSION = "1.0.0"
+_CANONICAL_ENCODING = (
+    "RFC8259_CANONICAL_COMPACT_UTF8_SORTED_KEYS_PLUS_ONE_NEWLINE"
+)
+_LEGACY_OUTPUT_CONTRACT = (
+    "trade_system.theory_paper_v2.domain.market_cycle.attention."
+    "AttentionRequest"
+)
+_ATTENTION_OUTPUT_FIELDS = (
+    "request_id",
+    "logical_agent_id",
+    "agent_generation",
+    "continuity_nonce",
+    "symbol",
+    "mode",
+    "issued_at",
+    "continue_until",
+    "earliest_wake_at",
+    "latest_useful_at",
+    "reason_summary",
+    "requested_focus",
+    "hypothesis_or_episode_ref",
+    "position_and_open_order_ref",
+    "data_cursor",
+    "supersedes",
+)
 
 _ISSUED_FIELDS = frozenset(
     {
@@ -157,6 +187,94 @@ def _moment(value: object, *, code: str) -> datetime:
     if result.tzinfo is None or result.utcoffset() is None:
         raise AttentionDecisionMailboxError(code)
     return result
+
+
+def _attention_output_contract(
+    *,
+    cycle_id: str,
+    logical_agent_id: str,
+    agent_generation: int,
+    continuity_nonce: str,
+    symbol: str,
+    account_id: str,
+    data_cursor: str,
+    required_supersedes: str | None,
+    issued_at: str,
+    valid_until: str,
+) -> dict[str, Any]:
+    """Return the complete Agent-visible output schema for one request.
+
+    The contract deliberately describes JSON and cross-field constraints rather
+    than naming a Python class.  A paper-action worker can therefore author the
+    document from its task inputs without importing this repository.
+    """
+
+    return {
+        "schema_id": _OUTPUT_CONTRACT_SCHEMA_ID,
+        "schema_version": _OUTPUT_CONTRACT_SCHEMA_VERSION,
+        "canonical_encoding": _CANONICAL_ENCODING,
+        "output_relative_path": _DECISION_PATH.as_posix(),
+        "exact_fields": list(_ATTENTION_OUTPUT_FIELDS),
+        "fixed_values": {
+            "logical_agent_id": logical_agent_id,
+            "agent_generation": agent_generation,
+            "continuity_nonce": continuity_nonce,
+            "symbol": symbol,
+            "hypothesis_or_episode_ref": cycle_id,
+            "position_and_open_order_ref": account_id,
+            "data_cursor": data_cursor,
+            "supersedes": required_supersedes,
+        },
+        "field_constraints": {
+            "request_id": "SAFE_IDENTIFIER_1_TO_256_CHARS",
+            "mode": {"allowed_values": sorted(ATTENTION_MODES)},
+            "issued_at": {
+                "type": "ISO8601_WITH_EXPLICIT_OFFSET",
+                "minimum_inclusive": issued_at,
+                "maximum_exclusive": valid_until,
+            },
+            "latest_useful_at": {
+                "type": "ISO8601_WITH_EXPLICIT_OFFSET",
+                "after": "issued_at",
+                "maximum_inclusive": valid_until,
+            },
+            "continue_until": {
+                "type": "ISO8601_WITH_EXPLICIT_OFFSET_OR_NULL",
+                "range_inclusive": ["issued_at", "latest_useful_at"],
+            },
+            "earliest_wake_at": {
+                "type": "ISO8601_WITH_EXPLICIT_OFFSET_OR_NULL",
+                "range_inclusive": ["issued_at", "latest_useful_at"],
+            },
+            "reason_summary": "NON_EMPTY_READABLE_UTF8_MAX_16384_CHARS",
+            "requested_focus": "NON_EMPTY_READABLE_UTF8_MAX_16384_CHARS",
+        },
+        "mode_constraints": {
+            "CONTINUE_NOW": {
+                "continue_until": "NON_NULL",
+                "earliest_wake_at": None,
+            },
+            "WAKE_AFTER": {
+                "continue_until": None,
+                "earliest_wake_at": "NON_NULL",
+            },
+            "RELEASE": {
+                "continue_until": None,
+                "earliest_wake_at": "NON_NULL",
+            },
+            "OTHER": {
+                "exactly_one_non_null": [
+                    "continue_until",
+                    "earliest_wake_at",
+                ]
+            },
+        },
+        "global_constraints": [
+            "EXACTLY_ONE_OF_CONTINUE_UNTIL_OR_EARLIEST_WAKE_AT_IS_NON_NULL",
+            "REQUEST_ID_MUST_NOT_EQUAL_SUPERSEDES",
+            "AGENT_CHOOSES_MODE_TIMING_REASON_AND_REQUESTED_FOCUS",
+        ],
+    }
 
 
 class LocalAttentionDecisionMailbox:
@@ -459,9 +577,17 @@ class LocalAttentionDecisionMailbox:
             "required_supersedes": state.active_request_id,
             "issued_at": issued_at,
             "valid_until": valid_until,
-            "output_contract": (
-                "trade_system.theory_paper_v2.domain.market_cycle.attention."
-                "AttentionRequest"
+            "output_contract": _attention_output_contract(
+                cycle_id=safe_cycle,
+                logical_agent_id=registry.logical_agent_id,
+                agent_generation=registry.generation,
+                continuity_nonce=registry.continuity_nonce,
+                symbol=registry.symbol,
+                account_id=account.account_id,
+                data_cursor=data_slice.data_cursor,
+                required_supersedes=state.active_request_id,
+                issued_at=issued_at,
+                valid_until=valid_until,
             ),
             "output_relative_path": _DECISION_PATH.as_posix(),
             "instructions": (
@@ -513,8 +639,31 @@ class LocalAttentionDecisionMailbox:
             raise AttentionDecisionMailboxError(
                 "ATTENTION_DECISION_BEHAVIOR_PLAN_NOT_SEALED"
             ) from exc
+        state = self._attention.status(account.owner_logical_agent_id)
+        registry = state.registry
+        expected_output_contract = _attention_output_contract(
+            cycle_id=cycle_id,
+            logical_agent_id=account.owner_logical_agent_id,
+            agent_generation=account.owner_agent_generation,
+            continuity_nonce=str(issued.get("continuity_nonce")),
+            symbol=account.permitted_symbol,
+            account_id=account.account_id,
+            data_cursor=str(issued.get("data_cursor")),
+            required_supersedes=(
+                issued.get("required_supersedes")
+                if isinstance(issued.get("required_supersedes"), str)
+                else None
+            ),
+            issued_at=str(issued.get("issued_at")),
+            valid_until=str(issued.get("valid_until")),
+        )
         if (
-            issued.get("decision_request_sha256")
+            registry is None
+            or registry.logical_agent_id != account.owner_logical_agent_id
+            or registry.generation != account.owner_agent_generation
+            or registry.continuity_nonce != issued.get("continuity_nonce")
+            or registry.symbol != account.permitted_symbol
+            or issued.get("decision_request_sha256")
             != document.get("packet_sha256")
             or issued.get("agent_request_document_sha256")
             != hashlib.sha256(raw).hexdigest()
@@ -534,6 +683,13 @@ class LocalAttentionDecisionMailbox:
             != canonical_digest(plan.to_dict())
             or issued.get("agent_decision_sha256")
             != plan.agent_decision_sha256
+            or (
+                issued.get("output_contract") != expected_output_contract
+                and issued.get("output_contract") != _LEGACY_OUTPUT_CONTRACT
+            )
+            or issued.get("output_relative_path") != _DECISION_PATH.as_posix()
+            or not isinstance(issued.get("instructions"), str)
+            or not str(issued["instructions"]).strip()
         ):
             raise AttentionDecisionMailboxError(
                 "ATTENTION_DECISION_REQUEST_BINDING_MISMATCH"

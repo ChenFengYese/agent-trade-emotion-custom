@@ -15,7 +15,13 @@ from ...domain.contracts.canonical import (
     loads_json_strict,
 )
 from ...domain.market_cycle.paper import (
+    BRACKET_ACTIVATION_POLICY,
+    BRACKET_EXIT_POLICY,
     PAPER_AGENT_ACTIONS,
+    PAPER_COMMAND_TYPES,
+    PAPER_POSITION_ROLES,
+    PAPER_SIDES,
+    PAPER_TIME_IN_FORCE,
     PaperContractError,
     PaperExecutionIntentV1,
 )
@@ -28,10 +34,370 @@ _AGENT_REQUEST_PATH = Path("transport/agent-request.json")
 _INTENT_REQUEST_PATH = Path("transport/paper-execution-intent-request.json")
 _INTENT_PATH = Path("transport/paper-execution-intent.json")
 _RECEIPT_PATH = Path("transport/paper-execution-intent-receipt.json")
+_REQUEST_SCHEMA_ID = "agent-trade-emotion.paper-execution-intent-request"
+_REQUEST_SCHEMA_VERSION = "1.0.0"
+_OUTPUT_SCHEMA_ID = "agent-trade-emotion.paper-execution-intent"
+_FRESH_OUTPUT_SCHEMA_VERSION = "1.3.0"
+_LEGACY_OUTPUT_SCHEMA_VERSION = "1.2.0"
+_OUTPUT_CONTRACT_SCHEMA_ID = (
+    "agent-trade-emotion.paper-execution-intent-output-contract"
+)
+_OUTPUT_CONTRACT_SCHEMA_VERSION = "1.0.0"
+_CANONICAL_ENCODING = (
+    "RFC8259_CANONICAL_COMPACT_UTF8_SORTED_KEYS_PLUS_ONE_NEWLINE"
+)
+_INTENT_FIELDS_13 = (
+    "schema_id",
+    "schema_version",
+    "intent_id",
+    "execution_intent_request_sha256",
+    "decision_request_sha256",
+    "paper_context_sha256",
+    "ledger_head_record_sha256",
+    "decision_cycle_id",
+    "decision_sha256",
+    "account_id",
+    "logical_agent_id",
+    "agent_generation",
+    "expected_account_version",
+    "symbol",
+    "authored_at",
+    "valid_until",
+    "action",
+    "episode_id",
+    "transition_id",
+    "tranche_id",
+    "role",
+    "pre_state",
+    "target_state",
+    "position_delta",
+    "evidence_delta",
+    "activation",
+    "hard_invalidation",
+    "risk_budget",
+    "command",
+    "bracket",
+)
+_COMMAND_FIELDS = (
+    "schema_id",
+    "schema_version",
+    "command_id",
+    "account_id",
+    "logical_agent_id",
+    "agent_generation",
+    "decision_cycle_id",
+    "decision_sha256",
+    "expected_account_version",
+    "symbol",
+    "command_type",
+    "side",
+    "quantity",
+    "limit_price",
+    "trigger_price",
+    "target_order_id",
+    "reduce_only",
+    "time_in_force",
+    "submitted_at",
+    "expires_at",
+    "cost_model_id",
+)
+_BRACKET_FIELDS = (
+    "schema_id",
+    "schema_version",
+    "bracket_id",
+    "entry",
+    "protective_stop",
+    "take_profits",
+    "activation_policy",
+    "exit_policy",
+)
+_REQUEST_FIELDS_LEGACY = frozenset(
+    {
+        "schema_id",
+        "schema_version",
+        "cycle_id",
+        "logical_agent_id",
+        "agent_generation",
+        "physical_task_id",
+        "decision_request_sha256",
+        "agent_request_document_sha256",
+        "paper_context_sha256",
+        "ledger_head_record_sha256",
+        "expected_account_version",
+        "account_id",
+        "symbol",
+        "decision_sha256",
+        "issued_at",
+        "valid_until",
+        "allowed_actions",
+        "output_schema_id",
+        "output_schema_version",
+        "output_relative_path",
+        "instructions",
+    }
+)
+_REQUEST_FIELDS_FRESH = _REQUEST_FIELDS_LEGACY | {"output_contract"}
 
 
 class PaperExecutionIntentMailboxError(ValueError):
     """The local Agent intent transport is absent, unsafe, or inconsistent."""
+
+
+def _paper_context_values(
+    context: Mapping[str, Any], *, symbol: object
+) -> dict[str, Any]:
+    """Select the execution facts an isolated paper-action worker needs."""
+
+    account = context.get("account")
+    policy = context.get("paper_account_policy")
+    cost = policy.get("cost_model") if isinstance(policy, Mapping) else None
+    current_quantity: str | None = None
+    if isinstance(account, Mapping):
+        positions = account.get("positions")
+        if isinstance(positions, (list, tuple)):
+            for position in positions:
+                if (
+                    isinstance(position, Mapping)
+                    and position.get("symbol") == symbol
+                    and isinstance(position.get("quantity"), str)
+                ):
+                    current_quantity = str(position["quantity"])
+                    break
+    if current_quantity is None and isinstance(account, Mapping):
+        # A valid account may omit a zero position from its projection.
+        current_quantity = "0"
+    return {
+        "current_signed_quantity": current_quantity,
+        "cost_model_id": (
+            cost.get("model_id")
+            if isinstance(cost, Mapping)
+            and isinstance(cost.get("model_id"), str)
+            else None
+        ),
+        "policy_maximum_loss": (
+            policy.get("max_decision_loss")
+            if isinstance(policy, Mapping)
+            else None
+        ),
+        "policy_notional_cap": (
+            policy.get("max_position_notional")
+            if isinstance(policy, Mapping)
+            else None
+        ),
+        "policy_max_observed_drawdown": (
+            policy.get("max_observed_drawdown")
+            if isinstance(policy, Mapping)
+            else None
+        ),
+    }
+
+
+def _paper_output_contract(
+    *, request: Mapping[str, Any], context_values: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Build the self-contained 1.3 JSON and bracket contract."""
+
+    command_fixed = {
+        "schema_id": "agent-trade-emotion.paper-command",
+        "schema_version": "1.1.0",
+        "account_id": request["account_id"],
+        "logical_agent_id": request["logical_agent_id"],
+        "agent_generation": request["agent_generation"],
+        "decision_cycle_id": request["cycle_id"],
+        "decision_sha256": request["decision_sha256"],
+        "expected_account_version": request["expected_account_version"],
+        "symbol": request["symbol"],
+        "cost_model_id": context_values.get("cost_model_id"),
+    }
+    return {
+        "schema_id": _OUTPUT_CONTRACT_SCHEMA_ID,
+        "schema_version": _OUTPUT_CONTRACT_SCHEMA_VERSION,
+        "canonical_encoding": _CANONICAL_ENCODING,
+        "output_relative_path": _INTENT_PATH.as_posix(),
+        "exact_fields": list(_INTENT_FIELDS_13),
+        "fixed_values": {
+            "schema_id": _OUTPUT_SCHEMA_ID,
+            "schema_version": _FRESH_OUTPUT_SCHEMA_VERSION,
+            "decision_request_sha256": request["decision_request_sha256"],
+            "paper_context_sha256": request["paper_context_sha256"],
+            "ledger_head_record_sha256": request[
+                "ledger_head_record_sha256"
+            ],
+            "decision_cycle_id": request["cycle_id"],
+            "decision_sha256": request["decision_sha256"],
+            "account_id": request["account_id"],
+            "logical_agent_id": request["logical_agent_id"],
+            "agent_generation": request["agent_generation"],
+            "expected_account_version": request[
+                "expected_account_version"
+            ],
+            "symbol": request["symbol"],
+        },
+        "dynamic_values": {
+            "execution_intent_request_sha256": (
+                "SHA256_OF_THIS_CANONICAL_REQUEST_DOCUMENT_WITH_ONE_TRAILING_LF"
+            ),
+            "intent_id": "AGENT_SAFE_IDENTIFIER_AND_EQUAL_TO_COMMAND_ID_IF_COMMAND_EXISTS",
+            "authored_at": {
+                "type": "ISO8601_WITH_EXPLICIT_OFFSET",
+                "minimum_inclusive": request["issued_at"],
+                "maximum_exclusive": request["valid_until"],
+            },
+            "valid_until": {
+                "type": "ISO8601_WITH_EXPLICIT_OFFSET",
+                "after": "authored_at",
+                "maximum_inclusive": request["valid_until"],
+            },
+        },
+        "allowed_values": {
+            "action": sorted(PAPER_AGENT_ACTIONS),
+            "role": sorted(PAPER_POSITION_ROLES),
+            "command.command_type": sorted(PAPER_COMMAND_TYPES),
+            "command.side": sorted(PAPER_SIDES),
+            "command.time_in_force": sorted(PAPER_TIME_IN_FORCE),
+        },
+        "context_values": dict(context_values),
+        "state_shapes": {
+            "pre_state": {
+                "required_fields": ["signed_quantity"],
+                "signed_quantity_fixed_value": context_values.get(
+                    "current_signed_quantity"
+                ),
+                "additional_canonical_json_fields_allowed": True,
+            },
+            "target_state": {
+                "required_fields": ["signed_quantity"],
+                "additional_canonical_json_fields_allowed": True,
+            },
+            "position_delta": {
+                "required_fields": ["signed_quantity_change"],
+                "equation": (
+                    "target_state.signed_quantity-pre_state.signed_quantity"
+                ),
+                "additional_canonical_json_fields_allowed": True,
+            },
+            "risk_budget": {
+                "required_fields": [
+                    "maximum_loss",
+                    "notional_cap",
+                    "max_observed_drawdown",
+                ],
+                "value_type": "POSITIVE_CANONICAL_DECIMAL_STRING",
+                "upper_bounds": {
+                    "maximum_loss": context_values.get(
+                        "policy_maximum_loss"
+                    ),
+                    "notional_cap": context_values.get(
+                        "policy_notional_cap"
+                    ),
+                    "max_observed_drawdown": context_values.get(
+                        "policy_max_observed_drawdown"
+                    ),
+                },
+                "additional_canonical_json_fields_allowed": True,
+            },
+        },
+        "command_shape": {
+            "nullable": True,
+            "exact_fields": list(_COMMAND_FIELDS),
+            "fixed_values": command_fixed,
+            "dynamic_bindings": {
+                "command_id": (
+                    "SAFE_IDENTIFIER; TOP_LEVEL_COMMAND_AND_BRACKET_ENTRY_EQUAL_"
+                    "INTENT_ID; EXIT_LEGS_USE_DISTINCT_IDS"
+                ),
+                "submitted_at": "authored_at",
+                "expires_at": "NULL_OR_AT_MOST_INTENT_VALID_UNTIL",
+            },
+            "type_constraints": {
+                "CANCEL": (
+                    "target_order_id non-null; side, quantity, limit_price, "
+                    "trigger_price null; reduce_only false"
+                ),
+                "LIMIT_OR_LIMIT_REDUCE": (
+                    "limit_price non-null and trigger_price null"
+                ),
+                "STOP_LOSS_OR_TAKE_PROFIT": (
+                    "trigger_price non-null and limit_price null"
+                ),
+                "MARKET_OR_REDUCE": (
+                    "limit_price and trigger_price null"
+                ),
+                "REDUCE_ONLY_TRUE_FOR": [
+                    "STOP_LOSS",
+                    "TAKE_PROFIT",
+                    "REDUCE",
+                    "LIMIT_REDUCE",
+                ],
+            },
+        },
+        "bracket_shape": {
+            "nullable": True,
+            "exact_fields": list(_BRACKET_FIELDS),
+            "fixed_values": {
+                "schema_id": "agent-trade-emotion.paper-bracket",
+                "schema_version": "1.0.0",
+                "activation_policy": BRACKET_ACTIVATION_POLICY,
+                "exit_policy": BRACKET_EXIT_POLICY,
+            },
+            "dynamic_bindings": {
+                "bracket_id": "intent_id",
+                "entry": "EXACTLY_EQUAL_TO_COMMAND",
+            },
+            "entry": {
+                "shape": "command_shape",
+                "command_type": "LIMIT",
+                "reduce_only": False,
+            },
+            "protective_stop": {
+                "shape": "command_shape",
+                "command_type": "STOP_LOSS",
+                "reduce_only": True,
+                "quantity": "EXACTLY_ENTRY_QUANTITY",
+                "command_id": "UNIQUE_SAFE_IDENTIFIER_NOT_EQUAL_TO_INTENT_ID",
+            },
+            "take_profits": {
+                "cardinality": "ZERO_OR_MORE",
+                "item_shape": "command_shape",
+                "command_type": "TAKE_PROFIT",
+                "reduce_only": True,
+                "sum_quantity_maximum": "ENTRY_QUANTITY",
+                "trigger_prices_must_be_unique": True,
+                "command_id": (
+                    "EACH_IS_A_UNIQUE_SAFE_IDENTIFIER_NOT_EQUAL_TO_INTENT_ID"
+                ),
+            },
+            "cross_leg_constraints": [
+                "ALL_COMMAND_IDS_UNIQUE",
+                "ALL_LEGS_SHARE_COMMAND_FIXED_VALUES_AND_SUBMITTED_AT",
+                "ALL_EXITS_OPPOSE_ENTRY_SIDE",
+                "SHORT_ENTRY_STOP_ABOVE_ENTRY_AND_TARGETS_BELOW_ENTRY",
+                "LONG_ENTRY_STOP_BELOW_ENTRY_AND_TARGETS_ABOVE_ENTRY",
+            ],
+        },
+        "action_constraints": {
+            "non_executable_actions": [
+                "WATCH",
+                "WAIT",
+                "CONDITIONAL",
+                "HOLD",
+                "REENTRY_PENDING",
+                "OTHER",
+            ],
+            "non_executable_shape": (
+                "command=null; bracket=null; position delta zero"
+            ),
+            "all_other_actions_require_command": True,
+            "bracket_allowed_actions": ["OPEN", "PROBE"],
+            "bracket_requires_flat_pre_state": True,
+        },
+        "global_constraints": [
+            "ALL_DECIMALS_ARE_CANONICAL_STRINGS_NOT_JSON_NUMBERS",
+            "READABLE_TEXT_FIELDS_ARE_NON_EMPTY_AND_AT_MOST_16384_CHARS",
+            "COMMAND_REQUIRES_NON_NULL_CONTEXT_VALUES.COST_MODEL_ID",
+            "AGENT_ALONE_CHOOSES_ACTION_SIZE_TRANSITION_AND_RISK_WITHIN_POLICY",
+        ],
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,8 +538,8 @@ class LocalPaperExecutionIntentMailbox:
                 "PAPER_INTENT_REQUEST_CONTEXT_INVALID"
             )
         document = {
-            "schema_id": "agent-trade-emotion.paper-execution-intent-request",
-            "schema_version": "1.0.0",
+            "schema_id": _REQUEST_SCHEMA_ID,
+            "schema_version": _REQUEST_SCHEMA_VERSION,
             "cycle_id": safe_cycle,
             "logical_agent_id": logical_agent_id,
             "agent_generation": agent_generation,
@@ -191,14 +557,21 @@ class LocalPaperExecutionIntentMailbox:
             "issued_at": issued_at,
             "valid_until": valid_until,
             "allowed_actions": sorted(PAPER_AGENT_ACTIONS),
-            "output_schema_id": "agent-trade-emotion.paper-execution-intent",
-            "output_schema_version": "1.2.0",
+            "output_schema_id": _OUTPUT_SCHEMA_ID,
+            "output_schema_version": _FRESH_OUTPUT_SCHEMA_VERSION,
             "output_relative_path": _INTENT_PATH.as_posix(),
             "instructions": (
-                "Return one canonical Agent-owned intent. The system may "
-                "permit or block it but must not choose its action or size."
+                "Read output_contract and write exactly one canonical "
+                "Agent-owned intent. The system may permit or block it but "
+                "must not choose its action or size."
             ),
         }
+        document["output_contract"] = _paper_output_contract(
+            request=document,
+            context_values=_paper_context_values(
+                paper_context, symbol=document["symbol"]
+            ),
+        )
         path = self.intent_request_path(safe_cycle)
         write_once_json(path, document)
         sealed, raw = self._read_document(path)
@@ -216,6 +589,72 @@ class LocalPaperExecutionIntentMailbox:
         intent_request, intent_request_raw = self._read_document(
             self.intent_request_path(safe_cycle)
         )
+        request_fields = frozenset(intent_request)
+        fresh_request = request_fields == _REQUEST_FIELDS_FRESH
+        legacy_request = request_fields == _REQUEST_FIELDS_LEGACY
+        if not fresh_request and not legacy_request:
+            raise PaperExecutionIntentMailboxError(
+                "PAPER_INTENT_REQUEST_BINDING_INVALID"
+            )
+        if fresh_request:
+            agent_request, agent_request_raw = self._read_document(
+                self._root / safe_cycle / _AGENT_REQUEST_PATH
+            )
+            packet = agent_request.get("packet")
+            context = (
+                packet.get("paper_context")
+                if isinstance(packet, Mapping)
+                else None
+            )
+            head = (
+                context.get("ledger_head")
+                if isinstance(context, Mapping)
+                else None
+            )
+            account = (
+                context.get("account")
+                if isinstance(context, Mapping)
+                else None
+            )
+            if (
+                not isinstance(packet, Mapping)
+                or not isinstance(context, Mapping)
+                or not isinstance(head, Mapping)
+                or not isinstance(account, Mapping)
+                or agent_request.get("packet_sha256")
+                != hashlib.sha256(canonical_bytes(packet)).hexdigest()
+                or intent_request.get("decision_request_sha256")
+                != agent_request.get("packet_sha256")
+                or intent_request.get("agent_request_document_sha256")
+                != hashlib.sha256(agent_request_raw).hexdigest()
+                or intent_request.get("paper_context_sha256")
+                != context.get("paper_context_sha256")
+                or intent_request.get("ledger_head_record_sha256")
+                != head.get("record_sha256")
+                or intent_request.get("expected_account_version")
+                != head.get("revision")
+                or intent_request.get("account_id")
+                != account.get("account_id")
+                or intent_request.get("logical_agent_id")
+                != account.get("owner_logical_agent_id")
+                or intent_request.get("agent_generation")
+                != account.get("owner_agent_generation")
+                or intent_request.get("symbol")
+                != account.get("permitted_symbol")
+            ):
+                raise PaperExecutionIntentMailboxError(
+                    "PAPER_INTENT_REQUEST_CONTEXT_INVALID"
+                )
+            expected_output_contract = _paper_output_contract(
+                request=intent_request,
+                context_values=_paper_context_values(
+                    context, symbol=intent_request.get("symbol")
+                ),
+            )
+            if intent_request.get("output_contract") != expected_output_contract:
+                raise PaperExecutionIntentMailboxError(
+                    "PAPER_INTENT_OUTPUT_CONTRACT_INVALID"
+                )
         document, raw = self._read_document(self.intent_path(safe_cycle))
         try:
             intent = PaperExecutionIntentV1.from_dict(document)
@@ -244,8 +683,23 @@ class LocalPaperExecutionIntentMailbox:
             ) from exc
         if (
             intent_request.get("schema_id")
-            != "agent-trade-emotion.paper-execution-intent-request"
-            or intent_request.get("schema_version") != "1.0.0"
+            != _REQUEST_SCHEMA_ID
+            or intent_request.get("schema_version") != _REQUEST_SCHEMA_VERSION
+            or intent_request.get("allowed_actions")
+            != sorted(PAPER_AGENT_ACTIONS)
+            or intent_request.get("output_schema_id") != _OUTPUT_SCHEMA_ID
+            or intent_request.get("output_schema_version")
+            != (
+                _FRESH_OUTPUT_SCHEMA_VERSION
+                if fresh_request
+                else _LEGACY_OUTPUT_SCHEMA_VERSION
+            )
+            or intent.wire_schema_version
+            != intent_request.get("output_schema_version")
+            or intent_request.get("output_relative_path")
+            != _INTENT_PATH.as_posix()
+            or not isinstance(intent_request.get("instructions"), str)
+            or not str(intent_request["instructions"]).strip()
             or intent.execution_intent_request_sha256
             != hashlib.sha256(intent_request_raw).hexdigest()
             or intent.decision_request_sha256

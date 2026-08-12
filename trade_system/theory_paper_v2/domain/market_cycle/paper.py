@@ -33,6 +33,7 @@ PAPER_COMMAND_TYPES = frozenset(
 )
 PAPER_ORDER_STATES = frozenset(
     {
+        "HELD",
         "OPEN",
         "PARTIALLY_FILLED",
         "FILLED",
@@ -51,6 +52,8 @@ PAPER_EVENT_TYPES = frozenset(
         "INTENT_RECORDED",
         "COMMAND_ACCEPTED",
         "ORDER_OPENED",
+        "ORDER_HELD",
+        "ORDER_ACTIVATED",
         "ORDER_UPDATED",
         "ORDER_CANCELLED",
         "ORDER_REJECTED",
@@ -389,6 +392,140 @@ class PaperCommandV1:
         )
 
 
+BRACKET_ACTIVATION_POLICY = "AFTER_FIRST_ENTRY_FILL_NEXT_FORWARD_SLICE"
+BRACKET_EXIT_POLICY = "STOP_CANCELS_ENTRY_AND_TARGETS_TARGETS_SHARE_REMAINING_EXPOSURE"
+
+
+@dataclass(frozen=True, slots=True)
+class PaperBracketV1:
+    """One entry and its contingent reduce-only exits, authored as one intent."""
+
+    bracket_id: str
+    entry: PaperCommandV1
+    protective_stop: PaperCommandV1
+    take_profits: tuple[PaperCommandV1, ...]
+    activation_policy: str = BRACKET_ACTIVATION_POLICY
+    exit_policy: str = BRACKET_EXIT_POLICY
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "bracket_id", _identifier(self.bracket_id, field="bracket_id")
+        )
+        if not isinstance(self.entry, PaperCommandV1) or not isinstance(
+            self.protective_stop, PaperCommandV1
+        ):
+            raise PaperContractError("bracket entry and stop must be paper commands")
+        profits = tuple(self.take_profits)
+        if not all(isinstance(item, PaperCommandV1) for item in profits):
+            raise PaperContractError("bracket take profits must be paper commands")
+        object.__setattr__(self, "take_profits", profits)
+        if self.activation_policy != BRACKET_ACTIVATION_POLICY:
+            raise PaperContractError("bracket activation policy is unsupported")
+        if self.exit_policy != BRACKET_EXIT_POLICY:
+            raise PaperContractError("bracket exit policy is unsupported")
+        entry = self.entry
+        exits = (self.protective_stop, *profits)
+        commands = (entry, *exits)
+        if entry.command_type != "LIMIT" or entry.reduce_only:
+            raise PaperContractError("bracket entry must be a non-reduce LIMIT")
+        if self.protective_stop.command_type != "STOP_LOSS":
+            raise PaperContractError("bracket protective stop must be STOP_LOSS")
+        if any(item.command_type != "TAKE_PROFIT" for item in profits):
+            raise PaperContractError("bracket targets must be TAKE_PROFIT commands")
+        if any(not item.reduce_only for item in exits):
+            raise PaperContractError("bracket exits must be reduce-only")
+        if len({item.command_id for item in commands}) != len(commands):
+            raise PaperContractError("bracket command ids must be unique")
+        identity_fields = (
+            "account_id",
+            "logical_agent_id",
+            "agent_generation",
+            "decision_cycle_id",
+            "decision_sha256",
+            "expected_account_version",
+            "symbol",
+            "submitted_at",
+            "cost_model_id",
+        )
+        if any(
+            any(getattr(item, field) != getattr(entry, field) for field in identity_fields)
+            for item in exits
+        ):
+            raise PaperContractError(
+                "bracket commands must share one decision, context head and receipt time"
+            )
+        opposite = "BUY" if entry.side == "SELL" else "SELL"
+        if any(item.side != opposite for item in exits):
+            raise PaperContractError("bracket exits must oppose the entry side")
+        entry_quantity = Decimal(entry.quantity or "0")
+        if Decimal(self.protective_stop.quantity or "0") != entry_quantity:
+            raise PaperContractError("bracket stop must protect the full entry quantity")
+        target_quantity = sum(
+            (Decimal(item.quantity or "0") for item in profits), Decimal("0")
+        )
+        if target_quantity > entry_quantity:
+            raise PaperContractError("bracket targets exceed the entry quantity")
+        entry_price = Decimal(entry.limit_price or "0")
+        stop_price = Decimal(self.protective_stop.trigger_price or "0")
+        target_prices = tuple(Decimal(item.trigger_price or "0") for item in profits)
+        if entry.side == "SELL":
+            geometry_valid = stop_price > entry_price and all(
+                value < entry_price for value in target_prices
+            )
+        else:
+            geometry_valid = stop_price < entry_price and all(
+                value > entry_price for value in target_prices
+            )
+        if not geometry_valid or len(target_prices) != len(set(target_prices)):
+            raise PaperContractError("bracket stop/target price geometry is invalid")
+
+    @property
+    def commands(self) -> tuple[PaperCommandV1, ...]:
+        return (self.entry, self.protective_stop, *self.take_profits)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_id": "agent-trade-emotion.paper-bracket",
+            "schema_version": "1.0.0",
+            "bracket_id": self.bracket_id,
+            "entry": self.entry.to_dict(),
+            "protective_stop": self.protective_stop.to_dict(),
+            "take_profits": [item.to_dict() for item in self.take_profits],
+            "activation_policy": self.activation_policy,
+            "exit_policy": self.exit_policy,
+        }
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> "PaperBracketV1":
+        fields = {
+            "schema_id",
+            "schema_version",
+            "bracket_id",
+            "entry",
+            "protective_stop",
+            "take_profits",
+            "activation_policy",
+            "exit_policy",
+        }
+        if not isinstance(value, Mapping) or set(value) != fields:
+            raise PaperContractError("paper bracket fields mismatch")
+        profits = value["take_profits"]
+        if (
+            value["schema_id"] != "agent-trade-emotion.paper-bracket"
+            or value["schema_version"] != "1.0.0"
+            or not isinstance(profits, (list, tuple))
+        ):
+            raise PaperContractError("paper bracket schema mismatch")
+        return cls(
+            bracket_id=value["bracket_id"],
+            entry=PaperCommandV1.from_dict(value["entry"]),
+            protective_stop=PaperCommandV1.from_dict(value["protective_stop"]),
+            take_profits=tuple(PaperCommandV1.from_dict(item) for item in profits),
+            activation_policy=value["activation_policy"],
+            exit_policy=value["exit_policy"],
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class PaperExecutionIntentV1:
     """Agent-owned transition semantics plus an optional exact paper command.
@@ -427,8 +564,14 @@ class PaperExecutionIntentV1:
     hard_invalidation: str
     risk_budget: Mapping[str, Any]
     command: PaperCommandV1 | None
+    bracket: PaperBracketV1 | None = None
+    wire_schema_version: str = "1.3.0"
 
     def __post_init__(self) -> None:
+        if self.wire_schema_version not in {"1.2.0", "1.3.0"}:
+            raise PaperContractError("paper execution intent schema mismatch")
+        if self.wire_schema_version == "1.2.0" and self.bracket is not None:
+            raise PaperContractError("paper execution intent 1.2 cannot carry a bracket")
         for field_name in (
             "intent_id",
             "decision_cycle_id",
@@ -601,6 +744,27 @@ class PaperExecutionIntentV1:
                 )
             ):
                 raise PaperContractError("intent command binding mismatch")
+            if self.bracket is not None:
+                if not isinstance(self.bracket, PaperBracketV1):
+                    raise PaperContractError("intent bracket must be PaperBracketV1")
+                if (
+                    self.wire_schema_version != "1.3.0"
+                    or self.bracket.bracket_id != self.intent_id
+                    or self.bracket.entry != command
+                    or self.action not in {"OPEN", "PROBE"}
+                ):
+                    raise PaperContractError("intent bracket binding mismatch")
+                if any(
+                    item.expires_at is not None
+                    and datetime.fromisoformat(item.expires_at.replace("Z", "+00:00"))
+                    > datetime.fromisoformat(valid_until.replace("Z", "+00:00"))
+                    for item in self.bracket.commands
+                ):
+                    raise PaperContractError("intent bracket expires after intent validity")
+                if pre_quantity != 0:
+                    raise PaperContractError(
+                        "paper bracket 1.3 requires a flat pre-state"
+                    )
             if self.command.command_type == "CANCEL":
                 if self.action != "CANCEL" or quantity_change != 0:
                     raise PaperContractError(
@@ -614,6 +778,8 @@ class PaperExecutionIntentV1:
                     raise PaperContractError(
                         "intent command quantity does not match position delta"
                     )
+        elif self.bracket is not None:
+            raise PaperContractError("paper bracket requires an exact entry command")
         elif self.action not in non_executable_actions:
             raise PaperContractError("action requires an exact paper command")
         elif quantity_change != 0 or target_quantity != pre_quantity:
@@ -626,9 +792,9 @@ class PaperExecutionIntentV1:
         return canonical_digest(self.to_dict())
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        value = {
             "schema_id": "agent-trade-emotion.paper-execution-intent",
-            "schema_version": "1.2.0",
+            "schema_version": self.wire_schema_version,
             "intent_id": self.intent_id,
             "execution_intent_request_sha256": (
                 self.execution_intent_request_sha256
@@ -659,10 +825,13 @@ class PaperExecutionIntentV1:
             "risk_budget": _thaw_json(self.risk_budget),
             "command": None if self.command is None else self.command.to_dict(),
         }
+        if self.wire_schema_version == "1.3.0":
+            value["bracket"] = None if self.bracket is None else self.bracket.to_dict()
+        return value
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "PaperExecutionIntentV1":
-        fields = frozenset(
+        legacy_fields = frozenset(
             {
                 "schema_id",
                 "schema_version",
@@ -695,18 +864,22 @@ class PaperExecutionIntentV1:
                 "command",
             }
         )
-        if not isinstance(value, Mapping) or frozenset(value) != fields:
+        if not isinstance(value, Mapping):
+            raise PaperContractError("paper execution intent fields mismatch")
+        version = value.get("schema_version")
+        fields = legacy_fields if version == "1.2.0" else legacy_fields | {"bracket"}
+        if frozenset(value) != fields:
             raise PaperContractError("paper execution intent fields mismatch")
         if (
             value["schema_id"] != "agent-trade-emotion.paper-execution-intent"
-            or value["schema_version"] != "1.2.0"
+            or version not in {"1.2.0", "1.3.0"}
         ):
             raise PaperContractError("paper execution intent schema mismatch")
         return cls(
             **{
                 **{
                     key: value[key]
-                    for key in fields
+                    for key in legacy_fields
                     - {"schema_id", "schema_version", "command"}
                 },
                 "command": (
@@ -714,6 +887,12 @@ class PaperExecutionIntentV1:
                     if value["command"] is None
                     else PaperCommandV1.from_dict(value["command"])
                 ),
+                "bracket": (
+                    None
+                    if version == "1.2.0" or value["bracket"] is None
+                    else PaperBracketV1.from_dict(value["bracket"])
+                ),
+                "wire_schema_version": version,
             }
         )
 
@@ -1845,6 +2024,7 @@ class PaperLedgerRecordV1:
                 set(self.payload) not in (
                     {"command"},
                     {"command", "execution_intent", "accepted_at"},
+                    {"command", "commands", "execution_intent", "accepted_at"},
                 )
                 or not isinstance(self.payload.get("command"), Mapping)
             ):
@@ -1859,6 +2039,17 @@ class PaperLedgerRecordV1:
                 intent = PaperExecutionIntentV1.from_dict(value)
                 if intent.command is None or intent.command != command:
                     raise PaperContractError("paper execution intent command mismatch")
+                if "commands" in self.payload:
+                    commands_value = self.payload["commands"]
+                    if not isinstance(commands_value, tuple) or intent.bracket is None:
+                        raise PaperContractError("paper bracket command payload mismatch")
+                    commands = tuple(
+                        PaperCommandV1.from_dict(item) for item in commands_value
+                    )
+                    if commands != intent.bracket.commands:
+                        raise PaperContractError("paper bracket command payload mismatch")
+                elif intent.bracket is not None:
+                    raise PaperContractError("paper bracket command payload missing")
                 accepted_at = _timestamp(
                     self.payload.get("accepted_at"), field="accepted_at"
                 )
