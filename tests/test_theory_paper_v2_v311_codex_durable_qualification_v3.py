@@ -140,10 +140,10 @@ class V311CodexDurableQualificationV3Tests(unittest.TestCase):
         )
 
         addendum_bytes = (
-            PROJECT / "CURRENT_RESEARCH_THEORY_v3_1_1_SUCCESSOR.md"
+            PROJECT / "theory/history/RESEARCH_THEORY_v3_1_1_SUCCESSOR.md"
         ).read_bytes()
         addendum_binding = {
-            "path": "CURRENT_RESEARCH_THEORY_v3_1_1_SUCCESSOR.md",
+            "path": "theory/history/RESEARCH_THEORY_v3_1_1_SUCCESSOR.md",
             "version": "3.1.1",
             "review_status": "FROZEN_APPROVED_TEST_INPUT",
             "physical_sha256": hashlib.sha256(addendum_bytes).hexdigest(),

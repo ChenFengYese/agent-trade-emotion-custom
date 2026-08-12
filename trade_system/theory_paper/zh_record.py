@@ -36,38 +36,38 @@ LEGACY_STRATEGY_FILL_LABEL_CUTOFF = "2026-07-30T20:09:17.927347Z"
 THEORY_SOURCE_MAP = (
     (
         "点时事实、缺失与 UNKNOWN 边界",
-        "`DATA_AUTHORITY_STANDARD_v1_0.md` §3–§5；"
-        "`CORE_TRADING_THEORY_v2_1.md` §16.1–§16.2.1",
+        "`archive/authority/DATA_AUTHORITY_STANDARD_v1_0.md` §3–§5；"
+        "`archive/authority/CORE_TRADING_THEORY_v2_1.md` §16.1–§16.2.1",
         "只使用决策时点前可得数据；缺失不能补零，单帧不能冒充连续韧性。",
     ),
     (
         "多尺度状态与父子周期职责",
-        "`CORE_TRADING_THEORY_v2_1.md` §16.2、§16.7；"
-        "`GENERALIZED_COMPETING_PATH_THEORY_CHALLENGER_v0_5_0.md` §7",
+        "`archive/authority/CORE_TRADING_THEORY_v2_1.md` §16.2、§16.7；"
+        "`theory/history/GENERALIZED_COMPETING_PATH_THEORY_CHALLENGER_v0_5_0.md` §7",
         "周期按角色排序，不采用多数投票，低周期不得覆盖父级职责。",
     ),
     (
         "有限竞争路径、序数支持与证伪",
-        "`CORE_TRADING_THEORY_v2_1.md` §16.3–§16.5；"
-        "`GENERALIZED_COMPETING_PATH_THEORY_CHALLENGER_v0_5_0.md` §3–§6",
+        "`archive/authority/CORE_TRADING_THEORY_v2_1.md` §16.3–§16.5；"
+        "`theory/history/GENERALIZED_COMPETING_PATH_THEORY_CHALLENGER_v0_5_0.md` §3–§6",
         "同时保留 continuation、reversal、breakout、range 与 OTHER；"
         "支持度不是概率，hard falsifier 与 expiry 事前冻结。",
     ),
     (
         "动态假说、下一观测与版本纪律",
-        "`RESEARCH_SYSTEM_DYNAMIC_HYPOTHESIS_GRAPH_CHALLENGER_v1_2.md` "
+        "`theory/history/RESEARCH_SYSTEM_DYNAMIC_HYPOTHESIS_GRAPH_CHALLENGER_v1_2.md` "
         "§3–§14",
         "静态研究假说与运行时路径分离；原始 thesis 不因事后结果改写。",
     ),
     (
         "行动几何、成本后盈亏比与风险门",
-        "`CORE_TRADING_THEORY_v2_1.md` §16.6；"
-        "`THEORY_PAPER_AGENT_GUIDE.md` §2、§5",
+        "`archive/authority/CORE_TRADING_THEORY_v2_1.md` §16.6；"
+        "`archive/experiments/THEORY_PAPER_AGENT_GUIDE.md` §2、§5",
         "几何可行不等于执行许可；新增风险必须有触发、止损、目标、成本和风险预算。",
     ),
     (
         "纸面执行、事务链与版本绑定",
-        "`THEORY_PAPER_AGENT_GUIDE.md` §4、§8",
+        "`archive/experiments/THEORY_PAPER_AGENT_GUIDE.md` §4、§8",
         "初始仓位不归因于理论；每次分析与决策以 prepare/commit、摘要和账本事件绑定。",
     ),
 )

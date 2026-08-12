@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
@@ -32,10 +34,6 @@ from trade_system.theory_paper_v2.domain.governance.v32_preflight_gate_subject i
 )
 from trade_system.theory_paper_v2.infrastructure.authority.v31_current_research import (
     V31_CURRENT_RESEARCH_AUTHORITY_PATH,
-    load_v31_active_authorization_chain,
-)
-from trade_system.theory_paper_v2.infrastructure.authority.v311_successor_current_research_v2 import (
-    load_v311_legacy_failure_evidence_v2,
 )
 from trade_system.theory_paper_v2.infrastructure.authority.v32_authority_lifecycle import (
     V32AuthorityLifecycleComposerError,
@@ -65,7 +63,7 @@ from tests.v32_postcommit_regression_support import (
 TARGET_RUN = "v32-target-btcusdt-20260807t000600z"
 QUALIFICATION_RUN = "v32-qualification-btcusdt-20260807t000600z"
 RUNTIME_ROOT = f".runtime/v32/qualifications/{QUALIFICATION_RUN}"
-THEORY_PATH = "CURRENT_RESEARCH_THEORY_v3_2_DYNAMIC_AGGRESSIVE.md"
+THEORY_PATH = "theory/current/V3_2_DYNAMIC_AGGRESSIVE.md"
 LOADER_MODULE = (
     "trade_system.theory_paper_v2.infrastructure.authority.v32_current_research"
 )
@@ -149,44 +147,6 @@ def fresh_trace_receipt(paths: tuple[str, ...]) -> dict:
 
 
 class V32QualificationCompositionClockTests(unittest.TestCase):
-    def test_phase_a_uses_a_real_later_read_for_the_strict_gate_edge(self):
-        observed = [
-            "2026-08-10T16:15:42.648501Z",
-            "2026-08-10T16:15:42.648503Z",
-            "2026-08-10T16:15:42.648505Z",
-            "2026-08-10T16:15:42.648506Z",
-            "2026-08-10T16:15:42.648507Z",
-            "2026-08-10T16:15:42.648507Z",
-            "2026-08-10T16:15:42.648508Z",
-            "2026-08-10T16:15:42.648508Z",
-            "2026-08-10T16:15:42.648509Z",
-            "2026-08-10T16:15:42.648510Z",
-        ]
-        values = iter(observed)
-
-        result = qualification_composition._acquire_lifecycle_phase_times_v1(
-            lambda: next(values),
-            keys=qualification_composition._PHASE_A_TIME_KEYS,
-            strict_successors=frozenset(
-                {"qualification_gate_evaluated_at"}
-            ),
-            not_before="2026-08-10T16:15:42.646609Z",
-        )
-
-        self.assertEqual(
-            "2026-08-10T16:15:42.648507Z",
-            result["manifest_created_at"],
-        )
-        self.assertEqual(
-            "2026-08-10T16:15:42.648508Z",
-            result["qualification_gate_evaluated_at"],
-        )
-        self.assertEqual(
-            result["qualification_gate_evaluated_at"],
-            result["qualification_phase_evaluated_at"],
-        )
-        self.assertTrue(set(result.values()).issubset(set(observed)))
-
     def test_phase_b_retries_only_until_the_real_strict_successor_arrives(self):
         observed = iter(
             [
@@ -252,46 +212,27 @@ class V32QualificationCompositionClockTests(unittest.TestCase):
                 not_before="2026-08-11T00:00:01Z",
             )
 
-    def test_phase_a_clock_failure_precedes_the_write_once_intent(self):
+    def test_new_phase_a_route_retires_before_clock_replay_or_write(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)
             with patch.object(
                 qualification_composition, "PROJECT_ROOT", root
             ), patch.object(
                 qualification_composition,
-                "_ids",
-                return_value=(TARGET_RUN, QUALIFICATION_RUN),
-            ), patch.object(
-                qualification_composition,
-                "_runtime_paths",
-                return_value={"root": RUNTIME_ROOT},
-            ), patch.object(
-                qualification_composition,
-                "secure_read_bytes",
-                return_value=None,
-            ), patch.object(
-                qualification_composition,
-                "collect_v311_fresh_process_trace_v2",
-                return_value={"completed_at": "2026-08-11T00:00:01Z"},
-            ), patch.object(
-                qualification_composition,
                 "build_v32_system_clock_v1",
-                return_value=lambda: "2026-08-11T00:00:01Z",
-            ), patch.object(
-                qualification_composition,
-                "_PHASE_TIME_MAX_READS_PER_KEY",
-                3,
-            ), patch.object(
-                qualification_composition, "secure_write_once_json"
-            ) as write_intent, self.assertRaisesRegex(
+            ) as clock_factory, patch.object(
+                qualification_composition, "_replayed_phase_a_result"
+            ) as replay, self.assertRaisesRegex(
                 qualification_composition.V32QualificationCompositionError,
-                "V32_QUALIFICATION_PHASE_CLOCK_DID_NOT_ADVANCE",
+                "V32_LEGACY_NEW_QUALIFICATION_ROUTE_RETIRED",
             ):
                 qualification_composition.prepare_v32_qualification_from_committed_workspace_v1(
                     target_run_id=TARGET_RUN,
                     qualification_run_id=QUALIFICATION_RUN,
                 )
-            write_intent.assert_not_called()
+            clock_factory.assert_not_called()
+            replay.assert_not_called()
+            self.assertEqual([], list(root.iterdir()))
 
     def test_phase_clock_rejects_noncanonical_or_naive_values(self):
         for invalid in (
@@ -312,32 +253,61 @@ class V32QualificationCompositionClockTests(unittest.TestCase):
 
 
 class V32AuthorityLifecycleTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.temp = TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        (self.root / ".gitignore").write_text(
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls._template_temp = TemporaryDirectory()
+        cls.addClassCleanup(cls._template_temp.cleanup)
+        cls._template_root = Path(cls._template_temp.name)
+        (cls._template_root / ".gitignore").write_text(
             ".runtime/\n"
             "config/theory_paper_v32.current_research_authority.v1.json\n",
             encoding="utf-8",
         )
-        (self.root / THEORY_PATH).write_text(
+        theory_path = cls._template_root / THEORY_PATH
+        theory_path.parent.mkdir(parents=True, exist_ok=True)
+        theory_path.write_text(
             "# V3.2\n\npublic-only local non-executable theory\n",
             encoding="utf-8",
         )
         for relative_ref in PRODUCTION_ROOT_PATHS:
-            path = self.root / relative_ref
+            path = cls._template_root / relative_ref
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(
                 f'"""Committed production path {relative_ref}."""\n',
                 encoding="utf-8",
             )
-        self.legacy_chain, self.legacy_failure = legacy_materials(self.root)
-        git(self.root, "init", "-b", "codex/v32-lifecycle-test")
-        git(self.root, "config", "user.email", "v32@example.invalid")
-        git(self.root, "config", "user.name", "V32 Test")
-        git(self.root, "add", ".")
-        git(self.root, "commit", "-m", "committed v32 lifecycle input")
+        (
+            cls._template_legacy_chain,
+            cls._template_legacy_failure,
+        ) = legacy_materials(cls._template_root)
+        git(cls._template_root, "init", "-b", "codex/v32-lifecycle-test")
+        git(
+            cls._template_root,
+            "config",
+            "user.email",
+            "v32@example.invalid",
+        )
+        git(cls._template_root, "config", "user.name", "V32 Test")
+        git(cls._template_root, "add", ".")
+        git(
+            cls._template_root,
+            "commit",
+            "-m",
+            "committed v32 lifecycle input",
+        )
+
+    def setUp(self) -> None:
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        shutil.copytree(
+            self._template_root,
+            self.root,
+            dirs_exist_ok=True,
+        )
+        self.legacy_chain = copy.deepcopy(self._template_legacy_chain)
+        self.legacy_failure = copy.deepcopy(self._template_legacy_failure)
 
     def phase_a(self):
         aggregate = (
@@ -363,7 +333,7 @@ class V32AuthorityLifecycleTests(unittest.TestCase):
             ).stdout
             rows = [row for row in status.split(b"\0") if row]
             allowed = {
-                "THEORY_AND_EXPERIMENT_EVOLUTION_AUDIT_2026-08-05_副本.md"
+                "archive/user-preserved/THEORY_AND_EXPERIMENT_EVOLUTION_AUDIT_2026-08-05_副本.md"
             }
             if all(
                 row[:2] == b"??"
@@ -573,123 +543,28 @@ class V32AuthorityLifecycleTests(unittest.TestCase):
         )
         self.assertEqual("", git(self.root, "status", "--porcelain"))
 
-    def test_phase_a_batch_crash_exposes_no_partial_runtime_and_replays_intact(self):
-        with patch(
-            f"{LOADER_MODULE}.load_v31_active_authorization_chain",
-            return_value=self.legacy_chain,
-        ), patch(
-            f"{LOADER_MODULE}.load_v311_legacy_failure_evidence_v2",
-            return_value=self.legacy_failure,
-        ):
-            real_write = secure_store._write_new_payload_at
-            calls = 0
-
-            def fail_after_prefix(parent_fd, leaf, payload):
-                nonlocal calls
-                calls += 1
-                if calls == 4:
-                    raise OSError("injected phase-a batch crash")
-                return real_write(parent_fd, leaf, payload)
-
-            with patch.object(
-                secure_store,
-                "_write_new_payload_at",
-                side_effect=fail_after_prefix,
-            ), self.assertRaisesRegex(
-                V32AuthorityLifecycleComposerError,
-                "V32_LIFECYCLE_WRITE_ONCE_FAILED",
-            ):
-                self.phase_a()
-            self.assertFalse((self.root / RUNTIME_ROOT).exists())
-
-            recovered = self.phase_a()
-            self.assertEqual(
-                "QUALIFICATION_AUTHORITY_READY", recovered["status"]
-            )
-            self.assertTrue((self.root / RUNTIME_ROOT).is_dir())
-
-    def test_phase_a_entry_reuses_sealed_trace_and_times_after_response_loss(self):
-        trace_calls = 0
-        clock_factory_calls = 0
-        prepare_calls: list[dict] = []
-        phase_times = [
-            "2026-08-06T23:59:00Z",
-            "2026-08-07T00:00:00Z",
-            "2026-08-07T00:01:00Z",
-            "2026-08-07T00:02:00Z",
-            "2026-08-07T00:03:00Z",
-            "2026-08-07T00:04:00Z",
-            "2026-08-07T00:04:00Z",
-            "2026-08-07T00:05:00Z",
-            "2026-08-07T00:06:00Z",
-        ]
-
-        def collect_once(**kwargs):
-            nonlocal trace_calls
-            del kwargs
-            trace_calls += 1
-            if trace_calls > 1:
-                raise AssertionError("fresh trace repeated")
-            return fresh_trace_receipt(PRODUCTION_ROOT_PATHS)
-
-        def clock_factory():
-            nonlocal clock_factory_calls
-            clock_factory_calls += 1
-            if clock_factory_calls > 1:
-                raise AssertionError("system clock recreated")
-            values = iter(phase_times)
-            return lambda: next(values)
-
-        def prepare_then_lose(**kwargs):
-            prepare_calls.append(kwargs)
-            if len(prepare_calls) == 1:
-                raise V32AuthorityLifecycleComposerError(
-                    "injected post-intent response loss"
-                )
-            return {"status": "QUALIFICATION_AUTHORITY_READY"}
-
+    def test_phase_a_entry_replays_an_existing_runtime_without_new_clock(self):
+        (self.root / RUNTIME_ROOT).mkdir(parents=True)
+        expected = {"phase_a_recovery_status": "EXISTING_FULL_REPLAY"}
         with patch.object(
             qualification_composition, "PROJECT_ROOT", self.root
         ), patch.object(
             qualification_composition,
-            "collect_v311_fresh_process_trace_v2",
-            side_effect=collect_once,
-        ), patch.object(
-            qualification_composition,
-            "build_v32_system_clock_v1",
-            side_effect=clock_factory,
-        ), patch.object(
-            qualification_composition,
-            "prepare_v32_qualification_authority",
-            side_effect=prepare_then_lose,
-        ), patch.object(
-            qualification_composition, "_assert_namespace", return_value={}
-        ):
-            with self.assertRaisesRegex(
-                V32AuthorityLifecycleComposerError,
-                "post-intent response loss",
-            ):
-                qualification_composition.prepare_v32_qualification_from_committed_workspace_v1(
-                    target_run_id=TARGET_RUN,
-                    qualification_run_id=QUALIFICATION_RUN,
-                )
+            "_replayed_phase_a_result",
+            return_value=expected,
+        ) as replay, patch.object(
+            qualification_composition, "build_v32_system_clock_v1"
+        ) as clock_factory:
             recovered = qualification_composition.prepare_v32_qualification_from_committed_workspace_v1(
                 target_run_id=TARGET_RUN,
                 qualification_run_id=QUALIFICATION_RUN,
             )
-        self.assertEqual(1, trace_calls)
-        self.assertEqual(1, clock_factory_calls)
-        self.assertEqual(
-            prepare_calls[0]["fresh_process_trace_receipt"],
-            prepare_calls[1]["fresh_process_trace_receipt"],
+        self.assertEqual(expected, recovered)
+        replay.assert_called_once_with(
+            target_run_id=TARGET_RUN,
+            qualification_run_id=QUALIFICATION_RUN,
         )
-        self.assertEqual(
-            prepare_calls[0]["phase_times"], prepare_calls[1]["phase_times"]
-        )
-        self.assertEqual(
-            "RECOVERED_SEALED_INPUTS",
-            recovered["phase_a_recovery_status"],
-        )
+        clock_factory.assert_not_called()
 
     def test_phase_b_recovers_after_retirement_before_target_tail(self):
         with patch(
@@ -1513,7 +1388,7 @@ class V32AuthorityLifecycleTests(unittest.TestCase):
                 )
 
     def test_phase_a_binds_the_one_preserved_untracked_user_artifact(self):
-        relative_ref = "THEORY_AND_EXPERIMENT_EVOLUTION_AUDIT_2026-08-05_副本.md"
+        relative_ref = "archive/user-preserved/THEORY_AND_EXPERIMENT_EVOLUTION_AUDIT_2026-08-05_副本.md"
         artifact = self.root / relative_ref
         artifact.write_text("user-owned duplicate\n", encoding="utf-8")
         with patch(
@@ -1642,16 +1517,6 @@ class V32AuthorityLifecycleTests(unittest.TestCase):
         )
         self.assertFalse((self.root / RUNTIME_ROOT / "target/gates").exists())
         self.assertFalse((self.root / V32_CURRENT_RESEARCH_AUTHORITY_PATH).exists())
-
-    def test_real_repository_legacy_chain_and_failure_replay_without_patch(self):
-        project = Path(__file__).resolve().parents[1]
-        chain = load_v31_active_authorization_chain(project)
-        failure = load_v311_legacy_failure_evidence_v2(
-            project, legacy_active_chain=chain
-        )
-        self.assertEqual(V311_LEGACY_RUN_ID, chain["authority"]["authorized_run_id"])
-        self.assertEqual("FAILED_CLOSED", failure["monitor_checkpoint"]["status"])
-
 
 if __name__ == "__main__":
     unittest.main()

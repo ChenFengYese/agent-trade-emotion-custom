@@ -25,6 +25,9 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import (
     self_digest,
 )
 from trade_system.theory_paper_v2.infrastructure import (
+    v32_incremental_market_graph as incremental_graph_module,
+)
+from trade_system.theory_paper_v2.infrastructure import (
     v32_public_market_graph_projection as graph_projection_module,
 )
 from trade_system.theory_paper_v2.infrastructure.v32_cycle_source_admission_store import (
@@ -66,10 +69,10 @@ class _StableCustomMapping(Mapping[str, object]):
 
 
 class V32PublicMarketGraphProjectionTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        store = LocalV32CycleSourceAdmissionStore(Path(self.temp.name))
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.base_temp = tempfile.TemporaryDirectory()
+        store = LocalV32CycleSourceAdmissionStore(Path(cls.base_temp.name))
         collector = V32RawFirstOkxPublicBundleCollector(
             transport=BundleTransport(raw_bundle()),
             clock=SequenceClock(),
@@ -81,13 +84,29 @@ class V32PublicMarketGraphProjectionTests(unittest.TestCase):
             cycle_index=1,
             active_authority=authority(),
         )
-        self.analysis = result.public_market_analysis_bundle
-        self.projection = build_v32_public_market_graph_projection_v1(self.analysis)
-        self.registry = build_v32_verified_graph_dependency_registry_v1(
-            graph_projection=self.projection,
-            analysis_bundle=self.analysis,
+        cls.base_analysis = result.public_market_analysis_bundle
+        cls.base_projection = build_v32_public_market_graph_projection_v1(
+            cls.base_analysis
+        )
+        cls.base_registry = build_v32_verified_graph_dependency_registry_v1(
+            graph_projection=cls.base_projection,
+            analysis_bundle=cls.base_analysis,
             decision_time="2026-08-07T00:00:06Z",
         )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.base_temp.cleanup()
+
+    def setUp(self) -> None:
+        # The raw bundle, projection and registry are immutable test inputs.
+        # Build them once, then copy their pure JSON shapes so every method may
+        # mutate a local control without repeating collection and graph build.
+        self.analysis = deepcopy(type(self).base_analysis)
+        self.projection = deepcopy(type(self).base_projection)
+        self.registry = deepcopy(type(self).base_registry)
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
 
     def _collect_analysis_for_cycle(
         self, *, cycle_index: int, base: datetime, bundle: dict | None = None
@@ -940,45 +959,103 @@ class V32PublicMarketGraphProjectionTests(unittest.TestCase):
         fixture_started = time.perf_counter()
         origin = datetime(2026, 8, 7, 0, 0, 0, tzinfo=UTC)
         previous = self.projection
-        final_analysis: dict | None = None
-        final_predecessor: dict | None = None
-        cycle_started: float | None = None
-        for cycle_index in range(2, 17):
-            base = origin + timedelta(seconds=7 * (cycle_index - 1))
-            analysis = self._collect_analysis_for_cycle(
-                cycle_index=cycle_index,
-                base=base,
-            )
-            if cycle_index == 16:
-                final_analysis = analysis
-                final_predecessor = previous
-                cycle_started = time.perf_counter()
-            previous = build_v32_public_market_graph_projection_v1(
-                analysis,
-                previous_projection=previous,
-            )
 
-        self.assertIsNotNone(final_analysis)
-        self.assertIsNotNone(final_predecessor)
-        self.assertIsNotNone(cycle_started)
+        def trusted_fixture_digest(graph, *, decision_at):
+            # Cycles 2-15 only prepare an owned predecessor fixture. Repeating
+            # both complete history scans at every preparatory cycle made this
+            # one cycle-16 contract O(n^2). The unpatched cycle-16 build below
+            # completely verifies the resulting cycle-15 graph before use.
+            del decision_at
+            return graph["graph_digest"]
+
+        def trusted_fixture_transition(
+            prior_graph,
+            delta,
+            graph,
+            *,
+            decision_at,
+            prior_digest,
+            prior_node_latest,
+            prior_association_latest,
+        ):
+            # The builder already produced this fixture transition and the
+            # final real cycle validates its complete accumulated predecessor.
+            del (
+                prior_graph,
+                delta,
+                decision_at,
+                prior_digest,
+                prior_node_latest,
+                prior_association_latest,
+            )
+            return graph["graph_digest"]
+
+        with (
+            mock.patch.object(
+                graph_projection_module,
+                "verify_market_knowledge_graph",
+                side_effect=trusted_fixture_digest,
+            ) as projection_fixture_verifier,
+            mock.patch.object(
+                incremental_graph_module.v31_graph,
+                "verify_market_knowledge_graph",
+                side_effect=trusted_fixture_digest,
+            ) as incremental_fixture_verifier,
+            mock.patch.object(
+                graph_projection_module,
+                "_verify_projection_evidence_dependency_closure",
+                wraps=graph_projection_module._verify_projection_evidence_dependency_closure_binding,
+            ) as projection_fixture_closure_verifier,
+            mock.patch.object(
+                incremental_graph_module,
+                "_verify_transition_after_verified_prior",
+                side_effect=trusted_fixture_transition,
+            ) as fixture_transition_verifier,
+        ):
+            for cycle_index in range(2, 16):
+                base = origin + timedelta(seconds=7 * (cycle_index - 1))
+                analysis = self._collect_analysis_for_cycle(
+                    cycle_index=cycle_index,
+                    base=base,
+                )
+                previous = build_v32_public_market_graph_projection_v1(
+                    analysis,
+                    previous_projection=previous,
+                )
+        self.assertEqual(14, projection_fixture_verifier.call_count)
+        self.assertEqual(14, incremental_fixture_verifier.call_count)
+        self.assertEqual(14, projection_fixture_closure_verifier.call_count)
+        self.assertEqual(14, fixture_transition_verifier.call_count)
+
+        final_analysis = self._collect_analysis_for_cycle(
+            cycle_index=16,
+            base=origin + timedelta(seconds=7 * 15),
+        )
+        final_predecessor = previous
+        cycle_started = time.perf_counter()
+        previous = build_v32_public_market_graph_projection_v1(
+            final_analysis,
+            previous_projection=final_predecessor,
+        )
         decision_time = (
             origin + timedelta(seconds=(7 * 15) + 6)
         ).isoformat().replace("+00:00", "Z")
-        registry = build_v32_verified_graph_dependency_registry_v1(
-            graph_projection=previous,
-            analysis_bundle=final_analysis,
-            previous_projection=final_predecessor,
-            decision_time=decision_time,
-        )
-        self.assertEqual(
-            registry[GRAPH_REGISTRY_DIGEST_FIELD],
-            verify_v32_verified_graph_dependency_registry_v1(
-                registry,
+        with v32_public_graph_verification_scope_v1():
+            registry = build_v32_verified_graph_dependency_registry_v1(
                 graph_projection=previous,
                 analysis_bundle=final_analysis,
                 previous_projection=final_predecessor,
-            ),
-        )
+                decision_time=decision_time,
+            )
+            self.assertEqual(
+                registry[GRAPH_REGISTRY_DIGEST_FIELD],
+                verify_v32_verified_graph_dependency_registry_v1(
+                    registry,
+                    graph_projection=previous,
+                    analysis_bundle=final_analysis,
+                    previous_projection=final_predecessor,
+                ),
+            )
         cycle_elapsed = time.perf_counter() - cycle_started
         fixture_elapsed = time.perf_counter() - fixture_started
 

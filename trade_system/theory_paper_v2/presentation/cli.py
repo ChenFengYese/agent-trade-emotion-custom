@@ -174,7 +174,7 @@ def main(argv: list[str] | None = None) -> int:
     theory_digest = hashlib.sha256(
         (
             project_root
-            / "THEORY_AGENT_V2_IMPLEMENTATION_CONTRACT_v1_0.md"
+            / "archive/authority/THEORY_AGENT_V2_IMPLEMENTATION_CONTRACT_v1_0.md"
         ).read_bytes()
     ).hexdigest()
     manifest_path = initialize_offline_runtime(

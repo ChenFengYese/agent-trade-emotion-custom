@@ -82,7 +82,7 @@ NETWORK_PATHS = (
     "artifacts/pit_authority_replay_sd0_closure_report.v1.json", "config/pit_authority_replay.sd0_artifact_inventory.v1.json",
 )
 STATIC_PATHS = (
-    "PIT_AUTHORITY_REPLAY_SD0_CLOSURE_SPEC_v1_0.md", "config/pit_authority_replay.sd0_measurement_contract.v1.json",
+    "archive/authority/PIT_AUTHORITY_REPLAY_SD0_CLOSURE_SPEC_v1_0.md", "config/pit_authority_replay.sd0_measurement_contract.v1.json",
     "config/pit_authority_replay.sd0_request_plan.v1.json", "trade_system/pit_authority_replay_sd0_metered_fetch_v1.py",
     "tests/test_pit_authority_replay_sd0_metered_fetch_v1.py",
 )

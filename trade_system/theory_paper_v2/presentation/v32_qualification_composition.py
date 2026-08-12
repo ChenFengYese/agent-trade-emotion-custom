@@ -1,8 +1,8 @@
-"""Four narrow production entry points for the sole local V3.2 qualification.
+"""Legacy V3.2 qualification replay and post-Phase-A operations.
 
-The public surface intentionally accepts only run identities and Agent UTF-8
-delivery.  Paths, clocks, public adapters, frozen documents and replay
-registries are selected inside this composition root.
+Creation of new legacy qualification namespaces is retired.  Existing
+namespaces may still be replayed and completed through the narrow identity-only
+surface while their exact frozen checkout remains available.
 """
 
 from __future__ import annotations
@@ -10,7 +10,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-import secrets
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from ..application.v32_actual_capability_qualification_controller import (
@@ -32,7 +31,6 @@ from ..domain.v32_current_root_agent_mailbox import (
     build_v32_current_root_agent_mailbox_claim_v1,
     claim_v32_current_root_agent_mailbox_request_v1,
 )
-from ..domain.contracts.canonical import self_digest, verify_self_digest
 from ..domain.v32_cycle_source_admission import build_v32_active_authority_projection
 from ..domain.v32_runtime_support_contracts import (
     MAX_ANALYSIS_SUBSTAGES_PER_WAKE,
@@ -51,10 +49,8 @@ from ..infrastructure.authority.v32_current_research import (
     load_v32_qualification_phase_a_authority,
 )
 from ..infrastructure.authority.v32_authority_lifecycle import (
-    PRODUCTION_ROOT_PATHS,
     finalize_v32_target_authority,
     load_v32_target_finalization_phase_times_if_started,
-    prepare_v32_qualification_authority,
 )
 from ..infrastructure.authority.v32_qualification_runtime_namespace import (
     RUNTIME_BASE,
@@ -70,19 +66,6 @@ from ..infrastructure.authority.v32_qualification_materializer import (
 from ..infrastructure.authority.v32_qualification_monitor_probe_store import (
     LocalV32QualificationMonitorProbeStore,
 )
-from ..infrastructure.authority.v32_postcommit_regression import (
-    V32PostCommitRegressionInfrastructureError,
-    run_v32_postcommit_regressions_once_v1,
-)
-from ..infrastructure.authority.v32_secure_write_once_store import (
-    V32SecureWriteOnceStoreError,
-    secure_load_json_document,
-    secure_read_bytes,
-    secure_write_once_json,
-)
-from ..infrastructure.authority.v311_fresh_process_trace_v2 import (
-    collect_v311_fresh_process_trace_v2,
-)
 from ..infrastructure.v32_current_root_agent_mailbox import (
     LocalV32CurrentRootAgentMailbox,
     V32CurrentRootAgentMailboxStoreError,
@@ -92,9 +75,6 @@ from ..infrastructure.v32_cycle_source_admission_store import (
 )
 from ..infrastructure.v32_okx_public_bundle_transport import V32OkxPublicBundleTransport
 from ..infrastructure.v32_okx_public_outcome_adapter import V32OkxPublicMarkCaptureAdapter
-from ..infrastructure.v32_public_https_route import (
-    V32_PUBLIC_HTTPS_ROUTE_POLICY_ID,
-)
 from ..infrastructure.v32_runtime_clock import build_v32_system_clock_v1
 from ..v32_durable_json import ensure_directory_tree, exclusive_lock_file
 
@@ -104,46 +84,7 @@ class V32QualificationCompositionError(ValueError):
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
-THEORY_REF = "CURRENT_RESEARCH_THEORY_v3_2_DYNAMIC_AGGRESSIVE.md"
-_PUBLIC_HTTPS_LOCALIZATION_ADAPTER = {
-    "adapter_id": V32_PUBLIC_HTTPS_ROUTE_POLICY_ID,
-    "capability_category": "NETWORK_PUBLIC_SOURCES",
-    "reason": (
-        "CURRENT_LOCAL_ENVIRONMENT_MAY_REQUIRE_SYSTEM_PUBLIC_HTTPS_ROUTE;"
-        "USE_ONE_NON_CREDENTIAL_ROUTE_WITHOUT_REDIRECT_FALLBACK_OR_RETRY"
-    ),
-    "claim_ceiling": (
-        "PUBLIC_HTTPS_TRANSPORT_LOCALIZATION_ONLY_NOT_SOURCE_QUALIFICATION_"
-        "OR_NETWORK_RELIABILITY"
-    ),
-    "test_refs": [
-        "tests/test_theory_paper_v2_v32_okx_public_bundle_transport.py",
-        "tests/test_theory_paper_v2_v32_okx_public_outcome_adapter.py",
-        "tests/test_theory_paper_v2_v32_public_https_route.py",
-    ],
-    "rollback_plan": (
-        "CREATE_NEW_COMMITTED_QUALIFICATION_VERSION;NEVER_MUTATE_SEALED_ATTEMPT"
-    ),
-    "changes_theory_core": False,
-    "changes_evaluation_endpoint": False,
-    "changes_data_timing": False,
-    "changes_authority_boundary": False,
-}
-_PHASE_A_INTENT_BASE = ".runtime/v32/qualification-phase-a-intents"
 _QUALIFICATION_COMPOSITION_LOCK_BASE = f"{RUNTIME_BASE}/.composition-locks"
-_PHASE_A_INTENT_SCHEMA_ID = "theory_paper_v32_phase_a_materialization_intent_v1"
-_PHASE_A_INTENT_DIGEST_FIELD = "phase_a_materialization_intent_digest"
-_PHASE_A_TIME_KEYS = (
-    "workspace_observed_at",
-    "support_frozen_at",
-    "runtime_frozen_at",
-    "approved_at",
-    "manifest_created_at",
-    "qualification_gate_evaluated_at",
-    "qualification_phase_evaluated_at",
-    "qualification_authorization_issued_at",
-    "qualification_authority_recorded_at",
-)
 _PHASE_B_TIME_KEYS = (
     "retired_at",
     "target_gate_evaluated_at",
@@ -614,62 +555,6 @@ def _replay_controller_before_agent_v1(
     return checkpoint, evidence
 
 
-def _phase_a_intent_ref(qualification_run_id: str) -> str:
-    return f"{_PHASE_A_INTENT_BASE}/{qualification_run_id}.json"
-
-
-def _verify_phase_a_intent_v1(
-    document: Mapping[str, Any],
-    *,
-    target_run_id: str,
-    qualification_run_id: str,
-    runtime_root: str,
-) -> None:
-    expected_fields = {
-        "schema_id",
-        "schema_version",
-        "target_run_id",
-        "qualification_run_id",
-        "runtime_root_relative_ref",
-        "fresh_process_trace_receipt",
-        "phase_times",
-        "recovery_policy",
-        "network_calls",
-        "authority_boundary",
-        _PHASE_A_INTENT_DIGEST_FIELD,
-    }
-    try:
-        verify_self_digest(document, _PHASE_A_INTENT_DIGEST_FIELD)
-    except (TypeError, ValueError) as exc:
-        raise V32QualificationCompositionError(
-            "V32_QUALIFICATION_PHASE_A_INTENT_INVALID"
-        ) from exc
-    phase_times = document.get("phase_times")
-    if (
-        set(document) != expected_fields
-        or document.get("schema_id") != _PHASE_A_INTENT_SCHEMA_ID
-        or document.get("schema_version") != "1.0.0"
-        or document.get("target_run_id") != target_run_id
-        or document.get("qualification_run_id") != qualification_run_id
-        or document.get("runtime_root_relative_ref") != runtime_root
-        or not isinstance(document.get("fresh_process_trace_receipt"), Mapping)
-        or not isinstance(phase_times, Mapping)
-        or set(phase_times) != set(_PHASE_A_TIME_KEYS)
-        or not all(
-            isinstance(phase_times.get(key), str) and phase_times.get(key)
-            for key in _PHASE_A_TIME_KEYS
-        )
-        or document.get("recovery_policy")
-        != "REPLAY_EXACT_SEALED_INPUTS_WITHOUT_NEW_TRACE_OR_CLOCK"
-        or document.get("network_calls") != 0
-        or document.get("authority_boundary")
-        != "PUBLIC_LOCAL_NON_EXECUTABLE"
-    ):
-        raise V32QualificationCompositionError(
-            "V32_QUALIFICATION_PHASE_A_INTENT_INVALID"
-        )
-
-
 def _replayed_phase_a_result(
     *, target_run_id: str, qualification_run_id: str
 ) -> Mapping[str, Any]:
@@ -699,7 +584,7 @@ def _replayed_phase_a_result(
 def prepare_v32_qualification_from_committed_workspace_v1(
     *, target_run_id: str, qualification_run_id: str
 ) -> Mapping[str, Any]:
-    """Prepare the fixed qualification authority; no adapter or path injection."""
+    """Replay an existing legacy qualification; never create a new one."""
 
     target, qualification = _ids(target_run_id, qualification_run_id)
     paths = _runtime_paths(qualification)
@@ -709,113 +594,25 @@ def prepare_v32_qualification_from_committed_workspace_v1(
             target_run_id=target,
             qualification_run_id=qualification,
         )
-
-    intent_ref = _phase_a_intent_ref(qualification)
-    try:
-        intent_exists = (
-            secure_read_bytes(PROJECT_ROOT, intent_ref, missing_ok=True)
-            is not None
-        )
-        if intent_exists:
-            intent = secure_load_json_document(PROJECT_ROOT, intent_ref)
-        else:
-            fresh_process_trace = collect_v311_fresh_process_trace_v2(
-                project_root=PROJECT_ROOT,
-                python_executable=Path("/opt/homebrew/bin/python3.12"),
-                trace_id=f"{qualification}-fresh-trace",
-                invocation_nonce=secrets.token_hex(32),
-                production_root_paths=PRODUCTION_ROOT_PATHS,
-            )
-            clock = build_v32_system_clock_v1()
-            times = _acquire_lifecycle_phase_times_v1(
-                clock,
-                keys=_PHASE_A_TIME_KEYS,
-                strict_successors=frozenset(
-                    {"qualification_gate_evaluated_at"}
-                ),
-                not_before=str(fresh_process_trace["completed_at"]),
-            )
-            intent = self_digest(
-                {
-                    "schema_id": _PHASE_A_INTENT_SCHEMA_ID,
-                    "schema_version": "1.0.0",
-                    "target_run_id": target,
-                    "qualification_run_id": qualification,
-                    "runtime_root_relative_ref": paths["root"],
-                    "fresh_process_trace_receipt": dict(fresh_process_trace),
-                    "phase_times": times,
-                    "recovery_policy": (
-                        "REPLAY_EXACT_SEALED_INPUTS_WITHOUT_NEW_TRACE_OR_CLOCK"
-                    ),
-                    "network_calls": 0,
-                    "authority_boundary": "PUBLIC_LOCAL_NON_EXECUTABLE",
-                },
-                _PHASE_A_INTENT_DIGEST_FIELD,
-            )
-            secure_write_once_json(
-                PROJECT_ROOT,
-                intent_ref,
-                intent,
-                digest_field=_PHASE_A_INTENT_DIGEST_FIELD,
-            )
-            intent = secure_load_json_document(PROJECT_ROOT, intent_ref)
-    except (OSError, TypeError, ValueError, V32SecureWriteOnceStoreError) as exc:
-        if isinstance(exc, V32QualificationCompositionError):
-            raise
-        raise V32QualificationCompositionError(
-            "V32_QUALIFICATION_PHASE_A_INTENT_FAILED"
-        ) from exc
-    _verify_phase_a_intent_v1(
-        intent,
-        target_run_id=target,
-        qualification_run_id=qualification,
-        runtime_root=paths["root"],
+    raise V32QualificationCompositionError(
+        "V32_LEGACY_NEW_QUALIFICATION_ROUTE_RETIRED"
     )
-    fresh_process_trace = intent["fresh_process_trace_receipt"]
-    times = intent["phase_times"]
-    prepared = prepare_v32_qualification_authority(
-        project_root=PROJECT_ROOT,
-        runtime_root_relative_ref=paths["root"],
-        target_run_id=target,
-        qualification_run_id=qualification,
-        theory_relative_ref=THEORY_REF,
-        phase_times=times,
-        fresh_process_trace_receipt=fresh_process_trace,
-        public_network_status="UNKNOWN",
-        codex_delivery_status="UNKNOWN",
-        automation_status="UNKNOWN",
-        tool_names=("git",),
-        localization_adapters=(_PUBLIC_HTTPS_LOCALIZATION_ADAPTER,),
-    )
-    _assert_namespace(qualification)
-    return {
-        **prepared,
-        "phase_a_recovery_status": (
-            "RECOVERED_SEALED_INPUTS" if intent_exists else "CREATED_SEALED_INPUTS"
-        ),
-    }
 
 
 def run_v32_postcommit_regressions_for_qualification_once_v1(
     *, target_run_id: str, qualification_run_id: str
 ) -> Mapping[str, Any]:
-    """Reserve and run the two fixed post-commit suites exactly once.
+    """Reject creation of new run-scoped legacy double-suite receipts.
 
-    The public composition surface accepts only the exact target and
-    qualification identities.  Project root, Python, argv, patterns, timeout,
-    environment behavior, system clock, output capture, and write-once store
-    are all selected behind this boundary.
+    Historical receipt formats remain verifiable through their dedicated readers.
+    Current code testing is deliberately independent of run identity and uses
+    ``tools/run_theory_tests.py``.
     """
 
-    target, qualification = _ids(target_run_id, qualification_run_id)
-    try:
-        return run_v32_postcommit_regressions_once_v1(
-            project_root=PROJECT_ROOT,
-            target_run_id=target,
-            qualification_run_id=qualification,
-        )
-    except V32PostCommitRegressionInfrastructureError as exc:
-        raise V32QualificationCompositionError(str(exc)) from exc
+    _ids(target_run_id, qualification_run_id)
+    raise V32QualificationCompositionError(
+        "V32_POSTCOMMIT_LEGACY_WRITER_RETIRED_USE_UNIQUE_LOCAL_TEST_RUNNER"
+    )
 
 
 def _advance_v32_qualification_once_unguarded_v1(

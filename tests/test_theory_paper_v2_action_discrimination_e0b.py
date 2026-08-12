@@ -60,7 +60,7 @@ SOURCE_RUN = (
     / "formal-e0-btcusdt-20260731T103131Z"
 )
 CONFIG = ROOT / "config" / "theory_agent_v2.action_discrimination_e0b.v2.json"
-DESIGN = ROOT / "THEORY_AGENT_V2_ACTION_DISCRIMINATION_EXPERIMENT_v0_2.md"
+DESIGN = ROOT / "archive/experiments/THEORY_AGENT_V2_ACTION_DISCRIMINATION_EXPERIMENT_v0_2.md"
 MISMATCHED_SOURCE_RUN = (
     ROOT
     / ".runtime"

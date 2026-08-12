@@ -43,7 +43,7 @@ class CurrentResearchAuthorityTests(unittest.TestCase):
         self.assertEqual([], authority["authorized_run_ids"])
         self.assertEqual([], authority["authorized_template_sha256s"])
         self.assertEqual(
-            "CURRENT_RESEARCH_THEORY_v3_1_DRAFT_FOR_REVIEW.md",
+            "theory/history/RESEARCH_THEORY_v3_1_DRAFT_FOR_REVIEW.md",
             authority["current_theory"]["path"],
         )
         self.assertEqual(

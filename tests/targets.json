@@ -1,0 +1,562 @@
+{
+  "version": 1,
+  "no_business_tests": [
+    "AGENTS.md",
+    "README.md",
+    "WORKSPACE.md",
+    "archive/**",
+    "coordination/**",
+    "design/**",
+    "requirements/**",
+    "reviews/**",
+    "theory/history/**"
+  ],
+  "targets": {
+    "focused-runner-contract": {
+      "owner": "tools/run_focused_tests.py",
+      "trigger_paths": [
+        "tools/run_focused_tests.py",
+        "tests/targets.json",
+        "tests/test_run_focused_tests.py",
+        "tests/README.md"
+      ],
+      "selectors": [
+        "tests.test_run_focused_tests.FocusedTestRunnerTests.test_catalog_rejects_duplicate_keys_wildcards_and_unknown_selectors",
+        "tests.test_run_focused_tests.FocusedTestRunnerTests.test_changed_paths_map_targets_and_docs_can_plan_zero",
+        "tests.test_run_focused_tests.FocusedTestRunnerTests.test_plan_deduplicates_shared_exact_test_ids",
+        "tests.test_run_focused_tests.FocusedTestRunnerTests.test_repository_catalog_is_valid_and_marks_slow_targets_manual",
+        "tests.test_run_focused_tests.FocusedTestRunnerTests.test_run_uses_exact_selectors_and_reports_budget_without_widening",
+        "tests.test_run_focused_tests.FocusedTestRunnerTests.test_unmapped_change_fails_before_runner"
+      ],
+      "budget_seconds": 5,
+      "use_when": "修改单点 runner、目标清单或其使用说明时运行。",
+      "forbidden_uses": ["不能证明任何业务模块正确，也不能替代 owning target。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": [], "to": []}
+    },
+    "legacy-wide-tool-contract": {
+      "owner": "tools/run_theory_tests.py",
+      "trigger_paths": ["tools/run_theory_tests.py", "tests/test_run_theory_tests.py"],
+      "selectors": [
+        "tests.test_run_theory_tests.TheoryTestRunnerTests.test_bounded_runner_runs_the_full_theory_suite_once_and_uses_last_summary",
+        "tests.test_run_theory_tests.TheoryTestRunnerTests.test_cache_tamper_is_rejected_without_rerunning",
+        "tests.test_run_theory_tests.TheoryTestRunnerTests.test_code_identity_key_has_no_run_identity_and_invalidates_on_inputs",
+        "tests.test_run_theory_tests.TheoryTestRunnerTests.test_discovery_count_mismatch_cannot_be_cached_as_pass",
+        "tests.test_run_theory_tests.TheoryTestRunnerTests.test_each_cache_status_has_a_strict_exit_code_invariant",
+        "tests.test_run_theory_tests.TheoryTestRunnerTests.test_existing_lock_stops_duplicate_execution",
+        "tests.test_run_theory_tests.TheoryTestRunnerTests.test_legacy_qualification_writer_is_retired_before_runtime_access",
+        "tests.test_run_theory_tests.TheoryTestRunnerTests.test_nul_status_accepts_the_unicode_allowlist_without_git_quoting",
+        "tests.test_run_theory_tests.TheoryTestRunnerTests.test_resigned_cache_still_cannot_claim_pass_with_wrong_count",
+        "tests.test_run_theory_tests.TheoryTestRunnerTests.test_static_plan_is_the_old_union_with_each_test_id_once",
+        "tests.test_run_theory_tests.TheoryTestRunnerTests.test_unchanged_code_reuses_disk_cache_without_second_suite_execution",
+        "tests.test_run_theory_tests.TheoryTestRunnerTests.test_unchanged_failed_result_is_not_retried",
+        "tests.test_run_theory_tests.TheoryTestRunnerTests.test_workspace_drift_during_execution_cannot_be_cached_as_pass"
+      ],
+      "budget_seconds": 15,
+      "use_when": "只在旧宽测试工具或其本地缓存合同变化时运行；它本身不会启动宽套件。",
+      "forbidden_uses": ["不能据此运行 legacy-wide，不能作为 qualification evidence。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": [], "to": []}
+    },
+    "fixture-cache-contract": {
+      "owner": "tests/test_theory_paper_v2_v32_agent_lifecycle.py",
+      "trigger_paths": [
+        "tests/test_theory_paper_v2_v32_agent_lifecycle.py",
+        "tests/test_theory_paper_v2_v32_agent_semantic_compiler.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v32_agent_lifecycle.V32AgentLifecycleFixtureCacheTests.test_common_packets_are_cached_by_profile_and_return_isolated_clones",
+        "tests.test_theory_paper_v2_v32_agent_semantic_compiler.V32AgentSemanticFixtureCacheTests.test_default_fixture_is_cached_and_cloned_while_variants_build_fresh"
+      ],
+      "budget_seconds": 2,
+      "use_when": "修改 Agent 测试 fixture 构造、缓存键或克隆边界时先运行。",
+      "forbidden_uses": ["只证明 fixture 隔离，不能证明 lifecycle 或 compiler 业务语义。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": ["缓存形状或业务 packet 字段变化"], "to": ["v32-lifecycle-core", "v32-semantic-compiler"]}
+    },
+    "v32-current-authority": {
+      "owner": "trade_system/theory_paper_v2/infrastructure/authority/v32_current_research.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/infrastructure/authority/v32_current_research.py",
+        "tests/test_theory_paper_v2_v32_current_research_authority.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v32_current_research_authority.V32CurrentResearchAuthorityTests.test_full_loader_returns_only_exact_five_documents_and_is_read_only",
+        "tests.test_theory_paper_v2_v32_current_research_authority.V32CurrentResearchAuthorityTests.test_runtime_exact_path_set_and_physical_sha_are_enforced",
+        "tests.test_theory_paper_v2_v32_current_research_authority.V32CurrentResearchAuthorityTests.test_symlink_wrong_run_qualification_profile_and_v31_schema_fail"
+      ],
+      "budget_seconds": 15,
+      "use_when": "修改 current-authority loader、路径或 Git fixture 恢复逻辑时运行。",
+      "forbidden_uses": ["不能作为资格收据，也不能证明全部历史 checkout 可在线重放。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": ["三个代表性合同暴露跨文档影响"], "to": []}
+    },
+    "v32-authority-lifecycle-core": {
+      "owner": "trade_system/theory_paper_v2/infrastructure/authority/v32_authority_lifecycle.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/infrastructure/authority/v32_authority_lifecycle.py",
+        "trade_system/theory_paper_v2/presentation/v32_qualification_composition.py",
+        "tests/test_theory_paper_v2_v32_authority_lifecycle.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v32_authority_lifecycle.V32QualificationCompositionClockTests.test_new_phase_a_route_retires_before_clock_replay_or_write",
+        "tests.test_theory_paper_v2_v32_authority_lifecycle.V32AuthorityLifecycleTests.test_phase_a_entry_replays_an_existing_runtime_without_new_clock",
+        "tests.test_theory_paper_v2_v32_authority_lifecycle.V32AuthorityLifecycleTests.test_phase_b_recovers_after_retirement_before_target_tail"
+      ],
+      "budget_seconds": 15,
+      "use_when": "修改旧 qualification 退役入口、已有 runtime 重放或 Phase-B 恢复时运行。",
+      "forbidden_uses": ["不能恢复已退役的新 qualification 写路线，也不能代替完整历史 checkout。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": ["修改 secure bundle 或进程级恢复原语"], "to": []}
+    },
+    "v311-successor-envelope-core": {
+      "owner": "trade_system/theory_paper_v2/domain/governance/v311_successor_authority_envelope_v2.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/domain/governance/v311_successor_authority_envelope_v2.py",
+        "tests/test_theory_paper_v2_v311_successor_authority_envelope_v2.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v311_successor_authority_envelope_v2.V311SuccessorAuthorityEnvelopeV2Tests.test_envelope_reconstruction_enforces_two_run_lineage",
+        "tests.test_theory_paper_v2_v311_successor_authority_envelope_v2.V311SuccessorAuthorityEnvelopeV2Tests.test_projection_rejects_missing_target",
+        "tests.test_theory_paper_v2_v311_successor_authority_envelope_v2.V311SuccessorAuthorityEnvelopeV2Tests.test_supervisor_policy_is_exact_and_permission_expansion_is_rejected"
+      ],
+      "budget_seconds": 5,
+      "use_when": "修改 V3.11 successor envelope、双 run 谱系或 target 投影边界时运行。",
+      "forbidden_uses": ["不得恢复依赖当前 checkout 旧根路径的历史实仓 replay；严格历史重放应使用冻结提交。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": [], "to": []}
+    },
+    "v32-lifecycle-core": {
+      "owner": "trade_system/theory_paper_v2/domain/v32_agent_lifecycle.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/domain/v32_agent_lifecycle.py",
+        "tests/test_theory_paper_v2_v32_agent_lifecycle.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v32_agent_lifecycle.V32AgentLifecycleTests.test_commit_is_first_object_to_bind_final_plan_and_schedule",
+        "tests.test_theory_paper_v2_v32_agent_lifecycle.V32AgentLifecycleTests.test_each_agent_stage_is_one_terminal_exact_utf8_delivery",
+        "tests.test_theory_paper_v2_v32_agent_lifecycle.V32AgentLifecycleTests.test_proposal_packet_has_exact_predecision_support_and_no_current_outputs",
+        "tests.test_theory_paper_v2_v32_agent_lifecycle.V32AgentLifecycleTests.test_selection_packet_has_compiled_state_not_final_plan_or_schedule"
+      ],
+      "budget_seconds": 20,
+      "use_when": "修改 proposal、delivery、selection 或 commit 生命周期合同时运行。",
+      "forbidden_uses": ["不能证明 Agent 分析质量、市场预测或 transport 可用。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": ["变更同时跨越编译或 acceptance 边界"], "to": ["v32-semantic-compiler", "v32-cycle-acceptance-e2e"]}
+    },
+    "v32-lifecycle-memo": {
+      "owner": "trade_system/theory_paper_v2/domain/v32_agent_lifecycle.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/domain/v32_agent_lifecycle.py",
+        "tests/test_theory_paper_v2_v32_agent_lifecycle.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v32_agent_lifecycle.V32AgentLifecycleMemoTests.test_lifecycle_memo_async_child_cannot_reuse_parent_scope",
+        "tests.test_theory_paper_v2_v32_agent_lifecycle.V32AgentLifecycleMemoTests.test_lifecycle_memo_concurrent_tasks_have_independent_stores",
+        "tests.test_theory_paper_v2_v32_agent_lifecycle.V32AgentLifecycleMemoTests.test_lifecycle_memo_is_scope_local_content_bound_and_failures_are_not_cached",
+        "tests.test_theory_paper_v2_v32_agent_lifecycle.V32AgentLifecycleMemoTests.test_lifecycle_memo_key_and_verifier_share_one_strict_snapshot"
+      ],
+      "budget_seconds": 10,
+      "use_when": "仅在 lifecycle memo 的内容键、scope、async/task 隔离或失败缓存语义变化时人工运行。",
+      "forbidden_uses": ["不得因普通 packet 字段变化运行；不能替代 lifecycle core。"],
+      "manual_only": true,
+      "escalation": {"automatic": false, "when": [], "to": []}
+    },
+    "v32-semantic-compiler": {
+      "owner": "trade_system/theory_paper_v2/application/v32_agent_semantic_compiler.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/application/v32_agent_semantic_compiler.py",
+        "tests/test_theory_paper_v2_v32_agent_semantic_compiler.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v32_agent_semantic_compiler.V32AgentSemanticCompilerTests.test_final_plan_is_exact_selected_variant_and_binds_consumption",
+        "tests.test_theory_paper_v2_v32_agent_semantic_compiler.V32AgentSemanticCompilerTests.test_two_stage_round_trip_binds_exact_bytes_and_consumptions"
+      ],
+      "budget_seconds": 30,
+      "use_when": "修改 proposal/selection 编译、消费绑定或最终计划选择时运行。",
+      "forbidden_uses": ["不能证明模型输出质量、收益或完整 Cycle 可接受。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": ["编译输出改变 acceptance 输入"], "to": ["v32-cycle-acceptance-e2e"]}
+    },
+    "v32-semantic-selection-boundaries": {
+      "owner": "trade_system/theory_paper_v2/application/v32_agent_semantic_compiler.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/application/v32_agent_semantic_compiler.py",
+        "tests/test_theory_paper_v2_v32_agent_semantic_compiler.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v32_agent_semantic_compiler.V32AgentSemanticCompilerTests.test_selection_cannot_supply_rank_plan_weight_or_risk",
+        "tests.test_theory_paper_v2_v32_agent_semantic_compiler.V32AgentSemanticCompilerTests.test_selection_reason_is_derived_only_from_sealed_refs",
+        "tests.test_theory_paper_v2_v32_agent_semantic_compiler.V32AgentSemanticCompilerTests.test_wait_selection_round_trip_with_no_eligible_risk_candidates"
+      ],
+      "budget_seconds": 40,
+      "use_when": "仅在 WAIT 推导、selection 所有权或密封引用重建规则变化时人工运行。",
+      "forbidden_uses": ["不得因普通 proposal 字段变化运行；不能证明交易信号有效。"],
+      "manual_only": true,
+      "escalation": {"automatic": false, "when": [], "to": []}
+    },
+    "v32-target-wake-core": {
+      "owner": "trade_system/theory_paper_v2/presentation/v32_target_wake_composition.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/presentation/v32_target_wake_composition.py",
+        "tests/test_theory_paper_v2_v32_target_wake_composition.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v32_target_wake_composition.V32TargetWakeCompositionTests.test_target_claim_integrates_real_supervisor_outcome_and_mailbox",
+        "tests.test_theory_paper_v2_v32_target_wake_composition.V32TargetWakeCompositionTests.test_target_delivery_response_loss_replays_first_delivery_bytes",
+        "tests.test_theory_paper_v2_v32_target_wake_composition.V32TargetWakeCompositionTests.test_target_wake_replays_lost_claim_envelope_accepted_by_submit"
+      ],
+      "budget_seconds": 30,
+      "use_when": "修改 target claim、delivery response-loss 或 wake replay 接线时运行。",
+      "forbidden_uses": ["不能跨 wake 复用 lifecycle memo，也不能证明外部 Agent transport 可用。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": ["permit 时序或 owning binding 规则变化"], "to": ["v32-target-wake-boundaries"]}
+    },
+    "v32-target-wake-boundaries": {
+      "owner": "trade_system/theory_paper_v2/presentation/v32_target_wake_composition.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/presentation/v32_target_wake_composition.py",
+        "tests/test_theory_paper_v2_v32_target_wake_composition.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v32_target_wake_composition.V32TargetWakeCompositionTests.test_real_claim_rejects_non_owning_dynamic_input_binding",
+        "tests.test_theory_paper_v2_v32_target_wake_composition.V32TargetWakeCompositionTests.test_real_claim_rejects_packet_decision_stale_to_active_permit"
+      ],
+      "budget_seconds": 20,
+      "use_when": "仅在 active permit 时序或 dynamic input 所有权边界变化时人工运行。",
+      "forbidden_uses": ["不得因普通 mailbox 或呈现字段变化运行。"],
+      "manual_only": true,
+      "escalation": {"automatic": false, "when": [], "to": []}
+    },
+    "v32-qualification-materializer-core": {
+      "owner": "trade_system/theory_paper_v2/infrastructure/authority/v32_qualification_materializer.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/infrastructure/authority/v32_qualification_materializer.py",
+        "tests/test_theory_paper_v2_v32_qualification_materializer.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v32_qualification_materializer.V32QualificationMaterializerEndToEndTests.test_materializer_failure_uses_entered_phase_and_hint_includes_action_evaluation",
+        "tests.test_theory_paper_v2_v32_qualification_materializer.V32QualificationMaterializerEndToEndTests.test_qualification_material_burst_stops_at_agent_boundary",
+        "tests.test_theory_paper_v2_v32_qualification_materializer.V32QualificationMaterializerEndToEndTests.test_qualification_material_burst_stops_at_probe_boundary"
+      ],
+      "budget_seconds": 5,
+      "use_when": "修改 material burst、Agent/Probe 停止边界或 materializer 失败分类时运行。",
+      "forbidden_uses": ["不能证明完整双 Agent 生命周期、公开 source replay 或最终 probe。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": ["同时跨越 source、双 Agent 和 probe"], "to": ["v32-qualification-materializer-e2e"]}
+    },
+    "v32-qualification-materializer-e2e": {
+      "owner": "trade_system/theory_paper_v2/infrastructure/authority/v32_qualification_materializer.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/infrastructure/authority/v32_qualification_materializer.py",
+        "trade_system/theory_paper_v2/presentation/v32_qualification_composition.py",
+        "tests/test_theory_paper_v2_v32_qualification_materializer.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v32_qualification_materializer.V32QualificationMaterializerEndToEndTests.test_public_replay_two_external_agent_stages_final_plan_and_dedicated_probe"
+      ],
+      "budget_seconds": 240,
+      "use_when": "仅在 source replay、proposal、selection、final plan 与 dedicated probe 的跨层合同共同变化时人工运行。",
+      "forbidden_uses": ["不得作为普通 materializer 修改的默认门；局部 PASS 不代表真实外部服务或市场能力。"],
+      "manual_only": true,
+      "escalation": {"automatic": false, "when": [], "to": []}
+    },
+    "v32-analysis-material": {
+      "owner": "trade_system/theory_paper_v2/infrastructure/v32_analysis_material_adapter.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/infrastructure/v32_analysis_material_adapter.py",
+        "tests/test_theory_paper_v2_v32_analysis_material_adapter.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v32_analysis_material_adapter.V32AnalysisMaterialAdapterTests.test_mailbox_reader_returns_complete_original_without_claiming",
+        "tests.test_theory_paper_v2_v32_analysis_material_adapter.V32AnalysisMaterialAdapterTests.test_oversize_inline_fails_before_compaction_or_any_mailbox_write",
+        "tests.test_theory_paper_v2_v32_analysis_material_adapter.V32AnalysisMaterialAdapterTests.test_real_shaped_public_bundle_builds_complete_timeframe_and_proposal"
+      ],
+      "budget_seconds": 30,
+      "use_when": "修改材料 adapter、容量判断或 mailbox reader 时运行。",
+      "forbidden_uses": ["不能证明外部数据实际可得或 Agent transport 可靠。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": ["adapter 输出改变完整 Cycle 输入"], "to": ["v32-cycle-acceptance-e2e"]}
+    },
+    "v32-market-graph-delta": {
+      "owner": "trade_system/theory_paper_v2/infrastructure/v32_public_market_graph_projection.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/infrastructure/v32_public_market_graph_projection.py",
+        "tests/test_theory_paper_v2_v32_public_market_graph_projection.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v32_public_market_graph_projection.V32PublicMarketGraphProjectionTests.test_cycle16_uses_bounded_delta_closure_without_full_history_rebuild"
+      ],
+      "budget_seconds": 10,
+      "use_when": "修改增量市场图、delta closure 或其 fixture 时运行。",
+      "forbidden_uses": ["不能证明长历史 replay 性能或市场数据完整。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": ["累计历史或 replay 算法变化"], "to": ["v32-market-graph-replay"]}
+    },
+    "v32-legacy-postcommit-reader": {
+      "owner": "trade_system/theory_paper_v2/infrastructure/authority/v32_postcommit_regression.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/infrastructure/authority/v32_postcommit_regression.py",
+        "tests/test_theory_paper_v2_v32_postcommit_regression.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v32_postcommit_regression.V32PostCommitRegressionTests.test_legacy_aggregate_still_requires_its_historical_two_receipts",
+        "tests.test_theory_paper_v2_v32_postcommit_regression.V32PostCommitRegressionTests.test_legacy_writer_is_retired_before_runtime_access",
+        "tests.test_theory_paper_v2_v32_postcommit_regression.V32PostCommitRegressionTests.test_physical_receipt_drift_breaks_aggregate_replay"
+      ],
+      "budget_seconds": 5,
+      "use_when": "修改历史 postcommit reader、retired writer 或物理篡改检查时运行。",
+      "forbidden_uses": ["不能启动旧双 suite，也不能生成新 qualification evidence。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": ["bounded 子进程实现变化"], "to": ["v32-process-bounds-integration"]}
+    },
+    "v32-process-bounds-integration": {
+      "owner": "trade_system/theory_paper_v2/infrastructure/authority/v32_postcommit_regression.py",
+      "trigger_paths": ["trade_system/theory_paper_v2/infrastructure/authority/v32_postcommit_regression.py"],
+      "selectors": [
+        "tests.test_theory_paper_v2_v32_postcommit_regression.V32PostCommitRegressionTests.test_bounded_runner_allows_normal_dual_pipe_eof",
+        "tests.test_theory_paper_v2_v32_postcommit_regression.V32PostCommitRegressionTests.test_bounded_runner_interrupt_preserves_captured_prefix",
+        "tests.test_theory_paper_v2_v32_postcommit_regression.V32PostCommitRegressionTests.test_bounded_runner_kills_background_descendant_holding_pipes",
+        "tests.test_theory_paper_v2_v32_postcommit_regression.V32PostCommitRegressionTests.test_bounded_runner_terminates_at_physical_output_limit",
+        "tests.test_theory_paper_v2_v32_postcommit_regression.V32PostCommitRegressionTests.test_bounded_runner_times_out_after_direct_child_closes_both_pipes"
+      ],
+      "budget_seconds": 10,
+      "use_when": "仅在真实子进程、超时、输出上限或进程组清理变化时人工运行。",
+      "forbidden_uses": ["不得因普通 reader 或业务修改运行；不能升级为宽 suite。"],
+      "manual_only": true,
+      "escalation": {"automatic": false, "when": [], "to": []}
+    },
+    "v32-cycle-acceptance-e2e": {
+      "owner": "trade_system/theory_paper_v2/application/v32_cycle_acceptance.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/application/v32_cycle_acceptance.py",
+        "trade_system/theory_paper_v2/application/v32_agent_semantic_compiler.py",
+        "trade_system/theory_paper_v2/domain/v32_agent_lifecycle.py",
+        "tests/test_theory_paper_v2_v32_cycle_acceptance.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v32_cycle_acceptance.V32CycleAcceptanceTests.test_full_cycle_replays_and_accepts_exactly_once"
+      ],
+      "budget_seconds": 20,
+      "use_when": "仅在 lifecycle、compiler 与 acceptance 的跨层字节合同同时变化时人工运行一次。",
+      "forbidden_uses": ["不得作为普通修改默认门；通过不代表市场有效或可交易。"],
+      "manual_only": true,
+      "escalation": {"automatic": false, "when": [], "to": []}
+    },
+    "v32-market-graph-replay": {
+      "owner": "trade_system/theory_paper_v2/infrastructure/v32_public_market_graph_projection.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/infrastructure/v32_public_market_graph_projection.py",
+        "tests/test_theory_paper_v2_v32_public_market_graph_projection.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v32_public_market_graph_projection.V32PublicMarketGraphProjectionTests.test_complete_cycle16_projection_and_registry_stay_below_120_seconds"
+      ],
+      "budget_seconds": 60,
+      "use_when": "仅在累计历史、完整 replay 或性能算法变化时人工运行。",
+      "forbidden_uses": ["不得因普通 graph 字段变化运行；不能证明实时市场性能。"],
+      "manual_only": true,
+      "escalation": {"automatic": false, "when": [], "to": []}
+    },
+    "market-cycle-contracts": {
+      "owner": "trade_system/theory_paper_v2/domain/market_cycle/contracts.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/domain/market_cycle/__init__.py",
+        "trade_system/theory_paper_v2/domain/market_cycle/analysis.py",
+        "trade_system/theory_paper_v2/domain/market_cycle/contracts.py",
+        "trade_system/theory_paper_v2/domain/market_cycle/evidence.py",
+        "trade_system/theory_paper_v2/domain/market_cycle/review.py",
+        "trade_system/theory_paper_v2/domain/market_cycle/theory.py",
+        "tests/test_theory_paper_v2_market_cycle_contracts.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_market_cycle_contracts.MarketCycleContractTest.test_current_identity_request_snapshot_and_refs_round_trip",
+        "tests.test_theory_paper_v2_market_cycle_contracts.MarketCycleContractTest.test_agent_actions_position_geometry_and_text_are_never_rewritten",
+        "tests.test_theory_paper_v2_market_cycle_contracts.MarketCycleContractTest.test_optional_projection_gaps_are_unknown_not_contract_failures",
+        "tests.test_theory_paper_v2_market_cycle_contracts.MarketCycleContractTest.test_prospective_artifacts_and_sha_bindings_fail_closed",
+        "tests.test_theory_paper_v2_market_cycle_contracts.MarketCycleContractTest.test_unknown_projection_typed_missing_and_agent_review_round_trip",
+        "tests.test_theory_paper_v2_market_cycle_contracts.MarketCycleContractTest.test_observed_outcome_requires_sealed_raw_and_tolerance",
+        "tests.test_theory_paper_v2_market_cycle_contracts.MarketCycleContractTest.test_run_state_is_application_owned_and_transitions_only_forward",
+        "tests.test_theory_paper_v2_market_cycle_contracts.MarketCycleContractTest.test_verified_memory_is_bounded_provenance_bound_and_empty_is_unknown",
+        "tests.test_theory_paper_v2_market_cycle_contracts.MarketCycleContractTest.test_non_authoritative_96x15m_calculation_is_exact_and_95_is_unknown"
+      ],
+      "budget_seconds": 5,
+      "use_when": "修改 Agent 决策原文、可选 UNKNOWN projection、五工件复制绑定、有界记忆或非权威多周期计算合同时运行。",
+      "forbidden_uses": ["不能证明公开数据可达、Agent 质量、市场有效或可交易。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": ["合同同时改变 repository 或完整 cycle 边界"], "to": ["market-cycle-repository", "market-cycle-core-e2e"]}
+    },
+    "market-cycle-evidence": {
+      "owner": "trade_system/theory_paper_v2/domain/market_cycle/evidence.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/domain/market_cycle/evidence.py",
+        "tests/test_theory_paper_v2_market_cycle_evidence.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_market_cycle_evidence.MarketCycleEvidenceContractTest.test_policy_freezes_four_gates_and_only_allowed_statuses",
+        "tests.test_theory_paper_v2_market_cycle_evidence.MarketCycleEvidenceContractTest.test_speed_pass_uses_frozen_cold_and_delta_targets",
+        "tests.test_theory_paper_v2_market_cycle_evidence.MarketCycleEvidenceContractTest.test_speed_keeps_failures_in_denominator_and_missing_unknown",
+        "tests.test_theory_paper_v2_market_cycle_evidence.MarketCycleEvidenceContractTest.test_event_fast_remains_unknown_without_a_frozen_budget",
+        "tests.test_theory_paper_v2_market_cycle_evidence.MarketCycleEvidenceContractTest.test_total_speed_without_stage_timing_or_scale_stays_unknown",
+        "tests.test_theory_paper_v2_market_cycle_evidence.MarketCycleEvidenceContractTest.test_coverage_pass_requires_two_complete_nonoverlapping_seven_day_windows",
+        "tests.test_theory_paper_v2_market_cycle_evidence.MarketCycleEvidenceContractTest.test_coverage_explicit_failure_is_known_but_absent_data_stays_unknown",
+        "tests.test_theory_paper_v2_market_cycle_evidence.MarketCycleEvidenceContractTest.test_coverage_distinguishes_source_insufficient_and_unobservable",
+        "tests.test_theory_paper_v2_market_cycle_evidence.MarketCycleEvidenceContractTest.test_prediction_requires_same_pit_five_arms_and_untouched_confirmation",
+        "tests.test_theory_paper_v2_market_cycle_evidence.MarketCycleEvidenceContractTest.test_prediction_missing_future_is_unknown_and_no_increment_is_explicit",
+        "tests.test_theory_paper_v2_market_cycle_evidence.MarketCycleEvidenceContractTest.test_position_requires_all_four_single_dimension_reference_pairs",
+        "tests.test_theory_paper_v2_market_cycle_evidence.MarketCycleEvidenceContractTest.test_position_no_reference_increment_never_becomes_execution_evidence",
+        "tests.test_theory_paper_v2_market_cycle_evidence.MarketCycleEvidenceContractTest.test_float_elapsed_and_non_boolean_coverage_are_rejected"
+      ],
+      "budget_seconds": 5,
+      "use_when": "修改 U-SPEED、U-COVERAGE、U-PREDICTION 或 U-POSITION 的纯证据合同时运行。",
+      "forbidden_uses": ["通过只证明结构化 summary 的有界判定，不解除任何实际市场 UNKNOWN。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": [], "to": []}
+    },
+    "market-cycle-repository": {
+      "owner": "trade_system/theory_paper_v2/infrastructure/market_cycle/repository.py",
+      "trigger_paths": [
+        "theory/CURRENT.md",
+        "theory/versions/v3.3.1/01_MARKET_COGNITION.md",
+        "theory/versions/v3.3.1/02_DYNAMIC_POSITION_MANAGEMENT.md",
+        "theory/versions/v3.3.1/03_HYPOTHESIS_SYSTEM.md",
+        "theory/versions/v3.3.1/04_EXECUTION_AND_AGENT.md",
+        "theory/versions/v3.3.1/05_RISK_AND_BOUNDARIES.md",
+        "theory/versions/v3.3.1/06_HISTORY_FAILURES_AND_CHANGES.md",
+        "theory/versions/v3.3.1/07_NEW_MECHANISMS_AND_RESOLVED_ISSUES.md",
+        "theory/versions/v3.3.1/MANIFEST.json",
+        "theory/versions/v3.3.1/README.md",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/clock.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/controller_state.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/repository.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/runtime.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/theory_package.py",
+        "tests/test_theory_paper_v2_market_cycle_repository.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_market_cycle_repository.TheoryPackageLoaderTests.test_loads_readme_and_seven_separately_named_verified_fragments",
+        "tests.test_theory_paper_v2_market_cycle_repository.TheoryPackageLoaderTests.test_rejects_manifest_raw_byte_drift_before_document_loading",
+        "tests.test_theory_paper_v2_market_cycle_repository.TheoryPackageLoaderTests.test_rejects_document_raw_byte_drift",
+        "tests.test_theory_paper_v2_market_cycle_repository.TheoryPackageLoaderTests.test_rejects_unlisted_markdown",
+        "tests.test_theory_paper_v2_market_cycle_repository.TheoryPackageLoaderTests.test_rejects_symlinked_document",
+        "tests.test_theory_paper_v2_market_cycle_repository.FileCycleRepositoryTests.test_missing_status_and_reads_do_not_create_repository_paths",
+        "tests.test_theory_paper_v2_market_cycle_repository.FileCycleRepositoryTests.test_create_freezes_request_and_revision_zero_idempotently",
+        "tests.test_theory_paper_v2_market_cycle_repository.FileCycleRepositoryTests.test_create_is_invisible_before_publish_and_new_request_can_retry",
+        "tests.test_theory_paper_v2_market_cycle_repository.FileCycleRepositoryTests.test_published_cycle_rejects_a_different_request",
+        "tests.test_theory_paper_v2_market_cycle_repository.FileCycleRepositoryTests.test_transition_writes_one_canonical_artifact_ref_and_cas_state",
+        "tests.test_theory_paper_v2_market_cycle_repository.FileCycleRepositoryTests.test_transition_rejects_missing_nested_input_raw_capture_before_intent",
+        "tests.test_theory_paper_v2_market_cycle_repository.FileCycleRepositoryTests.test_recovery_rejects_pending_snapshot_when_nested_raw_capture_is_missing",
+        "tests.test_theory_paper_v2_market_cycle_repository.FileCycleRepositoryTests.test_corrupt_nested_input_raw_capture_blocks_load_and_continuation",
+        "tests.test_theory_paper_v2_market_cycle_repository.FileCycleRepositoryTests.test_transition_rejects_missing_nested_observed_outcome_raw_capture",
+        "tests.test_theory_paper_v2_market_cycle_repository.FileCycleRepositoryTests.test_status_and_load_do_not_apply_a_durable_pending_intent",
+        "tests.test_theory_paper_v2_market_cycle_repository.FileCycleRepositoryTests.test_recovery_finishes_artifact_and_history_left_before_head_cas",
+        "tests.test_theory_paper_v2_market_cycle_repository.FileCycleRepositoryTests.test_stale_expected_state_cannot_overwrite_artifact_or_head",
+        "tests.test_theory_paper_v2_market_cycle_repository.FileCycleRepositoryTests.test_different_bytes_cannot_replace_an_interrupted_create_only_artifact",
+        "tests.test_theory_paper_v2_market_cycle_repository.FileCycleRepositoryTests.test_illegal_transition_is_rejected_before_any_artifact_write",
+        "tests.test_theory_paper_v2_market_cycle_repository.FileCycleRepositoryTests.test_cycle_lock_is_reentrant_and_excludes_a_second_thread",
+        "tests.test_theory_paper_v2_market_cycle_repository.FileCycleRepositoryTests.test_all_five_business_artifacts_use_one_create_only_path_each",
+        "tests.test_theory_paper_v2_market_cycle_repository.MarketCycleRuntimeBoundaryTests.test_run_manifest_requires_exact_frozen_theory_code_and_contract_identity",
+        "tests.test_theory_paper_v2_market_cycle_repository.MarketCycleRuntimeBoundaryTests.test_open_binding_blocks_identity_drift_missing_binding_and_copied_cycle",
+        "tests.test_theory_paper_v2_market_cycle_repository.MarketCycleRuntimeBoundaryTests.test_closed_run_allows_bound_reads_but_blocks_all_active_and_recovery_entries",
+        "tests.test_theory_paper_v2_market_cycle_repository.MarketCycleRuntimeBoundaryTests.test_memory_descriptor_is_all_or_nothing_verified_and_absence_is_unknown",
+        "tests.test_theory_paper_v2_market_cycle_repository.ControllerStateTests.test_controller_state_persists_earliest_wake_dispatch_recovery_and_safe_paths"
+      ],
+      "budget_seconds": 10,
+      "use_when": "修改冻结理论 loader、repository、run manifest/binding/关闭态只读、有界记忆、Daily/Decision/Review durable Worker dispatch、CAS 或恢复逻辑时运行。",
+      "forbidden_uses": ["不能证明网络、市场 outcome 或跨机器文件系统语义。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": ["repository 与完整 cycle 编排共同改变"], "to": ["market-cycle-core-e2e"]}
+    },
+    "market-cycle-public-data": {
+      "owner": "trade_system/theory_paper_v2/infrastructure/market_data/okx_snapshot.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/okx_outcome.py",
+        "trade_system/theory_paper_v2/infrastructure/market_data/__init__.py",
+        "trade_system/theory_paper_v2/infrastructure/market_data/optional_context.py",
+        "trade_system/theory_paper_v2/infrastructure/market_data/okx_derivatives.py",
+        "trade_system/theory_paper_v2/infrastructure/market_data/okx_microstructure.py",
+        "trade_system/theory_paper_v2/infrastructure/market_data/okx_snapshot.py",
+        "trade_system/theory_paper_v2/infrastructure/market_data/okx_transport.py",
+        "trade_system/theory_paper_v2/infrastructure/market_data/raw_capture.py",
+        "tests/test_theory_paper_v2_market_cycle_market_data.py",
+        "tests/test_theory_paper_v2_market_cycle_optional_data.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleMarketDataTests.test_baseline_issues_exact_four_public_requests_in_raw_first_order",
+        "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleMarketDataTests.test_semantic_failure_occurs_only_after_that_response_is_sealed",
+        "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleMarketDataTests.test_observation_directly_seals_under_the_domain_input_contract",
+        "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleMarketDataTests.test_instrument_identity_and_mark_identity_fail_closed",
+        "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleMarketDataTests.test_unclosed_future_or_discontinuous_candles_are_never_admitted",
+        "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleMarketDataTests.test_provider_future_time_and_no_retry_transport_failure_fail_closed",
+        "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleMarketDataTests.test_redirect_and_transient_http_bodies_are_sealed_before_rejection",
+        "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleMarketDataTests.test_file_raw_store_publishes_body_and_summary_write_once",
+        "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleMarketDataTests.test_restart_replays_sealed_response_without_a_second_request",
+        "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleMarketDataTests.test_crash_after_durable_claim_restarts_without_clock_or_network",
+        "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleMarketDataTests.test_durable_attempt_binding_drift_fails_before_clock_or_network",
+        "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleMarketDataTests.test_recovery_request_binding_mismatch_fails_without_network",
+        "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleMarketDataTests.test_sink_without_reader_keeps_the_in_process_one_attempt_guard",
+        "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleOutcomeTests.test_before_and_after_window_make_no_request_or_substitution",
+        "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleOutcomeTests.test_parameterized_instrument_uses_one_same_measure_mark_request",
+        "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleOutcomeTests.test_restart_replays_sealed_outcome_before_reading_late_clock",
+        "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleOutcomeTests.test_empty_or_transport_unavailable_is_terminal_typed_missing",
+        "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleOutcomeTests.test_response_that_completes_outside_window_is_not_substituted",
+        "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleOutcomeTests.test_provider_datum_outside_tolerance_is_typed_missing",
+        "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleOutcomeTests.test_wrong_outcome_instrument_is_structural_not_replaced",
+        "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleOutcomeTests.test_outcome_scope_is_frozen_to_mark_price",
+        "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleDependencyBoundaryTests.test_new_market_data_slice_has_no_legacy_qualification_or_target_import",
+        "tests.test_theory_paper_v2_market_cycle_optional_data.MarketCycleOptionalDataTests.test_legacy_profile_keeps_exact_four_request_behavior",
+        "tests.test_theory_paper_v2_market_cycle_optional_data.MarketCycleOptionalDataTests.test_new_profile_issues_eight_raw_first_requests_and_seals_four_values",
+        "tests.test_theory_paper_v2_market_cycle_optional_data.MarketCycleOptionalDataTests.test_each_optional_transport_failure_is_unknown_and_core_continues",
+        "tests.test_theory_paper_v2_market_cycle_optional_data.MarketCycleOptionalDataTests.test_each_optional_parser_failure_is_unknown_after_raw_seal",
+        "tests.test_theory_paper_v2_market_cycle_optional_data.MarketCycleOptionalDataTests.test_optional_identity_and_future_provider_time_fail_closed",
+        "tests.test_theory_paper_v2_market_cycle_optional_data.MarketCycleOptionalDataTests.test_optional_endpoint_queries_are_fixed_and_no_broader_shape_is_accepted"
+      ],
+      "budget_seconds": 10,
+      "use_when": "修改公开 OKX 四项 Baseline、首批可选 REST 数据、raw-first、durable attempt 或 mark outcome 时运行；全部使用注入响应。",
+      "forbidden_uses": ["不能联网，不能证明 OKX 当前可达、连续覆盖或市场有效。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": ["数据 DTO 同时改变五工件输入"], "to": ["market-cycle-contracts", "market-cycle-core-e2e"]}
+    },
+    "market-cycle-core-e2e": {
+      "owner": "trade_system/theory_paper_v2/application/market_cycle/service.py",
+      "trigger_paths": [
+        "pyproject.toml",
+        "setup.py",
+        "theory/versions/v3.3.1/README.md",
+        "theory/versions/v3.3.1/01_MARKET_COGNITION.md",
+        "theory/versions/v3.3.1/02_DYNAMIC_POSITION_MANAGEMENT.md",
+        "theory/versions/v3.3.1/03_HYPOTHESIS_SYSTEM.md",
+        "theory/versions/v3.3.1/04_EXECUTION_AND_AGENT.md",
+        "theory/versions/v3.3.1/05_RISK_AND_BOUNDARIES.md",
+        "trade_system/theory_paper_v2/application/market_cycle/__init__.py",
+        "trade_system/theory_paper_v2/application/market_cycle/analysis.py",
+        "trade_system/theory_paper_v2/application/market_cycle/outcomes.py",
+        "trade_system/theory_paper_v2/application/market_cycle/ports.py",
+        "trade_system/theory_paper_v2/application/market_cycle/position.py",
+        "trade_system/theory_paper_v2/application/market_cycle/review.py",
+        "trade_system/theory_paper_v2/application/market_cycle/service.py",
+        "trade_system/theory_paper_v2/application/market_cycle/source.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/__init__.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/codex_mailbox.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/controller_state.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/runtime.py",
+        "trade_system/theory_paper_v2/presentation/market_cycle.py",
+        "tests/test_theory_paper_v2_market_cycle_core.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_market_cycle_core.MarketCycleCoreTest.test_unimplemented_profiles_fail_before_cycle_or_external_calls",
+        "tests.test_theory_paper_v2_market_cycle_core.MarketCycleCoreTest.test_worker_dispatch_admission_and_request_only_expiry_are_typed_and_artifact_free",
+        "tests.test_theory_paper_v2_market_cycle_core.MarketCycleCoreTest.test_three_readable_agent_text_formats_round_trip_verbatim",
+        "tests.test_theory_paper_v2_market_cycle_core.MarketCycleCoreTest.test_decision_mailbox_content_binding_late_and_overwrite_fail_closed",
+        "tests.test_theory_paper_v2_market_cycle_core.MarketCycleCoreTest.test_agent_review_pending_context_binding_late_and_overwrite_fail_closed",
+        "tests.test_theory_paper_v2_market_cycle_core.MarketCycleCoreTest.test_one_agent_first_offline_observed_cycle_with_unknown_projection_reaches_complete",
+        "tests.test_theory_paper_v2_market_cycle_core.MarketCycleCoreTest.test_agent_first_active_call_chain_has_no_deterministic_decision_or_review"
+      ],
+      "budget_seconds": 10,
+      "use_when": "修改 Agent 决策或复盘原文 transport、Worker hard-stop/request-only typed close、Daily/Decision/Review durable dispatch、一次 wake 编排、runtime/CLI 或唯一离线五工件 E2E 时运行。",
+      "forbidden_uses": ["不发网络请求；通过不代表 Agent 质量、预测增量、生产或交易授权。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": [], "to": []}
+    }
+  }
+}

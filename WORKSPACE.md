@@ -1,0 +1,135 @@
+# 工作区地图
+
+更新日期：2026-08-12
+
+当前状态：V3.3.2 candidate.3 是待用户审查的新理论路线；系统候选为多资产持久交易 Agent、监控 Goal 与简化纸面工作台。身份隔离的 V3.3.1 R4 仍在 active Goal 中运行公开数据、不可执行冻结基线；纸面系统未开发，未实际准入的数据继续为 UNKNOWN。
+
+## 60 秒启动
+
+1. 确认 [`AGENTS.md`](./AGENTS.md) 已加载；已自动注入时不要重复打开。
+2. 并发时先按 [`coordination/README.md`](./coordination/README.md) 创建自己的工作文件并检查路径占用；单 Agent 工作时跳过。
+3. 读 [`requirements/CURRENT.md`](./requirements/CURRENT.md)：整合后的当前需求、状态和验收标准。
+4. 按任务类型选择一个入口：[`theory/CURRENT.md`](./theory/CURRENT.md)、[`design/CURRENT_BLUEPRINT.md`](./design/CURRENT_BLUEPRINT.md) 或 [`reviews/ERRORS.md`](./reviews/ERRORS.md)。
+5. 只打开入口精确指向的源码、测试或历史证据；答案充分后立即停止扩读。
+
+禁止默认扫描全仓文档、全部测试、旧 handoff、config、artifacts 或 archive。
+
+## 当前权威
+
+| 主题 | 唯一入口 | 内容边界 |
+|---|---|---|
+| 工作规则 | `AGENTS.md` | 效率、安全、文档、测试和数据规则 |
+| 当前需求 | `requirements/CURRENT.md` | 当前交付、范围、状态和最新变更 |
+| 并发协作 | `coordination/README.md`、每个 Agent 的独占工作文件 | 仅保存实时范围、路径所有权和待合并结果，不作项目权威 |
+| 当前理论 | `theory/CURRENT.md` | 市场知识、假说、交易/仓位/注意力语义的短入口 |
+| 当前方案 | `design/CURRENT_BLUEPRINT.md` | 系统架构、Goal/唤醒、多资产、数据、纸面账户/订单、日志、UI、测试和迁移 |
+| COLD 运行入口 | `trade_system/theory_paper_v2/presentation/market_cycle.py` | `market-cycle` 的 create/next/status/agent-request/deliver；公开数据、reference-only |
+| 错误复盘 | `reviews/ERRORS.md` | 已知问题、根因、纠正和状态 |
+| 历史导航 | `archive/INDEX.md`、`requirements/history/INDEX.md` | 按类别查旧版本，不作当前权威 |
+
+## 一级目录职责
+
+| 目录 | 唯一职责 | 文件类别与默认规则 |
+|---|---|---|
+| `.runtime/` | 旧本机运行状态 | 不提交；`.runtime/v32` 只读保留，未经精确备份和批准不得删除 |
+| `agent-cluster/` | 冻结 Agent 集群实验 | contracts、templates、skill sources、handoff、experiments；仅按实验入口读取 |
+| `archive/` | 分类历史库 | authority、旧配置说明、设计、复盘、日志、实验、报告和用户保留文件；只读 |
+| `artifacts/` | 仍被引用的生成结果 | 冻结报告和实验包；不作为当前状态，解除引用后归档 |
+| `audits/` | 路径绑定审计证据 | 日期化审计；保持原字节，只按精确引用读取 |
+| `config/` | 配置和冻结身份 | schema、manifest、prompt 和摘要绑定；旧字符串由 archive path map 解释 |
+| `coordination/` | 并发写入隔离 | `README.md` 是固定规则；每个 Agent 的工作文件单写、临时、不提交，合并后删除 |
+| `design/` | 当前实施设计 | 只保留 `CURRENT_BLUEPRINT.md` 作为现行方案 |
+| `har1/`、`har1r2/`、`har1r3/`、`har1r4/`、`har1r5/` | 历史 HAR 研究链 | 版本化旧代码/证据；严格重放使用原提交，默认不读 |
+| `ops/` | 运维入口 | 本地运行辅助；不得自行扩大到外部自动化 |
+| `requirements/` | 当前与历史需求 | `CURRENT.md` 唯一有效；`history/` 存历史正文和短索引 |
+| `reviews/` | 当前错误复盘 | `ERRORS.md` 唯一入口，不新增分散复盘长文 |
+| `tests/` | 影响验证 | `targets.json` 记录 owner、精确方法、预算和升级边界；`README.md` 给出单点用法；慢 E2E 只人工运行 |
+| `theory/` | 当前与历史理论 | `CURRENT.md` 短入口、`versions/` 按版本导航、`legacy/` 压缩摘要；`current/`/`history/` 暂存仍被 runtime/冻结消费者绑定的原字节 |
+| `tools/` | 小型工程工具 | 日常只用 `run_focused_tests.py` 做路径映射和精确测试；`run_theory_tests.py legacy-wide` 是隔离历史诊断，不得自动调用 |
+| `trade_system/` | 当前实现 | `market_cycle/` 是 V3.3 COLD 新路径；旧 V3.2/V3.1 仅作未退出兼容边界 |
+
+## 当前树
+
+```text
+/
+├── AGENTS.md
+├── README.md
+├── WORKSPACE.md
+├── coordination/{README.md, <work-id>--<agent-id>.md}
+├── requirements/
+│   ├── CURRENT.md
+│   └── history/{INDEX.md, historical requirements}
+├── theory/
+│   ├── CURRENT.md
+│   ├── versions/
+│   │   ├── INDEX.md
+│   │   ├── v3.3.2/{MANIFEST.json, README.md, 00..05, 08..09 modules}
+│   │   ├── v3.3.1/{MANIFEST.json, README.md, 01..07 modules}
+│   │   ├── v3.3.0/{MANIFEST.json, README.md, 01..07 modules}
+│   │   ├── v3.2.6/README.md
+│   │   ├── v3.1.1/README.md
+│   │   └── v2.1/README.md
+│   ├── legacy/SUMMARY_BEFORE_V3_1_1.md
+│   ├── current/V3_2_DYNAMIC_AGGRESSIVE.md
+│   └── history/{referenced legacy bytes}
+├── design/CURRENT_BLUEPRINT.md
+├── reviews/ERRORS.md
+├── archive/
+│   ├── INDEX.md
+│   ├── legacy-path-map.tsv
+│   ├── authority/
+│   ├── config-history/
+│   ├── docs/{design,reviews,logs,status}/
+│   ├── experiments/
+│   ├── reports/
+│   └── user-preserved/
+├── trade_system/
+├── tests/
+├── config/
+├── artifacts/
+├── audits/
+└── agent-cluster/
+```
+
+根目录 Markdown 只剩 `AGENTS.md`、`README.md` 和 `WORKSPACE.md`；工程元数据为 `.gitignore`、`pyproject.toml`、`setup.py`。不存在长期兼容正文或历史大文件。
+
+## Market-cycle 现有实现与 V3.3.2 设计边界
+
+现有 V3.3.1 market-cycle 代码只证明可复用的 raw/PIT、五工件、Repository 和 Agent 原文封存能力，不是 V3.3.2 纸面 runtime。当前唯一活动市场实验是 V3.3.1 R4 公开数据、不可执行基线；V3.3.2 的 Goal/唤醒、多资产 Agent、纸面账户/订单和工作台只在系统蓝图中定义，尚未实现。
+
+目标主链保持五工件，但决策 owner 正在切换为 Agent：
+
+```text
+capture PIT InputSnapshot
+→ Agent 可读原文决策
+→ HypothesisRecord + BehaviorPlan 原样封存
+→ 到期 Outcome
+→ Agent Review 封存
+```
+
+- 默认新运行根为 `~/.local/state/agent-trade-emotion/market-cycle`；每个 cycle 的 `request.json`、state head/history/intents、五工件、raw attempts/bundles 和 Agent sidecar 共同构成恢复边界。
+- `CycleService` 拥有逻辑 `RunState` 与合法转换；`Repository` 是唯一物理 writer。旧 store 不双写、不迁移进新 run。
+- 旧 `COLD` 实现可读但暂停写入；其严格 proposal schema 和确定性 planner 不再是目标合同。`DELTA`、`EVENT_FAST`、`manual_intake.py` 与 checkout 外理论发现仍未实现。
+- 新路由只允许系统处理身份/PIT/未来隔离、迟到、不可读/空白、覆盖损坏和未授权副作用；格式或市场语义缺口封存为质量证据，不终止 cycle。
+- 精确测试入口为 `tests/targets.json` 的 `market-cycle-contracts`、`market-cycle-evidence`、`market-cycle-repository`、`market-cycle-public-data`、`market-cycle-core-e2e`；不得因此运行全量 Theory。
+
+## 历史与冻结材料
+
+- 分类历史按主题目录保存，版本或日期保留在文件名中。
+- 旧路径到新位置的映射见 `archive/legacy-path-map.tsv`。
+- 冻结 config、artifact、handoff 和 receipt 不为整理目录而改字节；严格历史重放使用清理前提交 `0de6bf87ae3d065205d337ad8996881b159f91f6`。
+- `CORE_TRADING_THEORY.md` 与 v2.1 字节完全相同；无版本重复件已删除，唯一正文位于 `archive/authority/CORE_TRADING_THEORY_v2_1.md`，Git 可恢复旧路径。
+- 用户副本已原字节移入 `archive/user-preserved/`，移动前后 SHA-256 不变。
+- 旧 V3.2/V3.1 代码和 `.runtime/v32` 仍未删除；其退出只以 `requirements/CURRENT.md` 的精确恢复、外部调用方确认和用户批准边界为准。
+
+## 后续写入规则
+
+- 并发 Agent 的实时任务、进度、路径所有权和共享修改建议只写各自 `coordination/` 工作文件；integrator 在同步点重新读取并一次合入对应唯一 owner。
+- 新需求只更新 `requirements/CURRENT.md`；被替代内容进入 `requirements/history/` 并在索引留一行。
+- 理论入口只更新 `theory/CURRENT.md`；新版本写入唯一 `theory/versions/vX.Y.Z/`，旧版本通过索引和 legacy 摘要导航。被 runtime、代码、测试或冻结工件绑定的原字节保持旧路径，消费者迁移完成前不得为整洁而移动。
+- 架构、数据、测试和迁移只更新 `design/CURRENT_BLUEPRINT.md`。
+- 错误只更新 `reviews/ERRORS.md`，相同根因复用同一 ID。
+- 运行结果写结构化 cycle 工件；一次测试、一次失败、一次讨论或一个日期不得单独新建 Markdown。
+- 历史正文不追加“最新状态”；当前文件不复制历史过程。
+
+测试效率与 COLD 单点入口已完成；后续按 `requirements/CURRENT.md` 先完成整合和实验门控。测试 PASS 不能替代市场实验，也不得自动扩大到全量、账户或交易动作。

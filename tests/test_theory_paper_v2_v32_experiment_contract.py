@@ -29,7 +29,7 @@ def _contract() -> dict:
         contract_id="v32-pilot-contract",
         run_id="v32-pilot-run-not-authorized",
         frozen_at="2026-08-07T04:00:00Z",
-        theory_relative_ref="CURRENT_RESEARCH_THEORY_v3_2_DYNAMIC_AGGRESSIVE.md",
+        theory_relative_ref="theory/current/V3_2_DYNAMIC_AGGRESSIVE.md",
         theory_physical_sha256="f" * 64,
         theory_semantic_digest="9" * 64,
         support_bindings=_supports(),

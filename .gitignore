@@ -21,3 +21,7 @@ __pycache__/
 # owner leases are never research evidence and must not enter commits.
 agent-cluster/experiments/**/*.lock
 agent-cluster/experiments/**/.v31-agent-owner-lease.json
+
+# Top-level Agent coordination records are transient owner state.  Keep the
+# coordination rules, but never freeze active work records into a commit.
+coordination/*--*.md

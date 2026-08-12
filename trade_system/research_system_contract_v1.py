@@ -514,17 +514,17 @@ _CLAIM_BOUNDARY = {
 }
 _IMMUTABLE_BASELINE = {
     "CURRENT_CORE_THEORY": (
-        "CORE_TRADING_THEORY_v2_1.md",
+        "archive/authority/CORE_TRADING_THEORY_v2_1.md",
         "2c9673127f85f587651130997d1454d7d0862bdc8677f5132e322d7da5ae0d3d",
         "READ_ONLY_NOT_PROMOTED",
     ),
     "CURRENT_CORE_THEORY_MIRROR": (
-        "CORE_TRADING_THEORY.md",
+        "archive/authority/CORE_TRADING_THEORY_v2_1.md",
         "2c9673127f85f587651130997d1454d7d0862bdc8677f5132e322d7da5ae0d3d",
         "READ_ONLY_NOT_PROMOTED",
     ),
     "PROGRAM_GOVERNANCE_SNAPSHOT": (
-        "PROGRAM_GOVERNANCE.md",
+        "archive/authority/PROGRAM_GOVERNANCE_v1_5_2026-07-30.md",
         "69125790fa36c0c4f72ebdecea4f5415be73a9e4fba78c6c1aa53b9639ef6f09",
         "READ_ONLY_HISTORICAL_STAGE_NARRATIVE",
     ),

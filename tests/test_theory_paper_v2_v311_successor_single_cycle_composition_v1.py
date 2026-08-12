@@ -235,7 +235,7 @@ class V311SuccessorSingleCycleCompositionV1Tests(unittest.TestCase):
                     {
                         "clock_policy": {},
                         "theory_addendum_binding": {
-                            "path": "CURRENT_RESEARCH_THEORY_v3_1_1_SUCCESSOR.md",
+                            "path": "theory/history/RESEARCH_THEORY_v3_1_1_SUCCESSOR.md",
                             "version": "3.1.1",
                             "review_status": "FROZEN_APPROVED",
                             "physical_sha256": "0" * 64,
@@ -732,7 +732,7 @@ class V311SuccessorSingleCycleCompositionV1Tests(unittest.TestCase):
                 return_value={
                     "clock_policy": {},
                     "theory_addendum_binding": {
-                        "path": "CURRENT_RESEARCH_THEORY_v3_1_1_SUCCESSOR.md",
+                        "path": "theory/history/RESEARCH_THEORY_v3_1_1_SUCCESSOR.md",
                         "version": "3.1.1",
                         "review_status": "FROZEN_APPROVED",
                         "physical_sha256": "0" * 64,

@@ -25,8 +25,8 @@ from trade_system.rsi_mtf_drl_pm_v0_2_2.contract import (
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT = ROOT / "config/rsi_mtf_drl_pm.strategy_contract.v0_2_2.json"
 DECISION = ROOT / "config/rsi_mtf_drl_pm.route_b_decision.v0_2_2.json"
-SEMANTIC_SOURCE = ROOT / "RSI_MTF_DRL_PM_THEORY_ADDENDUM_v0_2_2.md"
-AUTHORITY_SPEC = ROOT / "RSI_MTF_DRL_PM_AUTHORITY_BUNDLE_SPEC_v0_2_2.md"
+SEMANTIC_SOURCE = ROOT / "archive/authority/RSI_MTF_DRL_PM_THEORY_ADDENDUM_v0_2_2.md"
+AUTHORITY_SPEC = ROOT / "archive/authority/RSI_MTF_DRL_PM_AUTHORITY_BUNDLE_SPEC_v0_2_2.md"
 CONTRACT_MODULE = ROOT / "trade_system/rsi_mtf_drl_pm_v0_2_2/contract.py"
 ARCHIVED_CORE = ROOT / "archive/authority/CORE_TRADING_THEORY_v2_0.rsi-v0_2_2.md"
 ARCHIVED_LEGACY_TEST = ROOT / "archive/authority/tests/test_rsi_research_contract.v0_2.py"
@@ -389,7 +389,7 @@ class StrategyContractTests(unittest.TestCase):
                 elif mutation == "return": rows[index]["returns"] = "Wrong"
                 elif mutation == "status": rows[index]["status_semantics"] = "Wrong"
                 elif mutation == "owner": rows[index]["owner_entrypoint_id"] = "Wrong"
-                else: rows[index]["authority_ref"] = ["RSI_MTF_DRL_PM_THEORY_ADDENDUM_v0_2_2.md:L0-L0"]
+                else: rows[index]["authority_ref"] = ["archive/authority/RSI_MTF_DRL_PM_THEORY_ADDENDUM_v0_2_2.md:L0-L0"]
                 if candidate != self.value:
                     self.expect_reject(candidate)
         self.assertGreater(source_line_count, 1033)

@@ -66,7 +66,7 @@ def build_v311_successor_user_approval_receipt_v2(
         or set(theory_addendum_binding)
         != {"path", "version", "review_status", "physical_sha256"}
         or theory_addendum_binding.get("path")
-        != "CURRENT_RESEARCH_THEORY_v3_1_1_SUCCESSOR.md"
+        != "theory/history/RESEARCH_THEORY_v3_1_1_SUCCESSOR.md"
         or theory_addendum_binding.get("version") != "3.1.1"
         or theory_addendum_binding.get("review_status")
         != "FROZEN_APPROVED_SUCCESSOR"

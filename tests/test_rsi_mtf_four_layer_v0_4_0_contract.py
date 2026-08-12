@@ -16,7 +16,7 @@ import unittest
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-THEORY_PATH = PROJECT_ROOT / "RSI_MTF_FOUR_LAYER_THEORY_CHALLENGER_v0_4_0.md"
+THEORY_PATH = PROJECT_ROOT / "theory/history/RSI_MTF_FOUR_LAYER_THEORY_CHALLENGER_v0_4_0.md"
 METHOD_PATH = PROJECT_ROOT / "config" / "rsi_mtf_four_layer.method_contract.v0_4_0.json"
 REGISTRY_PATH = PROJECT_ROOT / "config" / "rsi_mtf_four_layer.hypothesis_registry.v0_4_0.json"
 SYNTHETIC_PATH = PROJECT_ROOT / "config" / "rsi_mtf_four_layer.synthetic_measurement_contract.v0_4_0.json"

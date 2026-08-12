@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from contextlib import ExitStack
 import inspect
 from pathlib import Path
+import shutil
 import tempfile
 import threading
 import unittest
@@ -515,6 +517,72 @@ def _temporal_agent_mocks(*, entry_kind: str) -> dict:
 
 
 class V32TargetWakeCompositionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls._real_template_temp: tempfile.TemporaryDirectory[str] | None = None
+        cls._real_template: dict | None = None
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._real_template_temp is not None:
+            cls._real_template_temp.cleanup()
+        super().tearDownClass()
+
+    @classmethod
+    def _prepare_real_request(
+        cls,
+        *,
+        project: Path,
+        permit_decision_at: str = "2026-08-07T00:15:00Z",
+        use_non_owning_request_binding: bool = False,
+    ) -> dict:
+        if (
+            permit_decision_at != "2026-08-07T00:15:00Z"
+            or use_non_owning_request_binding
+        ):
+            return _prepare_real_proposal_request(
+                project=project,
+                permit_decision_at=permit_decision_at,
+                use_non_owning_request_binding=use_non_owning_request_binding,
+            )
+
+        if cls._real_template is None:
+            cls._real_template_temp = tempfile.TemporaryDirectory()
+            cls._real_template = _prepare_real_proposal_request(
+                project=Path(cls._real_template_temp.name)
+            )
+        template = cls._real_template
+        run_id = str(template["run_id"])
+        run_root = (
+            project / ".runtime" / "theory-paper-v32" / "runs" / run_id
+        )
+        run_root.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(template["run_root"], run_root)
+        prepared = {
+            key: deepcopy(template[key])
+            for key in (
+                "fixture",
+                "context",
+                "run_id",
+                "dynamic_checkpoint",
+                "opened",
+                "permit",
+                "queued",
+                "owning_binding",
+            )
+        }
+        prepared.update(
+            {
+                "run_root": run_root,
+                "dynamic_store": LocalV32DynamicStore(run_root),
+                "outcome_store": LocalV32OutcomeTickStore(run_root),
+                "supervisor_store": LocalV32TickSupervisorStore(run_root),
+                "mailbox": LocalV32CurrentRootAgentMailbox(run_root),
+            }
+        )
+        return prepared
+
     def _assert_temporal_agent_failure(
         self,
         *,
@@ -935,7 +1003,7 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
     def test_target_claim_integrates_real_supervisor_outcome_and_mailbox(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             project = Path(temporary)
-            prepared = _prepare_real_proposal_request(project=project)
+            prepared = self._prepare_real_request(project=project)
             run_id = prepared["run_id"]
             with (
                 mock.patch.object(
@@ -995,7 +1063,7 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
     ) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             project = Path(temporary)
-            prepared = _prepare_real_proposal_request(project=project)
+            prepared = self._prepare_real_request(project=project)
             run_id = prepared["run_id"]
             replay = _fake_replay(prepared["run_root"], run_id)
             with (
@@ -1072,7 +1140,7 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
     ) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             project = Path(temporary)
-            prepared = _prepare_real_proposal_request(project=project)
+            prepared = self._prepare_real_request(project=project)
             run_id = prepared["run_id"]
             replay = _fake_replay(prepared["run_root"], run_id)
             with (
@@ -1281,7 +1349,7 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
     def test_target_delivery_response_loss_replays_first_delivery_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             project = Path(temporary)
-            prepared = _prepare_real_proposal_request(project=project)
+            prepared = self._prepare_real_request(project=project)
             run_id = prepared["run_id"]
             replay = _fake_replay(prepared["run_root"], run_id)
             with (
@@ -1385,7 +1453,7 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
         for crash_kind in ("DELIVERY_ONLY", "DELIVERY_AND_RECEIPT"):
             with self.subTest(crash_kind=crash_kind), tempfile.TemporaryDirectory() as temporary:
                 project = Path(temporary)
-                prepared = _prepare_real_proposal_request(project=project)
+                prepared = self._prepare_real_request(project=project)
                 run_id = prepared["run_id"]
                 replay = _fake_replay(prepared["run_root"], run_id)
                 with (
@@ -1544,7 +1612,7 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
     def test_real_claim_rejects_packet_decision_stale_to_active_permit(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             project = Path(temporary)
-            prepared = _prepare_real_proposal_request(
+            prepared = self._prepare_real_request(
                 project=project,
                 permit_decision_at="2026-08-07T00:14:59Z",
             )
@@ -1578,7 +1646,7 @@ class V32TargetWakeCompositionTests(unittest.TestCase):
     def test_real_claim_rejects_non_owning_dynamic_input_binding(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             project = Path(temporary)
-            prepared = _prepare_real_proposal_request(
+            prepared = self._prepare_real_request(
                 project=project,
                 use_non_owning_request_binding=True,
             )

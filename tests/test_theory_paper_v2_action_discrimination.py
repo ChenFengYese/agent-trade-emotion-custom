@@ -49,10 +49,10 @@ CONFIG = ROOT / "config" / "theory_agent_v2.action_discrimination_e0a.v1.json"
 CONFIG_V11 = (
     ROOT / "config" / "theory_agent_v2.action_discrimination_e0a.v1_1.json"
 )
-DESIGN = ROOT / "THEORY_AGENT_V2_ACTION_DISCRIMINATION_EXPERIMENT_v0_1.md"
+DESIGN = ROOT / "archive/experiments/THEORY_AGENT_V2_ACTION_DISCRIMINATION_EXPERIMENT_v0_1.md"
 TRANSPORT_ADDENDUM = (
     ROOT
-    / "THEORY_AGENT_V2_ACTION_DISCRIMINATION_TRANSPORT_ADDENDUM_v0_1.md"
+    / "archive/experiments/THEORY_AGENT_V2_ACTION_DISCRIMINATION_TRANSPORT_ADDENDUM_v0_1.md"
 )
 
 

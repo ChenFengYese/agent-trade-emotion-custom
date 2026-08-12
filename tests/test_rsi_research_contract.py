@@ -25,7 +25,7 @@ class RsiResearchContractTests(unittest.TestCase):
     def _load_raw(self, raw):
         with tempfile.TemporaryDirectory() as directory:
             workspace = Path(directory)
-            core = workspace / "CORE_TRADING_THEORY.md"
+            core = workspace / "archive/authority/CORE_TRADING_THEORY_v2_1.md"
             validator = workspace / "trade_system/rsi_research_contract.py"
             validator.parent.mkdir(parents=True)
             shutil.copyfile(ARCHIVED_CORE, core)

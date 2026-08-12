@@ -20,7 +20,7 @@ genesis contract in that order. Stop if any digest or required input is absent.
 
 ## 4. Canonical locations
 
-- requirements: `requirements/2026-07-30-theory-paper-practice.md`
+- requirements: `requirements/history/2026-07-30-theory-paper-practice.md`
 - theory: `THEORY_AGENT_V2_IMPLEMENTATION_CONTRACT_v1_0.md`
 - schemas: `agent-cluster/contracts/`
 - cluster: `agent-cluster/manifests/cluster-manifest.v1.json`
@@ -86,4 +86,3 @@ accepted authority artifact.
 Application coordination is the only place that may prepare a requirements
 change. UnitOfWork is the only accepted-state writer. Worker roles never edit
 requirements, state, authority, schemas, manifests or repository files.
-

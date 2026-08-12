@@ -40,8 +40,8 @@ _IMPLEMENTATION_PATHS = (
     "trade_system/theory_paper_v2/infrastructure/native_market_pilot_store.py",
     "trade_system/theory_paper_v2/infrastructure/fresh_market/okx_public.py",
     "trade_system/theory_paper_v2/presentation/native_market_pilot_cli.py",
-    "CORE_TRADING_THEORY_v2_1.md",
-    "MARKET_SENTIMENT_ORDINAL_STANDARD_v1_2.md",
+    "archive/authority/CORE_TRADING_THEORY_v2_1.md",
+    "theory/history/MARKET_SENTIMENT_ORDINAL_STANDARD_v1_2.md",
 )
 
 

@@ -1,0 +1,682 @@
+# V3.3.2 最小系统开发计划
+
+版本：`v3.3.2-system-plan-review-candidate.2`
+
+负责人：`V3.3.2 integrator / root`
+
+日期：`2026-08-13`
+
+状态：`FEASIBILITY_PREFLIGHT_PARTIAL_PASS / NOT_IMPLEMENTED / NO_PAPER_RUN_AUTHORITY`
+
+## 1. 结论与边界
+
+V3.3.2 的最短可靠开发路线不是继续扩建本目录现有的外置采集原型，而是把其中可复用的来源合同和 adapter 接入现有四层 `market_cycle` 主路，再在同一主路增加独立资产数据、交易 Agent 注意力、纸面账户/订单/成交和只读工作台。`CycleService`、Repository、raw store、CLI 中心和事件基础设施均不得复制第二套。
+
+本计划定义后续开发顺序、合同、检验门和退出路线。经用户批准，已在本目录的 ignored `runtime/feasibility/` 中完成一次公开、无需账户的隔离数据预检与离线系统验证；它没有接入主 runtime，也没有启动 paper/testnet/live、访问账户/凭据、发送订单或使用资金。
+
+当前并发边界：V3.3.1 的 R4 真实实验仍由 Primary 管理。本计划不修改、停止、读取或接管 R4，也不修改其 `requirements`、工作区路由、当前蓝图、运行目录、理论 loader、controller 或 Repository。任何共享运行代码的实施，必须等待 R4 形成耐久 handoff 且 Primary 明确释放对应路径。
+
+文档 owner 分工固定为：
+
+- 市场知识、假说、动态交易、动态仓位与评价语义：[`theory/versions/v3.3.2/`](../../../theory/versions/v3.3.2/)；
+- 系统架构与 owner 边界：[`design/CURRENT_BLUEPRINT.md`](../../../design/CURRENT_BLUEPRINT.md)；
+- 本文：V3.3.2 的最小开发顺序、合同落地、数据源准入、测试门、迁移与回滚；
+- V3.3.1 与 R4：保持独立身份和只读边界。
+
+## 2. 最终交付与非目标
+
+### 2.1 三阶段完成后应具备
+
+1. HYPE 与 SNDK/SNDKx 使用经过来源发现、产品身份校验和 PIT 准入的数据 profile；
+2. 每个资产由独立逻辑交易 Agent 负责，市场解释、动作、仓位和注意力均不串线；
+3. 一个监控 Goal 只登记、批准、派发、恢复和汇总，不判断市场；
+4. 两个隔离纸面子账户拥有可对账的现金、保证金、仓位、订单、成交、费用和 P&L；
+5. 支持 `MARKET`、`LIMIT`、`STOP_LOSS`、`TAKE_PROFIT`、`REDUCE`、`LIMIT_REDUCE`、`CANCEL`；
+6. raw、数据切片、Agent 原文、注意力请求、纸面命令、订单、成交、账户版本、Outcome 和 Review 可沿时间线重建；
+7. 只读工作台清楚展示当前值、时钟、来源、覆盖、`UNKNOWN`、Agent 状态、仓位和交易历史；
+8. 市场、动作、仓位、执行、注意力和 runtime 分开评价，不能用总收益覆盖根因。
+
+### 2.2 明确不做
+
+- 不把确定性系统做成市场信号 selector、唤醒判断者或组合经理；
+- 不建设通用 Agent 平台、动态插件 SDK、消息总线、第二套 Repository 或第二套 raw store；
+- 不一次接完已登记的 70 个来源；
+- 不在首版建设共享资本竞争、复杂组合优化或八个资产并发；
+- 不用 K 线触价冒充真实 fill，不用 paper fill 冒充真实成交；
+- 不使用私有账户、付费行情、API key、钱包签名、testnet 或 live；
+- 不因一个来源失败而批量换域名、代理或绕过地区、许可、403 和付费边界；
+- 不以本地 PASS、接口可达或一次纸面收益声称预测优势、盈利能力或生产可用。
+
+## 3. 当前实际能力与差距
+
+| 范围 | 当前已存在 | 尚未实现 |
+|---|---|---|
+| V3.3.1 主路 | 五工件、`MarketDataPort`、`InputSnapshot`、`FileRawCaptureStore`、Repository/CAS、时钟、controller revision、earliest event、wake ACK、恢复和 Agent 原文封存 | V3.3.2 theory identity、双资产并发、Agent 自主 attention、paper runtime |
+| V3.3.2 外置数据原型 | 70 个来源合同；53 个无账号请求可构造；HTTP/WSS/人工文件；raw-first、SHA-256、脱敏、显式 `UNKNOWN/PROHIBITED/UNOBSERVABLE`；诊断 CLI；20/20 owning tests 通过 | 没有接入主 `MarketDataPort/InputSnapshot`，没有资产 profile、data cursor、共享宏观引用或 source admission |
+| 数据覆盖 | HYPE 与 OKX SNDK 永续各 9 类公开 HTTP raw 已封存并通过哈希审计；Backed、Bybit、Kraken 三份 SNDKx 身份发现 raw 已封存 | 只到 `LIVE_PREFLIGHT_OBSERVED`；没有强语义 `PROFILE_ADMITTED`、连续流或历史完整性证据 |
+| Agent/runtime | 同一活跃任务树内的秒级 WakeRequest→follow-up 恢复探针已通过 | 长期 Goal 定时、完全 idle 后外部唤醒、跨进程恢复、双资产请求并发和恰好一次派发未验证 |
+| 交易/账户 | 理论已定义动作、仓位、transition、execution intent 和评价语义 | paper command、订单状态、fill、账户版本、对账、费用、P&L、日志和 UI 均未实现 |
+
+已确认的实现问题必须在开发前列入回归门：
+
+1. 外置原型的默认 OKX builder 隐式使用 `BTC-USDT-SWAP`，没有 HYPE/SNDK profile；
+2. `ExternalDataService` 对所有 `okx.*` 要求 `provider_code`，但 WSS summarizer 不产生该字段；成功 101 + data frame 的 fixture 已确定复现 `OKX_PROVIDER_CODE:None` 误判；
+3. 外置原型自带 HTTP/WSS transport、raw store 和 CLI，继续扩建会形成第二套运行中心；
+4. SNDK 当前代码只有可选股票日线代理；预检虽发现 OKX `SNDK-USDT-SWAP` 与 Kraken `SNDKx/USD`，但两者产品语义不同，尚无正股、SNDKx、venue derivative、session、multiplier 和 basis 的统一强身份合同；
+5. 主 runtime 仍绑定 V3.3.1，当前不能为 V3.3.2 原地改写；
+6. `okx.candles_15m` 的两份目标资产 raw 均含 1 条 `confirm=0` 与 99 条 `confirm=1`，但 catalog 将其称为 closed candles，normalizer 也没有闭合/cutoff admission；
+7. WSS catalog 声称 sequence-checked，但当前没有 `seqId/prevSeqId/checksum/gap` 状态机；
+8. `verify-store` 将缺少 `observation.json` 的 raw-only crash window 仍计为 valid，尚未区分 raw 完整性与 collect 完成性；
+9. CLI 没有正式 replay 命令，当前只在验证脚本中证明 9 份 HYPE raw 的重复解析结果一致。
+
+### 3.1 本轮隔离可行性证据
+
+结构化入口：[`runtime/feasibility/manifest.json`](./runtime/feasibility/manifest.json)。该目录被 `.gitignore` 排除，只承载本机验证工件，不进入 V3.3.1/R4。
+
+| 对象 | 实际结果 | 当前判定 |
+|---|---|---|
+| 离线原型 | 20/20 owning tests PASS；raw→observation→SHA audit 可运行；9 份 HYPE raw 重复解析一致 | `FIXTURE/LOCAL_FEASIBLE`，不等于主系统已接通 |
+| HYPE OKX SWAP | instrument、mark、15m candles、book、trades、OI、funding、taker volume、long/short 共 9/9 `OBSERVED_RAW`；产品 `state=live` | `LIVE_PREFLIGHT_OBSERVED`，尚未 `PROFILE_ADMITTED` |
+| HYPE WSS | 一次有限 order-book stream 连接失败，失败 raw 与 observation 已封存 | `SOURCE_UNAVAILABLE_AT_PROBE`，不阻塞 HTTP 竖切 |
+| OKX SNDK SWAP | 同样 9/9 HTTP raw；发现 `SNDK-USDT-SWAP` 为 live、linear、USDT settled、`ctVal=1 SNDK` | venue derivative 可达，但与 SNDKx/正股关系尚未闭合 |
+| Backed SNDKx | API 唯一确认 `SNDKx / CH1500008748 → SNDK / US80004C2008` | 产品身份可取，响应缺业务 as-of，必须用 receipt/HTTP Date |
+| Bybit SNDKUSDT Spot | `retCode=0` 但 instrument list 为空 | 捕获时点 `NOT_ADMITTED_CURRENT_TRADING_INSTRUMENT` |
+| Kraken SNDKx | 发现 online `SNDKx/USD`、`aclass_base=tokenized_asset`、international venue | instrument identity 可取；不是 SNDKUSDT，行情尚未预检 |
+| 主系统 | 原型中没有 `MarketDataPort/InputSnapshot` consumer，也没有 paper ledger/runtime | `NOT_IMPLEMENTED` |
+
+### 3.2 相对 V3.3.1 的数据变化
+
+| 项目 | V3.3.1 当前实现 | V3.3.2 计划 |
+|---|---|---|
+| 资产与 venue | 单一 OKX profile，运行绑定 BTC/OKX | HYPE 与 SNDK/SNDKx 独立强身份 profile，多 venue 只作分离传感器或备源 |
+| 可选 REST | 20 档订单簿、100 笔近期成交、OI、10 条 funding history | 在保留 baseline 的前提下，增加产品发现、成交/K线、BBO/L2、mark/index、OI/funding、跨场所差异、产品/公司事件及显式覆盖 |
+| 尚未取得 | order-book stream、liquidation stream、taker volume、long-short ratio 被列为 deferred `UNKNOWN` | 每项经独立来源准入；无覆盖仍为 `UNKNOWN`，不因来源数量增加而填零 |
+| 身份语义 | `instrument_id + venue` 为主 | venue、market type、base/quote/settle、underlying、tokenized product、session、multiplier 全绑定 |
+| 时间与连续性 | 一次 cycle snapshot | raw/PIT slice、data cursor、WS session/sequence/gap、共享宏观版本与资产增量 |
+| 来源范围 | 单一 OKX 公开数据 | HYPE 使用 OKX 主源、Bybit 备源、Hyperliquid 原生传感器；SNDK 使用 Backed/xStocks、动态发现的 venue pair、SEC/IR |
+
+该变化不是把所有来源堆进一次输入。系统 baseline 仍只把产品身份、来源时间、核心价格和 Outcome 价格视为不可缺；其他增强数据逐项降级，不让可选来源失败阻断核心链。
+
+## 4. 唯一目标架构与模块 owner
+
+```mermaid
+flowchart TB
+    P["Presentation\nCLI / JSON / local read-only workbench"]
+    A["Application\nasset profile · Agent session · attention · paper use cases · evaluation"]
+    D["Domain\ninstrument · data slice · attention · order/fill/account contracts"]
+    I["Infrastructure\nofficial source adapters · raw store · repositories · clock · Agent dispatch"]
+
+    P --> A
+    A --> D
+    A --> I
+    I --> A
+
+    SRC["Official public sources"] --> I
+    I --> RAW["One raw/PIT store"]
+    I --> LEDGER["Append-only attention + paper ledger"]
+    A --> TEXT["Sealed Agent original text"]
+    RAW --> P
+    LEDGER --> P
+    TEXT --> P
+```
+
+### 4.1 计划模块
+
+模块名表示职责，不要求一次创建所有文件。实施时必须留在现有四层目录，不在 `v3.3.2/` 下复制核心 runtime。
+
+| 层 | 计划模块 | 唯一职责 / 数据 owner | 输入 | 输出 | 独立替身 |
+|---|---|---|---|---|---|
+| Presentation | V3.3.2 workbench | 参数与只读投影，不写业务事实 | query、cursor | JSON/CLI/本地页 | fake application facade |
+| Application | AssetDataProfileService | 对一个资产 profile 组织采集、准入和切片 | profile、cutoff | `AssetDataSlice` | fake catalog/transport |
+| Application | TradingAgentSession | 给单资产 Agent 组装连续上下文并封存原文 | wake packet、data delta | decision refs | scripted Agent port |
+| Application | AttentionService | 请求登记、审批、到期派发、恢复；不判断市场 | Agent attention request | receipt/dispatch | fake clock/dispatcher |
+| Application | PaperTradingService | 处理纸面命令、订单观察、成交和对账 | paper command、market slice | ledger/account version | fake quotes/repository |
+| Application | EvaluationService | 生成十四维评价所需事实视图 | sealed artifacts、ledger | non-authoritative measures | fixed fixtures |
+| Domain | InstrumentIdentity | 产品、venue、underlying、quote/settle 和 session 身份 | provider metadata | immutable identity | pure fixture |
+| Domain | Data contracts | raw ref、source health、slice、cursor、shared context | normalized facts | immutable value objects | pure fixtures |
+| Domain | Attention contracts | logical Agent、request、receipt、dispatch、resume state | Agent original intent | durable state | pure state machine |
+| Domain | Paper contracts | subaccount、command、order、fill、position、cost、reconcile | Agent command + market fact | state transition | pure state machine |
+| Infrastructure | Source adapters | 官方来源的白名单请求、严格解析和 claim ceiling | source contract | raw capture + bounded facts | recorded bytes |
+| Infrastructure | Raw/PIT adapter | 复用唯一 `FileRawCaptureStore`，先 raw 后语义 | response bytes | verified raw ref | temp store |
+| Infrastructure | Attention repository | request/dispatch/CAS/恢复 | attention transition | append-only facts | temp repository |
+| Infrastructure | Paper ledger | command/order/fill/account CAS 与重放 | paper transition | append-only facts | temp repository |
+| Infrastructure | Clock/Agent dispatch | 到达 Agent 自选时间、调用/恢复物理 task | due request | dispatch/ACK | fake clock/dispatcher |
+
+### 4.2 不可侵犯的 owner 规则
+
+- 交易 Agent：市场认知、竞争假说、动作、目标仓位、执行意图、注意力时间和 Review；
+- 监控 Agent：运行准入、登记、并发资源、到期派发、恢复和汇总；
+- 确定性系统：数据、PIT、时钟、耐久状态、纸面订单机械观察、账务、对账和展示；
+- UI：只读投影；
+- 任何索引、解析或系统评分都不能改写 Agent 原文或替 Agent 选方向、仓位、时间。
+
+逻辑状态变化通过直接应用合同和 append-only journal 表达，不新增通用事件总线。
+
+## 5. 最小合同集
+
+### 5.1 数据与身份
+
+`InstrumentIdentityV1`：
+
+```text
+instrument_key
+venue / market_type / venue_symbol
+base_asset / quote_asset / settle_asset
+underlying_identity / product_identity
+contract_semantics / quantity_basis
+session_semantics / status
+discovered_at / effective_at / source_ref
+```
+
+`SourceContractV1`：
+
+```text
+source_id / provider / dataset / transport
+access_mode / official_endpoint / terms_ref
+instrument_scope / cadence / history_window
+event_time_semantics / publish_time_semantics
+claim_ceiling / required_parameters
+rate_limit_policy / retry_policy
+```
+
+`CaptureRefV1`：
+
+```text
+capture_id / source_id / request_binding
+request_started_at / response_received_at / captured_at
+raw_path / raw_size_bytes / raw_sha256
+parser_version / source_health / failure_reason
+```
+
+`AssetDataSliceV1`：
+
+```text
+asset_profile_id / instrument_identity_ref
+cutoff / slice_start / slice_end / data_cursor
+core_price_and_time / observations / shared_context_ref
+source_health / coverage / staleness / typed_unknowns
+raw_refs / sealed_at
+```
+
+每个 observation 必须携带 `venue`、`market_type`、`population`、`window`、单位和 claim ceiling。`trade_count`、`order_count`、地址数和自然人成交人数永远是不同字段。
+
+### 5.2 Agent 连续性与注意力
+
+`AgentRegistryV1`：
+
+```text
+logical_agent_id / symbol_scope / generation
+physical_task_ref / status / revision
+last_decision_ref / last_attention_ref / last_ack_at
+```
+
+`AttentionRequestV1`：
+
+```text
+request_id / logical_agent_id / generation / symbol
+mode = CONTINUE_NOW | WAKE_AFTER | RELEASE | OTHER
+issued_at / continue_until OR earliest_wake_at
+latest_useful_at / reason_summary / requested_focus
+hypothesis_or_episode_ref / account_and_order_ref
+data_cursor / supersedes
+```
+
+`WakeReceiptV1`：
+
+```text
+request_id
+decision = APPROVED | DEFERRED | REJECTED | EXPIRED
+decided_at / scheduled_wake_at / runtime_reason / dispatch_ref
+```
+
+`WakePacketV1` 至少包含请求与 receipt、同一逻辑身份、最近 Agent 原文、cursor 后市场增量、纸面账户/仓位/订单、缺席期间成交/保护事件、共享宏观版本和 typed `UNKNOWN`。
+
+约束：一个逻辑 Agent 同时最多一个有效未来请求；替换必须显式 `supersedes`；派发前先落盘；旧请求不得重复或过期后执行；物理 task 丢失时使用 `generation+1` 和 ResumeCapsule，不从聊天记忆猜测。
+
+### 5.3 纸面交易与账户
+
+`PaperCommandV1`：
+
+```text
+command_id / logical_agent_id / agent_decision_ref
+subaccount_id / expected_account_version
+instrument_key / command_type / side / quantity
+price_or_trigger / time_in_force / expiry
+reduce_only / role_or_tranche_ref / submitted_at
+```
+
+`OrderTruthV1`：
+
+```text
+paper_order_id / command_id / state
+NEW | OPEN | PARTIALLY_FILLED | FILLED | CANCELED | REJECTED | EXPIRED | UNRESOLVED
+ordered_qty / filled_qty / remaining_qty
+trigger_state / created_at / updated_at / market_refs
+```
+
+`FillEventV1`：
+
+```text
+fill_id / paper_order_id / event_at / observed_at
+side / quantity / price
+fee / spread_component / impact_component
+funding_or_borrow_component / model_version
+market_ref / confidence_state
+```
+
+`PaperAccountVersionV1`：
+
+```text
+subaccount_id / revision / cash / reserved_cash / margin
+positions / open_orders / realized_pnl / unrealized_pnl
+fees_and_funding / equity / drawdown
+last_ledger_event / reconciled_at
+```
+
+所有命令按 `command_id + expected_account_version` 幂等处理。余额、仓位、订单和成交只有 paper ledger 拥有；Agent 拥有目标敞口，二者必须通过 reconcile 明确比较，不能互相冒充。
+
+## 6. 数据来源与准入设计
+
+### 6.1 数据族优先级
+
+| 级别 | 数据族 | 首阶段处理 |
+|---|---|---|
+| Core | 产品身份、来源时间、核心价格、Outcome 价格口径 | 缺失则该资产不能产生新的 paper action |
+| A0 | 闭合 K 线、volume/notional/trade count | 实际可得时准入；缺失使分析降级但不阻断 baseline |
+| A1 | 逐笔、BBO/L2、spread、order-flow proxy、OI、funding、mark/index | 实际可得时准入；独立缺失为 `UNKNOWN` |
+| B | 多空比、taker ratio、liquidation、cross-venue basis、历史深度 | 不阻断 core；必须保留统计总体与覆盖上限 |
+| Event | 宏观、公司公告、SEC、产品公告、事件日历、新闻发现 | 保存首次可见时间和原始版本；宏观只存一份共享引用 |
+| Proxy | social/search/on-chain/holder/filing proxy | 只作为有限代理，不转写成人群真值或机构意图 |
+| Unobservable | 唯一成交人数、自然人/机构身份、完整人群分布、主体真实意图、全市场完整清算 | `UNOBSERVABLE/UNKNOWN`，可保留为 Agent 假说但不是事实 |
+
+来源状态统一为：
+
+```text
+REGISTERED_UNVERIFIED
+→ FIXTURE_VERIFIED
+→ LIVE_PREFLIGHT_OBSERVED
+→ PROFILE_ADMITTED
+
+or FAILED / AUTH_REQUIRED / UNOBSERVABLE / NOT_APPLICABLE
+```
+
+“官方文档存在”“请求可构造”“HTTP 成功”“取得 raw”“进入资产 profile”是五个不同状态。只有 `PROFILE_ADMITTED` 的 observation 可进入 Agent 当轮输入。
+
+### 6.2 HYPE profile
+
+HYPE 使用强产品身份，不接受裸 `HYPEUSDT` 作为权威 ID：
+
+| 角色 | 内部键 | 来源与用途 |
+|---|---|---|
+| 主现货 | `OKX:SPOT:HYPE-USDT` | HYPE/USDT 现货价格、K 线、成交和 L2 |
+| 主永续 | `OKX:SWAP:HYPE-USDT-SWAP` | USDT 结算永续、mark/index、OI、funding、成交和 L2 |
+| 独立备源 | `BYBIT:SPOT:HYPEUSDT` / `BYBIT:LINEAR:HYPEUSDT` | 同产品独立核对；Bybit linear 可补充公开清算代理 |
+| 原生传感器 | `HL:SPOT:@107` | Hyperliquid 原生 HYPE/USDC；不是 HYPEUSDT failover |
+| 原生传感器 | `HL:PERP:HYPE` | Hyperliquid HYPE-USD 永续；独立 venue/product |
+
+实施时先从 provider instrument/meta endpoint 动态发现当前状态、tick、lot、quote/settle、funding interval 和可交易状态，再允许行情进入 profile。上市公告只证明历史，不替代当前发现。
+
+本轮已实际发现 OKX `HYPE-USDT` Spot 与 `HYPE-USDT-SWAP` 均为 live；持久 raw 竖切覆盖 SWAP 的 9 个代表性 HTTP 数据族。当前 catalog 只接受 `*-USDT-SWAP`，不能构造 Spot，且没有 ticker/current-funding source；这三项应按消费者需要补充，不因端点存在而全部默认进入 Agent 输入。
+
+两份目标资产 15m raw 的最新一行均为 `confirm=0`。因此“请求 history-candles 成功”不等于“已取得闭合 K 线”，准入必须先按 cutoff 过滤 `confirm=1`，再独立标记未闭合 bar。OI 的 contract、coin 与 USD 字段也必须保留单位，不能直接相加或混称仓位人数。
+
+Phase 1 主闭环只要求 OKX 的官方公开数据：产品元数据、服务器时间、闭合 1m/15m K 线、成交、公共 L2、mark、index、OI 和 funding。Bybit 与 Hyperliquid 分开存储，可计算差异但不得合并成交量、盘口、OI 或清算量称为单一市场事实。
+
+需明确保留：OKX 历史深度对 HYPE 的真实起止与缺口率、多空统计对 HYPE 的实际覆盖、公开清算完整度、真实成交人数和开平仓属性均尚未验证。
+
+官方合同入口：
+
+- [OKX API](https://www.okx.com/docs-v5/en/)；
+- [Bybit instruments](https://bybit-exchange.github.io/docs/v5/market/instrument)、[order book](https://bybit-exchange.github.io/docs/v5/market/orderbook)、[all liquidation](https://bybit-exchange.github.io/docs/v5/websocket/public/all-liquidation)；
+- [Hyperliquid info endpoint](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint)、[WebSocket subscriptions](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions)。
+
+### 6.3 SNDK/SNDKx profile
+
+SNDK 必须拆成四层：
+
+| 层 | 规范身份 | owner |
+|---|---|---|
+| Underlying | Sandisk common stock；`SNDK`；ISIN `US80004C2008`；CIK `0002023554` | SEC / Sandisk IR |
+| Tokenized product | Sandisk Corporation xStock；`SNDKx`；ISIN `CH1500008748` | Backed/xStocks |
+| Venue spot instrument | provider instrument API 返回的精确 spot pair | 本轮发现 Kraken `SNDKx/USD` |
+| Venue derivative | OKX `SNDK-USDT-SWAP` | 本轮发现为 live linear USDT-settled swap；与 SNDKx 的法律/指数关系仍未闭合 |
+| Other derivative | 任意其他永续、期货或同名产品 | 独立 instrument，不与 spot 合并 |
+
+`SNDKUSDT` 只是用户友好 alias。它现在至少可能指 OKX 的 `SNDK-USDT-SWAP`，也可能被误解为并不存在于本轮 Bybit 发现结果中的 SNDKx/USDT Spot。未绑定 venue + market type 时必须返回 `AMBIGUOUS_ALIAS`，禁止按命名习惯硬编码 `SNDKXUSDT` 或把网页价格当交易所产品。
+
+推荐来源顺序：
+
+1. [Backed SNDKx 产品页](https://assets.backed.fi/products/sandisk-corporation-xstock)和 [xStocks public API](https://docs.xstocks.fi/developers/quickstart)：本轮 raw 已确认 `SNDKx / CH1500008748 → SNDK / US80004C2008`；后续再准入部署、停牌、multiplier 和公司行动；
+2. OKX `SNDK-USDT-SWAP`：本轮 9 类 HTTP raw 均可取，适合作为独立衍生品 profile；在指数/underlying 合同闭合前不得标为 SNDKx Spot；
+3. Kraken `SNDKx/USD`：本轮 instrument discovery 为 online、tokenized_asset、international venue；它是候选 SNDKx Spot 主流，但行情端点尚未预检，也不是 USDT quote；
+4. Bybit `SNDKUSDT` Spot：本轮 `retCode=0`、instrument list 为空；后续只允许低频重新发现，不得在身份前置失败后制造 ticker/K线/成交的伪空序列；
+5. [SEC EDGAR Sandisk](https://www.sec.gov/edgar/browse/?CIK=0002023554)和 [Sandisk IR](https://investor.sandisk.com/)：filings、财报、公司公告和事件；本轮 SEC Company Facts 连接受阻仍为 `UNKNOWN_TRANSPORT_BLOCKED`；
+6. 正股实时 BBO、逐笔、完整成交量和订单簿在无许可/账户条件下保持 `UNKNOWN`，不得用网页历史、昨收或 issuer cached quote 冒充实时行情。
+
+Phase 1 应把 `OKX:SNDK-USDT-SWAP`、`KRAKEN:SNDKx/USD` 与 underlying `SNDK` 建成相互引用但绝不合并的三个身份节点。前者可提供杠杆与微观结构数据，后者可提供 tokenized spot 价格，正股提供基本面/公司事件；任何跨节点 basis 仍需同时通过时间、单位、quote currency 与 multiplier 门。
+
+数量必须声明 `raw_token`、`scaled_xstock` 或 `underlying_share_equivalent`。multiplier 必须带生效时间和来源；不同链的 multiplier 实现不同，禁止重复或遗漏换算。
+
+只有以下三条腿同时新鲜、单位和事件时间可比较时才计算 basis：
+
+```text
+token_mid_usd = token_mid_quote × quote_to_usd_mid
+basis_bps = 10,000 × (normalized_token_price_usd / underlying_reference_usd - 1)
+```
+
+缺少 USDT/USD 或正股实时 reference 时只能记 `gap_to_last_underlying_reference` 与 `reference_quality=PRIOR_CLOSE|ISSUER_CACHED|STALE`，不得称为实时 basis、套利空间或可执行价差。
+
+SNDKx spot 的 funding、OI 和永续多空账户比为 `NOT_APPLICABLE`；只有未来独立发现衍生品时才建立新 instrument。成交人数、散户/机构人数和受益所有人分布为 `UNOBSERVABLE`。
+
+### 6.4 raw、PIT 与流式连续性
+
+所有 source message 至少保留：
+
+```text
+source_id / venue / market_type / instrument_id
+endpoint_or_topic / request_or_subscription_params
+source_event_at / source_publish_at
+available_at / captured_at
+connection_session_id / sequence / snapshot_or_delta
+raw_path / raw_size_bytes / raw_sha256
+parser_version / unit / timezone
+parse_status / gap_status / source_health
+```
+
+规则：
+
+- raw 先于语义；解析失败仍封存原始响应和失败状态；
+- 闭合 K 线与未闭合 K 线分开；
+- snapshot/delta 有序重建，sequence gap 后废弃本地 book 并重新 snapshot；
+- 断线、重连、最后/首个 sequence 和补洞结果进入日志；
+- `NO_EVENT_OBSERVED` 不等于零，尤其适用于清算和新闻；
+- 前向本地切片是当前动态实验的权威历史；未验证的 provider 历史覆盖不得补写成完整；
+- 一个主源加一个事前认可备源；两者失败后停止，不批量换路线。
+
+Phase 1 的离线闭环不依赖 WebSocket；持续前向 paper 之前，目标资产流必须单独通过有限流式准入。当前主机曾出现 WSS 连接失败，因此失败应保持 `SOURCE_UNAVAILABLE`，不能扩大为绕过工程。
+
+## 7. 纸面撮合、成本和账务规则
+
+纸面系统是可审计的行为接口，不模拟完整交易生态。
+
+### 7.1 最小成交模型
+
+| 命令 | Phase 2 规则 |
+|---|---|
+| MARKET | 使用命令接受后第一份新鲜、同 instrument 的可执行 BBO；买用 ask、卖用 bid，再应用冻结费用/impact 版本。无合格 BBO 则 `UNRESOLVED_NO_QUOTE` |
+| LIMIT | 只有后续反向 BBO 明确穿越 limit，或可证明的成交路径满足预注册规则才 fill；仅 OHLC 触及为 `TOUCH_ONLY/UNRESOLVED_PATH` |
+| STOP_LOSS / TAKE_PROFIT | 达到触发条件后生成冻结的 market/limit 子行为；触发不等于保证成交价 |
+| REDUCE / LIMIT_REDUCE | 强制 `reduce_only`，不得反向开仓；数量超过当前仓位则拒绝或截到明确规则上限 |
+| CANCEL | 只取消未终态剩余量；与 fill 竞争时按事件时间和 ledger CAS 解析 |
+
+首版不猜 queue position。可见流动性不足以支持数量时，剩余量保持 open 或 `UNRESOLVED_LIQUIDITY`，不得假设全部成交。同一粗粒度 bar 同时触及 entry/stop/target 时采用事前冻结的保守规则或 `UNRESOLVED_PATH`，不得选择有利顺序。
+
+### 7.2 成本与产品语义
+
+成本分开记录：
+
+```text
+fee
+spread
+impact proxy
+slippage/gap
+funding
+borrow
+roll/corporate-action adjustment
+unfilled opportunity cost
+```
+
+- fee schedule、impact proxy 和 funding 规则带 `model_version` 与有效期；
+- 未校准 impact 不得称为真实 impact；
+- HYPE 永续按实际公开 funding 时间产生 paper funding；
+- SNDKx spot 的 funding 为 N/A，borrow/short availability 无账户时为 `UNKNOWN`；
+- reference touch、paper fill 和 actual fill 始终三分；
+- 账户每次转换后重算现金、占用、平均成本、已实现/未实现 P&L、费用、风险和净值，并从 append-only ledger 独立重放对账。
+
+## 8. Agent 连续运行与注意力 runtime
+
+交易 Agent 自己选择：
+
+- `CONTINUE_NOW`：近端仍值得连续观察；每轮必须绑定新 cursor 或声明无新事实，并有 `continue_until`；
+- `WAKE_AFTER`：登记最早时间和最晚有效时间；
+- `RELEASE`：释放高强度观察，但必须给有限复核窗；
+- `OTHER`：说明特殊安排。
+
+1–5 分钟和 5–10 分钟只作为 Agent 的大致表达，不写成系统市场阈值。系统不判断“是否接近形态”，只负责到达 Agent 已选时间。
+
+派发状态：
+
+```text
+PREPARED
+→ APPROVED
+→ WAITING
+→ DISPATCHED
+→ ACKNOWLEDGED
+→ COMPLETED
+
+or DEFERRED / REJECTED / EXPIRED / NEEDS_EXTERNAL_REACTIVATION
+```
+
+Goal 是持续目标容器，不是已证明的精确定时器。若监控 Goal 或应用不再 active，只保留耐久请求并报告 `NEEDS_EXTERNAL_REACTIVATION`；在外部恢复机制获得独立证据前，不宣称完全无人值守。
+
+运行评价必须区分：Agent 选时错误、监控审批延迟、系统派发延迟、物理 Agent 恢复失败和数据延迟。
+
+## 9. 结果驱动的调整政策
+
+前向纸面样本暴露不足时，一次只修改一个 owner，使用新合同/策略版本，不回填旧决策：
+
+| 观察 | 首要调整 owner | 优先检查 | 不应同时改动 |
+|---|---|---|---|
+| instrument、时间或数据错 | source/admission | 身份、PIT、staleness、gap、单位 | 市场理论和仓位政策 |
+| Agent 按时请求但恢复迟到 | attention/runtime | ledger、earliest due、dispatch、ACK、资源 | Agent 市场时间判断 |
+| 恢复及时但 Agent 过早/过晚 | Agent attention policy | event clock、复核窗、退出条件 | deterministic scheduler |
+| 路径正确但动作差 | Agent action policy | 合法动作比较、WAIT机会成本、激活条件 | 状态识别标签 |
+| 动作正确但风险过大/过小 | position policy | tranche、预算、delta、保护、reentry | fill 模型 |
+| 限价未成交或纸面收益过优 | paper execution model | BBO、穿越、流动性、fee/spread/impact | 市场方向理论 |
+| 状态/方向反复错误 | market cognition/hypothesis | 状态、证据关系、竞争假说、证伪 | runtime 与账务 |
+| P&L 对不上 | paper ledger/reconcile | command→order→fill→account 重放 | Agent 原文和评价标准 |
+
+修订优先级固定为：先真实性/PIT与账务，再 runtime/attention 传递，再 fill/成本，随后动作与仓位，最后才修订市场理论。否则无法判断收益变化来自能力还是基础设施误差。
+
+十四个评价维度分别保留：state、direction、path、level、timing、mechanism/actor、action、position、transition、reference execution、actual execution、risk、opportunity/churn、attention。当前 actual execution 始终 `NOT_APPLICABLE_NOT_AUTHORIZED`。
+
+## 10. 三阶段最小开发
+
+### 前置门：共享路径释放
+
+只有以下条件全部满足，才允许修改现有 `market_cycle` 共享代码：
+
+1. R4 完成或进入 Primary 明确允许的耐久 handoff；
+2. Primary 释放精确 `owned_paths`；
+3. V3.3.1 run 和理论 bytes 有当前不变性基线；
+4. V3.3.2 使用新的 implementation/run identity；
+5. 用户批准从“计划”进入“实现”。
+
+在此之前，只能审查和完善本计划，不通过旁路创建第二套系统。
+
+### Phase 1：目标资产数据准入竖切
+
+目标：用同一主 `MarketDataPort` 生成 HYPE 与 SNDK/SNDKx 的合法 `AssetDataSlice/InputSnapshot`，不接 Agent 和 paper。
+
+实施顺序：
+
+1. 冻结 `InstrumentIdentityV1`、`SourceContractV1`、`CaptureRefV1`、`AssetDataSliceV1`、`SharedContextRefV1`；
+2. 从本轮 sealed HYPE raw 建立严格 parser/admission：显式 instrument、`confirm=1`、cutoff、event/receipt time、freshness、contract/coin/USD 单位与 typed `UNKNOWN`；
+3. 给现有 raw sink 建立统一 `SourceAdapter`，完成 HYPE/OKX HTTP → `MarketDataPort/InputSnapshot` 单一竖切；
+4. 增加从 sealed raw 到规范 observation 的正式 replay use case，并要求 raw-only crash window 显式为 `INCOMPLETE`；
+5. 加入 HYPE 可选增强；缺失、过期和 provider 空窗不得变零；
+6. 由本轮 raw 建立 `SNDK underlying → SNDKx product → Kraken SNDKx/USD spot` 与独立 `OKX SNDK-USDT-SWAP` 的身份图；
+7. 查明 OKX derivative 的官方指数/underlying 合同；无法绑定则返回 `NOT_ADMITTED_IDENTITY_UNBOUND`，不得因行情可取而跳过；
+8. 把共享宏观事实作为一个 versioned ref 接入两个 asset slice；
+9. 修复 OKX WSS `provider_code` 契约缺陷，但持续 WSS 与 sequence state machine 不阻塞离线 HTTP 闭环；
+10. 在 focused-test catalog 登记新的局部 target。
+
+Mocks/fixtures：`FakeCatalog`、`FakeTransport`、`FixedClock`、`TempRawSink`、HYPE 正常/增强缺失、SNDK 身份/basis 不明、provider 错误与 stream gap。
+
+最小测试：
+
+- instrument/market/quote/settle 错配失败；
+- future、late、stale 与 `confirm=0` K 线不冒充当前或 closed bar；
+- raw SHA、大小、`available_at` 和 observation 绑定；
+- provider error、重复 JSON key、sequence gap；
+- 缺失增强保持 `UNKNOWN` 而非零；
+- asset profile 不得隐式回退 BTC；
+- HTTP provider code 与 WSS channel/event error 分开，成功 WSS 不再被 `provider_code` 误杀；
+- raw-only capture 的完整性与完成性分开，正式 replay 两次输出相同；
+- SNDK multiplier raw/scaled 往返一致；
+- alias 未绑定 venue/market type 时返回 `AMBIGUOUS_ALIAS/NOT_ADMITTED`；
+- V3.3.1/R4 零写入。
+
+验收：同一组 raw fixture 两次解析产生相同规范结果；HYPE core profile admitted；SNDK 要么完成严格准入，要么提供精确的单一阻塞状态。没有目标资产 profile 不得进入下一阶段的公开前向运行。
+
+回滚：关闭 V3.3.2 data-profile composition，移除新 adapter 接线；V3.3.1 route 原样可用。raw 证据保留，不双写、不改写。
+
+### Phase 2：离线双 Agent、attention 与纸面账本
+
+目标：完全使用 deterministic fixtures 验证两个逻辑 Agent、隔离子账户、常见纸面订单、恢复和对账；不访问市场。
+
+实施顺序：
+
+1. 冻结 `AgentRegistryV1`、Attention 三合同、`PaperCommandV1`、`OrderTruthV1`、`FillEventV1`、`PaperAccountVersionV1`；
+2. 实现 append-only attention repository 与 dispatch CAS；
+3. 实现两个隔离 paper subaccount 与 ledger；
+4. 实现七种命令、机械 TP/SL、版本冲突和重放；
+5. 将同一 bar、无报价、流动性不足等情况映射为明确 unresolved；
+6. 用 scripted Agent 验证 monitor 不修改原文、仓位或时间；
+7. 最后接入真实 native Agent transport，但仍只喂离线 fixture；
+8. 建立最小 CLI/JSON 只读投影。
+
+Mocks：`FakeClock`、`FakeDispatcher`、`ScriptedAgentPort`、`FakeQuoteSlice`、临时 Repository、固定 fee/funding model。
+
+最小测试：
+
+- request exactly-once、supersede、expire、ACK 和 generation+1 恢复；
+- HYPE/SNDK 上下文、账户、订单和 cursor 不串线；
+- command 幂等、account version conflict 和余额不足；
+- order 全状态、cancel/fill 竞争、reduce-only；
+- same-bar conflict、stale/no quote、partial/unresolved；
+- funding/fee/spread 记账、平均成本和 P&L；
+- 崩溃点重启重放后 ledger/account 一致；
+- monitor 改写 Agent 字段必须失败；
+- UI projection 不能写任何 owner 数据。
+
+验收：一个离线脚本可并发驱动两个逻辑 Agent，跨重启从日志完整重建请求、订单、成交、账户和 Agent 原文；所有外部订单通道不存在或失败关闭。
+
+回滚：关闭 attention/paper composition；保留 append-only 工件用于诊断；五工件与 raw core 不回滚。
+
+### Phase 3：受控公开数据与前向纸面闭环
+
+目标：在用户另行授权“公开数据前向采集 + 本地 paper run”后，才运行 HYPE 与已准入 SNDK profile，并用只读工作台审查动态行为。
+
+进入条件：
+
+- Phase 1/2 局部门全部通过；
+- HYPE 主源 public HTTP admitted；
+- 目标流式来源完成有限连接、断线、重连、sequence gap 和重放资格；
+- SNDK venue pair 与 product/multiplier 已实际发现；若未发现，SNDK 不运行且不得以股票代理替代；
+- 公开数据条款和地区适用性已核对；
+- 用户单独批准前向 paper 范围、时长和数据来源。
+
+最小工作台只提供六个投影：数据/覆盖、Agent 状态、账户/仓位、订单/成交、假说/动作/Outcome 时间线、组合只读视图。
+
+运行验收：
+
+1. raw→slice→Agent decision→attention/paper→Outcome→Review 全链可追溯；
+2. 两个 Agent 可独立登记和恢复，不串上下文；
+3. paper 账务每日可由 ledger 重建并对账；
+4. stale/断流/外部不活跃明确显示，不静默使用旧数据；
+5. 市场、动作、仓位、执行、注意力和 runtime 分开报告；
+6. 不输出盈利承诺，不把 paper 结果描述为真实执行。
+
+回滚：停止新采集、monitor 和 paper command intake；保留 raw、Agent 原文与 ledger；UI 可移除且不影响任何事实 owner。
+
+## 11. 高效率执行顺序与并发
+
+关键路径：
+
+```text
+合同冻结
+→ HYPE HTTP 数据竖切
+→ SNDK 四层身份与交易对发现
+→ attention/paper 纯状态机
+→ 离线双 Agent E2E
+→ stream admission
+→ 前向 paper
+```
+
+只有合同冻结后才并行：
+
+- HYPE adapter 与 SNDK identity/venue discovery 可并行；
+- attention repository 与 paper ledger 可并行；
+- 工作台必须等 read model 稳定后开始。
+
+每个阶段只实现该阶段消费者所需的数据族和命令。完整70来源、复杂 UI、共享资本、更多资产和精细 impact 模型均需由前向证据证明必要后再立项。
+
+## 12. 测试与证据门
+
+实施时在 `tests/targets.json` 增加简单显式映射，建议局部 target：
+
+| target | owning 范围 | 预算 |
+|---|---|---|
+| `v332-data-contracts` | identity/source/slice 纯合同 | `<2 min` |
+| `v332-hype-data` | HYPE adapter + direct consumer | `<2 min` |
+| `v332-sndkx-data` | SNDK identity/multiplier/venue adapter | `<2 min` |
+| `v332-attention` | request/dispatch/recovery | `<2 min` |
+| `v332-paper-ledger` | order/fill/account/reconcile | `<5 min` |
+| `v332-offline-e2e` | 唯一双 Agent 离线闭环 | `<10 min` |
+
+规则：
+
+- 改哪个模块，只运行 owning tests 与直接消费者；
+- HTTP/WSS 真实 preflight 与离线测试分开，不能作为代码回归反复调用；
+- 同一 source 只走一条主路线和一个预先认可备选；
+- mock PASS 只证明状态机和接口，不证明真实来源可用；
+- live preflight 只证明该时点取得 raw，不证明历史完整、预测有效或持续稳定；
+- paper E2E 只证明行为记录与账务闭环，不证明盈利；
+- 当前本文与 README 变更只做结构、链接、`git diff --check` 和变更范围检查，不运行业务 suite。
+
+## 13. 迁移、兼容与退出
+
+现有 `v3.3.2/external_data_interface` 的定位改为“来源合同迁移源 + 诊断 CLI”，不是未来 primary runtime。
+
+迁移规则：
+
+1. 复用 `SourceDefinition`、access/readiness、claim ceiling、白名单 builder 和严格 normalizer；
+2. 新 adapter 改接现有 `FileRawCaptureStore` 与 `MarketDataPort`；
+3. 历史 capture 如需使用，只经单向只读 import adapter 做完整性和 PIT 准入；
+4. 新 capture 不再双写外置 store 和主 store；
+5. primary route 覆盖 HYPE/SNDK profile 后，外置 CLI 只保留必要诊断或在另行批准后归档；
+6. 不删除用户既有 raw、测试或历史工件，不做无批准的破坏性清理。
+
+V3.3.1 兼容策略：新合同使用 V3.3.2 identity 和 composition flag；旧 R4 不导入新模块，不读取新 store，不改变旧结果。完成迁移后也不把 V3.3.2 规则回填到 V3.3.1。
+
+## 14. 已知未知与停止线
+
+| 项目 | 当前状态 | 停止/处理 |
+|---|---|---|
+| R4 完成与共享路径释放时间 | `UNKNOWN` | 未释放前不改共享 runtime |
+| HYPE 目标源当前 raw | `LIVE_PREFLIGHT_OBSERVED_NOT_ADMITTED` | 9 类 HTTP 可取；先补 closed-bar、单位、freshness 与强身份准入 |
+| 当前主机 WSS 稳定性 | `FAILED_IN_CURRENT_BOUNDED_CHECK` | Phase 1 不依赖；修复本地误判后才允许再做一次有限资格检查 |
+| SNDK venue 产品 | `MULTIPLE_PRODUCTS_DISCOVERED` | OKX SNDK swap 与 Kraken SNDKx/USD 分离建模；Bybit SNDKUSDT Spot 当前未发现 |
+| SNDK 正股免费实时 BBO/逐笔/L2 | `UNAVAILABLE_UNDER_CURRENT_SCOPE` | 保持 UNKNOWN，不以网页/昨收替代 |
+| SNDKx 实时 tracking basis | `UNKNOWN` | Kraken行情、正股实时 reference、quote换算、multiplier 与时间未闭合不计算 |
+| 真实 spread/impact/fill/borrow/account fee | `UNKNOWN/NOT_AUTHORIZED` | paper 模型版本化，不冒充真实 |
+| 主 `MarketDataPort/InputSnapshot` 接线 | `NOT_IMPLEMENTED` | R4 释放共享路径后才做唯一 HTTP 竖切，不扩建外置原型 |
+| 完全 idle 后自动唤醒 | `NOT_PROVEN` | 耐久记录并显示 external reactivation |
+| Agent 能否稳定找到最优路径 | `NOT_EVALUATED` | 只能由后续前瞻多维样本检验 |
+| 仓位政策是否改善收益/回撤 | `NOT_EVALUATED` | 按 decision point、一次一项政策比较 |
+
+出现下列任一情况即停止扩展：
+
+- R4/Primary 路径冲突；
+- 两条合法数据路线均失败；
+- instrument、PIT、raw 或账户版本无法确认；
+- 为继续工作需要账户、key、付费许可、地区绕过或外部订单；
+- 需要复制第二套 core 才能前进；
+- 两种合理局部实现连续失败且下一步会扩大为新平台。
+
+## 15. 用户审查后的唯一推荐动作
+
+本轮数据与原型可行性已经得到部分正证据。下一项唯一推荐动作是：等待 R4/Primary 释放共享路径后，直接使用本轮封存的 HYPE raw 完成“强身份 + closed/cutoff/单位/freshness admission → 现有 `FileRawCaptureStore` → `MarketDataPort/InputSnapshot`”的离线竖切；同时冻结 SNDK 的三节点产品图，但不继续扩大来源。
+
+这条路线先消除当前唯一决定性系统未知：已可取得的目标资产 raw 能否经过严格语义准入进入同一 PIT 主路。竖切通过后，再进入离线 attention 与 paper 账本；当前仍不开发 UI、不运行 paper、不接全部来源。

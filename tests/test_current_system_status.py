@@ -123,10 +123,10 @@ class CurrentSystemStatusTests(unittest.TestCase):
             CurrentSystemStatus.load(path, workspace_root=workspace)
 
     def test_reader_docs_reject_known_stale_current_claims_and_runtime_authority_links(self) -> None:
-        current = (ROOT / "CURRENT_SYSTEM_STATUS.md").read_text(encoding="utf-8")
+        current = (ROOT / "archive/docs/logs/SYSTEM_STATUS_2026-08-01.md").read_text(encoding="utf-8")
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        governance = (ROOT / "PROGRAM_GOVERNANCE.md").read_text(encoding="utf-8")
-        roadmap = (ROOT / "SYSTEM_DESIGN_ROADMAP.md").read_text(encoding="utf-8")
+        governance = (ROOT / "archive/authority/PROGRAM_GOVERNANCE_v1_5_2026-07-30.md").read_text(encoding="utf-8")
+        roadmap = (ROOT / "archive/docs/design/SYSTEM_DESIGN_ROADMAP_v1_5_2026-07-30.md").read_text(encoding="utf-8")
         for document in (current, readme, governance, roadmap):
             self.assertIn("TERMINAL_WAIT_DATA_PLAN_UNREACHABLE", document)
         self.assertIn("WAIT_DATA_SOURCE_CONTRACT_MISMATCH", current)

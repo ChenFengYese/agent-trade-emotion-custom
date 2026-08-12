@@ -1,0 +1,979 @@
+# V3.3.2 Agent-first 市场实验与纸面交易系统蓝图
+
+更新日期：2026-08-12
+状态：V3.3.2 candidate.3 理论/系统设计待用户审查；V3.3.1 R4 以隔离身份运行不可执行基线且不构成 V3.3.2 证据；秒级 Goal→子 Agent 恢复探针通过；纸面系统未实现、市场未评价
+需求入口：[`requirements/CURRENT.md`](../requirements/CURRENT.md)
+legacy 代码基线：`0de6bf87ae3d065205d337ad8996881b159f91f6`；该提交不包含当前
+V3.3.0 未提交冻结包，不能作为新理论恢复点
+
+## 1. 结论
+
+当前目标是在 `trade_system/theory_paper_v2` 现有四层内原地演进为简化纸面交易工作台，不复制第二套平台。每个资产的交易 Agent 独占市场认知、竞争假说、动作、点位/止盈止损、仓位、注意力节奏和复盘；监控 Agent只管理生命周期与请求；系统只负责公开数据、PIT、时间、封存、纸面账户/订单/成交、日志和展示。
+
+旧 hypothesis-only、严格 proposal schema、确定性动作优先级和 system-authored Review 已退出目标架构。Agent 的 UTF-8 可读原文是权威语义；机器 envelope 与索引只服务身份、检索和审计，不能选择、补造、覆盖或拒绝市场观点。
+
+资格、Q0–Q8、全仓闭包、历史审计和旧兼容逻辑退出未来热路径。旧运行与 V3.3.1 理论保持只读；V3.3.2 必须使用新 theory/implementation/run 身份。系统架构只由本文拥有，市场知识只由理论包拥有，二者不得再混写。
+
+## 2. 目标、范围与量化结果
+
+| 项目 | 定义 |
+|---|---|
+| 用户目的 | 快速形成市场判断、产生前瞻样本、观察结果、用真实表现迭代理论 |
+| 系统结果 | 单一、可替换、低耦合的数据与纸面交易主链；本轮只完成设计 |
+| 核心功能 | 多资产数据快照、单资产 Agent、注意力请求、纸面账户/订单/成交、五工件、outcome、review、日志展示 |
+| 增强功能 | OI、funding、盘口、成交、宏观、新闻、情绪、链上与跨资产数据 |
+| 延后功能 | 共享资本分配、testnet、真实账户、live、盈利优化 |
+| 非目标 | 新平台、事件总线、插件 SDK、新权限体系、新证据体系、全仓重写 |
+
+成功指标：
+
+- HYPE/SNDK 两个逻辑 Agent不串上下文、仓位或请求，初期各用隔离虚拟子账户。
+- 同一 attention request 只派发一次；原 Agent优先恢复，换代有连续 capsule。
+- 纸面账户、订单、成交、止盈止损和 P&L 可以从不可变日志重建并对账。
+- 一个 cycle 仍只有五类市场业务工件；运行、账户和 UI 对象不成为市场决策 owner。
+- 可选数据缺失为 typed UNKNOWN，不阻断核心价格链，也不冒充已获取。
+- 市场、交易、仓位、执行、注意力和 runtime 故障分别评价。
+
+## 3. 工作区与文档架构
+
+当前入口固定为四个文件：
+
+1. `AGENTS.md`：工作纲领；
+2. `requirements/CURRENT.md`：当前需求；
+3. `design/CURRENT_BLUEPRINT.md`：唯一方案；
+4. `reviews/ERRORS.md`：唯一错误复盘。
+
+具体树和默认不读规则见 [`WORKSPACE.md`](../WORKSPACE.md)。根目录 Markdown 分流已完成；历史变化只保留四字段：改了什么、实现了什么、为什么、问题是什么。
+
+文档不得按日期、一次修复、一次测试或一次 Agent 讨论继续增长。运行证据使用结构化工件，不创建过程日志 Markdown。
+
+## 4. 四层目标架构
+
+```mermaid
+flowchart TB
+    P["Presentation<br/>wake · status · claim · deliver"]
+    A["Application<br/>source · analysis · outcome · review"]
+    D["Domain<br/>contracts · hypotheses · legal actions · review rules"]
+    I["Infrastructure<br/>OKX · Agent · clock · repository · manual intake"]
+
+    P --> A
+    A --> D
+    A --> I
+    I --> A
+```
+
+逻辑状态变化用函数返回值和五类耐久工件表达，不建设事件总线。
+
+### 目标目录
+
+```text
+trade_system/theory_paper_v2/
+├── presentation/market_cycle.py
+├── application/market_cycle/
+│   ├── ports.py
+│   ├── service.py
+│   ├── source.py
+│   ├── analysis.py
+│   ├── position.py
+│   ├── outcomes.py
+│   └── review.py
+├── domain/market_cycle/
+│   ├── contracts.py
+│   ├── theory.py
+│   ├── analysis.py
+│   └── review.py
+└── infrastructure/
+    ├── market_data/
+    │   ├── okx_transport.py
+    │   ├── raw_capture.py
+    │   └── okx_snapshot.py
+    └── market_cycle/
+        ├── theory_package.py
+        ├── repository.py
+        ├── codex_mailbox.py
+        ├── okx_outcome.py
+        ├── manual_intake.py  # NOT_IMPLEMENTED
+        └── runtime.py
+```
+
+### 模块与 owner
+
+| 层 | 模块 | 唯一职责与数据 owner | 独立替身 |
+|---|---|---|---|
+| Presentation | `market_cycle.py` | 参数、调用和响应；不拥有业务状态 | fake service |
+| Application | `service.py` | `RunState` 逻辑与转换、一次 wake 的合法下一步 | fake ports |
+| Application | `source.py` | 创建唯一 `InputSnapshot` | fake market port |
+| Application | `analysis.py` | Agent 决策往返并把完整原文封存到唯一 `HypothesisRecord` | fake agent port |
+| Application | `position.py` | 原样绑定 Agent 自选动作与仓位到唯一 `BehaviorPlan`；不选择市场动作 | fixed Agent decision |
+| Application | `outcomes.py` | 到期观察，创建 `Outcome` | fake outcome port |
+| Application | `review.py` | 将原决策与 Outcome 交给 Agent，并封存其原文 `Review` | fixed artifacts + fake Agent |
+| Domain | `contracts.py` | 五工件 schema、时间与不可改写规则 | 纯函数 |
+| Domain | `theory.py` | manifest、document binding 与 package identity 纯合同 | fixed manifest |
+| Domain | `analysis.py` | 决策正文/envelope 值对象、非阻塞索引与合法动作提示 | fixed readable decision |
+| Domain | `review.py` | Outcome 事实与 AgentReview 原文合同；不生成市场评价或自动改理论 | fixed outcome/review text |
+| Infrastructure | `market_data/*` | transport、raw-first、provider parse、标准快照 | recorded bytes |
+| Infrastructure | `theory_package.py` | 严格验证 checkout 内 manifest 与八个文档；返回只读 named fragments；安装包发现未实现 | temp directory |
+| Infrastructure | `repository.py` | 新 run 的唯一物理 writer、摘要和 CAS；不决定转换 | temp directory |
+| Infrastructure | `codex_mailbox.py` | Agent 决策/复盘的原文 transport；只验证硬边界和 write-once | scripted mailbox |
+| Infrastructure | `okx_outcome.py` | 同口径公开 outcome adapter | recorded response |
+| Infrastructure | `manual_intake.py` | 目标：人工官方文件导入与 PIT 校验；当前未实现 | fixture file |
+| Infrastructure | `runtime.py` | 依赖装配；不决定流程 | explicit ports |
+
+## 5. IO 合同与五工件
+
+| 合同 | 最小字段 | owner | 规则 |
+|---|---|---|---|
+| `InputSnapshot` | cycle/source/instrument、cutoff、核心价格时间、可选 observations、UNKNOWN、raw refs | `source.py` | decision 前封存；缺失不伪造 |
+| `HypothesisRecord` | AgentDecisionBody 原文/摘要、输入 refs、可选非权威索引、质量缺口、horizon | `analysis.py` | 原文优先；格式/语义缺口不阻断 |
+| `BehaviorPlan` | 同一原文/摘要、Agent 自选参考动作与仓位的可选索引、sealed_at | `position.py` | 只复制/引用 Agent 决策；系统不选择 |
+| `Outcome` | horizon、due/observed time、value 或 typed missing、raw ref | `outcomes.py` | 同一价格口径；失败也必须有终态 |
+| `Review` | Outcome 系统事实、AgentReviewBody 原文/摘要、可选非权威索引 | `review.py` | 复盘判断归 Agent；不自动修改理论 |
+| `RunState` | cycle、请求、当前边界、五工件 refs、下一合法动作、terminal | `service.py` | Application 决定转换，Repository 独占物理写入；不是第六类业务工件 |
+
+五工件共用 `schema/version/type/cycle/created_at/theory_identity/predecessor_refs`。
+Repository 对 canonical bytes 计算 `{path,size_bytes,sha256}` 并写入 RunState；同一
+`cycle_id + artifact_type` 同字节为幂等，不同字节立即冲突。请求先冻结 instrument、profile、
+horizon、动作域和理论身份；最终 `decision_at` 在 InputSnapshot 封存时确定，随后不可改写。
+Agent 决策正文和复盘正文由 transport 绑定 cycle/request/theory、时间、UTF-8 字节数与 SHA-256；Agent 不手写机器业务 schema。缺少 lead/runner/OTHER、动作、点位、止盈止损、仓位或使用自然语言近义词时，原文照常封存并记录 `AGENT_OUTPUT_INCOMPLETE`、`PARTIAL` 或 `UNKNOWN`，继续 Outcome/Review。只有身份/输入不匹配、PIT/未来泄漏、迟到、覆盖/损坏、空白/不可读正文或未授权外部副作用可以失败关闭。
+
+内部端口只有五个：`MarketDataPort`、`AgentPort`、`ClockPort`、`CycleRepository`、`OutcomePort`。端口使用静态 `Protocol`，不建动态 registry 或生命周期 SDK。
+
+### 事件流
+
+```mermaid
+sequenceDiagram
+    participant U as Wake
+    participant S as CycleService
+    participant M as MarketDataPort
+    participant A as AgentPort
+    participant R as Repository
+    participant O as OutcomePort
+
+    U->>S: run_next()
+    S->>M: capture_snapshot()
+    M-->>S: InputSnapshot
+    S->>R: seal(snapshot)
+    S->>A: decide(snapshot + memory + tools)
+    A-->>S: exact readable AgentDecisionBody
+    S->>R: seal(HypothesisRecord + copied BehaviorPlan)
+    S->>O: observe_when_due()
+    O-->>S: value or typed missing
+    S->>R: seal(Outcome)
+    S->>A: review(original decision + Outcome)
+    A-->>S: exact readable AgentReviewBody
+    S->>R: seal(Review)
+```
+
+任何阶段重新 wake 都只读取 `RunState` 并执行一个合法下一步；运行中状态不得启动第二个 advance。
+
+## 6. 四个巨型模块的裁决
+
+| 当前模块 | 行数 | 裁决 | 迁移内容 |
+|---|---:|---|---|
+| `infrastructure/v32_public_source_collector.py` | 6,899 | `SPLIT` 后删除旧文件 | transport/raw、parser/snapshot、source use case |
+| `infrastructure/v32_analysis_material_adapter.py` | 1,645 | `SPLIT` 后删除旧文件 | timeframe/context、Agent input、revision、schedule |
+| `infrastructure/v32_local_analysis_lane.py` | 2,964 | `SPLIT` 后删除旧文件 | source、Agent、decision、completion、repository writes |
+| `presentation/v32_target_wake_composition.py` | 1,588 | `SPLIT` 后删除旧文件 | 四个公开入口、analysis boundary、runtime wiring |
+
+保留并迁移已有可用逻辑，不直接保留旧编排类：
+
+- `domain/contracts/canonical.py` 的纯规范化/摘要函数；
+- `domain/hypothesis/`、仓位几何、outcome 与 evaluation 中符合 V3.3 的纯规则；旧固定概率、
+  action grid、qualification identity 和固定 16×3 schedule 不继承；
+- `infrastructure/v32_runtime_clock.py`、`v32_durable_json.py`；
+- OKX HTTPS/raw-first/解析、mailbox CAS/写一次、outcome mark 解析思想；旧 12 请求 transport、
+  双阶段 mailbox、独立 checkpoint/store 和硬编码 qualification attempt 不直接复用。
+
+需要合并职责：
+
+- `v32_prospective_runtime.py` 与 `v32_cycle_composition.py` 的重叠路由 → `service.py`；
+- 五个当前状态 store → 新 run 单一 `repository.py`；
+- collector 内 verifier 与 `v32_public_evidence_verifier.py` → 一个合同验证 owner；
+- `v32_read_only_status.py` → `service.read_status()`。
+
+退出默认主链：qualification composition、target-run composition、actual-capability qualification、qualification materializer、preflight subject、Q0–Q8 和 postcommit qualification 路线。旧数据只读，代码不再成为新功能 owner。
+
+## 7. 数据设计
+
+### 当前实际能力
+
+最近冻结资格快照实际取得并校验了 12 类 OKX 公开数据，但资格随后在 Agent 阶段失败；没有 target cycle，也没有 outcome。因此结论只能是“一次快照已获取”，不能称为 Baseline、持续采集或市场有效。
+
+当前 COLD 新核心已具备四请求 raw-first adapter、单阶段 Agent、mark outcome 和 Review 的本地能力，但本轮没有发起网络或市场实验；因此“COLD 当前实际获取”仍为零，不能从测试 fixture 推导公开覆盖、速度或市场结果。
+
+新 Baseline 的唯一必需数据缩减为：
+
+1. `SERVER_TIME`；
+2. `INSTRUMENT`；
+3. `MARK_PRICE`；
+4. `CLOSED_CANDLES_15M`。
+
+Ticker、1h/4h/1d、OI、funding、order book 和 recent trades 都是可选 mod；缺失写 `UNKNOWN`。单次 OI 不能证明杠杆变化，单次盘口不能证明流动性韧性，缺少 liquidation 不能写成零。公开入口或 adapter 存在只表示“可接入”，只有 raw、`available_at/captured_at`、SHA、PIT 与当次 InputSnapshot 全部成立才表示“已获取”。
+
+### 数据责任矩阵
+
+| 数据族 | 当前状态 / 阶段 | 免费、无账户主入口 | 能使用的事实 | 仍不可声称 |
+|---|---|---|---|---|
+| OKX 核心价格 | 已有 raw-first adapter；新实验尚未采集 | [OKX Public API](https://www.okx.com/docs-v5/en/) | time/instrument/mark/96×15m closed bars | 跨 venue 真值或盈利 |
+| OKX 微观结构/杠杆 | 第一批实现：books、trades、OI、funding；taker/ratio/清算流后置 | [OKX Market/Public Data](https://www.okx.com/docs-v5/en/) | OKX 可见 spread/depth/成交方向、OI、funding | 隐藏单、参与者身份、真实开平角色、完整清算账本 |
+| 宏观/利率/美元 | 第二批；先冻结 series、单位、时区、官方发布时间 | [BLS v1](https://www.bls.gov/developers/)、[Fed H.10/H.15](https://www.federalreserve.gov/datadownload/)、[Treasury XML](https://home.treasury.gov/treasury-daily-interest-rate-xml-feed) | 已发布 CPI/就业/汇率/政策与收益率曲线 | 发布前值、实时宏观全景 |
+| 新闻/事件 | 第二批；关键词与官方确认源未冻结 | [GDELT 15 分钟文件](https://blog.gdeltproject.org/gdelt-2-0-our-global-world-in-realtime/) + 监管/政府 RSS | 被来源监测到的标题、URL、首次可用时间、实体/事件 | 全媒体覆盖、事件因果、未公开信息 |
+| 链上聚合 | 第三批；用途/指标待确认 | [Coin Metrics Community](https://docs.coinmetrics.io/api)、[DefiLlama Free API](https://api-docs.defillama.com/) | provider 定义下的活跃度、费用、供应、TVL、稳定币等 | 原始链完整真值；供应商未覆盖部分 |
+| 跨资产 | 第二批低频背景 | Fed/Treasury + [Cboe VIX 日线](https://www.cboe.com/tradable_products/vix/vix_historical_data/) | 美元、收益率曲线、VIX 已发布日值 | 免费实时 SPX/黄金/原油全量行情 |
+| 机构申报 | 第二批滞后数据 | [CFTC COT](https://www.cftc.gov/MarketReports/CommitmentsofTraders/index.htm)、[SEC EDGAR](https://www.sec.gov/search-filings/edgar-application-programming-interfaces) | 133741/133742 分类持仓与已公开申报 | 当前机构意图、逐笔交易、申报期后变化 |
+| 搜索/公开社交舆情 | 第三批；Google 走人工 CSV，Bluesky 范围待冻 | [Google Trends CSV](https://support.google.com/trends/answer/4365538?hl=en)、[Bluesky Public API](https://docs.bsky.app/docs/advanced-guides/api-directory) | 归一化搜索关注度、公开 Bluesky 帖子样本 | 全网情绪或总体民意 |
+| 身份/内部账本 | `UNOBSERVABLE` | 无可靠公共来源 | 无 | 账户身份、机构真实意图、真实开平角色、完整清算账本、未预录历史全量盘口 |
+
+准入顺序固定为：第一批 OKX 同 venue 快数据；第二批官方低频宏观/跨资产/事件/申报；第三批链上和有限舆情。慢数据只在官方发布或每日 cycle 封存，后续 30 分钟轮次通过带 source refs/SHA 的有界记忆复用，不重复请求、不复制 raw、不新增第六工件。任一 optional source 失败只产生 typed `UNKNOWN`；身份、raw 或 PIT 损坏才失败关闭。
+
+### 人工导入
+
+唯一入口：
+
+```text
+.runtime/data-intake/<source_id>/<dataset_id>/
+  raw.<csv|json|txt|parquet|zip>
+  capture.json
+```
+
+`capture.json` 只保留来源 URL/条款、series 或 instrument、格式/单位/时区、覆盖范围/缺失、`observed_at/available_at/captured_at`、SHA-256 和 future cycle。截图只能作来源证据，不能直接变成数值。
+
+需用户一次性确认的输入只保留四类：SEC 的项目名、受监控联系邮箱及 CIK/form 清单；Coin Metrics/DefiLlama 的非商业研究用途与指标清单；Google Trends 的关键词/地区/时段和人工 CSV；Bluesky 的关键词/DID、语言、保存周期。未提供时对应 mod 保持关闭，其余主线继续。
+
+每条外部路线只尝试一次；Route A 与 Route B 必须是两个独立、合法、事前登记的路径。可选数据两路失败后 `UNKNOWN` 继续；核心四项两路失败后停止当前方向性 Baseline；outcome 两路失败后封存 `UNKNOWN_COVERAGE_LOSS`，不事后回填。
+
+## 8. 测试与资格整改
+
+### 8.1 实际耗时与重复量
+
+整改前固定 runner 串行执行 `test_theory_paper_v2_v32*.py`，随后执行更宽的 `test_theory_paper*.py`。当时静态展开为 V3.2 `61` 个文件、全 Theory `151` 个文件，交集为全部 `61` 个；测试方法数分别为 `822` 与 `1,589`。因此一次双门执行 `2,411` 个方法实例，其中 `822` 个确定重复；V3.2-only 文件为零。
+
+本轮删除 4 项只服务已退役 writer/新 qualification 写入流程的测试后，实际静态计划为 V3.2 `818`、全 Theory `1,585`、重叠 `818`、唯一 `1,585`、suite execution `1`。包含关系没有变化，也没有用新增测试替代已删除的旧流程测试。
+
+| 历史边界 | V3.2 | 全 Theory | 串行总耗时 | 只跑包含全集可立即省去 |
+|---|---:|---:|---:|---:|
+| 589 / 1,274 项 | `933.646s` | `1,216.390s` | `35m50.036s` | `43.4%` |
+| 646 / 1,400 项 | `1,102.390s` | `1,383.323s` | `41m25.713s` | `44.3%` |
+| 785 / 1,552 项 | `1,647.290s` | `1,944.495s` | `59m51.785s` | `45.9%` |
+
+这说明约一半墙钟时间不是新增覆盖，而是先跑一次 V3.2、再在全 Theory 中重跑同一批内容。按历史两套耗时相减推算，V3.2 每方法成本约为其余 Theory 方法的 `4–5` 倍；方法数量并不能解释主要耗时。
+
+### 8.2 根因优先级
+
+| 优先级 | 实际原因 | 证据与判断 |
+|---|---|---|
+| P0 | suite 嵌套且固定串行 | suite pattern、runner 循环、aggregate 和测试合同共同要求两套及固定顺序；这是 `43–46%` 的确定性可删除成本。 |
+| P1 | V3.2 测试体反复重建重型对象 | 历史慢测 fixture 约 `216s`，发生 `59,018` 次 canonical serialization 与 `28,822,997` 次 normalize；作用域 memo 后原慢测降到 `44.255s`，证明同一不可变对象的重复完整验证是独立热点。 |
+| P1 | 每方法重复创建真实 Git/文件/进程夹具 | 当前 V3.2 测试静态存在 `134` 处临时目录创建点；authority 类测试在每个 `setUp` 中执行 Git init/config/add/commit/show/ls-files，另有真实子进程、轮询和 sleep。纯合同测试承担了集成设施成本。 |
+| P1 | 代码能力错误绑定实验身份 | reservation/receipt 同时绑定 commit/tree/Python 与 target/qualification ID，存储唯一性却只在 `<qualification_run_id>` 下检查。换 ID 即使代码未变也会重新运行完整双门。 |
+| P2 | 没有日常快速层，资格被当作调试器 | 正式入口只有宽 filename discovery。许多双门通过后才暴露 403、provider 时间语义、Agent 容量、时钟或并发问题；这些并不是扩大本地回归能提前证明的事实。 |
+| P2 | 资格每次 wake 重放整条治理链 | advance/claim/submit/finalize 都会重开 legacy、closure、support 和 Q0–Q8；qualification 与 target 又各生成一套 Q0–Q8。这是资格编排附加成本，不是上述一小时 unittest 的直接来源。 |
+
+网络不是本地回归慢的主要原因：正式测试记录为零网络，绝大多数网络案例使用替身。单线程 `unittest` 会增加尾延迟，但在去重和拆夹具前并行只会同时重复重活；历史上已有并行资源争用，因此并行化不是第一修复项。
+
+### 8.3 新测试面与证据身份
+
+| 层 | 触发与内容 | 预算 | 热路径禁止 |
+|---|---|---:|---|
+| Impact | 修改模块的 owning tests + 直接消费者 | `<2 min` | 真实 Git、子进程、sleep、完整历史树 |
+| Contract | 五工件、ports、层依赖、repository owner、安全核 | `<5 min` | legacy 全链、相同对象多层完整重建 |
+| Core E2E | snapshot → Agent fake → decision → outcome → review，唯一一条 | `<10 min` | 第二条同义 E2E、真实外部网络 |
+| Process integration | 每类 Git/锁/超时行为保留 `1–2` 个真实案例 | 按影响运行 | 日常默认 discovery |
+| Legacy replay | 只有修改历史 reader/verifier 时运行精确对应历史 | 人工按需 | qualification、release 和普通开发默认门 |
+
+测试选择只使用一个简单显式映射：`production module -> owning tests -> direct consumers`；收集后按稳定 test ID 去重。`rg` 只补直接引用；发现动态入口或无 owner 时停止并补映射，不建立新 closure、插件或 receipt 平台。
+
+证据拆成两种，不再互相绑定：
+
+- `CodeCapability`：键为 commit/tree、Python 物理摘要与版本、固定环境、测试选择版本；不含 run/qualification/target ID，可由多个 run 只读引用。
+- `RunEvidence`：只绑定当次 PUBLIC_SOURCE、Agent transport、outcome 和运行时状态；不得触发代码回归。
+
+### 8.4 三步迁移
+
+1. **先止损和去重（本轮已完成）。** 保留旧双 receipt/full-loader reader，仅服务精确冻结历史；`tools/run_theory_tests.py` 以静态 test ID 证明“新集合 = 旧两套并集且无重复”，人工宽验证只执行已经包含 V3.2 的全 Theory 一次。结果按 commit/tree、Python 物理身份、固定环境与 catalog 严格复用，不含 run ID；缓存仅是本地工程结果，不是 qualification evidence。旧双门 writer 和新建旧 qualification 路线均在写入前失败关闭。
+2. **拆慢夹具和建立快速层。** 纯合同改用内存 fixture；每类 Git/进程边界只留 `1–2` 个真实集成案例；不可变 authority/Agent packet 用模块级只读基线加局部变异；时钟、超时和进程终止用 fake；同一验证作用域只 canonicalize/normalize 一次，保留一条完整 replay 证明。旧全 Theory 初期即使仍约 `30–33 min` 也退出默认门，优化后目标 `<=15 min`，只作人工 legacy 诊断。
+3. **切断资格放大器。** 在创建 qualification/run 身份前先做一次有界 transport smoke、最终 Agent envelope 容量检查和离线核心 E2E；两条外部路线失败即停止或转人工。新 qualification 只引用 `CodeCapability`，只写 `RunEvidence`；旧双 aggregate、两套 Q0–Q8 和 full loader 不进入新 run。冻结历史工件和 reader 不删除、不改写。
+
+本轮没有建设第 3 步所述的新 qualification/`CodeCapability` 平台。实现只负责停止旧路线继续产生低效工件，并提供一个严格、自摘要、有界执行的本地宽测试缓存；正式运行能力与外部事实仍为后续独立工作。
+
+### 8.5 验收、回滚与停止
+
+- 本轮验收：每个 test ID 每个 invocation 最多一次；旧并集与新 catalog 静态相等；相同代码身份跨进程复用时不启动第二个测试进程；缓存篡改、用例数不符、skip、workspace 漂移和并发锁均失败关闭。
+- 未验收：首次全 Theory 的实际新耗时、慢 fixture 拆分后的预算、正式 qualification 或市场能力。本轮不运行旧全套；历史 reader 的实物重放仍要求其绑定的精确 frozen checkout，而不是当前整理后的 HEAD/path。
+- 安全核不得删除：无未来泄漏、公开数据/无账户订单、五工件不可改写、单 writer/幂等、UNKNOWN 保留、同一外部动作不重复。
+- 回滚：本地 runner/cache 使用独立 namespace/schema；删除该本地缓存不会改写历史工件。旧 reader 只读保留；异常时只在精确 frozen checkout 读取历史，不恢复旧 writer、不生成双写，也不重试已失败或 tombstoned 的 run。正式 capability/run evidence 尚未实施。
+- 停止：发现重复 test ID、未变 capability 却 cache miss、Impact/Contract/E2E 超预算、L0 出现真实 Git/进程等待，或权限/UNKNOWN/写一次语义发生变化时立即停止修复选择或夹具；禁止通过提高预算、新 run ID 或追加全量测试掩盖问题。
+
+## 9. 清理与历史兼容
+
+### 文档和工作区
+
+| 类别 | 当前裁决 |
+|---|---|
+| `AGENTS.md`、`WORKSPACE.md`、`requirements/CURRENT.md`、本蓝图、`reviews/ERRORS.md` | `KEEP`，唯一入口 |
+| `README.md` | `MERGE` 已完成：根目录为短产品说明，旧正文完整进入 `archive/docs/status/` |
+| `requirements/history/2026-07-30-theory-paper-practice.md` | `ARCHIVE` 已完成；正文停止追加，四字段摘要在同目录 index |
+| 旧系统状态、roadmap、audit、challenger、governance 和 log | `ARCHIVE` 已完成；不得再作入口 |
+| 根目录 Markdown | 只保留 `AGENTS.md`、`README.md`、`WORKSPACE.md` |
+| V1/V3.1/E0/E0B/Theory Agent V2 设计文档 | `ARCHIVE` 到 experiments |
+| `CORE_TRADING_THEORY.md` 与 `_v2_1.md` | 精确重复已收敛为 `archive/authority/CORE_TRADING_THEORY_v2_1.md`；无版本重复件已删除，可由 Git 恢复 |
+| 用户审计副本 | 原字节移入 `archive/user-preserved/`，摘要保持不变 |
+| 旧版本链与 challenger | 默认退出当前阅读树并由 `theory/legacy/` 压缩导航；代码、配置、测试或冻结工件仍引用者保留原字节 |
+
+### 代码与运行
+
+- 旧 authority、receipt、失败资格、accepted decision、outcome 和 raw data 原字节不改写。
+- 旧 run 只由旧 reader 读取；新 run 只写新 repository，禁止双写或迁移旧状态。
+- 旧四个公开 wake/claim/deliver/status 函数可在一个迁移阶段薄转发；外部调用方扫描完成、主路由通过 E2E 后删除旧入口。
+- 代码恢复依赖 Git commit/tag/bundle，不把整套旧实现永久留在活跃源码。
+- `DELETE` 必须同时满足：活动引用为零、替代路由已验证、恢复点已确认，并提交精确路径/大小/影响清单获得批准。
+
+## 10. 三阶段迁移
+
+### 阶段一：入口、蓝图与完整工作区整改（已完成）
+
+- 已分离当前需求、工作区地图、错误复盘和效率纲领。
+- 已定义架构、合同、数据、测试、清理和停止条件。
+- 已把根目录 Markdown 从 75 份收缩为 3 个入口；理论、需求、设计、复盘、权威、日志和实验均按类别与版本/日期分流。
+- 当前冻结候选为 `theory/versions/v3.3.0/` 的 `MANIFEST.json`、README 与七个 owner，短入口位于 `theory/CURRENT.md`；旧 V3.2 单文件仍位于 `theory/current/` 供现有 runtime 消费，活动 Python 尚未迁移。
+- 冻结材料不改字节，旧路径由 `archive/legacy-path-map.tsv` 和清理前提交解释；未运行全量测试、未取市场数据。
+
+### 阶段二：原地拆分与 Agent-first 切换（核心已完成）
+
+1. `DONE`：checkout 内 loader 验证 manifest raw 摘要、README 与七个 owner，并返回独立 named fragments；安装包脱离 checkout 的理论发现仍 `NOT_READY`。
+2. `DONE`：COLD collector 已拆为 transport/raw/snapshot；旧 Baseline 固定四项，新 optional profile 固定追加 books、trades、OI、funding，单项普通缺失降级 `UNKNOWN`；`manual_intake` 仍 `NOT_READY`。
+3. `DONE`：单一 Repository/RunState 主链为 source → Agent 原文决策 → 五工件封存 → outcome → Agent 原文 review；旧 deterministic selection/system-authored review 已退出活动入口。
+4. `DONE`：`presentation/market_cycle.py` 与 `market-cycle` CLI 接收 Agent 可读 UTF-8 正文；只允许 COLD，DELTA/EVENT_FAST 在外部调用前失败关闭。
+5. `PARTIAL`：新 COLD 热路径不导入旧 qualification/target 中心；旧 V3.2/V3.1 代码、外部调用方和运行数据尚未删除或正式切换提交。
+6. `DONE`：V3.3.1 最终实现摘要 `26897fca0f621e258f8a55c4d8cb05eedcf3e5e03c0a5c3597932719574a184c`；三类 Worker 耐久派发、hard-stop admission、request-only Decision expiry、CLOSED 只读身份、Worker 原文与封存正文一致性、以及 `role/path/SHA` 结果引用绑定已通过直接合同和唯一离线核心 E2E。测试不代表市场有效或真实数据覆盖。
+7. `BLOCKED_BY_APPROVAL`：旧路线删除需独立备份、逐文件哈希、外部 Python 调用方确认、Git/all-refs 恢复点和用户对精确集合的授权。
+
+### 阶段三：V3.3.2 纸面工作台与结果驱动迭代（设计完成，未实现）
+
+1. 用户先审查 candidate.3 理论与本文 §14 系统设计；本轮不启动市场或纸面运行。
+2. 批准后用新 identity 实现 HYPE/SNDK 独立 Agent、attention ledger、隔离虚拟子账户、订单接口和工作台。
+3. 先以无市场 fixtures 验证恢复、去重和账务，再单独申请公开实时纸面实验授权。
+4. 前瞻运行分别评价市场、动作、仓位、执行、注意力和 runtime；一次只按失败 owner 修订一个维度。
+5. 共享资本、更多资产、testnet/live 均为后续独立决定。
+
+## 11. 验证门与停止条件
+
+| 门 | 必须证明 | 失败动作 |
+|---|---|---|
+| G0 信息入口 | 新 Agent 只读四入口即可确定目标和下一步 | 修正入口，不新增文档 |
+| G1 合同与身份 | 五工件、Agent decision/review/attention owner、四层依赖、V3.3.2 身份与旧/新隔离成立 | 停止拆分，修合同 |
+| G2 数据 | 核心四项可封存；可选缺失为 UNKNOWN | 主/备两路后人工卡或停止 |
+| G3 新核心 | 唯一 writer，完整 E2E `<10 min` | 先减复杂性，不提高预算 |
+| G4 切换 | 活跃代码不再 import 四巨石/Q0–Q8 | 不删除旧入口 |
+| G5 Paper baseline | 五工件齐全；Agent 决策/仓位/注意力未被改写；纸面账务可对账；outcome 后有 Agent Review | 不冒充完成，不改写旧 cycle |
+
+立即停止并报告：
+
+- 需要新旧 store 双写、回填旧 write-once 数据或读取 future outcome；
+- 需要新平台、事件总线、插件 SDK、大量新 schema 或第二权限体系；
+- 两条合理迁移或外部路线连续失败；
+- 测试连续两次超 `<2/<5/<10` 预算；
+- 需要放宽账户、订单、资金或未来泄漏边界；
+## 13. 四项 UNKNOWN 如何变成已知
+
+### 13.1 先判断 UNKNOWN 的根因
+
+本节只解决实际速度、公开数据覆盖、预测增量和仓位政策效果四项 UNKNOWN。COLD loader、route、repository 与运行主链已由系统任务实现；这里只定义市场运行后必须提供什么证据，以及什么条件下信息才可从 UNKNOWN 晋级。
+
+当前工作区能够确认：旧冻结流程曾取得一次公开市场快照，但 V3.3.0 尚无连续观测窗口、前瞻 decision→outcome 配对或仓位政策比较。因此四项 UNKNOWN 的根因并不相同：
+
+| UNKNOWN | 数据源是否主要不足 | 获取/测量方法是否未建立 | 当前裁决 |
+|---|---|---|---|
+| 实际运行速度 | 否；速度不是市场数据问题 | 是；尚无 V3.3 真实分阶段耗时窗口 | 主要是测量数据未产生 |
+| 公开数据覆盖 | 混合；核心价格源基本充足，部分增强项受来源或历史连续性限制 | 是；缺预登记采集、准入、freshness、raw replay 和 coverage denominator | 主要是持续获取与覆盖统计未建立，部分来源确实不足 |
+| 预测增量 | 终点方向的公开价格源基本充足；路径级评价需要连续 future path | 是；缺同一 PIT 的候选、对照、未来 outcome 配对和未触碰确认 | 主要是前瞻评价证据未产生 |
+| 仓位政策效果 | 公共参考路径基本可获得；真实 fill、费率、滑点、账户仓位不能由公共源补齐 | 是；参考政策尚未在同 forecast/path 上配对评价 | 参考效果主要缺评价方法落地；真实执行效果同时缺授权数据源 |
+
+直接结论：四项中没有一项能靠“再列更多网站”自动变成已知。核心缺口是把明确问题转成预登记采集、点时准入、重复观测、未来 outcome 和配对评价。真正无法由公共数据变成已知的部分必须转成 UNOBSERVABLE 或 NEEDS_SEPARATE_AUTHORITY，而不是永久笼统写 UNKNOWN。
+
+### 13.2 UNKNOWN → 已知的统一状态链
+
+“已知”必须绑定标的、venue、时间窗口、horizon、profile、理论 revision 和证据口径，不存在脱离范围的“系统已经知道”。
+
+~~~mermaid
+flowchart LR
+    U["UNKNOWN_UNSCOPED<br/>问题尚未精确定义"]
+    Q["QUESTION_SCOPED<br/>字段·标的·时间·主张已固定"]
+    S["SOURCE_CLASSIFIED<br/>来源与可观察性已分类"]
+    A["ACQUISITION_CONTRACT_READY<br/>采集口径已冻结"]
+    R["OBSERVED_RAW<br/>实际取得原始数据"]
+    P["ADMITTED_PIT<br/>通过身份·时间·完整性检查"]
+    W["REPEATED_WINDOW_MEASURED<br/>连续窗口覆盖已量化"]
+    E["EVALUATED_WITHIN_SCOPE<br/>完成速度/预测/政策评价"]
+    C["CONFIRMED_WITHIN_SCOPE<br/>未触碰窗口复现"]
+    X["UNOBSERVABLE / PROHIBITED<br/>合法公开路径无法取得"]
+    M["INSUFFICIENT_COVERAGE<br/>取得但不足以支持主张"]
+
+    U --> Q --> S --> A --> R --> P --> W --> E --> C
+    S --> X
+    P --> M
+    W --> M
+~~~
+
+| 状态 | 必须新增的事实 | 不能冒充的更高状态 |
+|---|---|---|
+| QUESTION_SCOPED | 精确字段、instrument、venue、cutoff、horizon、用途和 claim ceiling | 不能称已有来源 |
+| SOURCE_CLASSIFIED | 来源等级、合法性、可获得性、是否需要连续记录 | 不能称当前已获取 |
+| ACQUISITION_CONTRACT_READY | endpoint/文件、cadence、TTL、时间语义、raw 保存、备选和失败处理 | 不能称 adapter 已产生数据 |
+| OBSERVED_RAW | 本次真实响应/文件及 raw hash | 不能称数据已可用于判断 |
+| ADMITTED_PIT | available_at ≤ decision_at，身份、闭合、单位、缺失、revision 合格 | 不能从单次观测推断稳定覆盖 |
+| REPEATED_WINDOW_MEASURED | 预登记窗口的请求、响应、准入、新鲜度、缺失和回放矩阵 | 不能称预测或政策有效 |
+| EVALUATED_WITHIN_SCOPE | 速度窗口或前瞻配对评价完成 | 不能外推到未覆盖 regime/venue/horizon |
+| CONFIRMED_WITHIN_SCOPE | 未参与调参的时间窗口复现 | 不能升级成盈利、生产或 live 授权 |
+
+任何阶段失败都必须写具体终态：SOURCE_NOT_AVAILABLE、CAPTURE_FAILED、STALE、INVALID_IDENTITY、PIT_VIOLATION、INSUFFICIENT_COVERAGE、OUTCOME_MISSING、UNOBSERVABLE 或 PROHIBITED。UNKNOWN 不是一个无限期的垃圾桶。
+
+### 13.3 哪些信息缺来源，哪些只缺获取方法
+
+| 信息对象 | 当前来源判断 | 要让它变成已知 | 永久或当前上限 |
+|---|---|---|---|
+| SERVER_TIME、INSTRUMENT、MARK_PRICE、闭合 15m K 线 | 官方公开源足以支持核心 Baseline | 按 cadence 实际保存 raw、校验标的/闭合/时间并形成连续覆盖矩阵 | 只能证明对应 venue、instrument 和窗口 |
+| 1h/4h/1d K 线、OI、funding | 多数为 PUBLIC_DIRECT | 实际请求、保存 raw、记录 freshness/缺口；单点不能证明变化 | 历史窗口和聚合定义受 provider 限制 |
+| order book、recent trades | 当前快照公开可得；连续路径必须事前记录 | REST 初始快照加有序增量/逐笔记录，校验 sequence 和 gap | 未记录的历史连续盘口通常不能事后重建 |
+| liquidation | 公开流或聚合端点可能提供部分观测 | 从未来开始连续合法记录，并明确漏报/聚合口径 | 公开数据通常不能证明完整清算总账；缺失绝不是零 |
+| 宏观、COT、新闻、Trends、链上 | 来源混合：公开、人工导出、免费 key、付费或不透明派生 | 每项单独固定 series/关键词/地区/provider、release vintage 和可用时间 | 未选定或方法不透明时只能作 UNKNOWN/proxy |
+| 账户意图、真实开平角色、完整资金状态 | 公共来源不足 | 只有数据所有者授权的账户/账本真值 | 公共研究中应标 UNOBSERVABLE |
+| fill、fee tier、slippage、position truth、liquidation price | 需要 paper/testnet/live 或账户侧数据 | 独立授权后采集订单、成交、费用和最终仓位事实 | 当前公共不可执行阶段不得推断 |
+
+因此，公开覆盖问题应拆成三类处理：
+
+1. 来源足够但尚未连续取得：建立采集与准入窗口后可以转为已知。
+2. 来源存在但覆盖、历史或透明度不足：只能得到有上限的 proxy/partial known。
+3. 公共来源原则上不能识别或需要未授权数据：直接标 UNOBSERVABLE/PROHIBITED，不继续搜索替代品伪造答案。
+
+### 13.4 实际运行速度如何变成已知
+
+#### 根因
+
+速度 UNKNOWN 与市场数据种类多少无关。当前缺的是 V3.3 在固定环境、固定 profile 和真实公开 transport 下的观测记录；设计中的 Cold ≤15m、Delta ≤2m 只是目标。
+
+系统任务只需向本证据方案提供稳定的测量端点和身份标签，不在此规定其内部实现：
+
+~~~text
+request_accepted_at
+source_done_at
+agent_decision_done_at
+plan_sealed_at
+outcome_done_at
+agent_review_done_at
+review_sealed_at
+
+route = COLD | DELTA | EVENT_FAST
+profile / instrument
+theory_revision
+model / transport / runtime / hardware identity
+terminal_status / failure_stage
+request_count / agent_round_trips / packet_size
+~~~
+
+#### 获取方法
+
+1. 决策耗时固定为 request accepted → BehaviorPlan sealed；复盘耗时单独测量为 Outcome sealed → Review sealed，等待 horizon 到期不计入任一分析耗时。
+2. COLD、DELTA、EVENT_FAST 分开成 cohort，不混合平均；当前 Event Fast 尚无冻结预算，因此只能描述性报告，不能随 COLD/DELTA 一起解除速度 UNKNOWN。
+3. 使用 monotonic elapsed time；wall time 只用于审计。
+4. timeout、失败和未 seal 的 run 也进入分母；禁止只统计成功快跑。
+5. 运行前冻结环境身份、route mix、超时和测量窗口；环境或模型变化后另开 cohort。
+6. 样本数量由事前的 p95/按时率精度要求确定并写入 EvidencePolicy，不在看到结果后缩短窗口。若初始运营门要求“至少 95% 按时”且采用单侧 95% 下界，零超时情形也约需 59 个近似独立尝试；存在失败或序列依赖时必须增加，不能把 59 写成固定理论常数。
+7. 报告 p50、p95、max、over-budget 比例、成功 seal 比例、失败阶段和各阶段耗时贡献。
+
+#### 从 UNKNOWN 晋级
+
+| 状态 | 条件 |
+|---|---|
+| UNKNOWN_NOT_MEASURED | 只有目标或 fake/local timing |
+| MEASURED_ONCE | 有一条真实记录，只能说明该次 |
+| MEASURED_WITHIN_SCOPE | 预登记窗口完整，环境身份稳定，失败未被剔除，分阶段数据可追溯 |
+| TARGET_MET_WITHIN_SCOPE | 同一窗口 p95 满足 COLD ≤15m、DELTA ≤2m，且完整性规则未被删减 |
+| TARGET_NOT_MET | 数据有效但 p95 未达标；此时速度已经“已知为未达标”，不是继续 UNKNOWN |
+| INCONCLUSIVE_MEASUREMENT | 身份漂移、漏记失败或窗口不足，仍保持 UNKNOWN |
+
+若不达标，最慢阶段已经成为已知诊断输入；如何优化属于系统任务。本方案禁止通过跳过 PIT、raw binding、反证、仓位几何或封存来换取达标。
+
+### 13.5 公开数据覆盖如何变成已知
+
+#### 根因
+
+核心四项的来源并不缺；缺的是明确分母和连续的“请求 → raw → 解析 → 准入 → 使用”记录。可选数据则需要逐项判断来源是否真实可得，不能把 endpoint 列表当覆盖。
+
+首先冻结 CoverageUniverse：
+
+~~~text
+component
+× venue
+× instrument
+× requested cadence
+× observation window
+× freshness SLA
+× decision profile
+× claim ceiling
+~~~
+
+每次预定采集无论成功失败都记录：
+
+~~~text
+scheduled / requested / responded
+raw_saved / parsed / admitted
+stale / invalid / missing
+requested_at / responded_at / observed_at / available_at / cutoff_at
+raw_ref / raw_sha256 / parser_version
+missing_reason / source_level / availability_level
+~~~
+
+#### 覆盖不能压成一个虚假的百分比
+
+至少分别报告：
+
+- schedule completion：预登记时点是否真的尝试；
+- response coverage：是否收到响应；
+- raw coverage：是否保存可回放原始数据；
+- admission coverage：是否通过身份、时间、闭合、单位和 schema；
+- freshness coverage：在对应 decision cutoff 前是否仍有效；
+- sequence coverage：L2/trades 等连续数据有无 gap；
+- outcome coverage：到期结果是否有合法终态；
+- typed-missing distribution：缺失属于 source、transport、stale、invalid 还是 unobservable。
+
+CORE_4 的单个 cycle 只有同时满足 4/4 admitted、零 PIT 违规、raw 可回放和标的/闭合时间合法，才能进入最小市场判断。可选组件缺失不阻塞 CORE_4，但必须降低对应 claim ceiling。
+
+首轮 24/7 Baseline 的建议 EvidencePolicy 是两个互不重叠的七日时间块：所有计划机会 100% 形成 terminal，admitted 项 raw replay 100%，PIT/身份/closed-bar 违规为 0；CORE_4 usable rate 可先以 99% 作为运营候选门。该窗口和比率必须在采集前版本化冻结，低于门时结论是 KNOWN_FAIL_IN_WINDOW，而不是删除失败或延长到通过为止。
+
+#### 从 UNKNOWN 晋级
+
+| 状态 | 条件 |
+|---|---|
+| PUBLIC_DIRECT | 只确认合法来源存在，尚未证明当前取得 |
+| OBSERVED_CURRENT | 当前 cycle raw-bound 且 admitted |
+| COVERAGE_MEASURED_WITHIN_WINDOW | 对冻结 CoverageUniverse 完成连续矩阵，成功和失败均入分母 |
+| SUFFICIENT_FOR_CLAIM | 覆盖、新鲜度、PIT 和 sequence 满足预登记 claim 的最低条件 |
+| INSUFFICIENT_COVERAGE | 数据取得但不足以支持该 claim；这是已知结论 |
+| UNOBSERVABLE / PROHIBITED | 公共或当前授权边界内无法取得；不再保持模糊 UNKNOWN |
+
+覆盖结论必须逐 component/profile 给出，不能写“全市场数据已完整”。旧快照、网页存在、adapter 存在和一次成功都不能解除持续覆盖 UNKNOWN。
+
+### 13.6 预测增量如何变成已知
+
+#### 根因
+
+预测增量的主要缺口不是再增加因子，而是没有“同一时点封存候选与对照 → 等待未来结果 → 配对评价”的前瞻样本。对终点方向而言，公开 mark/closed-candle outcome 基本足够；对路径先后、MFE/MAE 或 falsifier 顺序而言，必须从 decision 后连续保存合格路径。
+
+主要问题固定为：
+
+> 在相同 PIT、instrument、horizon 和 outcome 口径下，V3.3 市场认知是否比简单 price-only 规则产生稳定、实际有意义的增量？
+
+决策时同时封存：
+
+| 比较臂 | 用途 |
+|---|---|
+| V330_CANDIDATE | 被评价的市场认知与假说 lead action |
+| PRICE_ONLY_DETERMINISTIC | 判断复杂认知是否超越简单价格规则 |
+| WAIT_ONLY | 衡量 abstention、机会成本和无动作基线 |
+| ALWAYS_LONG | 识别上涨样本期的方向偏置 |
+| ALWAYS_SHORT | 识别下跌样本期的方向偏置 |
+
+所有臂必须共享同一 snapshot、cutoff、instrument、horizon、eligible universe 和 outcome；不能在结果出现后才生成基线。
+
+主评价可采用事前冻结的对称 ordinal loss，不依赖伪概率：
+
+| 封存动作 / Outcome | UP | DOWN | FLAT |
+|---|---:|---:|---:|
+| LONG | 0 | 2 | 1 |
+| SHORT | 2 | 0 | 1 |
+| WAIT / ABSTAIN | 1 | 1 | 0 |
+
+主增量定义为 mean(loss_price_baseline - loss_v330)；正值才表示 V3.3 优于价格基线。OTHER 必须在 decision 时映射为合法动作或明确 UNRESOLVED，不能事后挑选有利类别。Price-only 基线可以在 calibration window 选择，但进入 confirmation 前必须冻结，不能故意选弱基线。
+
+#### 获取与评价方法
+
+1. 在第一条 decision 前冻结 EvaluationPolicy：endpoint、中性带、主要 paired score、最小实际增量、缺失处理、regime、serial-dependence 方法、校准窗口和未触碰确认窗口。
+2. Level 1 只需要 decision mark 与预登记 horizon mark，评价 UP/DOWN/FLAT 终点辨别和 WAIT 机会成本。
+3. Level 2 只有连续 future path 合格时才评价 target/falsifier 先后、MFE、MAE 和路径排序。
+4. 使用配对差；序列不确定性采用事前固定的 chronological block bootstrap、block permutation 或同等级方法，不能把重叠 horizon 当独立样本。
+5. eligible、resolved、missing、WAIT、OTHER 和 excluded 全部报告；禁止通过选择性弃权或删样本制造优势。
+6. 样本量由最小实际增量、目标检出能力和实际序列依赖事前确定，不继承旧固定数量门。
+7. 校准中发现规则问题必须发布新 revision；旧 revision 样本不得与新 revision 混算。
+
+#### 从 UNKNOWN 晋级
+
+| 状态 | 条件 |
+|---|---|
+| UNKNOWN_NO_FORWARD_PAIRS | 没有合法 decision→outcome 配对 |
+| FORWARD_PAIRS_OBSERVED | 有样本，但数量、覆盖或序列独立性不足 |
+| INCONCLUSIVE_COVERAGE | outcome/path 缺失导致无法判断 |
+| INCREMENT_NOT_DEMONSTRATED | 数据足够，但候选未超过 price-only/偏置对照 |
+| INCREMENT_DEMONSTRATED_IN_CALIBRATION | 校准窗口达到预登记实际增量和不确定性门 |
+| INCREMENT_CONFIRMED_WITHIN_SCOPE | 未触碰窗口复现，且各被声明 regime 不靠选择性 WAIT 获胜 |
+
+只有最后一项可把“预测增量”改为有界已知；它仍不是盈利、跨市场普适或生产就绪。未校准阶段继续禁止 probability_pct、sum-to-100、margin、entropy 和 EV。
+
+### 13.7 仓位政策效果如何变成已知
+
+#### 根因与两级可知性
+
+仓位效果必须拆成两个问题：
+
+1. 公共参考路径效果：在标准化 risk unit 和公共价格路径上，某 policy 是否优于同 forecast 的备选 policy。该问题主要缺配对评价方法和连续路径，可在无账户条件下变成已知。
+2. 真实执行效果：实际 fill、fee、funding、spread、slippage、latency、position truth 和 liquidation risk。公共数据源不足，当前也未授权，只能保持 NEEDS_SEPARATE_AUTHORITY。
+
+为避免把预测差异误写成仓位效果，所有 policy arms 必须共享同一 entry reference、假说、falsifier、初始风险语义、future path 和 reference cost assumption。
+
+#### 分阶段比较，一次只改变一个政策维度
+
+| 比较阶段 | 固定不变 | policy arms | 主要回答 |
+|---|---|---|---|
+| P1 盈利管理 | entry、stop、risk unit、forecast | 继续全持有；首目标全平；partial harvest + runner | 是否既落袋又保留右尾 |
+| P2 动态止损 | entry、harvest、size、forecast | 结构 stop；路径条件动态 stop | 是否减少尾部损失而不过早出场 |
+| P3 初始/动态仓位 | entry/exit 规则、forecast | 固定 reference unit；volatility/regime/path scaled | 风险调整是否降低压力超限并保留收益 |
+| P4 再入场 | 原 episode 已独立关闭 | no reentry；evidence-gated reentry | 再入场是否弥补机会成本而不合并失败 episode |
+
+不能同时改变 sizing、stop、harvest 和 reentry 后把全部差异归因于“动态仓位”。
+
+#### 必需路径与指标
+
+每个 arm 在 decision 时封存 policy ID/version/digest、参数、适用 regime、触发、失效、expiry 和成本假设。未来路径必须足以解析 stop/target/harvest/runner/reentry 的先后。
+
+至少评价：
+
+- MAE、MFE、cost-free reference R 与保守成本情景 reference R；
+- capture ratio、giveback、right-tail retention；
+- time in risk、stress budget used/breach；
+- stop-through、premature-stop opportunity cost；
+- harvest、runner、reentry 的独立贡献；
+- worst-path/tail loss 与组合压力；
+- 相对当时合法全持、全平和 WAIT/OTHER 的机会成本。
+
+若只有 OHLC 且同一 bar 内 stop/target 顺序不明，优先使用事前登记的更细合法数据；仍不明则采用事前保守顺序或写 UNKNOWN_INTRABAR_ORDER，禁止选择对候选最有利的顺序。MFE 只作事后诊断，不能反推最优参数。
+
+没有真实 fill 时不得把 reference R 无修饰地写成实际 net R。至少同时报告无成本参考结果、事前冻结的保守 fee/spread/slippage 情景以及敏感性；若结论在合理成本情景中翻转，仓位效果保持 UNKNOWN_INCONCLUSIVE。
+
+#### 从 UNKNOWN 晋级
+
+| 状态 | 条件 |
+|---|---|
+| UNKNOWN_NO_PATH_COMPARISON | 没有同 forecast/path 的封存 policy arms |
+| REFERENCE_COMPARISON_OBSERVED | 有公共路径结果，但覆盖或样本不足 |
+| REFERENCE_POLICY_NOT_DEMONSTRATED | 数据足够，但候选未改善主要指标或破坏风险 guardrail |
+| REFERENCE_POLICY_CONFIRMED_WITHIN_SCOPE | 未触碰窗口中，收益/capture 达到实际增量门，且 giveback、tail loss、stop-through、stress exposure 不恶化 |
+| EXECUTION_EFFECT_UNKNOWN | 无真实 fill/cost/position truth；即使参考政策通过仍保持该状态 |
+| EXECUTION_EFFECT_MEASURED | 只有另行授权的 paper/testnet/live 或账户真值完成后才可能进入 |
+
+仓位 policy 可以只在某些 regime 被保留，不需要寻找全市场通用比例。参数变更必须产生新 policy digest，并重新进入未触碰确认。
+
+同 forecast 的条件仓位效果可以评价，即使预测增量最终没有通过；此时只允许声明“这组既定判断下的管理差异”，不能据此声称整体系统具有正价值。
+
+### 13.8 四项证据门与执行顺序
+
+系统任务完成只提供可观测前置，不能解除任何一项 UNKNOWN。本任务的四个独立证据门如下：
+
+| 门 | 必须取得的数据 | 评价结果 | 能解除的 UNKNOWN |
+|---|---|---|---|
+| U-SPEED | 固定环境的真实分阶段 timing，含失败 | p50/p95/max、超预算和失败分解 | 仅该环境/profile 的实际速度 |
+| U-COVERAGE | 冻结 CoverageUniverse 的 scheduled/raw/admitted/freshness/missing 矩阵 | 逐组件 sufficient/insufficient/unobservable | 仅该 venue/instrument/window 的公开覆盖 |
+| U-PREDICTION | 同 PIT 的候选/对照 decision 与未来 endpoint/path | paired increment、序列不确定性、未触碰复现 | 仅声明范围内的预测增量 |
+| U-POSITION | 同 forecast/path 的逐维 policy arms 与 reference costs | reference R/capture/risk guardrail 配对差 | 公共参考政策效果；不含真实执行 |
+
+执行顺序：
+
+1. Evidence contract freeze：现在只冻结四项问题、范围、字段、对照、指标、缺失和停止规则；不运行实验。
+2. Authorized observation window：等待独立系统任务提供稳定证据接口，并由用户另行允许公开前瞻采集后，执行 U-SPEED 与 U-COVERAGE，同时封存预测和仓位对照。
+3. Outcome and confirmation：到期取得合法 outcome，先做校准评价；任何规则变化发布新 revision，再进入完全未触碰窗口执行 U-PREDICTION 与 U-POSITION。
+
+统一停止线：
+
+- available_at 晚于 decision_at，或 outcome 泄漏进 decision；
+- 采集成功后才选择性保存，失败未入分母；
+- 环境、模型、理论 revision、policy digest 或 outcome 口径漂移却混合统计；
+- 结果出现后修改 baseline、score、horizon、neutral band、policy 参数或缺失处理；
+- 重叠 horizon 被当成独立样本；
+- 只报告获胜 regime、获胜 policy 或成功 run；
+- 把 missing liquidation 写成零、单次盘口写成韧性、公开触发价写成真实 fill；
+- 为得到好结果删除 UNKNOWN、raw binding、PIT 或风险 guardrail。
+
+没有通过对应证据门时，状态必须保持 UNKNOWN、INCONCLUSIVE、NOT_DEMONSTRATED、INSUFFICIENT_COVERAGE 或 UNOBSERVABLE 中最精确的一项。系统 PASS、文档完成、网页存在、API 可达和一次命中都不能替代上述证据。
+
+## 14. V3.3.2 系统类设计：多资产持久交易 Agent 与纸面工作台
+
+### 14.1 结论、状态与分类
+
+本节是 V3.3.2 唯一系统架构 owner，覆盖旧的固定槽位、固定三 Worker 和单资产串行推进设计。市场知识、竞争假说、动态交易、仓位与注意力判断仍由 V3.3.2 理论包拥有；本节只定义数据、时间、Agent 生命周期、纸面账户/订单、日志、恢复和展示。
+
+当前状态是：
+
+- SYSTEM_DESIGN_REVIEW_CANDIDATE；
+- MINIMAL_IN_GOAL_RESUME_PROBE_PASS；
+- PAPER_RUNTIME_NOT_IMPLEMENTED；
+- MARKET_AND_POSITION_EFFECT_NOT_EVALUATED；
+- NO_PAPER_TESTNET_LIVE_OR_ACCOUNT_AUTHORITY。
+
+用户选择由一个持续监控 Goal 管理多个按资产隔离的交易 Agent。交易 Agent 自己判断现在是否继续盯盘、何时值得再次进入；监控 Agent只做请求登记、运行准入、到期派发和整合记录；确定性系统只做数据、时钟、账本和机械执行，不理解市场。
+
+#### 已完成的最小运行探针
+
+| 项目 | 实际结果 |
+|---|---|
+| 父级状态 | 先创建本次专用 Goal，并保持 active |
+| 子 Agent 首轮 | 等待约 3 秒后主动发送 WakeRequest |
+| 请求身份 | request_id=wakeprobe-20260812-9f3a7c21 |
+| 连续性校验 | 子 Agent 自行生成 continuity_nonce=ctx-6b1d04e8a2f7 |
+| 恢复动作 | 子 Agent 首轮结束后，对同一 canonical task 使用 follow-up |
+| 恢复结果 | 未在 follow-up 复述原值，子 Agent仍准确返回原 request_id 与 nonce，并声明 resumed_same_task_context=true |
+| 副作用 | 没有读取/修改项目文件，没有网络、市场、账户或交易动作 |
+
+这个 PASS 只证明：在同一活跃任务树内，秒级请求可以到达，已结束本轮的同一子 Agent 可以被再次调用并保留上下文。它不证明分钟/小时级精确定时、根 Goal 完全 idle 后的外部唤醒、应用重启恢复、请求恰好一次、长期稳定性或任何市场能力。
+
+### 14.2 四类 owner
+
+| Owner | 负责 | 明确不负责 |
+|---|---|---|
+| 单资产交易 Agent | 本资产市场认知、假说、动作、仓位、止盈止损、注意力节奏和 Review | 其他资产决策、共享账本写入、监控许可 |
+| 监控 Agent / Goal | Agent registry、请求登记、运行准入、到期派发、恢复、跨 Agent 事件汇总 | 判断市场、改写入场/止损/仓位、统一市场观点 |
+| 确定性系统 | 公共数据、PIT、时间等待、持久化、纸面账户/订单/成交、机械止盈止损、日志和展示 | 识别“行情即将变化”、选择交易或唤醒时间 |
+| 用户 / integrator | 批准理论、系统、实验范围和后续权限；裁决实质性设计取舍 | 被系统默认推导 paper/testnet/live 权限 |
+
+监控 Agent正常情况下快速批准完整且未冲突的请求。它只能因身份无效、重复、请求过期、Agent 已在运行、并发资源不足、实验暂停或权限不允许而批准、延后或拒绝；不能因为不认同市场判断而修改时间。
+
+### 14.3 最小目标架构
+
+```mermaid
+flowchart TB
+    MD["公共与资产数据<br/>raw · PIT · slices"] --> MC["共享宏观事实快照"]
+    MD --> HD["HYPE 专属数据"]
+    MD --> SD["SNDK 专属数据"]
+
+    MC --> HA["HYPE Trading Agent"]
+    MC --> SA["SNDK Trading Agent"]
+    HD --> HA
+    SD --> SA
+
+    HA <--> MG["Monitoring Goal<br/>request · approve · wake · resume"]
+    SA <--> MG
+
+    HA --> PT["Paper Trading Port"]
+    SA --> PT
+    PT --> HL["HYPE 虚拟子账户"]
+    PT --> SL["SNDK 虚拟子账户"]
+    HL --> PV["只读组合视图"]
+    SL --> PV
+
+    MG --> EL["统一事件与 Agent 生命周期日志"]
+    PT --> EL
+    MD --> UI["简化信息工作台"]
+    EL --> UI
+    PV --> UI
+```
+
+不建设通用 Agent 平台、插件 SDK 或市场事件总线。初期采用一个监控 Goal、两个逻辑交易 Agent、两个虚拟子账户和一个只读组合视图。
+
+### 14.4 单资产 Agent 与共享信息
+
+初始理论实验只覆盖 HYPEUSDT 与 SNDKUSDT：
+
+- HYPE_TRADER 只拥有 HYPE 的假说、仓位、订单意图、注意力和复盘；
+- SNDK_TRADER 只拥有 SNDK 的同类对象；
+- 不让一个交易 Agent同时处理两个资产；
+- 宏观、BTC/ETH 环境和市场级新闻形成带时间、版本和来源的共享事实快照；
+- 同一共享事实可以被两个 Agent作不同解释，解释不能反向写成共享事实；
+- 标的专属新闻、微观数据、产品机制和订单流分别隔离。
+
+未来候选资产为 BTCUSDT、BNBUSDT、SOLUSDT、HYPEUSDT、ETHUSDT、SNDKUSDT、SPCXUSDT、MUUSDT。扩展时增加逻辑 Agent identity，不保证所有物理 Agent同时常驻；有持仓、接近保护位、事件临近或已批准短窗请求者优先占用执行槽。
+
+初期资本采用“隔离实验、组合观察”：
+
+- 每个资产有独立虚拟现金、保证金、风险预算、仓位和订单；
+- 组合视图只汇总净值、回撤、净/总敞口、共同风险和可用资金，不干预交易；
+- 这样可把资产分析/交易能力与组合资本分配能力分开评价；
+- 多 Agent竞争同一资本是后续独立实验，届时才设计最小组合门；不能让监控 Agent顺手成为组合经理。
+
+### 14.5 交易 Agent 的注意力动作
+
+理论定义三种主要注意力动作，具体时间由交易 Agent根据假说路径决定：
+
+| Mode | 大致含义 | 系统行为 |
+|---|---|---|
+| CONTINUE_NOW | 信号已明显，或约 1–5 分钟内可能进入关键触发/失效/保护阶段 | 同一 Agent继续读取新数据并分析；达到自定 continue-until 后必须重新选择 |
+| WAKE_AFTER | 当前无需持续占用，但约 5–10 分钟或更长后可能更有决策价值 | 登记一个有最早时间和最晚有效时间的请求 |
+| RELEASE | 当前近端价值低，结束高强度观察 | 登记较宽但有限的复核窗口，不能永久失联 |
+| OTHER | 特殊注意力安排 | Agent说明含义；系统只做可承载性处理 |
+
+1–5 分钟与 5–10 分钟只是用户接受的大致表达，不是系统阈值。系统不检测“是否接近结构”，也不提前替 Agent修正请求。
+
+CONTINUE_NOW 每一轮必须绑定新的 data_cursor，或明确记录没有新事实；必须有自定结束条件，不能无限占用并发槽。纸面止损、止盈或已提交挂单在 Agent等待时可由账本按冻结规则机械触发，随后作为事实进入恢复包。
+
+### 14.6 最小请求与恢复合同
+
+AttentionRequest：
+
+```text
+request_id
+logical_agent_id
+agent_generation
+symbol
+mode
+issued_at
+continue_until OR earliest_wake_at
+latest_useful_at
+reason_summary
+requested_focus
+hypothesis_or_episode_ref
+position_and_open_order_ref
+data_cursor
+supersedes
+```
+
+WakeReceipt：
+
+```text
+request_id
+decision = APPROVED | DEFERRED | REJECTED | EXPIRED
+decided_at
+scheduled_wake_at
+runtime_reason
+dispatch_ref
+```
+
+WakePacket：
+
+```text
+request and receipt
+same logical_agent_id + current generation
+last sealed AgentDecisionBody/Review refs
+market delta after data_cursor
+current paper account, position and open orders
+fills, cancellations, TP/SL events during absence
+latest shared macro snapshot
+actual_wake_at and runtime delay
+typed UNKNOWN / data gaps
+```
+
+每个逻辑资产 Agent同一时间最多一个有效未来请求。新请求必须通过 supersedes 明确替换旧请求；过期请求不能事后执行。监控 Agent优先 follow-up 原 physical task；原任务不可用时创建 generation+1，并从 WakePacket/ResumeCapsule 恢复，而不是从聊天记忆猜测。
+
+### 14.7 Goal、时间等待与持久状态
+
+Goal 是持续目标容器，不等于精确定时器。当前最小探针依赖父 Agent主动等待 mailbox；普通子 Agent消息不能被视为能可靠启动一个完全 inactive 或已退出的监控进程。因此长期方案仍需要极薄的时间与耐久层，但它只处理“何时到达 Agent 已选择的时间”，不处理市场。
+
+最小耐久对象：
+
+| 对象 | 必需事实 |
+|---|---|
+| AgentRegistry | logical_agent_id、symbol、generation、当前 physical task、状态 |
+| AttentionRequestLedger | 请求正文、替代关系、审批、最早/最晚时间、最新状态 |
+| WakeDispatch | PREPARED、APPROVED、WAITING、DISPATCHED、ACKNOWLEDGED、COMPLETED/EXPIRED |
+| ResumeCapsule | 最近假说、episode、仓位、订单、数据游标、未完成义务和原文引用 |
+| MonitorCheckpoint | revision、待处理请求、earliest due、活跃派发 |
+| PaperAccountVersion | 子账户版本、余额、占用、仓位、订单和最后操作身份 |
+| SharedContextVersion | 宏观快照、资产数据游标、覆盖和 UNKNOWN |
+
+派发状态必须先落盘再调用 Agent；ACK 和完成也分别落盘。恢复时根据 revision 与 request_id 去重。物理 task id 不是永久身份，永久身份是 logical_agent_id + generation。
+
+监控 Goal可以等待最早到期请求，收到新请求后重算 earliest due。若应用退出或 Goal 不再 active，系统只能保留待办并报告 NEEDS_EXTERNAL_REACTIVATION；在外部恢复机制获得单独证据前，不宣称完全无人值守。
+
+### 14.8 简化数据与纸面交易工作台
+
+系统目标是信息展示台、标准化数据站、纸面行为接口和可复盘日志，不模拟完整交易所生态。
+
+#### 数据面
+
+每份数据至少保留：
+
+- instrument、underlying、venue、contract semantics；
+- event_time、available_at、captured_at、source 和 raw SHA；
+- 原始数据引用、标准化视图、覆盖范围、延迟和 UNKNOWN；
+- price/Kline、volume/notional、trades、book/order-flow、OI、funding、long-short proxy、liquidation、news/macro/sentiment 等实际可得族；
+- 动态信息流按时间切片保存，Agent只读取 cutoff 前合法数据；
+- “理论可接入”与“本轮已取得”分开显示。
+
+数据源按各资产合法公共覆盖、稳定性和信息丰富度选择；当前不预先声称某一 venue 已满足全部数据。宏观事实只存一份，多资产通过 snapshot_id 共享。
+
+#### 纸面行为接口
+
+首版只需：
+
+- MARKET；
+- LIMIT；
+- STOP_LOSS；
+- TAKE_PROFIT；
+- REDUCE；
+- LIMIT_REDUCE；
+- CANCEL。
+
+每个命令包含唯一 id、Agent 原决策引用、子账户版本、symbol/side/quantity、参考价格规则、有效期和 reduce-only 语义。账本原子检查重复命令、余额、保证金、现有仓位和版本冲突。
+
+纸面成交不是“触价即真实成交”：
+
+- MARKET 使用下一可观察报价/成交与冻结成本模型；数据不足则 UNRESOLVED，不伪造 fill；
+- LIMIT 需要可证明的穿越/成交条件；仅同一粗粒度 K 线触达时标 TOUCH_ONLY 或 UNRESOLVED_PATH；
+- TP/SL 按已冻结规则机械观察；同一 bar 同时触及且无细路径时使用预注册保守规则或 UNRESOLVED；
+- spread、impact、funding、borrow 和费用分别记录模型版本与适用范围；
+- fill、partial fill、reject、cancel、expire 和 unresolved 都进入不可变历史；
+- Agent无需每次重算余额、平均成本、已实现/未实现损益和剩余风险。
+
+这只用于纸面行为和理论实验，不等于真实撮合、真实流动性、可成交性或成本后盈利证据。
+
+### 14.9 展示与日志
+
+最小工作台提供六个视图：
+
+1. 市场数据与覆盖：当前值、时钟、来源、延迟、UNKNOWN；
+2. Agent 状态：逻辑身份、generation、最近决定、注意力 mode、下次复核；
+3. 纸面账户与仓位：余额、保证金、角色/tranche、保护、P&L；
+4. 订单与成交：open/history、触发、部分成交、取消和 unresolved；
+5. 假说/路径/动作时间线：原文引用、状态转换和 Outcome；
+6. 组合只读视图：两个子账户的总净值、回撤、敞口和共同风险。
+
+日志分别记录市场 raw/slice、Agent 原文、AttentionRequest/Receipt/Dispatch、paper command/order/fill/account、系统故障与 Review。UI 只是投影，账本和冻结原文才是事实 owner。
+
+### 14.10 失败模式与责任归因
+
+| 失败 | 首要归因 | 最小处理 |
+|---|---|---|
+| Agent 估计 10 分钟后复核，市场 2 分钟后突变 | attention/market uncertainty | 保留原请求，记录错过；系统不事后改写 |
+| Agent 长期 CONTINUE_NOW | attention efficiency | 达到自定 continue-until 后强制重新声明，不替其选市场 |
+| Agent频繁无效请求 | attention/churn | 原样记录成本与无效率，后续 Review |
+| 完整请求批准太慢 | monitor/runtime | 超过 latest_useful_at 后 EXPIRED |
+| 旧请求重复派发 | system idempotency | 唯一有效请求、revision、supersedes、dispatch CAS |
+| 恢复后使用旧行情 | data/runtime | 必须补齐 data_cursor 后增量，否则 UNKNOWN/blocked |
+| 等待期间纸面止损未记账 | paper ledger | 机械订单观察与不可变事件 |
+| 原 physical Agent 丢失 | lifecycle | generation+1 + ResumeCapsule |
+| 监控 Agent修改市场时间或仓位 | authority violation | 失败关闭并保留原 Agent决定 |
+| 两资产同时占用同一虚拟资金 | account isolation | 初期独立子账户；共享资本另做实验 |
+| 粗粒度路径同时触及 entry/stop | execution evidence | UNRESOLVED_PATH，不选择有利顺序 |
+
+### 14.11 与现有实现的关系
+
+现有 raw/PIT、Repository/CAS、五工件、controller revision、earliest event、wake ACK 和恢复思想可以复用。旧实现的固定 daily-deep/decision/review Worker、固定事件类型、全局单 active dispatch 和固定槽位不能原样承接 HYPE/SNDK 并发与 Agent 自主注意力。
+
+后续实现应在现有四层内原地收缩：
+
+- Presentation：工作台与明确命令；
+- Application：监控 Goal、Agent lifecycle、AttentionRequest、paper use cases；
+- Domain：纸面账户/订单状态合同与不侵权边界；市场决定仍是 Agent 原文；
+- Infrastructure：公共数据、时间、Repository、纸面账本和日志。
+
+不新增第二套核心、动态 plugin/mod、市场 signal scheduler 或隐藏组合 allocator。
+
+### 14.12 后续实现与验收顺序
+
+本轮不开发。用户审查通过后，推荐只走一条主路径：
+
+1. 冻结 candidate.3 与本节系统合同，建立全新 implementation identity；
+2. 先实现 HYPE/SNDK 两个逻辑 Agent、隔离虚拟子账户、请求账本、纸面订单与只读工作台；
+3. 用无市场的 deterministic fixtures 验证请求去重、恢复、账户版本和订单状态；
+4. 再用公开实时数据做前瞻纸面运行，分别评价市场、动作、仓位、执行、注意力和 runtime；
+5. 多次实战暴露不足后，一次只改一个 owner：市场理论、注意力 policy、仓位 policy、paper fill 模型或 runtime，不用收益结果同时改全部规则；
+6. 只有纸面证据显示必要，才单独讨论共享资本、更多资产或 testnet；live 与真实账户始终另行授权。
+
+系统验收至少需要：
+
+- 两个资产 Agent可独立、并发地登记和恢复，不串上下文；
+- 同一请求只派发一次，过期和 supersede 正确；
+- Goal/进程中断后能从耐久状态恢复，或诚实报告 NEEDS_EXTERNAL_REACTIVATION；
+- 纸面余额、仓位、订单、成交和 P&L 可对账；
+- 数据切片与所有决定满足 PIT；
+- UI 可从日志重建关键交易时间线；
+- 监控 Agent没有改写任何市场、仓位或注意力决定；
+- 市场能力、仓位效果、注意力效果与 runtime 故障分别评价。
+
+在这些证据产生前，当前只能声明系统设计完整度提高和秒级局部闭环通过，不能声明动态纸面交易、长期自主监控或最优交易路径已经实现。

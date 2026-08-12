@@ -65,7 +65,7 @@ def _project_fixture(root: Path) -> Path:
     _copy_file(
         _SOURCE_ROOT,
         project,
-        "CURRENT_RESEARCH_THEORY_v3_1_DRAFT_FOR_REVIEW.md",
+        "theory/history/RESEARCH_THEORY_v3_1_DRAFT_FOR_REVIEW.md",
     )
     return project
 

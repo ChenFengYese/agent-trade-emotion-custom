@@ -429,7 +429,7 @@ def _write_materials_and_packet(
                 "approved_at": "2026-08-06T08:00:00Z",
                 "approval_source": "CURRENT_CODEX_TASK_USER_MESSAGE",
                 "user_statement": "我批准，并授权实验",
-                "theory_path": "CURRENT_RESEARCH_THEORY_v3_1_DRAFT_FOR_REVIEW.md",
+                "theory_path": "theory/history/RESEARCH_THEORY_v3_1_DRAFT_FOR_REVIEW.md",
                 "theory_version": "3.1",
                 "theory_physical_sha256": "a" * 64,
                 "approval_scope": [

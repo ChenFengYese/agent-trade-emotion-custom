@@ -14,11 +14,11 @@ REGISTRY_PATH = (
     / "config"
     / "rsi_mtf_drl_pm.theory_challenger.v0_3_0.hypothesis_registry.json"
 )
-DOCUMENT_PATH = PROJECT_ROOT / "RSI_MTF_DRL_PM_THEORY_CHALLENGER_v0_3_0.md"
+DOCUMENT_PATH = PROJECT_ROOT / "theory/history/RSI_MTF_DRL_PM_THEORY_CHALLENGER_v0_3_0.md"
 
 CHAMPION_FILES = {
-    "semantic_source_sha256": "RSI_MTF_DRL_PM_THEORY_ADDENDUM_v0_2_2.md",
-    "authority_spec_sha256": "RSI_MTF_DRL_PM_AUTHORITY_BUNDLE_SPEC_v0_2_2.md",
+    "semantic_source_sha256": "archive/authority/RSI_MTF_DRL_PM_THEORY_ADDENDUM_v0_2_2.md",
+    "authority_spec_sha256": "archive/authority/RSI_MTF_DRL_PM_AUTHORITY_BUNDLE_SPEC_v0_2_2.md",
     "route_decision_sha256": "config/rsi_mtf_drl_pm.route_b_decision.v0_2_2.json",
     "strategy_contract_sha256": "config/rsi_mtf_drl_pm.strategy_contract.v0_2_2.json",
 }

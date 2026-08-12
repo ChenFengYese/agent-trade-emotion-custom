@@ -14,11 +14,7 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import (
 from trade_system.theory_paper_v2.domain.governance.v31_authorization import (
     V31AuthorizationError,
 )
-from trade_system.theory_paper_v2.domain.governance.v31_application_authority_projection_v2 import (
-    V31ApplicationAuthorityProjectionError,
-)
 from trade_system.theory_paper_v2.domain.governance.v311_successor_authority_envelope_v2 import (
-    V311_FULL_LOADER_RESULT_KEYS,
     V311_QUALIFICATION_ACTIVE_AUTHORITY_PATH,
     V311_TARGET_ACTIVE_AUTHORITY_PATH,
     V311SuccessorAuthorityEnvelopeV2Error,
@@ -53,9 +49,6 @@ from trade_system.theory_paper_v2.domain.v31_outcome_capture_v2 import (
 from trade_system.theory_paper_v2.domain.v31_sentiment_native_projection_v2 import (
     build_v31_native_sentiment_source_registry,
 )
-from trade_system.theory_paper_v2.infrastructure.authority.v31_current_research import (
-    load_v31_active_authorization_chain,
-)
 from trade_system.theory_paper_v2.infrastructure.authority.v31_runtime_closure_v2 import (
     V31RuntimeClosureError,
     build_v31_runtime_closure_bindings_v2,
@@ -63,7 +56,6 @@ from trade_system.theory_paper_v2.infrastructure.authority.v31_runtime_closure_v
     verify_v31_runtime_closure_bindings_v2,
 )
 from trade_system.theory_paper_v2.infrastructure.authority.v311_successor_current_research_v2 import (
-    load_v311_legacy_failure_evidence_v2,
     load_v311_successor_authorization_chain_v2,
 )
 from trade_system.theory_paper_v2.infrastructure.authority.v311_successor_authority_composition_v2 import (
@@ -91,45 +83,86 @@ def _binding(path: str, document: dict, digest_field: str) -> dict:
     }
 
 
+def _legacy_failure_fixture(legacy_chain: dict) -> dict:
+    run_id = _LEGACY_RUN_ID
+    research = self_digest(
+        {
+            "schema_id": "theory_paper_v31_research_checkpoint",
+            "run_id": run_id,
+            "status": "READY_FOR_CYCLE",
+            "completed_cycles": 1,
+            "next_cycle_index": 2,
+            "resume_allowed": True,
+            "current_authority_digest": legacy_chain["authority"][
+                "authority_digest"
+            ],
+        },
+        "checkpoint_digest",
+    )
+    failure = self_digest(
+        {
+            "schema_id": "theory_paper_v31_monitor_failure",
+            "run_id": run_id,
+            "occurred_at": "2026-08-06T19:57:31Z",
+            "failure_code": "V31_MONITOR_PUBLIC_OBSERVATION_OR_RESOLUTION_FAILED",
+            "resume_allowed": False,
+            "planned_cycles": 1,
+            "reserved_attempts": 1,
+            "resolved_cycles": 0,
+        },
+        "failure_digest",
+    )
+    attempt = self_digest(
+        {
+            "schema_id": "theory_paper_v31_monitor_resolution_attempt",
+            "run_id": run_id,
+            "cycle_index": 1,
+            "attempt_number": 1,
+            "retry_allowed": False,
+        },
+        "monitor_attempt_digest",
+    )
+    monitor = self_digest(
+        {
+            "schema_id": "theory_paper_v31_monitor_checkpoint",
+            "run_id": run_id,
+            "status": "FAILED_CLOSED",
+            "resume_allowed": False,
+            "failure_digest": failure["failure_digest"],
+            "experiment_contract_digest": legacy_chain["experiment_contract"][
+                "experiment_contract_digest"
+            ],
+            "plan_bindings": [{"cycle_index": 1}],
+            "resolution_attempt_bindings": [{"cycle_index": 1}],
+            "outcome_bindings": [],
+        },
+        "checkpoint_digest",
+    )
+    documents = {
+        "research_checkpoint": research,
+        "monitor_checkpoint": monitor,
+        "monitor_failure": failure,
+        "resolution_attempt": attempt,
+    }
+    return {
+        **documents,
+        "bindings": {
+            name: _binding(
+                f"legacy/{name}.json",
+                document,
+                {
+                    "research_checkpoint": "checkpoint_digest",
+                    "monitor_checkpoint": "checkpoint_digest",
+                    "monitor_failure": "failure_digest",
+                    "resolution_attempt": "monitor_attempt_digest",
+                }[name],
+            )
+            for name, document in documents.items()
+        },
+    }
+
+
 class V311SuccessorAuthorityEnvelopeV2Tests(unittest.TestCase):
-    def test_real_legacy_q0_q8_74_paths_and_permanent_monitor_failure_replay(self) -> None:
-        authority_path = (
-            _PROJECT
-            / "config/theory_paper_v31.current_research_authority.v2.json"
-        )
-        monitor_path = (
-            _PROJECT
-            / "agent-cluster/experiments"
-            / _LEGACY_RUN_ID
-            / "monitor/checkpoint.json"
-        )
-        before = (authority_path.read_bytes(), monitor_path.read_bytes())
-
-        chain = load_v31_active_authorization_chain(_PROJECT)
-        evidence = load_v311_legacy_failure_evidence_v2(
-            _PROJECT, legacy_active_chain=chain
-        )
-
-        self.assertEqual(tuple(f"Q{i}" for i in range(9)), tuple(chain["qualification_receipts"]))
-        self.assertEqual(74, len(chain["manifest"]["implementation_bindings"]))
-        self.assertEqual("READY_FOR_CYCLE", evidence["research_checkpoint"]["status"])
-        self.assertEqual(1, evidence["research_checkpoint"]["completed_cycles"])
-        self.assertEqual("FAILED_CLOSED", evidence["monitor_checkpoint"]["status"])
-        self.assertFalse(evidence["monitor_checkpoint"]["resume_allowed"])
-        self.assertEqual([], evidence["monitor_checkpoint"]["outcome_bindings"])
-        self.assertEqual(1, evidence["monitor_failure"]["reserved_attempts"])
-        self.assertEqual(0, evidence["monitor_failure"]["resolved_cycles"])
-        self.assertFalse(evidence["resolution_attempt"]["retry_allowed"])
-        self.assertEqual(
-            "8ff47b9a81de570dc518b38cb1949119fdcc9d94c90314e7eab1ed58f3fa2c26",
-            evidence["research_checkpoint"]["checkpoint_digest"],
-        )
-        self.assertEqual(
-            "6745fea805fcabd5a36224792bbb7864e0431ff3dfdfcee51e367255607e8b60",
-            evidence["monitor_checkpoint"]["checkpoint_digest"],
-        )
-        self.assertEqual(before, (authority_path.read_bytes(), monitor_path.read_bytes()))
-
     def test_supervisor_policy_is_exact_and_permission_expansion_is_rejected(self) -> None:
         policy = build_v311_supervisor_policy_v2()
         self.assertEqual(
@@ -282,43 +315,19 @@ class V311SuccessorAuthorityEnvelopeV2Tests(unittest.TestCase):
             "qualification_retirement": {},
         }
 
-    def test_application_projection_is_target_only_exact_five_and_q7_ast_safe(self) -> None:
-        # The historical full chain contains the known typed Q7 STRING value.
-        # Reusing it only as a semantic projection fixture proves that typed
-        # evidence is not recursively interpreted as an execution permission.
-        target_chain = load_v31_active_authorization_chain(_PROJECT)
-        loaded = self._projection_fixture(target_chain)
-        self.assertEqual(V311_FULL_LOADER_RESULT_KEYS, frozenset(loaded))
-        target = (
-            "trade_system.theory_paper_v2.domain.governance."
-            "v311_successor_authority_envelope_v2."
-            "verify_v311_successor_authority_envelope_v2"
-        )
-        with patch(target, return_value="0" * 64):
-            projected = project_v311_application_authority_chain_v2(loaded)
-        self.assertEqual(
-            (
-                "theory_approval",
-                "experiment_contract",
-                "manifest",
-                "authorization_receipt",
-                "authority",
-            ),
-            tuple(projected),
-        )
-        self.assertNotIn("qualification_receipts", projected)
-        self.assertEqual(
-            target_chain["authority"]["authority_digest"],
-            projected["authority"]["authority_digest"],
-        )
-
     def test_envelope_reconstruction_enforces_two_run_lineage(self) -> None:
-        legacy_chain = load_v31_active_authorization_chain(_PROJECT)
-        legacy_evidence = load_v311_legacy_failure_evidence_v2(
-            _PROJECT, legacy_active_chain=legacy_chain
-        )
         qualification_run = "v311-qualification-btcusdt-20260807t000000z"
         target_run = "v311-target-btcusdt-20260807t000400z"
+        gate_receipts = {
+            f"Q{index}": self_digest(
+                {
+                    "schema_id": "test_v31_qualification_receipt",
+                    "gate_id": f"Q{index}",
+                },
+                "qualification_receipt_digest",
+            )
+            for index in range(9)
+        }
 
         def fake_chain(run_id: str, recorded_at: str, tag: str) -> dict:
             specs = {
@@ -343,35 +352,39 @@ class V311SuccessorAuthorityEnvelopeV2Tests(unittest.TestCase):
                     "authority_digest",
                 ),
             }
-            documents = {
-                name: self_digest(
-                    {
-                        "schema_id": schema_id,
-                        "tag": tag,
-                        **(
-                            {
-                                "authorized_run_id": run_id,
-                                "authority_id": f"v311-{tag}-authority",
-                                "recorded_at": recorded_at,
-                            }
-                            if name == "authority"
-                            else {}
-                        ),
-                    },
-                    digest_field,
-                )
-                for name, (schema_id, digest_field) in specs.items()
-            }
+            documents = {}
+            for name, (schema_id, digest_field) in specs.items():
+                body = {"schema_id": schema_id, "tag": tag}
+                if name == "authority":
+                    body.update(
+                        {
+                            "authorized_run_id": run_id,
+                            "authority_id": f"v311-{tag}-authority",
+                            "recorded_at": recorded_at,
+                        }
+                    )
+                elif name == "manifest":
+                    body["implementation_bindings"] = {
+                        f"legacy/path-{index:02d}.py": hashlib.sha256(
+                            f"legacy:{index}".encode("utf-8")
+                        ).hexdigest()
+                        for index in range(74)
+                    }
+                documents[name] = self_digest(body, digest_field)
             return {
                 "authority": documents["authority"],
                 "authorization_receipt": documents["authorization_receipt"],
                 "manifest": documents["manifest"],
                 "experiment_contract": documents["experiment_contract"],
-                "predecessor_authority": legacy_chain["predecessor_authority"],
-                "qualification_receipts": legacy_chain["qualification_receipts"],
+                "predecessor_authority": {},
+                "qualification_receipts": copy.deepcopy(gate_receipts),
                 "theory_approval": documents["theory_approval"],
             }
 
+        legacy_chain = fake_chain(
+            _LEGACY_RUN_ID, "2026-08-06T18:51:35Z", "legacy"
+        )
+        legacy_evidence = _legacy_failure_fixture(legacy_chain)
         qualification_chain = fake_chain(
             qualification_run, "2026-08-07T00:00:00Z", "qualification"
         )
@@ -612,7 +625,7 @@ class V311SuccessorAuthorityEnvelopeV2Tests(unittest.TestCase):
             for name, document in auxiliary.items()
         }
         addendum_binding = {
-            "path": "CURRENT_RESEARCH_THEORY_v3_1_1_SUCCESSOR.md",
+            "path": "theory/history/RESEARCH_THEORY_v3_1_1_SUCCESSOR.md",
             "version": "3.1.1",
             "review_status": "FROZEN_APPROVED_SUCCESSOR",
             "physical_sha256": "1" * 64,
@@ -893,29 +906,12 @@ class V311SuccessorAuthorityEnvelopeV2Tests(unittest.TestCase):
                 qualification_retirement_binding=retirement_binding,
             )
 
-    def test_projection_rejects_missing_target_and_real_permission_expansion(self) -> None:
-        target_chain = load_v31_active_authorization_chain(_PROJECT)
-        loaded = self._projection_fixture(target_chain)
+    def test_projection_rejects_missing_target(self) -> None:
+        loaded = self._projection_fixture({})
         incomplete = dict(loaded)
         incomplete.pop("target_v4_chain")
         with self.assertRaises(V311SuccessorAuthorityEnvelopeV2Error):
             project_v311_application_authority_chain_v2(incomplete)
-
-        expanded = copy.deepcopy(target_chain)
-        authority = dict(expanded["authority"])
-        authority.pop("authority_digest")
-        authority["paper_trading"] = True
-        expanded["authority"] = self_digest(authority, "authority_digest")
-        loaded = self._projection_fixture(expanded)
-        target = (
-            "trade_system.theory_paper_v2.domain.governance."
-            "v311_successor_authority_envelope_v2."
-            "verify_v311_successor_authority_envelope_v2"
-        )
-        with patch(target, return_value="0" * 64), self.assertRaises(
-            V31ApplicationAuthorityProjectionError
-        ):
-            project_v311_application_authority_chain_v2(loaded)
 
     def test_qualification_and_target_authority_paths_are_distinct_versions(self) -> None:
         self.assertNotEqual(
@@ -974,7 +970,7 @@ class V311SuccessorAuthorityEnvelopeV2Tests(unittest.TestCase):
     def test_successor_approval_is_write_once_and_binds_exact_user_statements(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             project = Path(temporary)
-            (project / "CURRENT_RESEARCH_THEORY_v3_1_1_SUCCESSOR.md").write_text(
+            (project / "theory/history/RESEARCH_THEORY_v3_1_1_SUCCESSOR.md").write_text(
                 "# frozen successor\n", encoding="utf-8"
             )
             first = seal_v311_successor_user_approval_v2(

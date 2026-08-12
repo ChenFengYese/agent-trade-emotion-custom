@@ -148,12 +148,12 @@ def _validate_config(config: Mapping[str, Any]) -> dict[str, Any]:
     if (
         config.get("schema_id") != "native_codex_market_pilot_config"
         or config.get("schema_version") != "1.0.0"
-        or config.get("theory_authority_path") != "CORE_TRADING_THEORY_v2_1.md"
+        or config.get("theory_authority_path") != "archive/authority/CORE_TRADING_THEORY_v2_1.md"
         or config.get("theory_authority_sha256")
         != "2c9673127f85f587651130997d1454d7d0862bdc8677f5132e322d7da5ae0d3d"
         or config.get("candidate_theory_status") != "DRAFT_NOT_AUTHORITY"
         or config.get("sentiment_standard_path")
-        != "MARKET_SENTIMENT_ORDINAL_STANDARD_v1_2.md"
+        != "theory/history/MARKET_SENTIMENT_ORDINAL_STANDARD_v1_2.md"
         or config.get("sentiment_standard_sha256")
         != "b67bc8fc24e5c5bef1f47a25eca31be7e994e9b7cc2354a6b1fb31dc0348a4ea"
         or config.get("agent_id") != NATIVE_AGENT_ID

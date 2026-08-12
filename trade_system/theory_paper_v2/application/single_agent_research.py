@@ -2341,32 +2341,32 @@ def open_research_cycle(*, run_root: Path, cycle_index: int) -> dict[str, Any]:
                 "theory_source_catalog": [
                     {
                         "source_ref": "CORE_V2_1:2.1-2.3_EPISTEMIC_AND_PIT",
-                        "document": "CORE_TRADING_THEORY_v2_1.md",
+                        "document": "archive/authority/CORE_TRADING_THEORY_v2_1.md",
                         "sections": ["2.1 强制标签", "2.2 唯一合法的推理链", "2.3 点时信息集"],
                     },
                     {
                         "source_ref": "CORE_V2_1:4_OBSERVABILITY_BOUNDARIES",
-                        "document": "CORE_TRADING_THEORY_v2_1.md",
+                        "document": "archive/authority/CORE_TRADING_THEORY_v2_1.md",
                         "sections": ["4. 可观测性与不可识别边界"],
                     },
                     {
                         "source_ref": "CORE_V2_1:5_DLCFRK_STATE",
-                        "document": "CORE_TRADING_THEORY_v2_1.md",
+                        "document": "archive/authority/CORE_TRADING_THEORY_v2_1.md",
                         "sections": ["5. 五因子状态条件理论"],
                     },
                     {
                         "source_ref": "CORE_V2_1:6-8_EPISODE_EV_POSITION",
-                        "document": "CORE_TRADING_THEORY_v2_1.md",
+                        "document": "archive/authority/CORE_TRADING_THEORY_v2_1.md",
                         "sections": ["6. 时间、空间与 episode", "7. 状态演化", "8. 预测目标、EV 与行动"],
                     },
                     {
                         "source_ref": "CORE_V2_1:16_DYNAMIC_COMPETING_PATHS",
-                        "document": "CORE_TRADING_THEORY_v2_1.md",
+                        "document": "archive/authority/CORE_TRADING_THEORY_v2_1.md",
                         "sections": ["16. 通用多视角竞争机制—动态路径方法论"],
                     },
                     {
                         "source_ref": "FORMALIZATION_AUDIT:3.1-3.11_CONTINUITY",
-                        "document": "THEORY_AGENT_V2_THEORY_FORMALIZATION_AUDIT_v0_1.md",
+                        "document": "archive/docs/reviews/THEORY_AGENT_V2_THEORY_FORMALIZATION_AUDIT_v0_1.md",
                         "sections": ["3.1 趋势延续", "3.3 target 事件", "3.4 role", "3.7 reentry", "3.9 动态几何", "3.10 多路径", "3.11 ABSTAIN"],
                     },
                     {

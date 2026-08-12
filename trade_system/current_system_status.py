@@ -33,8 +33,8 @@ _TOP_LEVEL_FIELDS = {
 
 _ROLE_PATHS = {
     "CORE_AUTHORITY_REGISTRY": "config/core_trading_theory.authority.v2_1.json",
-    "CORE_VERSIONED_BYTES": "CORE_TRADING_THEORY_v2_1.md",
-    "CORE_ROOT_MIRROR_BYTES": "CORE_TRADING_THEORY.md",
+    "CORE_VERSIONED_BYTES": "archive/authority/CORE_TRADING_THEORY_v2_1.md",
+    "CORE_ROOT_MIRROR_BYTES": "archive/authority/CORE_TRADING_THEORY_v2_1.md",
     "DYNAMIC_HYPOTHESIS_GRAPH_P0_1_GATE": "config/sol_decision.research-system-dynamic-hypothesis-graph-p0_1-gate.v1.json",
     "PIT_AUTHORITY_REPLAY_E0_GATE": "config/sol_decision.research-system-pit-authority-replay-e0-gate.v1.json",
     "SD0_R8_COMPLETION": "config/sol_decision.research-system-pit-authority-replay-sd0-client-p0-r8-activation-route-completion.v1.json",

@@ -4,6 +4,7 @@ import copy
 from contextlib import ExitStack, nullcontext
 import hashlib
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -416,13 +417,15 @@ def build_fixture(
     fresh_trace_completed_at: str = "2026-08-06T23:58:01Z",
     theory_bytes: bytes | None = None,
 ) -> dict:
-    theory_ref = "CURRENT_RESEARCH_THEORY_v3_2_DYNAMIC_AGGRESSIVE.md"
+    theory_ref = "theory/current/V3_2_DYNAMIC_AGGRESSIVE.md"
     theory_bytes = (
         "# V3.2\n\npublic-only non-executable theory\n".encode()
         if theory_bytes is None
         else theory_bytes
     )
-    (root / theory_ref).write_bytes(theory_bytes)
+    theory_path = root / theory_ref
+    theory_path.parent.mkdir(parents=True, exist_ok=True)
+    theory_path.write_bytes(theory_bytes)
     theory_sha = hashlib.sha256(theory_bytes).hexdigest()
     theory_semantic_document = build_v32_theory_semantic_document_v1(
         theory_source_binding={
@@ -1095,11 +1098,38 @@ def build_fixture(
 
 
 class V32CurrentResearchAuthorityTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.live_temp = tempfile.TemporaryDirectory()
+        cls.live_root = Path(cls.live_temp.name)
+        cls.base_fixture = build_fixture(cls.live_root)
+        cls.fresh_temp = None
+        cls.fresh_root = None
+        cls.fresh_base_fixture = None
+        cls.snapshot_temp = tempfile.TemporaryDirectory()
+        cls.snapshot_root = Path(cls.snapshot_temp.name)
+        cls.live_snapshot_root = cls.snapshot_root / "live"
+        cls.fresh_snapshot_root = cls.snapshot_root / "fresh"
+        shutil.copytree(cls.live_root, cls.live_snapshot_root)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.snapshot_temp.cleanup()
+        if cls.fresh_temp is not None:
+            cls.fresh_temp.cleanup()
+        cls.live_temp.cleanup()
+
     def setUp(self) -> None:
+        # Receipts bind the absolute cwd, so cloning into a different path is
+        # invalid. Restore a pristine snapshot at the same class-owned path;
+        # every method still starts from identical bytes without rebuilding
+        # Git history and the complete authority graph 29 times.
+        shutil.rmtree(type(self).live_root)
+        shutil.copytree(type(self).live_snapshot_root, type(self).live_root)
+        self.root = type(self).live_root
+        self.fixture = copy.deepcopy(type(self).base_fixture)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        self.fixture = build_fixture(self.root)
 
     def load(
         self,
@@ -1140,8 +1170,19 @@ class V32CurrentResearchAuthorityTests(unittest.TestCase):
             )
 
     def fresh_fixture(self) -> tuple[Path, dict]:
-        root = Path(tempfile.mkdtemp(dir=self.temp.name))
-        return root, build_fixture(root)
+        owner = type(self)
+        if owner.fresh_temp is None:
+            owner.fresh_temp = tempfile.TemporaryDirectory()
+            owner.fresh_root = Path(owner.fresh_temp.name)
+            owner.fresh_base_fixture = build_fixture(owner.fresh_root)
+            shutil.copytree(owner.fresh_root, owner.fresh_snapshot_root)
+        else:
+            shutil.rmtree(owner.fresh_root)
+            shutil.copytree(owner.fresh_snapshot_root, owner.fresh_root)
+        return (
+            owner.fresh_root,
+            copy.deepcopy(owner.fresh_base_fixture),
+        )
 
     def test_full_loader_returns_only_exact_five_documents_and_is_read_only(self) -> None:
         before = {
@@ -2033,8 +2074,7 @@ class V32CurrentResearchAuthorityTests(unittest.TestCase):
         ):
             self.load()
 
-        fresh_root = Path(tempfile.mkdtemp(dir=self.temp.name))
-        permission_fixture = build_fixture(fresh_root)
+        fresh_root, permission_fixture = self.fresh_fixture()
         authority = copy.deepcopy(permission_fixture["target_authority"])
         for field in (
             "account_access",

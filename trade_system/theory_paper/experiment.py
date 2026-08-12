@@ -50,11 +50,11 @@ NewsFetcher = Callable[..., dict[str, Any]]
 LIVE_CLOCK = "LIVE_WALL_CLOCK"
 SIMULATED_CLOCK = "SIMULATED_CLOCK_TEST_ONLY"
 AUTHORITY_BINDING_PATHS = (
-    "THEORY_PAPER_AGENT_GUIDE.md",
-    "CORE_TRADING_THEORY_v2_1.md",
-    "GENERALIZED_COMPETING_PATH_THEORY_CHALLENGER_v0_5_0.md",
-    "RESEARCH_SYSTEM_DYNAMIC_HYPOTHESIS_GRAPH_CHALLENGER_v1_2.md",
-    "DATA_AUTHORITY_STANDARD_v1_0.md",
+    "archive/experiments/THEORY_PAPER_AGENT_GUIDE.md",
+    "archive/authority/CORE_TRADING_THEORY_v2_1.md",
+    "theory/history/GENERALIZED_COMPETING_PATH_THEORY_CHALLENGER_v0_5_0.md",
+    "theory/history/RESEARCH_SYSTEM_DYNAMIC_HYPOTHESIS_GRAPH_CHALLENGER_v1_2.md",
+    "archive/authority/DATA_AUTHORITY_STANDARD_v1_0.md",
     "config/theory_paper_automation_prompt.v1.md",
     "trade_system/cli.py",
 )

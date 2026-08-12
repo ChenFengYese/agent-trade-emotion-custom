@@ -1,0 +1,1115 @@
+"""Identity-gated dependency composition for the V3.3.1 market-cycle route."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import os
+from pathlib import Path
+from pathlib import PurePosixPath
+import stat
+from typing import Any, Mapping
+
+from ...application.market_cycle.service import AdvanceResult, CycleService
+from ...domain.contracts.canonical import (
+    CanonicalContractError,
+    canonical_bytes,
+    loads_json_strict,
+)
+from ...domain.market_cycle.contracts import (
+    MEMORY_ITEM_MAX_UTF8_BYTES,
+    ArtifactRef,
+    CycleRequest,
+    InputSnapshot,
+    Review,
+    RunState,
+    VerifiedMemoryItem,
+    normalize_verified_memory_items,
+)
+from ...domain.market_cycle.theory import CURRENT_THEORY_IDENTITY, TheoryIdentity
+from ...v32_durable_json import write_once_json
+from ..market_data.optional_context import OkxOptionalContextMarketData
+from ..market_data.okx_snapshot import OkxBaselineMarketData
+from ..market_data.okx_transport import OkxPublicTransport
+from ..market_data.raw_capture import FileRawCaptureStore
+from .clock import SystemUTCMonotonicClock
+from .codex_mailbox import LocalMarketCycleAgentMailbox
+from .controller_state import FileControllerState
+from .okx_outcome import OkxMarkOutcome
+from .repository import FileCycleRepository, MarketCycleRepositoryError
+from .theory_package import FileTheoryPackageLoader
+
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[4]
+DEFAULT_THEORY_PACKAGE = _PROJECT_ROOT / "theory" / "versions" / "v3.3.1"
+DEFAULT_RUNTIME_ROOT = (
+    Path.home() / ".local" / "state" / "agent-trade-emotion" / "market-cycle"
+)
+
+RUN_MANIFEST_RELATIVE_PATH = Path("controller/run.json")
+RUN_MANIFEST_SCHEMA_ID = "agent_trade_emotion_v331_runtime_run"
+RUN_MANIFEST_SCHEMA_VERSION = "1.0.0"
+RUN_MANIFEST_STATUSES = frozenset({"OPEN", "CLOSED"})
+AGENT_FIRST_CONTRACT_IDENTITY = "V331_AGENT_FIRST_VERBATIM_DECISION_REVIEW_V1"
+_RUN_MANIFEST_MAX_BYTES = 64 * 1024
+_RUN_MANIFEST_FIELDS = frozenset(
+    {
+        "schema_id",
+        "schema_version",
+        "run_id",
+        "theory_manifest_sha256",
+        "implementation_sha256",
+        "contract_identity",
+        "market_contract_identity",
+        "experiment_identity",
+        "status",
+    }
+)
+RUN_IDENTITY_REGISTRY_DIRECTORY = Path(".controller-run-identities")
+RUN_IDENTITY_SEAL_SCHEMA_ID = "agent_trade_emotion_v331_runtime_run_identity_seal"
+RUN_IDENTITY_SEAL_SCHEMA_VERSION = "1.0.0"
+_RUN_IDENTITY_SEAL_MAX_BYTES = 64 * 1024
+_RUN_IDENTITY_SEAL_FIELDS = frozenset(
+    {
+        "schema_id",
+        "schema_version",
+        "run_id",
+        "run_root_canonical_path",
+        "theory_manifest_sha256",
+        "implementation_sha256",
+        "contract_identity",
+        "market_contract_identity",
+        "experiment_identity",
+        "run_manifest_identity_sha256",
+    }
+)
+RUN_CLOSURE_RELATIVE_PATH = Path("controller/run-closed.json")
+RUN_CLOSURE_SCHEMA_ID = "agent_trade_emotion_v331_runtime_run_closure"
+RUN_CLOSURE_SCHEMA_VERSION = "1.0.0"
+_RUN_CLOSURE_MAX_BYTES = 64 * 1024
+_RUN_CLOSURE_FIELDS = frozenset(
+    {
+        "schema_id",
+        "schema_version",
+        "run_id",
+        "run_manifest_identity_sha256",
+        "status",
+    }
+)
+_IMPLEMENTATION_DIRECTORIES = (
+    "trade_system/theory_paper_v2/application/market_cycle",
+    "trade_system/theory_paper_v2/domain/market_cycle",
+    "trade_system/theory_paper_v2/infrastructure/market_cycle",
+    "trade_system/theory_paper_v2/infrastructure/market_data",
+)
+_IMPLEMENTATION_SINGLE_FILES = (
+    "trade_system/theory_paper_v2/presentation/market_cycle.py",
+)
+MEMORY_CONTEXT_RELATIVE_PATH = Path("controller/memory-context.json")
+MEMORY_CONTEXT_SCHEMA_ID = "agent_trade_emotion_v331_memory_context"
+MEMORY_CONTEXT_SCHEMA_VERSION = "2.0.0"
+_MEMORY_DESCRIPTOR_MAX_BYTES = 64 * 1024
+_MEMORY_DESCRIPTOR_FIELDS = frozenset({"schema_id", "schema_version", "items"})
+_MEMORY_ITEM_DESCRIPTOR_FIELDS = frozenset(
+    {
+        "kind",
+        "source_run_id",
+        "source_cycle_id",
+        "source_ref",
+    }
+)
+_MEMORY_SOURCE_ARTIFACT_TYPES = {
+    "RECENT_FULL_DAILY": frozenset({"InputSnapshot"}),
+    "RELATED_DECISION_REVIEW": frozenset(
+        {"HypothesisRecord", "BehaviorPlan", "Review"}
+    ),
+    "DERIVED_OLDER_SUMMARY": frozenset({"Review"}),
+}
+CYCLE_RUN_BINDING_RELATIVE_PATH = Path("transport/run-binding.json")
+CYCLE_RUN_BINDING_SCHEMA_ID = "agent_trade_emotion_v331_cycle_run_binding"
+CYCLE_RUN_BINDING_SCHEMA_VERSION = "1.0.0"
+_CYCLE_RUN_BINDING_FIELDS = frozenset(
+    {
+        "schema_id",
+        "schema_version",
+        "cycle_id",
+        "run_manifest_identity_sha256",
+        "run_id",
+        "theory_manifest_sha256",
+        "implementation_sha256",
+        "contract_identity",
+        "market_contract_identity",
+        "experiment_identity",
+    }
+)
+
+
+class MarketCycleRuntimeError(ValueError):
+    """The explicit runtime composition or run-identity boundary is invalid."""
+
+
+def _sha256(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _implementation_source_paths(project_root: Path = _PROJECT_ROOT) -> tuple[Path, ...]:
+    """Return the blueprint source set, sorted by project-relative POSIX path."""
+
+    paths: set[Path] = set()
+    for relative_directory in _IMPLEMENTATION_DIRECTORIES:
+        directory = project_root / relative_directory
+        try:
+            directory_metadata = directory.lstat()
+        except FileNotFoundError as exc:
+            raise MarketCycleRuntimeError(
+                f"RUN_IMPLEMENTATION_SCOPE_MISSING:{relative_directory}"
+            ) from exc
+        if stat.S_ISLNK(directory_metadata.st_mode) or not stat.S_ISDIR(
+            directory_metadata.st_mode
+        ):
+            raise MarketCycleRuntimeError(
+                f"RUN_IMPLEMENTATION_SCOPE_UNSAFE:{relative_directory}"
+            )
+        for root, directory_names, file_names in os.walk(directory, followlinks=False):
+            root_path = Path(root)
+            for name in tuple(directory_names) + tuple(file_names):
+                candidate = root_path / name
+                if candidate.is_symlink():
+                    relative = candidate.relative_to(project_root).as_posix()
+                    raise MarketCycleRuntimeError(
+                        f"RUN_IMPLEMENTATION_SOURCE_SYMLINK:{relative}"
+                    )
+            for name in file_names:
+                if name.endswith(".py"):
+                    paths.add(root_path / name)
+    for relative_file in _IMPLEMENTATION_SINGLE_FILES:
+        paths.add(project_root / relative_file)
+    return tuple(
+        sorted(paths, key=lambda path: path.relative_to(project_root).as_posix())
+    )
+
+
+def current_implementation_identity(project_root: Path = _PROJECT_ROOT) -> str:
+    """Hash the live blueprint source set without embedding a self-referential digest."""
+
+    identity = hashlib.sha256()
+    for source_path in _implementation_source_paths(project_root):
+        relative = source_path.relative_to(project_root).as_posix()
+        try:
+            metadata = source_path.lstat()
+        except FileNotFoundError as exc:
+            raise MarketCycleRuntimeError(
+                f"RUN_IMPLEMENTATION_SOURCE_MISSING:{relative}"
+            ) from exc
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+            raise MarketCycleRuntimeError(
+                f"RUN_IMPLEMENTATION_SOURCE_UNSAFE:{relative}"
+            )
+        identity.update(f"{_sha256(source_path.read_bytes())}  {relative}\n".encode("utf-8"))
+    return identity.hexdigest()
+
+
+def _bounded_identity(value: object, *, field_name: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or len(value.encode("utf-8")) > 512
+        or any(ord(character) < 0x20 or ord(character) == 0x7F for character in value)
+    ):
+        raise MarketCycleRuntimeError(f"RUN_MANIFEST_{field_name}_INVALID")
+    return value
+
+
+def _digest(value: object, *, field_name: str) -> str:
+    if (
+        not isinstance(value, str)
+        or len(value) != 64
+        or any(character not in "0123456789abcdef" for character in value)
+    ):
+        raise MarketCycleRuntimeError(f"RUN_MANIFEST_{field_name}_INVALID")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class FrozenRunManifest:
+    """Exact controller-owned identity required by every active runtime entry."""
+
+    run_id: str
+    theory_manifest_sha256: str
+    implementation_sha256: str
+    contract_identity: str
+    market_contract_identity: str
+    experiment_identity: str
+    status: str
+    raw_sha256: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "schema_id": RUN_MANIFEST_SCHEMA_ID,
+            "schema_version": RUN_MANIFEST_SCHEMA_VERSION,
+            "run_id": self.run_id,
+            "theory_manifest_sha256": self.theory_manifest_sha256,
+            "implementation_sha256": self.implementation_sha256,
+            "contract_identity": self.contract_identity,
+            "market_contract_identity": self.market_contract_identity,
+            "experiment_identity": self.experiment_identity,
+            "status": self.status,
+        }
+
+    def identity_dict(self) -> dict[str, str]:
+        """Return the immutable identity fields, excluding OPEN/CLOSED state."""
+
+        value = self.to_dict()
+        value.pop("status")
+        return value
+
+    @property
+    def identity_sha256(self) -> str:
+        return _sha256(canonical_bytes(self.identity_dict()))
+
+    @property
+    def initial_open_raw_sha256(self) -> str:
+        """Digest the canonical initial OPEN manifest independent of later closure."""
+
+        value = self.to_dict()
+        value["status"] = "OPEN"
+        return _sha256(canonical_bytes(value) + b"\n")
+
+
+def _canonical_run_root(runtime_root: Path | str) -> Path:
+    root = Path(runtime_root).absolute()
+    try:
+        metadata = root.lstat()
+    except FileNotFoundError as exc:
+        raise MarketCycleRuntimeError("RUN_ROOT_MISSING") from exc
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+        raise MarketCycleRuntimeError("RUN_ROOT_UNSAFE")
+    return root.resolve(strict=True)
+
+
+def run_identity_seal_path(runtime_root: Path | str) -> Path:
+    """Return the controller registry anchor outside the replaceable run root."""
+
+    root = _canonical_run_root(runtime_root)
+    return root.parent / RUN_IDENTITY_REGISTRY_DIRECTORY / f"{root.name}.json"
+
+
+def run_identity_seal_document(
+    runtime_root: Path | str, manifest: FrozenRunManifest
+) -> dict[str, str]:
+    """Return the exact controller document that must be published create-once."""
+
+    if not isinstance(manifest, FrozenRunManifest):
+        raise MarketCycleRuntimeError("RUN_IDENTITY_SEAL_MANIFEST_INVALID")
+    root = _canonical_run_root(runtime_root)
+    if manifest.run_id != root.name or manifest.status not in RUN_MANIFEST_STATUSES:
+        raise MarketCycleRuntimeError("RUN_IDENTITY_SEAL_MANIFEST_INVALID")
+    return {
+        "schema_id": RUN_IDENTITY_SEAL_SCHEMA_ID,
+        "schema_version": RUN_IDENTITY_SEAL_SCHEMA_VERSION,
+        "run_id": manifest.run_id,
+        "run_root_canonical_path": str(root),
+        "theory_manifest_sha256": manifest.theory_manifest_sha256,
+        "implementation_sha256": manifest.implementation_sha256,
+        "contract_identity": manifest.contract_identity,
+        "market_contract_identity": manifest.market_contract_identity,
+        "experiment_identity": manifest.experiment_identity,
+        "run_manifest_identity_sha256": manifest.identity_sha256,
+    }
+
+
+def initialize_run_identity_seal(
+    runtime_root: Path | str, manifest: FrozenRunManifest
+) -> str:
+    """Controller-only O_EXCL publication; active runtime never calls this."""
+
+    if not isinstance(manifest, FrozenRunManifest) or manifest.status != "OPEN":
+        raise MarketCycleRuntimeError("RUN_IDENTITY_SEAL_MANIFEST_INVALID")
+    path = run_identity_seal_path(runtime_root)
+    return write_once_json(
+        path, run_identity_seal_document(runtime_root, manifest)
+    )
+
+
+def _validate_run_identity_seal(
+    runtime_root: Path, manifest: FrozenRunManifest
+) -> None:
+    """Bind one run_id to one immutable identity across fresh processes."""
+
+    path = run_identity_seal_path(runtime_root)
+    registry = path.parent
+    try:
+        registry_metadata = registry.lstat()
+        metadata = path.lstat()
+    except FileNotFoundError as exc:
+        raise MarketCycleRuntimeError("RUN_IDENTITY_SEAL_MISSING") from exc
+    if (
+        stat.S_ISLNK(registry_metadata.st_mode)
+        or not stat.S_ISDIR(registry_metadata.st_mode)
+        or stat.S_ISLNK(metadata.st_mode)
+        or not stat.S_ISREG(metadata.st_mode)
+    ):
+        raise MarketCycleRuntimeError("RUN_IDENTITY_SEAL_UNSAFE")
+    raw = path.read_bytes()
+    if not raw or len(raw) > _RUN_IDENTITY_SEAL_MAX_BYTES:
+        raise MarketCycleRuntimeError("RUN_IDENTITY_SEAL_CAPACITY_INVALID")
+    try:
+        value = loads_json_strict(raw)
+    except CanonicalContractError as exc:
+        raise MarketCycleRuntimeError("RUN_IDENTITY_SEAL_JSON_INVALID") from exc
+    if (
+        not isinstance(value, Mapping)
+        or frozenset(value) != _RUN_IDENTITY_SEAL_FIELDS
+        or canonical_bytes(value) + b"\n" != raw
+        or dict(value) != run_identity_seal_document(runtime_root, manifest)
+    ):
+        raise MarketCycleRuntimeError("RUN_IDENTITY_SEAL_MISMATCH")
+
+
+def _validate_run_closure(runtime_root: Path, manifest: FrozenRunManifest) -> None:
+    """Require one controller-owned marker and make CLOSED irreversible."""
+
+    path = runtime_root / RUN_CLOSURE_RELATIVE_PATH
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        if manifest.status == "CLOSED":
+            raise MarketCycleRuntimeError("RUN_CLOSURE_MARKER_MISSING")
+        return
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+        raise MarketCycleRuntimeError("RUN_CLOSURE_MARKER_UNSAFE")
+    raw = path.read_bytes()
+    if not raw or len(raw) > _RUN_CLOSURE_MAX_BYTES:
+        raise MarketCycleRuntimeError("RUN_CLOSURE_MARKER_CAPACITY_INVALID")
+    try:
+        value = loads_json_strict(raw)
+    except CanonicalContractError as exc:
+        raise MarketCycleRuntimeError("RUN_CLOSURE_MARKER_JSON_INVALID") from exc
+    expected = {
+        "schema_id": RUN_CLOSURE_SCHEMA_ID,
+        "schema_version": RUN_CLOSURE_SCHEMA_VERSION,
+        "run_id": manifest.run_id,
+        "run_manifest_identity_sha256": manifest.identity_sha256,
+        "status": "CLOSED",
+    }
+    if (
+        not isinstance(value, Mapping)
+        or frozenset(value) != _RUN_CLOSURE_FIELDS
+        or canonical_bytes(value) + b"\n" != raw
+        or dict(value) != expected
+    ):
+        raise MarketCycleRuntimeError("RUN_CLOSURE_MARKER_IDENTITY_MISMATCH")
+    if manifest.status != "CLOSED":
+        raise MarketCycleRuntimeError("RUN_CLOSURE_REOPEN_FORBIDDEN")
+
+
+def _memory_source_run_root(runtime_root: Path, source_run_id: object) -> Path:
+    run_id = _bounded_identity(source_run_id, field_name="MEMORY_SOURCE_RUN_ID")
+    if (
+        run_id in {".", ".."}
+        or "/" in run_id
+        or "\\" in run_id
+        or Path(run_id).name != run_id
+    ):
+        raise MarketCycleRuntimeError("MEMORY_CONTEXT_SOURCE_RUN_ID_UNSAFE")
+    current_root = _canonical_run_root(runtime_root)
+    if run_id != current_root.name:
+        raise MarketCycleRuntimeError("MEMORY_CONTEXT_SOURCE_RUN_MISMATCH")
+    runs_parent = current_root.parent.resolve(strict=True)
+    source_root = runs_parent / run_id
+    try:
+        metadata = source_root.lstat()
+    except FileNotFoundError as exc:
+        raise MarketCycleRuntimeError("MEMORY_CONTEXT_SOURCE_RUN_MISSING") from exc
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+        raise MarketCycleRuntimeError("MEMORY_CONTEXT_SOURCE_RUN_UNSAFE")
+    resolved_source = source_root.resolve(strict=True)
+    if resolved_source.parent != runs_parent or resolved_source != current_root:
+        raise MarketCycleRuntimeError("MEMORY_CONTEXT_SOURCE_RUN_ESCAPE")
+    return resolved_source
+
+
+def _verified_memory_from_descriptor(
+    runtime_root: Path, descriptor: Mapping[str, Any]
+) -> VerifiedMemoryItem:
+    """Derive provenance only from one existing, content-addressed source cycle."""
+
+    kind = descriptor.get("kind")
+    allowed_artifacts = _MEMORY_SOURCE_ARTIFACT_TYPES.get(kind)
+    if allowed_artifacts is None:
+        raise MarketCycleRuntimeError("MEMORY_CONTEXT_KIND_INVALID")
+    source_run_id = _bounded_identity(
+        descriptor.get("source_run_id"), field_name="MEMORY_SOURCE_RUN_ID"
+    )
+    source_cycle_id = _bounded_identity(
+        descriptor.get("source_cycle_id"), field_name="MEMORY_SOURCE_CYCLE_ID"
+    )
+    source_ref_value = descriptor.get("source_ref")
+    if not isinstance(source_ref_value, Mapping):
+        raise MarketCycleRuntimeError("MEMORY_CONTEXT_SOURCE_REF_INVALID")
+    try:
+        source_ref = ArtifactRef.from_dict(source_ref_value)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise MarketCycleRuntimeError("MEMORY_CONTEXT_SOURCE_REF_INVALID") from exc
+    if source_ref.artifact_type not in allowed_artifacts:
+        raise MarketCycleRuntimeError("MEMORY_CONTEXT_SOURCE_KIND_REF_MISMATCH")
+
+    source_root = _memory_source_run_root(runtime_root, source_run_id)
+    source_raw_store = FileRawCaptureStore(source_root)
+    repository = FileCycleRepository(
+        source_root / "cycles", raw_capture_verifier=source_raw_store
+    )
+    try:
+        state = repository.load_state(source_cycle_id)
+        request = repository.load_request(source_cycle_id)
+        snapshot = InputSnapshot.from_dict(
+            repository.load_artifact(source_cycle_id, "InputSnapshot")
+        )
+    except (KeyError, TypeError, ValueError, MarketCycleRepositoryError) as exc:
+        raise MarketCycleRuntimeError(
+            "MEMORY_CONTEXT_SOURCE_CYCLE_INVALID"
+        ) from exc
+    if (
+        request.cycle_id != source_cycle_id
+        or snapshot.cycle_id != source_cycle_id
+        or request.request_id != snapshot.request_id
+        or request.venue_id != snapshot.venue_id
+        or request.instrument_id != snapshot.instrument_id
+        or request.contract_identity != snapshot.contract_identity
+        or request.theory_identity != snapshot.theory_identity
+        or source_ref not in state.artifact_refs
+    ):
+        raise MarketCycleRuntimeError("MEMORY_CONTEXT_SOURCE_IDENTITY_MISMATCH")
+
+    try:
+        source_value = repository.load_artifact(
+            source_cycle_id, source_ref.artifact_type
+        )
+        source_payload = canonical_bytes(source_value)
+    except (CanonicalContractError, MarketCycleRepositoryError) as exc:
+        raise MarketCycleRuntimeError("MEMORY_CONTEXT_SOURCE_REF_INVALID") from exc
+    if (
+        len(source_payload) != source_ref.size_bytes
+        or _sha256(source_payload) != source_ref.sha256
+        or len(source_payload) > MEMORY_ITEM_MAX_UTF8_BYTES
+    ):
+        raise MarketCycleRuntimeError("MEMORY_CONTEXT_SOURCE_REF_INVALID")
+
+    if source_ref.artifact_type == "InputSnapshot":
+        availability_basis = "SEALED_AT"
+        source_available_at = snapshot.sealed_at
+    else:
+        try:
+            review = Review.from_dict(
+                repository.load_artifact(source_cycle_id, "Review")
+            )
+        except (KeyError, TypeError, ValueError, MarketCycleRepositoryError) as exc:
+            raise MarketCycleRuntimeError(
+                "MEMORY_CONTEXT_SOURCE_REVIEW_UNAVAILABLE"
+            ) from exc
+        if review.cycle_id != source_cycle_id:
+            raise MarketCycleRuntimeError(
+                "MEMORY_CONTEXT_SOURCE_IDENTITY_MISMATCH"
+            )
+        availability_basis = "REVIEWED_AT"
+        source_available_at = review.reviewed_at
+
+    source_path = (
+        PurePosixPath(source_run_id)
+        / "cycles"
+        / source_cycle_id
+        / source_ref.path
+    ).as_posix()
+    return VerifiedMemoryItem(
+        kind=str(kind),
+        status="AVAILABLE",
+        source_path=source_path,
+        source_sha256=source_ref.sha256,
+        source_cycle_id=source_cycle_id,
+        venue_id=snapshot.venue_id,
+        instrument_id=snapshot.instrument_id,
+        contract_identity=snapshot.contract_identity,
+        availability_basis=availability_basis,
+        source_available_at=source_available_at,
+        verbatim_text=source_payload.decode("utf-8", errors="strict"),
+    )
+
+
+def load_verified_memory_context(runtime_root: Path | str) -> tuple[VerifiedMemoryItem, ...]:
+    """Load an optional all-or-nothing controller descriptor; invalid means UNKNOWN."""
+
+    root = Path(runtime_root).absolute()
+    descriptor_path = root / MEMORY_CONTEXT_RELATIVE_PATH
+    try:
+        controller_metadata = descriptor_path.parent.lstat()
+        if stat.S_ISLNK(controller_metadata.st_mode) or not stat.S_ISDIR(
+            controller_metadata.st_mode
+        ):
+            return ()
+        metadata = descriptor_path.lstat()
+    except FileNotFoundError:
+        return ()
+    except OSError:
+        return ()
+    try:
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+            raise MarketCycleRuntimeError("MEMORY_CONTEXT_DESCRIPTOR_UNSAFE")
+        raw = descriptor_path.read_bytes()
+        if not raw or len(raw) > _MEMORY_DESCRIPTOR_MAX_BYTES:
+            raise MarketCycleRuntimeError("MEMORY_CONTEXT_DESCRIPTOR_CAPACITY_INVALID")
+        value = loads_json_strict(raw)
+        if (
+            not isinstance(value, Mapping)
+            or frozenset(value) != _MEMORY_DESCRIPTOR_FIELDS
+            or value.get("schema_id") != MEMORY_CONTEXT_SCHEMA_ID
+            or value.get("schema_version") != MEMORY_CONTEXT_SCHEMA_VERSION
+            or canonical_bytes(value) + b"\n" != raw
+        ):
+            raise MarketCycleRuntimeError("MEMORY_CONTEXT_DESCRIPTOR_INVALID")
+        descriptors = value.get("items")
+        if not isinstance(descriptors, list):
+            raise MarketCycleRuntimeError("MEMORY_CONTEXT_ITEMS_INVALID")
+        items: list[VerifiedMemoryItem] = []
+        for descriptor in descriptors:
+            if (
+                not isinstance(descriptor, Mapping)
+                or frozenset(descriptor) != _MEMORY_ITEM_DESCRIPTOR_FIELDS
+            ):
+                raise MarketCycleRuntimeError("MEMORY_CONTEXT_ITEM_INVALID")
+            items.append(_verified_memory_from_descriptor(root, descriptor))
+        return normalize_verified_memory_items(items)
+    except (CanonicalContractError, OSError, TypeError, UnicodeError, ValueError):
+        return ()
+
+
+def _cycle_run_binding_document(
+    manifest: FrozenRunManifest, *, cycle_id: str
+) -> dict[str, str]:
+    return {
+        "schema_id": CYCLE_RUN_BINDING_SCHEMA_ID,
+        "schema_version": CYCLE_RUN_BINDING_SCHEMA_VERSION,
+        "cycle_id": cycle_id,
+        "run_manifest_identity_sha256": manifest.identity_sha256,
+        "run_id": manifest.run_id,
+        "theory_manifest_sha256": manifest.theory_manifest_sha256,
+        "implementation_sha256": manifest.implementation_sha256,
+        "contract_identity": manifest.contract_identity,
+        "market_contract_identity": manifest.market_contract_identity,
+        "experiment_identity": manifest.experiment_identity,
+    }
+
+
+def _read_run_manifest(
+    runtime_root: Path,
+    *,
+    theory_manifest_sha256: str,
+    implementation_sha256: str,
+) -> FrozenRunManifest:
+    try:
+        root_metadata = runtime_root.lstat()
+    except FileNotFoundError as exc:
+        raise MarketCycleRuntimeError("RUN_ROOT_MISSING") from exc
+    if stat.S_ISLNK(root_metadata.st_mode) or not stat.S_ISDIR(root_metadata.st_mode):
+        raise MarketCycleRuntimeError("RUN_ROOT_UNSAFE")
+
+    controller_directory = runtime_root / RUN_MANIFEST_RELATIVE_PATH.parent
+    try:
+        controller_metadata = controller_directory.lstat()
+    except FileNotFoundError as exc:
+        raise MarketCycleRuntimeError("RUN_MANIFEST_DIRECTORY_MISSING") from exc
+    if stat.S_ISLNK(controller_metadata.st_mode) or not stat.S_ISDIR(
+        controller_metadata.st_mode
+    ):
+        raise MarketCycleRuntimeError("RUN_MANIFEST_DIRECTORY_UNSAFE")
+    path = runtime_root / RUN_MANIFEST_RELATIVE_PATH
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError as exc:
+        raise MarketCycleRuntimeError("RUN_MANIFEST_MISSING") from exc
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+        raise MarketCycleRuntimeError("RUN_MANIFEST_UNSAFE")
+    raw = path.read_bytes()
+    if not raw or len(raw) > _RUN_MANIFEST_MAX_BYTES:
+        raise MarketCycleRuntimeError("RUN_MANIFEST_TRANSPORT_CAPACITY_INVALID")
+    try:
+        value = loads_json_strict(raw)
+    except CanonicalContractError as exc:
+        raise MarketCycleRuntimeError("RUN_MANIFEST_JSON_INVALID") from exc
+    if (
+        not isinstance(value, Mapping)
+        or canonical_bytes(value) + b"\n" != raw
+        or frozenset(value) != _RUN_MANIFEST_FIELDS
+    ):
+        raise MarketCycleRuntimeError("RUN_MANIFEST_FIELDS_INVALID")
+    if value.get("schema_id") != RUN_MANIFEST_SCHEMA_ID:
+        raise MarketCycleRuntimeError("RUN_MANIFEST_SCHEMA_ID_INVALID")
+    if value.get("schema_version") != RUN_MANIFEST_SCHEMA_VERSION:
+        raise MarketCycleRuntimeError("RUN_MANIFEST_SCHEMA_VERSION_INVALID")
+
+    run_id = _bounded_identity(value.get("run_id"), field_name="RUN_ID")
+    if runtime_root.name != run_id:
+        raise MarketCycleRuntimeError("RUN_MANIFEST_RUN_ROOT_MISMATCH")
+    observed_theory = _digest(
+        value.get("theory_manifest_sha256"), field_name="THEORY_SHA256"
+    )
+    if observed_theory != theory_manifest_sha256:
+        raise MarketCycleRuntimeError("RUN_MANIFEST_THEORY_IDENTITY_MISMATCH")
+    observed_implementation = _digest(
+        value.get("implementation_sha256"), field_name="IMPLEMENTATION_SHA256"
+    )
+    if observed_implementation != implementation_sha256:
+        raise MarketCycleRuntimeError("RUN_MANIFEST_IMPLEMENTATION_IDENTITY_MISMATCH")
+    status = value.get("status")
+    if status not in RUN_MANIFEST_STATUSES:
+        raise MarketCycleRuntimeError("RUN_MANIFEST_STATUS_INVALID")
+    contract_identity = _bounded_identity(
+        value.get("contract_identity"), field_name="CONTRACT_IDENTITY"
+    )
+    if contract_identity != AGENT_FIRST_CONTRACT_IDENTITY:
+        raise MarketCycleRuntimeError("RUN_MANIFEST_CONTRACT_IDENTITY_MISMATCH")
+    manifest = FrozenRunManifest(
+        run_id=run_id,
+        theory_manifest_sha256=observed_theory,
+        implementation_sha256=observed_implementation,
+        contract_identity=contract_identity,
+        market_contract_identity=_bounded_identity(
+            value.get("market_contract_identity"),
+            field_name="MARKET_CONTRACT_IDENTITY",
+        ),
+        experiment_identity=_bounded_identity(
+            value.get("experiment_identity"), field_name="EXPERIMENT_IDENTITY"
+        ),
+        status=str(status),
+        raw_sha256=_sha256(raw),
+    )
+    _validate_run_identity_seal(runtime_root, manifest)
+    _validate_run_closure(runtime_root, manifest)
+    return manifest
+
+
+@dataclass(frozen=True, slots=True)
+class RunManifestGate:
+    """Recheck immutable identity, one-way closure and live code before each entry."""
+
+    runtime_root: Path
+    manifest: FrozenRunManifest
+
+    def verify(self, *, require_open: bool) -> FrozenRunManifest:
+        current_implementation = current_implementation_identity()
+        observed = _read_run_manifest(
+            self.runtime_root,
+            theory_manifest_sha256=CURRENT_THEORY_IDENTITY.manifest_digest,
+            implementation_sha256=current_implementation,
+        )
+        if observed.identity_dict() != self.manifest.identity_dict():
+            raise MarketCycleRuntimeError("RUN_MANIFEST_IMMUTABLE_IDENTITY_CHANGED")
+        if require_open and observed.status != "OPEN":
+            raise MarketCycleRuntimeError("RUN_MANIFEST_NOT_OPEN")
+        return observed
+
+
+class ManifestBoundCycleService:
+    """Guard every mutating/recovery use case before delegating to Application."""
+
+    def __init__(
+        self,
+        *,
+        service: CycleService,
+        repository: FileCycleRepository,
+        gate: RunManifestGate,
+    ) -> None:
+        self._service = service
+        self._repository = repository
+        self._gate = gate
+
+    def _binding_path(self, cycle_id: str) -> Path:
+        return self._repository.root / cycle_id / CYCLE_RUN_BINDING_RELATIVE_PATH
+
+    def _cycle_present(self, cycle_id: str) -> bool:
+        path = self._repository.root / cycle_id
+        try:
+            metadata = path.lstat()
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise MarketCycleRuntimeError("RUN_CYCLE_PRESENCE_UNAVAILABLE") from exc
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+            raise MarketCycleRuntimeError("RUN_CYCLE_DIRECTORY_UNSAFE")
+        return True
+
+    def _write_cycle_binding(
+        self, manifest: FrozenRunManifest, *, cycle_id: str
+    ) -> None:
+        expected = _cycle_run_binding_document(manifest, cycle_id=cycle_id)
+        try:
+            write_once_json(self._binding_path(cycle_id), expected)
+        except (CanonicalContractError, OSError) as exc:
+            raise MarketCycleRuntimeError("RUN_BINDING_WRITE_ONCE_FAILED") from exc
+
+    def _verify_cycle_binding(
+        self, manifest: FrozenRunManifest, *, cycle_id: str
+    ) -> None:
+        path = self._binding_path(cycle_id)
+        try:
+            parent_metadata = path.parent.lstat()
+            if stat.S_ISLNK(parent_metadata.st_mode) or not stat.S_ISDIR(
+                parent_metadata.st_mode
+            ):
+                raise MarketCycleRuntimeError("RUN_BINDING_DIRECTORY_UNSAFE")
+            metadata = path.lstat()
+        except FileNotFoundError as exc:
+            raise MarketCycleRuntimeError("RUN_BINDING_MISSING") from exc
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+            raise MarketCycleRuntimeError("RUN_BINDING_UNSAFE")
+        raw = path.read_bytes()
+        try:
+            value = loads_json_strict(raw)
+        except CanonicalContractError as exc:
+            raise MarketCycleRuntimeError("RUN_BINDING_JSON_INVALID") from exc
+        if (
+            not isinstance(value, Mapping)
+            or frozenset(value) != _CYCLE_RUN_BINDING_FIELDS
+            or canonical_bytes(value) + b"\n" != raw
+            or dict(value)
+            != _cycle_run_binding_document(manifest, cycle_id=cycle_id)
+        ):
+            raise MarketCycleRuntimeError("RUN_BINDING_IDENTITY_MISMATCH")
+
+    def _require_cycle_binding(
+        self, cycle_id: str, *, require_open: bool
+    ) -> FrozenRunManifest:
+        manifest = self._gate.verify(require_open=require_open)
+        request = self._repository.load_request(cycle_id)
+        if request.contract_identity != manifest.market_contract_identity:
+            raise MarketCycleRuntimeError("RUN_MANIFEST_CYCLE_CONTRACT_MISMATCH")
+        if request.theory_identity.manifest_digest != manifest.theory_manifest_sha256:
+            raise MarketCycleRuntimeError("RUN_MANIFEST_CYCLE_THEORY_MISMATCH")
+        self._verify_cycle_binding(manifest, cycle_id=request.cycle_id)
+        return manifest
+
+    def create(self, request: CycleRequest) -> RunState:
+        manifest = self._gate.verify(require_open=True)
+        if request.contract_identity != manifest.market_contract_identity:
+            raise MarketCycleRuntimeError("RUN_MANIFEST_CREATE_CONTRACT_MISMATCH")
+        if request.theory_identity.manifest_digest != manifest.theory_manifest_sha256:
+            raise MarketCycleRuntimeError("RUN_MANIFEST_CREATE_THEORY_MISMATCH")
+        with self._repository.locked(request.cycle_id):
+            existing = self._cycle_present(request.cycle_id)
+            if existing:
+                self._verify_cycle_binding(manifest, cycle_id=request.cycle_id)
+            state = self._service.create(request)
+            if not existing:
+                self._write_cycle_binding(manifest, cycle_id=state.cycle_id)
+            return state
+
+    def status(self, cycle_id: str) -> RunState:
+        self._require_cycle_binding(cycle_id, require_open=False)
+        return self._service.status(cycle_id)
+
+    def verify_cycle_read(self, cycle_id: str) -> FrozenRunManifest:
+        """Validate identity for read-only sidecar inspection, including CLOSED runs."""
+
+        return self._require_cycle_binding(cycle_id, require_open=False)
+
+    def deliver_agent_decision(
+        self,
+        cycle_id: str,
+        decision_bytes: bytes,
+        *,
+        media_type: str = "text/markdown",
+    ) -> str:
+        with self._repository.locked(cycle_id):
+            self._require_cycle_binding(cycle_id, require_open=True)
+            return self._service.deliver_agent_decision(
+                cycle_id, decision_bytes, media_type=media_type
+            )
+
+    def deliver_agent_review(
+        self,
+        cycle_id: str,
+        review_bytes: bytes,
+        *,
+        media_type: str = "text/markdown",
+    ) -> str:
+        with self._repository.locked(cycle_id):
+            self._require_cycle_binding(cycle_id, require_open=True)
+            return self._service.deliver_agent_review(
+                cycle_id, review_bytes, media_type=media_type
+            )
+
+    def run_next(self, cycle_id: str) -> AdvanceResult:
+        with self._repository.locked(cycle_id):
+            self._require_cycle_binding(cycle_id, require_open=True)
+            return self._service.run_next(cycle_id)
+
+    def controller_status(self) -> Mapping[str, Any]:
+        """Read the durable controller schedule without advancing a cycle."""
+
+        observed = self._gate.verify(require_open=False)
+        value = dict(self._service.controller_status())
+        value["run_status"] = observed.status
+        value["controller_mode"] = (
+            "ACTIVE_OPEN" if observed.status == "OPEN" else "READ_ONLY_CLOSED"
+        )
+        value["mutations_allowed"] = observed.status == "OPEN"
+        return value
+
+    def controller_schedule_event(
+        self,
+        event_id: str,
+        event_type: str,
+        due_at: str,
+        *,
+        cycle_id: str | None = None,
+    ) -> Mapping[str, Any]:
+        if cycle_id is None:
+            self._gate.verify(require_open=True)
+        else:
+            self._require_cycle_binding(cycle_id, require_open=True)
+        return self._service.controller_schedule_event(
+            event_id, event_type, due_at, cycle_id=cycle_id
+        )
+
+    def controller_acknowledge_wake(
+        self, event_id: str, scheduler_ref: str, scheduled_for: str
+    ) -> Mapping[str, Any]:
+        self._gate.verify(require_open=True)
+        return self._service.controller_acknowledge_wake(
+            event_id, scheduler_ref, scheduled_for
+        )
+
+    def controller_resolve_event(self, event_id: str) -> Mapping[str, Any]:
+        self._gate.verify(require_open=True)
+        return self._service.controller_resolve_event(event_id)
+
+    def controller_prepare_worker(
+        self,
+        cycle_id: str,
+        worker_id: str,
+        task_path: Path | str,
+        *,
+        next_slot_at: str | None = None,
+    ) -> Mapping[str, Any]:
+        with self._repository.locked(cycle_id):
+            self._require_cycle_binding(cycle_id, require_open=True)
+            return self._service.controller_prepare_worker(
+                cycle_id, worker_id, task_path, next_slot_at=next_slot_at
+            )
+
+    def controller_mark_worker_spawn_requested(
+        self, cycle_id: str, worker_id: str, dispatch_id: str
+    ) -> Mapping[str, Any]:
+        with self._repository.locked(cycle_id):
+            self._require_cycle_binding(cycle_id, require_open=True)
+            return self._service.controller_mark_worker_spawn_requested(
+                cycle_id, worker_id, dispatch_id
+            )
+
+    def controller_acknowledge_worker_spawn(
+        self,
+        cycle_id: str,
+        worker_id: str,
+        dispatch_id: str,
+        execution_ref: str,
+    ) -> Mapping[str, Any]:
+        with self._repository.locked(cycle_id):
+            self._require_cycle_binding(cycle_id, require_open=True)
+            return self._service.controller_acknowledge_worker_spawn(
+                cycle_id, worker_id, dispatch_id, execution_ref
+            )
+
+    def controller_complete_worker(
+        self,
+        cycle_id: str,
+        worker_id: str,
+        dispatch_id: str,
+        output_sha256: str,
+    ) -> Mapping[str, Any]:
+        with self._repository.locked(cycle_id):
+            self._require_cycle_binding(cycle_id, require_open=True)
+            return self._service.controller_complete_worker(
+                cycle_id, worker_id, dispatch_id, output_sha256
+            )
+
+    def controller_recover_worker(
+        self, cycle_id: str, worker_id: str
+    ) -> Mapping[str, Any]:
+        with self._repository.locked(cycle_id):
+            self._require_cycle_binding(cycle_id, require_open=True)
+            return self._service.controller_recover_worker(cycle_id, worker_id)
+
+    def controller_expire_worker(
+        self, cycle_id: str, worker_id: str
+    ) -> Mapping[str, Any]:
+        with self._repository.locked(cycle_id):
+            self._require_cycle_binding(cycle_id, require_open=True)
+            return self._service.controller_expire_worker(cycle_id, worker_id)
+
+    def controller_prepare_agent_decision(
+        self,
+        cycle_id: str,
+        task_path: Path | str,
+        *,
+        next_slot_at: str | None = None,
+    ) -> Mapping[str, Any]:
+        return self.controller_prepare_worker(
+            cycle_id, "decision-v1", task_path, next_slot_at=next_slot_at
+        )
+
+    def controller_mark_spawn_requested(
+        self, cycle_id: str, dispatch_id: str
+    ) -> Mapping[str, Any]:
+        return self.controller_mark_worker_spawn_requested(
+            cycle_id, "decision-v1", dispatch_id
+        )
+
+    def controller_acknowledge_spawn(
+        self, cycle_id: str, dispatch_id: str, execution_ref: str
+    ) -> Mapping[str, Any]:
+        return self.controller_acknowledge_worker_spawn(
+            cycle_id, "decision-v1", dispatch_id, execution_ref
+        )
+
+    def controller_complete_agent_decision(
+        self, cycle_id: str, dispatch_id: str, delivery_sha256: str
+    ) -> Mapping[str, Any]:
+        return self.controller_complete_worker(
+            cycle_id, "decision-v1", dispatch_id, delivery_sha256
+        )
+
+    def controller_recover_agent_decision(
+        self, cycle_id: str
+    ) -> Mapping[str, Any]:
+        return self.controller_recover_worker(cycle_id, "decision-v1")
+
+    def controller_expire_agent_decision(
+        self, cycle_id: str, reason_code: str
+    ) -> AdvanceResult:
+        with self._repository.locked(cycle_id):
+            self._require_cycle_binding(cycle_id, require_open=True)
+            return self._service.controller_expire_agent_decision(
+                cycle_id, reason_code
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class MarketCycleRuntime:
+    service: ManifestBoundCycleService
+    repository: FileCycleRepository
+    mailbox: LocalMarketCycleAgentMailbox
+    controller_state: FileControllerState
+    identity: TheoryIdentity
+    run_manifest: FrozenRunManifest
+    verified_memory: tuple[VerifiedMemoryItem, ...]
+    runtime_root: Path
+
+
+def build_market_cycle_runtime(
+    *,
+    runtime_root: Path | str = DEFAULT_RUNTIME_ROOT,
+    theory_package: Path | str | None = None,
+) -> MarketCycleRuntime:
+    """Verify frozen run/theory/code identities and wire adapters without network I/O."""
+
+    root = Path(runtime_root).absolute()
+    package_path = DEFAULT_THEORY_PACKAGE if theory_package is None else Path(theory_package)
+    if not package_path.is_dir():
+        raise MarketCycleRuntimeError(
+            "THEORY_PACKAGE_REQUIRED: pass the frozen theory/versions/v3.3.1 directory"
+        )
+    package = FileTheoryPackageLoader(package_path).load(CURRENT_THEORY_IDENTITY)
+    implementation_identity = current_implementation_identity()
+    manifest = _read_run_manifest(
+        root,
+        theory_manifest_sha256=package.identity.manifest_digest,
+        implementation_sha256=implementation_identity,
+    )
+    gate = RunManifestGate(root, manifest)
+    verified_memory = load_verified_memory_context(root)
+    clock = SystemUTCMonotonicClock()
+    cycles_root = root / "cycles"
+    raw_store = FileRawCaptureStore(root)
+    repository = FileCycleRepository(
+        cycles_root,
+        raw_capture_verifier=raw_store,
+    )
+    transport = OkxPublicTransport(raw_sink=raw_store, clock=clock)
+    market_data = OkxOptionalContextMarketData(
+        core=OkxBaselineMarketData(transport=transport),
+        transport=transport,
+    )
+    outcome = OkxMarkOutcome(transport=transport, clock=clock)
+    mailbox = LocalMarketCycleAgentMailbox(cycles_root, clock=clock)
+    controller_state = FileControllerState(
+        root,
+        run_id=manifest.run_id,
+        run_manifest_identity_sha256=manifest.identity_sha256,
+        run_manifest_raw_sha256=manifest.initial_open_raw_sha256,
+        theory_manifest_sha256=manifest.theory_manifest_sha256,
+        implementation_sha256=manifest.implementation_sha256,
+        contract_identity=manifest.contract_identity,
+        market_contract_identity=manifest.market_contract_identity,
+        experiment_identity=manifest.experiment_identity,
+        clock=clock,
+        allow_initialize=manifest.status == "OPEN",
+    )
+    application_service = CycleService(
+        market_data=market_data,
+        agent=mailbox,
+        clock=clock,
+        repository=repository,
+        outcome=outcome,
+        theory_fragments=package.hot_path_fragments,
+        verified_memory=verified_memory,
+        controller_dispatch=controller_state,
+    )
+    service = ManifestBoundCycleService(
+        service=application_service,
+        repository=repository,
+        gate=gate,
+    )
+    return MarketCycleRuntime(
+        service=service,
+        repository=repository,
+        mailbox=mailbox,
+        controller_state=controller_state,
+        identity=package.identity,
+        run_manifest=manifest,
+        verified_memory=verified_memory,
+        runtime_root=root,
+    )
+
+
+__all__ = [
+    "AGENT_FIRST_CONTRACT_IDENTITY",
+    "DEFAULT_RUNTIME_ROOT",
+    "DEFAULT_THEORY_PACKAGE",
+    "CYCLE_RUN_BINDING_RELATIVE_PATH",
+    "CYCLE_RUN_BINDING_SCHEMA_ID",
+    "CYCLE_RUN_BINDING_SCHEMA_VERSION",
+    "FileControllerState",
+    "FrozenRunManifest",
+    "ManifestBoundCycleService",
+    "MEMORY_CONTEXT_RELATIVE_PATH",
+    "MEMORY_CONTEXT_SCHEMA_ID",
+    "MEMORY_CONTEXT_SCHEMA_VERSION",
+    "MarketCycleRuntime",
+    "MarketCycleRuntimeError",
+    "RUN_MANIFEST_RELATIVE_PATH",
+    "RUN_MANIFEST_SCHEMA_ID",
+    "RUN_MANIFEST_SCHEMA_VERSION",
+    "RUN_IDENTITY_REGISTRY_DIRECTORY",
+    "RUN_IDENTITY_SEAL_SCHEMA_ID",
+    "RUN_IDENTITY_SEAL_SCHEMA_VERSION",
+    "RUN_CLOSURE_RELATIVE_PATH",
+    "RUN_CLOSURE_SCHEMA_ID",
+    "RUN_CLOSURE_SCHEMA_VERSION",
+    "RunManifestGate",
+    "build_market_cycle_runtime",
+    "current_implementation_identity",
+    "initialize_run_identity_seal",
+    "load_verified_memory_context",
+    "run_identity_seal_document",
+    "run_identity_seal_path",
+]

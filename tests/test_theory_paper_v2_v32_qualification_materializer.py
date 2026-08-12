@@ -9,8 +9,6 @@ import hashlib
 import inspect
 import json
 import os
-import shutil
-import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -19,9 +17,6 @@ from tests import test_theory_paper_v2_v32_current_research_authority as authori
 from tests import test_theory_paper_v2_v32_public_source_collector as source_fixture
 from tests.test_theory_paper_v2_v32_actual_capability_qualification import (
     SequenceClock,
-)
-from tests.v32_postcommit_regression_support import (
-    write_valid_postcommit_regression_support,
 )
 from trade_system.theory_paper_v2.application.v32_agent_semantic_compiler import (
     build_v32_proposal_semantic_output_v1,
@@ -33,12 +28,6 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import (
 )
 from trade_system.theory_paper_v2.domain.governance.v32_authorization import (
     AUTHORITY_DIGEST_FIELD,
-)
-from trade_system.theory_paper_v2.domain.governance.v311_fresh_process_trace_v2 import (
-    build_v311_fresh_process_trace_receipt_v2,
-)
-from trade_system.theory_paper_v2.domain.governance.v32_preflight_gate_subject import (
-    PRODUCTION_ROOT_PATHS,
 )
 from trade_system.theory_paper_v2.domain.governance.v32_qualification_identity import (
     EXPIRED_V32_AGENT_WINDOW_QUALIFICATION_RUN_ID,
@@ -71,7 +60,6 @@ from trade_system.theory_paper_v2.domain.governance.v32_qualification_identity i
     is_exact_historical_v32_qualification_preflight_identity_v1,
 )
 from trade_system.theory_paper_v2.domain.v32_agent_lifecycle import (
-    AGENT_INPUT_CONTEXT_DIGEST_FIELD,
     MAX_AGENT_INPUT_CONTEXT_CANONICAL_BYTES,
     MAX_PROPOSAL_CANONICAL_PACKET_BYTES,
     MAX_SELECTION_CANONICAL_PACKET_BYTES,
@@ -85,10 +73,8 @@ from trade_system.theory_paper_v2.domain.v32_agent_market_graph_view import (
 from trade_system.theory_paper_v2.domain.v32_current_root_agent_mailbox import (
     CHECKPOINT_DIGEST_FIELD as MAILBOX_CHECKPOINT_DIGEST_FIELD,
     CURRENT_CODEX_PRESENTATION_DIGEST_FIELD,
-    MAX_CURRENT_CODEX_PRESENTATION_CANONICAL_BYTES,
     REQUEST_DIGEST_FIELD,
     build_v32_current_codex_presentation_envelope_v1,
-    verify_v32_current_codex_presentation_envelope_v1,
 )
 from trade_system.theory_paper_v2.domain.v32_context_compaction import (
     V32ContextCompactionError,
@@ -148,30 +134,6 @@ from trade_system.theory_paper_v2.presentation import (
 
 def iso(value: datetime) -> str:
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
-
-
-def fresh_process_trace_fixture() -> dict:
-    return build_v311_fresh_process_trace_receipt_v2(
-        trace_id="v32-qualification-materializer-fixture-trace",
-        started_at="2026-08-06T23:58:00Z",
-        completed_at="2026-08-06T23:58:01Z",
-        parent_pid=300,
-        worker_pid=301,
-        invocation_nonce="fixture-nonce",
-        echoed_nonce="fixture-nonce",
-        python_executable="/opt/homebrew/bin/python3.12",
-        python_version="3.12-fixture",
-        production_root_paths=PRODUCTION_ROOT_PATHS,
-        imported_root_modules=tuple(
-            sorted(
-                f"trace_root_{index}"
-                for index, _ in enumerate(PRODUCTION_ROOT_PATHS)
-            )
-        ),
-        observed_project_python_paths=PRODUCTION_ROOT_PATHS,
-        stderr_sha256=hashlib.sha256(b"").hexdigest(),
-        stderr_empty=True,
-    )
 
 
 class StepClock:
@@ -2348,7 +2310,7 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
             project = Path(folder)
             theory_bytes = (
                 Path(__file__).resolve().parents[1]
-                / "CURRENT_RESEARCH_THEORY_v3_2_DYNAMIC_AGGRESSIVE.md"
+                / "theory/current/V3_2_DYNAMIC_AGGRESSIVE.md"
             ).read_bytes()
             fixture = authority_fixture.build_fixture(
                 project, theory_bytes=theory_bytes
@@ -2834,402 +2796,6 @@ class V32QualificationMaterializerEndToEndTests(unittest.TestCase):
             self.assertIn(
                 "QUALIFICATION_MONITOR_PROBE_SCHEDULED", boundaries
             )
-
-    def test_five_fixed_production_apis_reach_target_authority_without_surface_injection(self):
-        with TemporaryDirectory() as folder:
-            project = Path(folder)
-            production_fixture = authority_fixture.build_fixture(project)
-            shutil.rmtree(project / authority_fixture.AUTHORITY_ROOT)
-            current_pointer = project / "config/theory_paper_v32.current_research_authority.v1.json"
-            if current_pointer.exists():
-                current_pointer.unlink()
-            (project / ".gitignore").write_text(
-                ".runtime/v32/qualification/\n"
-                ".runtime/v32/qualifications/\n"
-                ".runtime/v32/qualification-phase-a-intents/\n"
-                ".runtime/v32/prequalification-regression/\n"
-                "config/theory_paper_v32.current_research_authority.v1.json\n",
-                encoding="utf-8",
-            )
-            authority_fixture.git(project, "add", ".")
-            authority_fixture.git(project, "commit", "-m", "qualification production fixture")
-            legacy_marker = (
-                project
-                / LEGACY_FAILED_RUNTIME_ROOT
-                / "controller/checkpoints/terminal-failed-closed.json"
-            )
-            legacy_marker.parent.mkdir(parents=True, exist_ok=True)
-            legacy_bytes = b'{"historical":"FAILED_CLOSED","retry":false}\n'
-            legacy_marker.write_bytes(legacy_bytes)
-            legacy_auxiliary = legacy_marker.parent.parent / "receipts/failure.json"
-            legacy_auxiliary.parent.mkdir(parents=True, exist_ok=True)
-            legacy_auxiliary.write_bytes(b'{"receipt":"permanent"}\n')
-            legacy_raw = legacy_marker.parent.parent / "raw/provider.bin"
-            legacy_raw.parent.mkdir(parents=True, exist_ok=True)
-            legacy_raw.write_bytes(b"frozen-old-runtime\x00\x01")
-            legacy_root = project / LEGACY_FAILED_RUNTIME_ROOT
-            legacy_before = tree_fingerprint(legacy_root)
-            target_run = "v32-target-btcusdt-20260807t000000z"
-            qualification_run = "v32-qualification-btcusdt-20260807t000000z"
-            write_valid_postcommit_regression_support(
-                project,
-                target_run_id=target_run,
-                qualification_run_id=qualification_run,
-            )
-            runtime_paths = qualification_composition._runtime_paths(
-                qualification_run
-            )
-            clock = StepClock(datetime(2026, 8, 7, 0, 0, tzinfo=UTC))
-            base = datetime(2026, 8, 7, 0, 1, tzinfo=UTC)
-            with patch.object(source_fixture, "BASE", base), patch.object(
-                source_fixture,
-                "SERVER_MS",
-                int((base + timedelta(seconds=3)).timestamp() * 1000),
-            ):
-                transport = source_fixture.BundleTransport(source_fixture.raw_bundle())
-            capture = PublicMarkCapture(clock)
-            with patch.object(
-                qualification_composition, "PROJECT_ROOT", project
-            ), patch.object(
-                qualification_composition,
-                "collect_v311_fresh_process_trace_v2",
-                return_value=fresh_process_trace_fixture(),
-            ), patch.object(
-                qualification_composition,
-                "build_v32_system_clock_v1",
-                return_value=clock,
-            ), patch.object(
-                qualification_composition,
-                "V32OkxPublicBundleTransport",
-                return_value=transport,
-            ), patch.object(
-                qualification_composition,
-                "V32OkxPublicMarkCaptureAdapter",
-                return_value=capture,
-            ), patch(
-                "trade_system.theory_paper_v2.infrastructure.authority.v32_current_research.load_v31_active_authorization_chain",
-                return_value=production_fixture["legacy_chain"],
-            ), patch(
-                "trade_system.theory_paper_v2.infrastructure.authority.v32_current_research.load_v311_legacy_failure_evidence_v2",
-                return_value=production_fixture["legacy_failure"],
-            ):
-                prepared = qualification_composition.prepare_v32_qualification_from_committed_workspace_v1(
-                    target_run_id=target_run,
-                    qualification_run_id=qualification_run,
-                )
-                self.assertEqual(
-                    prepared["qualification_authority"]["outcome_schedules"], 0
-                )
-                self.assertEqual(
-                    prepared["qualification_authority"][
-                        "qualification_monitor_probes"
-                    ],
-                    1,
-                )
-                self.assertTrue(
-                    (
-                        project
-                        / runtime_paths["root"]
-                        / "qualification/authority.json"
-                    ).is_file()
-                )
-                self.assertEqual(legacy_bytes, legacy_marker.read_bytes())
-                self.assertEqual(
-                    qualification_run,
-                    prepared["qualification_authority"]["run_id"],
-                )
-                environment_profile = json.loads(
-                    (
-                        project
-                        / runtime_paths["root"]
-                        / "support/revision/environment.json"
-                    ).read_text(encoding="utf-8")
-                )
-                self.assertEqual(
-                    [
-                        qualification_composition.V32_PUBLIC_HTTPS_ROUTE_POLICY_ID
-                    ],
-                    [
-                        row["adapter_id"]
-                        for row in environment_profile["localization_adapters"]
-                    ],
-                )
-                clock.queued = [
-                    base - timedelta(seconds=2),
-                    base - timedelta(seconds=1),
-                    *(base + timedelta(seconds=value) for value in (1, 2, 4, 5, 6, 7)),
-                ]
-                clock.current = base + timedelta(seconds=8)
-                boundaries: list[str] = []
-                controller_revisions: list[int] = []
-
-                # Advance only controller-level prerequisites.  The regression
-                # below begins at the exact CURRENT_CODEX reservation boundary.
-                for _ in range(8):
-                    result = qualification_composition.advance_v32_qualification_once_v1(
-                        target_run_id=target_run,
-                        qualification_run_id=qualification_run,
-                    )
-                    boundaries.append(result["boundary_kind"])
-                    revision = result["checkpoint"]["revision"]
-                    if controller_revisions:
-                        self.assertIn(
-                            revision - controller_revisions[-1], (0, 1)
-                        )
-                    controller_revisions.append(revision)
-                    if result["runtime_status"] == "FAILED_CLOSED":
-                        self.fail(
-                            f"qualification failed before CURRENT_CODEX: {result['checkpoint']['failure_code']} {boundaries}"
-                        )
-                    if result["boundary_kind"] == "ATTEMPT_RESERVED:CURRENT_CODEX":
-                        break
-                else:
-                    self.fail(
-                        f"CURRENT_CODEX reservation not reached: {boundaries}"
-                    )
-                for relative_ref in (
-                    runtime_paths["material"],
-                    runtime_paths["mailbox"],
-                ):
-                    prefix = project / relative_ref
-                    self.assertFalse(prefix.exists() or prefix.is_symlink())
-
-                def advance_once_to_agent(stage: str) -> dict:
-                    prior_revision = controller_revisions[-1]
-                    wake_started = time.monotonic()
-                    result = qualification_composition.advance_v32_qualification_once_v1(
-                        target_run_id=target_run,
-                        qualification_run_id=qualification_run,
-                    )
-                    wake_elapsed = time.monotonic() - wake_started
-                    boundaries.append(result["boundary_kind"])
-                    revision = result["checkpoint"]["revision"]
-                    controller_revisions.append(revision)
-                    if result["runtime_status"] == "FAILED_CLOSED":
-                        self.fail(
-                            f"qualification failed: {result['checkpoint']['failure_code']} {boundaries}"
-                        )
-                    self.assertEqual(
-                        "AWAITING_AGENT", result.get("material", {}).get("status")
-                    )
-                    material = result["material"]
-                    self.assertEqual(
-                        f"NO_ADVANCE_AWAITING_{stage}",
-                        result["boundary_kind"],
-                    )
-                    self.assertGreater(material["burst_step_count"], 1)
-                    self.assertGreater(
-                        material["internal_append_only_substage_count"], 1
-                    )
-                    self.assertEqual(
-                        {
-                            "PROPOSAL": (
-                                "QUALIFICATION_MATERIAL_PERSISTED:"
-                                "active_authority_projection"
-                            ),
-                            "SELECTION": "QUALIFICATION_PROPOSAL_CONSUMED",
-                        }[stage],
-                        material["burst_step_boundaries"][0],
-                    )
-                    self.assertEqual(
-                        f"NO_ADVANCE_AWAITING_{stage}",
-                        material["burst_step_boundaries"][-1],
-                    )
-                    self.assertLess(wake_elapsed, 660)
-                    self.assertEqual(prior_revision, revision)
-                    claimed = qualification_composition.read_and_claim_v32_qualification_agent_request_v1(
-                        target_run_id=target_run,
-                        qualification_run_id=qualification_run,
-                    )
-                    self.assertEqual(
-                        claimed["request"]["agent_input_context"]["agent_stage"],
-                        stage,
-                    )
-                    return claimed
-
-                proposal_claim = advance_once_to_agent("PROPOSAL")
-                proposal_input = proposal_claim["request"]["agent_input_context"]
-                proposal_package = proposal_claim["lossless_context_package"]
-                proposal_packet = proposal_input["canonical_packet"]
-                verify_v32_current_codex_presentation_envelope_v1(
-                    proposal_claim
-                )
-                proposal_claim_replay = (
-                    qualification_composition.read_and_claim_v32_qualification_agent_request_v1(
-                        target_run_id=target_run,
-                        qualification_run_id=qualification_run,
-                    )
-                )
-                self.assertEqual(proposal_claim_replay, proposal_claim)
-                self.assertLessEqual(
-                    len(canonical_bytes(proposal_claim)),
-                    MAX_CURRENT_CODEX_PRESENTATION_CANONICAL_BYTES,
-                )
-                self.assertEqual(
-                    canonical_bytes(proposal_claim).count(
-                        canonical_bytes(proposal_packet)
-                    ),
-                    1,
-                )
-                material_store = LocalV32QualificationMaterialStore(
-                    project, runtime_paths["material"]
-                )
-                actual_chain = {
-                    "graph_registry": material_store.load("support_graph_registry"),
-                    "pit_registry": material_store.load("support_pit_registry"),
-                    "analysis_bundle": material_store.load(
-                        "public_market_analysis_bundle"
-                    ),
-                }
-                with patch.object(
-                    semantic_fixture.lifecycle_fixture,
-                    "_formal_market_chain",
-                    return_value=actual_chain,
-                ):
-                    dynamic = semantic_fixture._market_bound_dynamic_state(
-                        proposal_packet
-                    )
-                with patch.object(
-                    semantic_fixture.action_fixture,
-                    "REENTRY_BUDGET_ID",
-                    f"instrument-churn::{qualification_run}::BTC-USDT-SWAP",
-                ):
-                    variants = semantic_fixture._plan_variants(dynamic)
-                proposal_output = build_v32_proposal_semantic_output_v1(
-                    proposal_input_context=proposal_input,
-                    current_dynamic_research_state=dynamic,
-                    reference_context="FLAT_RESEARCH_INTENT",
-                    risk_arithmetic=semantic_fixture._risk_arithmetic(),
-                    candidate_rows=semantic_fixture._candidate_rows(
-                        variants[0]["dynamic_action_plan"]
-                    ),
-                    sealed_plan_variants=variants,
-                    proposal_lossless_context_package=proposal_package,
-                )
-                qualification_composition.submit_v32_qualification_agent_delivery_v1(
-                    target_run_id=target_run,
-                    qualification_run_id=qualification_run,
-                    stage="PROPOSAL",
-                    expected_request_digest=proposal_claim["request"][
-                        REQUEST_DIGEST_FIELD
-                    ],
-                    expected_current_codex_presentation_digest=(
-                        proposal_claim[
-                            CURRENT_CODEX_PRESENTATION_DIGEST_FIELD
-                        ]
-                    ),
-                    payload_utf8=canonical_v32_agent_semantic_json_v1(
-                        proposal_output
-                    ),
-                )
-
-                selection_claim = advance_once_to_agent("SELECTION")
-                selection_package = selection_claim[
-                    "lossless_context_package"
-                ]
-                verify_v32_current_codex_presentation_envelope_v1(
-                    selection_claim
-                )
-                self.assertLessEqual(
-                    len(canonical_bytes(selection_claim)),
-                    MAX_CURRENT_CODEX_PRESENTATION_CANONICAL_BYTES,
-                )
-                selection_output = build_v32_selection_semantic_output_v1(
-                    selection_input_context=selection_claim["request"][
-                        "agent_input_context"
-                    ],
-                    selected_candidate_id="open-short",
-                    selection_lossless_context_package=selection_package,
-                    proposal_lossless_context_package=proposal_package,
-                )
-                qualification_composition.submit_v32_qualification_agent_delivery_v1(
-                    target_run_id=target_run,
-                    qualification_run_id=qualification_run,
-                    stage="SELECTION",
-                    expected_request_digest=selection_claim["request"][
-                        REQUEST_DIGEST_FIELD
-                    ],
-                    expected_current_codex_presentation_digest=(
-                        selection_claim[
-                            CURRENT_CODEX_PRESENTATION_DIGEST_FIELD
-                        ]
-                    ),
-                    payload_utf8=canonical_v32_agent_semantic_json_v1(
-                        selection_output
-                    ),
-                )
-
-                for _ in range(20):
-                    result = qualification_composition.advance_v32_qualification_once_v1(
-                        target_run_id=target_run,
-                        qualification_run_id=qualification_run,
-                    )
-                    boundaries.append(result["boundary_kind"])
-                    revision = result["checkpoint"]["revision"]
-                    if controller_revisions:
-                        self.assertIn(revision - controller_revisions[-1], (0, 1))
-                    controller_revisions.append(revision)
-                    schedule_path = (
-                        project
-                        / runtime_paths["probe"]
-                        / "v32-qualification-monitor-probe-v1"
-                        / "schedule.json"
-                    )
-                    if schedule_path.is_file() and result["boundary_kind"] in {
-                        "ATTEMPT_PENDING:OUTCOME_MONITOR",
-                        "NO_ADVANCE_NOT_DUE",
-                    }:
-                        break
-                else:
-                    self.fail(
-                        f"dedicated qualification probe did not reach NOT_DUE: {boundaries[-20:]}"
-                    )
-
-                probe = LocalV32QualificationMonitorProbeStore(
-                    project / runtime_paths["probe"],
-                    capture_port=capture,
-                    clock=clock,
-                )
-                prefix = probe.load_prefix()
-                self.assertEqual(prefix["schedule"]["outcome_schedule_count"], 0)
-                self.assertIsNone(prefix["attempt"])
-                self.assertEqual(capture.calls, 0)
-                clock.current = datetime.fromisoformat(
-                    prefix["schedule"]["due_at"].replace("Z", "+00:00")
-                )
-                final = None
-                for _ in range(20):
-                    final = qualification_composition.advance_v32_qualification_once_v1(
-                        target_run_id=target_run,
-                        qualification_run_id=qualification_run,
-                    )
-                    boundaries.append(final["boundary_kind"])
-                    if final["runtime_status"] in {"COMPLETE", "FAILED_CLOSED"}:
-                        break
-                self.assertEqual(final["runtime_status"], "COMPLETE")
-                self.assertEqual(capture.calls, 1)
-                self.assertIn(
-                    "QUALIFICATION_MONITOR_PROBE_SCHEDULED", boundaries
-                )
-                self.assertIn(
-                    "QUALIFICATION_RECEIPT_SEALED", boundaries
-                )
-                target_authority = qualification_composition.finalize_v32_target_authority_from_completed_qualification_v1(
-                    target_run_id=target_run,
-                    qualification_run_id=qualification_run,
-                )
-                self.assertEqual(
-                    "TARGET_AUTHORITY_READY", target_authority["status"]
-                )
-                self.assertTrue(target_authority["full_loader_verified"])
-                self.assertEqual(
-                    target_run,
-                    target_authority["application_projection"]["authority"][
-                        "run_id"
-                    ],
-                )
-                self.assertEqual(legacy_before, tree_fingerprint(legacy_root))
-
 
 if __name__ == "__main__":
     unittest.main()

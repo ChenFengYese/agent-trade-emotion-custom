@@ -15,7 +15,7 @@ counterfactual, and non-executable.
 ## Start or resume
 
 1. Resolve the project root and read, in order:
-   - `requirements/2026-07-30-theory-paper-practice.md`, section XIV;
+   - `requirements/history/2026-07-30-theory-paper-practice.md`, section XIV;
    - `agent-cluster/experiments/native-codex-e0-20260731/HANDOFF.md`;
    - the exact runtime `manifest.json` and `checkpoint.json` named there;
    - the three role skills under `agent-cluster/skill-sources/`;

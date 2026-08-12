@@ -14,7 +14,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT_PATH = ROOT / "config" / "msta_hed_raw_authority_bundle.p1a_contract.v0_1_0.json"
 FIXTURE_PATH = ROOT / "config" / "msta_hed_raw_authority_bundle.p1a_synthetic_contract.v0_1_0.json"
-SPEC_PATH = ROOT / "MSTA_HED_RAW_AUTHORITY_BUNDLE_P1A_SPEC_v0_1_0.md"
+SPEC_PATH = ROOT / "archive/authority/MSTA_HED_RAW_AUTHORITY_BUNDLE_P1A_SPEC_v0_1_0.md"
 
 
 def _pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:

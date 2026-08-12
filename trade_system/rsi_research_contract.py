@@ -279,7 +279,7 @@ def _validate_review_tooling(binding: Any, root: Path) -> dict[str, dict[str, st
     if set(raw) != {"bindings"}:
         raise RsiResearchContractError("review_tooling_binding may contain only bindings")
     items = _expect_list(raw["bindings"], "review_tooling_binding.bindings")
-    expected_paths = {"CORE_TRADING_THEORY.md", "trade_system/rsi_research_contract.py"}
+    expected_paths = {"archive/authority/CORE_TRADING_THEORY_v2_1.md", "trade_system/rsi_research_contract.py"}
     observed: dict[str, dict[str, str]] = {}
     for index, item in enumerate(items):
         entry = _expect_mapping(item, f"review_tooling_binding.bindings[{index}]", ("id", "path", "sha256"))

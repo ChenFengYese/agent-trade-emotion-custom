@@ -78,7 +78,7 @@ from tests.test_theory_paper_v2_v31_semantic_compiler import (
 
 
 _RUN_ID = "v31-prospective-btcusdt-20260806t160000z"
-_THEORY_PATH = "CURRENT_RESEARCH_THEORY_v3_1_DRAFT_FOR_REVIEW.md"
+_THEORY_PATH = "theory/history/RESEARCH_THEORY_v3_1_DRAFT_FOR_REVIEW.md"
 _APPROVAL_PATH = "config/theory-approval.json"
 _MANIFEST_PATH = "config/frozen-manifest.json"
 _AUTHORIZATION_PATH = "config/experiment-authorization.json"

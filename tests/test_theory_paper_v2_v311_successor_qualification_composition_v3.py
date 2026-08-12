@@ -275,7 +275,7 @@ class V311SuccessorQualificationCompositionV3Tests(unittest.TestCase):
             expected_authoring_purpose="AUTHORIZED_RESEARCH_CYCLE",
         )
         packet = terminal["authoring_packet"]
-        addendum_ref = "CURRENT_RESEARCH_THEORY_v3_1_1_SUCCESSOR.md"
+        addendum_ref = "theory/history/RESEARCH_THEORY_v3_1_1_SUCCESSOR.md"
         addendum_bytes = (PROJECT / addendum_ref).read_bytes()
         addendum_target = project / addendum_ref
         addendum_target.write_bytes(addendum_bytes)

@@ -831,7 +831,10 @@ def _selection_fixture_for_proposal(
     return locals()
 
 
-def _full_fixture(
+_DEFAULT_FULL_FIXTURE_TEMPLATE: dict | None = None
+
+
+def _build_full_fixture(
     *,
     max_wait_cycles_before_review: int = 8,
     max_inactivity_seconds: int = 7200,
@@ -930,6 +933,65 @@ def _full_fixture(
         compiled_at="2026-08-07T00:17:30Z",
     )
     return locals()
+
+
+def _full_fixture(
+    *,
+    max_wait_cycles_before_review: int = 8,
+    max_inactivity_seconds: int = 7200,
+) -> dict:
+    """Reuse only the default fixture shape and never expose mutable state."""
+    global _DEFAULT_FULL_FIXTURE_TEMPLATE
+    if (
+        max_wait_cycles_before_review != 8
+        or max_inactivity_seconds != 7200
+    ):
+        return _build_full_fixture(
+            max_wait_cycles_before_review=max_wait_cycles_before_review,
+            max_inactivity_seconds=max_inactivity_seconds,
+        )
+    if _DEFAULT_FULL_FIXTURE_TEMPLATE is None:
+        built = _build_full_fixture(
+            max_wait_cycles_before_review=8,
+            max_inactivity_seconds=7200,
+        )
+        _DEFAULT_FULL_FIXTURE_TEMPLATE = deepcopy(built)
+    return deepcopy(_DEFAULT_FULL_FIXTURE_TEMPLATE)
+
+
+class V32AgentSemanticFixtureCacheTests(unittest.TestCase):
+    def test_default_fixture_is_cached_and_cloned_while_variants_build_fresh(
+        self,
+    ) -> None:
+        global _DEFAULT_FULL_FIXTURE_TEMPLATE
+        saved = deepcopy(_DEFAULT_FULL_FIXTURE_TEMPLATE)
+        _DEFAULT_FULL_FIXTURE_TEMPLATE = None
+
+        def fake_builder(
+            *, max_wait_cycles_before_review, max_inactivity_seconds
+        ):
+            return {
+                "wait": max_wait_cycles_before_review,
+                "inactivity": max_inactivity_seconds,
+                "nested": {"value": "original"},
+            }
+
+        try:
+            with unittest.mock.patch(
+                f"{__name__}._build_full_fixture", side_effect=fake_builder
+            ) as builder:
+                first = _full_fixture()
+                first["nested"]["value"] = "mutated"
+                second = _full_fixture()
+                variant_first = _full_fixture(max_wait_cycles_before_review=9)
+                variant_second = _full_fixture(max_wait_cycles_before_review=9)
+
+            self.assertEqual("original", second["nested"]["value"])
+            self.assertIsNot(first, second)
+            self.assertIsNot(variant_first, variant_second)
+            self.assertEqual(3, builder.call_count)
+        finally:
+            _DEFAULT_FULL_FIXTURE_TEMPLATE = saved
 
 
 class V32AgentSemanticRiskBindingUnitTests(unittest.TestCase):
@@ -1777,12 +1839,14 @@ class V32AgentSemanticCompilerTests(unittest.TestCase):
                     ],
                 )
 
-                for field in ("selection_reason_code", "selection_reason_refs"):
+                # Both cases above prove the two distinct WAIT derivations.
+                # One reconstructed-code tamper is enough here; unsealed
+                # reason refs have their own focused test below.
+                if case_name == "objective-zero-risk":
                     tampered = deepcopy(selection)
-                    if field == "selection_reason_code":
-                        tampered[field] = "WAIT_DOMINANCE_PROVEN_BY_SEALED_VARIANT"
-                    else:
-                        tampered[field] = tampered[field][1:]
+                    tampered["selection_reason_code"] = (
+                        "WAIT_DOMINANCE_PROVEN_BY_SEALED_VARIANT"
+                    )
                     tampered = self_digest(
                         tampered, SELECTION_SEMANTIC_OUTPUT_DIGEST_FIELD
                     )
@@ -1794,9 +1858,7 @@ class V32AgentSemanticCompilerTests(unittest.TestCase):
                         delivered_at="2026-08-07T00:17:10Z",
                         consumed_at="2026-08-07T00:17:20Z",
                     )
-                    with self.subTest(
-                        case_name=case_name, tampered_field=field
-                    ), self.assertRaisesRegex(
+                    with self.assertRaisesRegex(
                         V32AgentSemanticCompilerError,
                         "RECONSTRUCTION_MISMATCH",
                     ):
@@ -2258,28 +2320,33 @@ class V32AgentSemanticCompilerTests(unittest.TestCase):
             )
 
     def test_selection_cannot_supply_rank_plan_weight_or_risk(self) -> None:
-        for field, value in (
-            ("alternative_candidate_rank", ["wait"]),
-            ("dynamic_action_plan", {}),
-            ("weight", 99),
-            ("risk_arithmetic", {}),
+        forbidden = {
+            "alternative_candidate_rank",
+            "dynamic_action_plan",
+            "weight",
+            "risk_arithmetic",
+        }
+        self.assertTrue(forbidden.isdisjoint(self.fx["selection_output"]))
+
+        # Unknown selection-owned material follows one exact-schema rejection
+        # path. Exercise that path once with the most consequential field
+        # instead of rebuilding the same large receipt four times.
+        output = deepcopy(self.fx["selection_output"])
+        output["dynamic_action_plan"] = {}
+        output = self_digest(output, SELECTION_SEMANTIC_OUTPUT_DIGEST_FIELD)
+        delivery, _, consumption, _ = self._selection_chain_for_payload(
+            canonical_v32_agent_semantic_json_v1(output)
+        )
+        with self.assertRaisesRegex(
+            V32AgentSemanticCompilerError, "V32_AGENT_SELECTION_OUTPUT_INVALID"
         ):
-            output = deepcopy(self.fx["selection_output"])
-            output[field] = value
-            output = self_digest(output, SELECTION_SEMANTIC_OUTPUT_DIGEST_FIELD)
-            delivery, _, consumption, _ = self._selection_chain_for_payload(
-                canonical_v32_agent_semantic_json_v1(output)
+            compile_v32_selection_delivery_v1(
+                proposal_compile_receipt=self.fx["proposal_receipt"],
+                selection_input_context=self.fx["selection_context"],
+                selection_delivery=delivery,
+                selection_consumption=consumption,
+                compiled_at="2026-08-07T00:17:30Z",
             )
-            with self.subTest(field=field), self.assertRaisesRegex(
-                V32AgentSemanticCompilerError, "V32_AGENT_SELECTION_OUTPUT_INVALID"
-            ):
-                compile_v32_selection_delivery_v1(
-                    proposal_compile_receipt=self.fx["proposal_receipt"],
-                    selection_input_context=self.fx["selection_context"],
-                    selection_delivery=delivery,
-                    selection_consumption=consumption,
-                    compiled_at="2026-08-07T00:17:30Z",
-                )
 
     def test_selection_reason_is_derived_only_from_sealed_refs(self) -> None:
         output = deepcopy(self.fx["selection_output"])

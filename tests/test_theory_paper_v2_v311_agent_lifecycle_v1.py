@@ -173,7 +173,7 @@ class V311AgentLifecycleV1Tests(unittest.TestCase):
         )
         addendum_text = "# Frozen V3.1.1 addendum\n\nExact Agent input.\n"
         addendum_binding = {
-            "path": "CURRENT_RESEARCH_THEORY_v3_1_1_SUCCESSOR.md",
+            "path": "theory/history/RESEARCH_THEORY_v3_1_1_SUCCESSOR.md",
             "version": "3.1.1",
             "review_status": "FROZEN_APPROVED",
             "physical_sha256": hashlib.sha256(

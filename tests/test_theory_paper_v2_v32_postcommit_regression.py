@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from copy import deepcopy
 import hashlib
-import json
 import os
 from pathlib import Path
 import platform
@@ -32,7 +31,6 @@ from trade_system.theory_paper_v2.domain.governance.v32_postcommit_regression im
     build_v32_postcommit_regression_execution_receipt_v1,
     build_v32_postcommit_regression_reservation_v1,
     fixed_argv_for_suite_v1,
-    prequalification_paths_v1,
     qualification_support_paths_v1,
     verify_v32_postcommit_regression_execution_receipt_v1,
 )
@@ -46,7 +44,6 @@ from trade_system.theory_paper_v2.infrastructure.authority.v32_postcommit_regres
     V32PostCommitRegressionInfrastructureError,
     load_v32_postcommit_regression_prequalification_support_v1,
     replay_v32_postcommit_regression_aggregate_support_v1,
-    run_v32_postcommit_regressions_once_v1,
 )
 from trade_system.theory_paper_v2.infrastructure.authority.v32_secure_write_once_store import (
     secure_write_once_json,
@@ -58,7 +55,6 @@ from trade_system.theory_paper_v2.infrastructure.authority.v32_workspace_freeze 
 from tests.v32_postcommit_regression_support import (
     write_valid_postcommit_regression_support,
 )
-
 
 TARGET = "v32-prospective-btcusdt-20260809t120000z"
 QUALIFICATION = "v32-qualification-btcusdt-20260809t120000z"
@@ -132,7 +128,7 @@ class V32PostCommitRegressionTests(unittest.TestCase):
             workspace_porcelain_sha256_after=empty_status,
         )
 
-    def test_fixed_argv_environment_and_patterns_cannot_be_shortened(self) -> None:
+    def test_legacy_reader_preserves_historical_fixed_patterns(self) -> None:
         for suite_id, pattern in zip(
             SUITE_IDS,
             ("test_theory_paper_v2_v32*.py", "test_theory_paper*.py"),
@@ -161,7 +157,7 @@ class V32PostCommitRegressionTests(unittest.TestCase):
         with self.assertRaises(V32PostCommitRegressionError):
             verify_v32_postcommit_regression_execution_receipt_v1(tampered)
 
-    def test_single_suite_cannot_form_aggregate(self) -> None:
+    def test_legacy_aggregate_still_requires_its_historical_two_receipts(self) -> None:
         support = write_valid_postcommit_regression_support(
             self.root, target_run_id=TARGET, qualification_run_id=QUALIFICATION
         )
@@ -288,89 +284,29 @@ class V32PostCommitRegressionTests(unittest.TestCase):
             )
         self.assertEqual("PASS", replay["aggregate"]["verdict"])
 
-    def test_failed_and_interrupted_attempts_cannot_retry(self) -> None:
+    def test_legacy_writer_is_retired_before_runtime_access(self) -> None:
         with patch.object(
             implementation,
+            "_root",
+            side_effect=AssertionError("retired writer must not inspect the project"),
+        ), patch.object(
+            implementation,
+            "_ids",
+            side_effect=AssertionError("retired writer must not validate run identity"),
+        ), patch.object(
+            implementation,
             "_run_fixed_suite_bounded",
-            return_value=implementation._BoundedSuiteRunResult(
-                outcome="COMPLETED",
-                exit_code=1,
-                stdout=b"",
-                stderr=b"Ran 1 test in 0.001s\n\nFAILED (failures=1)\n",
-                stdout_complete=True,
-                stderr_complete=True,
-            ),
-        ) as runner:
+            side_effect=AssertionError("retired writer must not execute a suite"),
+        ):
             with self.assertRaisesRegex(
-                V32PostCommitRegressionInfrastructureError, "ATTEMPT_CONSUMED"
+                V32PostCommitRegressionInfrastructureError,
+                "^V32_POSTCOMMIT_LEGACY_WRITER_RETIRED$",
             ):
-                run_v32_postcommit_regressions_once_v1(
+                implementation.run_v32_postcommit_regressions_once_v1(
                     project_root=self.root,
                     target_run_id=TARGET,
                     qualification_run_id=QUALIFICATION,
                 )
-            with self.assertRaisesRegex(
-                V32PostCommitRegressionInfrastructureError, "ALREADY_RESERVED"
-            ):
-                run_v32_postcommit_regressions_once_v1(
-                    project_root=self.root,
-                    target_run_id=TARGET,
-                    qualification_run_id=QUALIFICATION,
-                )
-            self.assertEqual(1, runner.call_count)
-
-        other_root = Path(tempfile.mkdtemp(dir=self.temp.name)).resolve()
-        (other_root / ".gitignore").write_text(".runtime/\n", encoding="utf-8")
-        (other_root / "runtime.py").write_text("VALUE = 1\n", encoding="utf-8")
-        git(other_root, "init", "-b", "codex/postcommit-test")
-        git(other_root, "config", "user.email", "test@example.invalid")
-        git(other_root, "config", "user.name", "V32 Test")
-        git(other_root, "add", ".")
-        git(other_root, "commit", "-m", "fixture")
-        interrupted_target = "v32-prospective-btcusdt-20260809t120100z"
-        interrupted_qualification = "v32-qualification-btcusdt-20260809t120100z"
-        with patch.object(
-            implementation,
-            "_run_fixed_suite_bounded",
-            return_value=implementation._BoundedSuiteRunResult(
-                outcome="INTERRUPTED",
-                exit_code=None,
-                stdout=b"captured-before-interrupt\n",
-                stderr=b"partial-error\n",
-                stdout_complete=False,
-                stderr_complete=False,
-            ),
-        ) as runner:
-            with self.assertRaisesRegex(
-                V32PostCommitRegressionInfrastructureError, "INTERRUPTED"
-            ):
-                run_v32_postcommit_regressions_once_v1(
-                    project_root=other_root,
-                    target_run_id=interrupted_target,
-                    qualification_run_id=interrupted_qualification,
-                )
-            with self.assertRaisesRegex(
-                V32PostCommitRegressionInfrastructureError, "ALREADY_RESERVED"
-            ):
-                run_v32_postcommit_regressions_once_v1(
-                    project_root=other_root,
-                    target_run_id=interrupted_target,
-                    qualification_run_id=interrupted_qualification,
-                )
-            self.assertEqual(1, runner.call_count)
-        receipt_path = (
-            other_root
-            / prequalification_paths_v1(interrupted_qualification)[
-                f"receipt:{SUITE_IDS[0]}"
-            ]
-        )
-        interrupted = json.loads(receipt_path.read_text(encoding="utf-8"))
-        self.assertEqual("INTERRUPTED", interrupted["status"])
-        self.assertEqual("INTERRUPTED", interrupted["runner_outcome"])
-        self.assertEqual("captured-before-interrupt\n", interrupted["stdout_utf8"])
-        self.assertEqual("partial-error\n", interrupted["stderr_utf8"])
-        self.assertFalse(interrupted["stdout_complete"])
-        self.assertFalse(interrupted["stderr_complete"])
 
     def test_bounded_runner_kills_background_descendant_holding_pipes(self) -> None:
         command = [
@@ -395,38 +331,6 @@ class V32PostCommitRegressionTests(unittest.TestCase):
         self.assertFalse(result.stdout_complete)
         self.assertFalse(result.stderr_complete)
         self.assertLess(time.monotonic() - started, 5.0)
-
-    def test_descendant_failure_receipt_keeps_exact_runner_outcome(self) -> None:
-        with patch.object(
-            implementation,
-            "_run_fixed_suite_bounded",
-            return_value=implementation._BoundedSuiteRunResult(
-                outcome="DESCENDANT_PROCESS_LEAK",
-                exit_code=None,
-                stdout=b"done\n",
-                stderr=b"",
-                stdout_complete=False,
-                stderr_complete=False,
-            ),
-        ):
-            with self.assertRaisesRegex(
-                V32PostCommitRegressionInfrastructureError, "ATTEMPT_CONSUMED"
-            ):
-                run_v32_postcommit_regressions_once_v1(
-                    project_root=self.root,
-                    target_run_id=TARGET,
-                    qualification_run_id=QUALIFICATION,
-                )
-        receipt_path = (
-            self.root
-            / prequalification_paths_v1(QUALIFICATION)[f"receipt:{SUITE_IDS[0]}"]
-        )
-        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-        self.assertEqual("RUNNER_ERROR", receipt["status"])
-        self.assertEqual("DESCENDANT_PROCESS_LEAK", receipt["runner_outcome"])
-        self.assertEqual("done\n", receipt["stdout_utf8"])
-        self.assertFalse(receipt["stdout_complete"])
-        self.assertFalse(receipt["stderr_complete"])
 
     def test_bounded_runner_allows_normal_dual_pipe_eof(self) -> None:
         command = [
@@ -587,6 +491,18 @@ class V32PostCommitRegressionTests(unittest.TestCase):
         self.assertEqual(
             support["reservation"][RESERVATION_DIGEST_FIELD],
             reservation_binding["semantic_digest"],
+        )
+        replay = replay_v32_postcommit_regression_aggregate_support_v1(
+            project_root=self.root,
+            aggregate_binding=aggregate_binding,
+            expected_target_run_id=TARGET,
+            expected_qualification_run_id=QUALIFICATION,
+        )
+        self.assertTrue(replay["full_physical_replay_verified"])
+        self.assertEqual(set(SUITE_IDS), set(replay["execution_receipts"]))
+        self.assertEqual(TARGET, replay["aggregate"]["target_run_id"])
+        self.assertEqual(
+            QUALIFICATION, replay["aggregate"]["qualification_run_id"]
         )
         receipt_path = self.root / paths[f"receipt:{SUITE_IDS[0]}"]
         receipt_path.write_bytes(receipt_path.read_bytes() + b" ")

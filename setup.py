@@ -10,5 +10,10 @@ setup(
     packages=find_packages(include=("trade_system", "trade_system.*")),
     python_requires=">=3.11,<3.14",
     extras_require={"market": ["websockets>=12,<16"]},
-    entry_points={"console_scripts": ["trade-system=trade_system.cli:main"]},
+    entry_points={
+        "console_scripts": [
+            "trade-system=trade_system.cli:main",
+            "market-cycle=trade_system.theory_paper_v2.presentation.market_cycle:main",
+        ]
+    },
 )

@@ -110,7 +110,7 @@ _GRAPH_AUTHORITY = {
         "canonical_sha256": "d0968a40d33cea693cd2ad979a656b7897c30fe58b3cd94d85b6f1ce5afd6a58",
     },
     "current_core_theory": {
-        "path": "CORE_TRADING_THEORY_v2_1.md",
+        "path": "archive/authority/CORE_TRADING_THEORY_v2_1.md",
         "authority_id": "CORE_TRADING_THEORY.v2.1",
         "version": "2.1",
         "status": "CURRENT_IMMUTABLE_AUTHORITY",

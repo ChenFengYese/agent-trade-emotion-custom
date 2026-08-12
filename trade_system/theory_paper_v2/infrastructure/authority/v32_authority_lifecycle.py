@@ -174,7 +174,7 @@ from .v32_postcommit_regression import (
 # it is present, and the runtime verifier rejects deletion, replacement, or any
 # additional untracked path after qualification.
 _ALLOWED_UNTRACKED_USER_ARTIFACTS = (
-    "THEORY_AND_EXPERIMENT_EVOLUTION_AUDIT_2026-08-05_副本.md",
+    "archive/user-preserved/THEORY_AND_EXPERIMENT_EVOLUTION_AUDIT_2026-08-05_副本.md",
 )
 
 

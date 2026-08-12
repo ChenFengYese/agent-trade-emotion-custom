@@ -17,10 +17,10 @@ import unittest
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-CORE_PATH = PROJECT_ROOT / "CORE_TRADING_THEORY.md"
-IMMUTABLE_CORE_PATH = PROJECT_ROOT / "CORE_TRADING_THEORY_v2_1.md"
+CORE_PATH = PROJECT_ROOT / "archive/authority/CORE_TRADING_THEORY_v2_1.md"
+IMMUTABLE_CORE_PATH = PROJECT_ROOT / "archive/authority/CORE_TRADING_THEORY_v2_1.md"
 CORE_AUTHORITY_PATH = PROJECT_ROOT / "config" / "core_trading_theory.authority.v2_1.json"
-THEORY_PATH = PROJECT_ROOT / "GENERALIZED_COMPETING_PATH_THEORY_CHALLENGER_v0_5_0.md"
+THEORY_PATH = PROJECT_ROOT / "theory/history/GENERALIZED_COMPETING_PATH_THEORY_CHALLENGER_v0_5_0.md"
 METHOD_PATH = PROJECT_ROOT / "config" / "generalized_competing_path.method_contract.v0_5_0.json"
 REGISTRY_PATH = PROJECT_ROOT / "config" / "generalized_competing_path.hypothesis_registry.v0_5_0.json"
 SYNTHETIC_PATH = PROJECT_ROOT / "config" / "generalized_competing_path.synthetic_measurement_contract.v0_5_0.json"
@@ -3445,8 +3445,8 @@ class GeneralizedCompetingPathContractTests(unittest.TestCase):
         self.assertEqual(set(authority), expected_fields)
         self.assertEqual(authority["id"], "CORE_TRADING_THEORY.v2.1")
         self.assertEqual(authority["version"], "2.1")
-        self.assertEqual(authority["path"], "CORE_TRADING_THEORY_v2_1.md")
-        self.assertEqual(authority["root_mirror_path"], "CORE_TRADING_THEORY.md")
+        self.assertEqual(authority["path"], "archive/authority/CORE_TRADING_THEORY_v2_1.md")
+        self.assertEqual(authority["root_mirror_path"], "archive/authority/CORE_TRADING_THEORY_v2_1.md")
         self.assertEqual(authority["status"], "CURRENT_IMMUTABLE_AUTHORITY")
         self.assertEqual(self.core_raw, self.immutable_core_raw)
         self.assertEqual(len(self.immutable_core_raw), authority["size_bytes"])
@@ -3461,10 +3461,10 @@ class GeneralizedCompetingPathContractTests(unittest.TestCase):
             "config/rsi_mtf_drl_pm.research_contract.v0_2.json": "33d84ce8fdfa7766fbce340beac9916344655c002e39ed6c8db29cefaaa6b047",
             "config/rsi_mtf_drl_pm.route_b_decision.v0_2_2.json": "631f8187e9eb81465718156736045c3ca5cc7ec5e33bbba7b063354cefeb792c",
             "config/rsi_mtf_drl_pm.strategy_contract.v0_2_2.json": "26ab29e08968518a758a45ce872dd748543e59b93e2909b19e35052d2bdd4cdc",
-            "RSI_MTF_DRL_PM_THEORY_ADDENDUM_v0_2_1.md": "021053480fe9a49b3902803e2d363793416a120263551fb741fb3444af6550fd",
-            "RSI_MTF_DRL_PM_THEORY_ADDENDUM_v0_2_2.md": "43eedbee0a10cf0254721052c1aca23baf027a90f879739ec33b48180cfd87a6",
-            "RSI_MTF_DRL_PM_AUTHORITY_BUNDLE_SPEC_v0_2_2.md": "9b2446de9e0549579d52bc8ce2bc3bd124885203a52855f0dbf0f1324f9f1295",
-            "RSI_MTF_DRL_PM_DIRECT_AST_PROFILE_v0_2_2.md": "4971a337605b7d3bbfdae3657a47498c2cfeb2d055f0e861339c57e02968aa48",
+            "archive/authority/RSI_MTF_DRL_PM_THEORY_ADDENDUM_v0_2_1.md": "021053480fe9a49b3902803e2d363793416a120263551fb741fb3444af6550fd",
+            "archive/authority/RSI_MTF_DRL_PM_THEORY_ADDENDUM_v0_2_2.md": "43eedbee0a10cf0254721052c1aca23baf027a90f879739ec33b48180cfd87a6",
+            "archive/authority/RSI_MTF_DRL_PM_AUTHORITY_BUNDLE_SPEC_v0_2_2.md": "9b2446de9e0549579d52bc8ce2bc3bd124885203a52855f0dbf0f1324f9f1295",
+            "archive/authority/RSI_MTF_DRL_PM_DIRECT_AST_PROFILE_v0_2_2.md": "4971a337605b7d3bbfdae3657a47498c2cfeb2d055f0e861339c57e02968aa48",
         }
         for relative_path, expected_sha256 in frozen.items():
             with self.subTest(relative_path=relative_path):

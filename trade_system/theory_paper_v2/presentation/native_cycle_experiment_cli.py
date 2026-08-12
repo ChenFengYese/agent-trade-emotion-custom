@@ -30,7 +30,7 @@ _IMPLEMENTATION_PATHS = (
     "trade_system/theory_paper_v2/infrastructure/native_agent_mailbox.py",
     "trade_system/theory_paper_v2/presentation/native_cycle_experiment_cli.py",
     "trade_system/theory_paper_v2/domain/window_reliability.py",
-    "CORE_TRADING_THEORY_v2_1.md",
+    "archive/authority/CORE_TRADING_THEORY_v2_1.md",
 )
 
 

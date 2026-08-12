@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Iterator, Mapping
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 import hashlib
@@ -161,6 +163,7 @@ from trade_system.theory_paper_v2.domain.v32_agent_lifecycle import (
     verify_v32_selection_canonical_packet_v1,
     verify_v32_theory_semantic_document_v1,
     verify_v32_two_stage_commit_envelope_v1,
+    v32_lifecycle_verification_scope_v1,
 )
 from trade_system.theory_paper_v2.domain import v32_agent_lifecycle as lifecycle
 from trade_system.theory_paper_v2.domain.v32_dynamic_action_plan import (
@@ -197,6 +200,7 @@ RUN_ID = "v32-test-run"
 THEORY_TEXT = "# V3.2 完整理论\n\n动态进攻、可撤销风险与严格事实边界。\n"
 _FORMAL_MARKET_CHAIN_CACHE: dict[tuple[str, int, str], dict] = {}
 _FORMAL_MARKET_TEMP_DIRS: list[tempfile.TemporaryDirectory] = []
+_PROPOSAL_PACKET_TEMPLATE_CACHE: dict[str, dict] = {}
 
 
 def _external_binding(
@@ -431,7 +435,7 @@ def _registry(
 def _theory() -> tuple[dict, dict]:
     document = build_v32_theory_semantic_document_v1(
         theory_source_binding={
-            "path": "CURRENT_RESEARCH_THEORY_v3_2_DYNAMIC_AGGRESSIVE.md",
+            "path": "theory/current/V3_2_DYNAMIC_AGGRESSIVE.md",
             "version": "3.2.1",
             "review_status": "FROZEN_APPROVED",
             "physical_sha256": hashlib.sha256(THEORY_TEXT.encode()).hexdigest(),
@@ -958,7 +962,7 @@ def _authorized_revision_support_documents(
     }
 
 
-def _proposal_packet(
+def _build_proposal_packet(
     *,
     cycle: int = 1,
     profile: str = V32_TARGET_CONTEXT_PROFILE,
@@ -977,7 +981,7 @@ def _proposal_packet(
         contract_id="v32-contract-test",
         run_id=RUN_ID,
         frozen_at="2026-08-07T00:00:00Z",
-        theory_relative_ref="CURRENT_RESEARCH_THEORY_v3_2_DYNAMIC_AGGRESSIVE.md",
+        theory_relative_ref="theory/current/V3_2_DYNAMIC_AGGRESSIVE.md",
         theory_physical_sha256=theory["physical_sha256"],
         theory_semantic_digest=theory[THEORY_DOCUMENT_DIGEST_FIELD],
         support_bindings={
@@ -1144,6 +1148,36 @@ def _proposal_packet(
             for index, receipt in enumerate(matured_receipts or [])
         ],
     )
+
+
+def _proposal_packet(
+    *,
+    cycle: int = 1,
+    profile: str = V32_TARGET_CONTEXT_PROFILE,
+    matured_receipts: list[dict] | None = None,
+) -> dict:
+    """Return isolated clones for the two common immutable fixture shapes."""
+    cacheable = (
+        cycle == 1
+        and matured_receipts is None
+        and profile
+        in {V32_TARGET_CONTEXT_PROFILE, V32_QUALIFICATION_CONTEXT_PROFILE}
+    )
+    if not cacheable:
+        return _build_proposal_packet(
+            cycle=cycle,
+            profile=profile,
+            matured_receipts=matured_receipts,
+        )
+    cached = _PROPOSAL_PACKET_TEMPLATE_CACHE.get(profile)
+    if cached is None:
+        cached = _build_proposal_packet(
+            cycle=cycle,
+            profile=profile,
+            matured_receipts=None,
+        )
+        _PROPOSAL_PACKET_TEMPLATE_CACHE[profile] = deepcopy(cached)
+    return deepcopy(cached)
 
 
 def _matured_outcome_receipt(
@@ -1355,6 +1389,304 @@ def _full_lifecycle():
         "outcome_schedule_set_digest",
     )
     return proposal_packet, proposal, selection_packet, selection, action, action_binding, schedule, schedule_binding
+
+
+class V32AgentLifecycleFixtureCacheTests(unittest.TestCase):
+    def test_common_packets_are_cached_by_profile_and_return_isolated_clones(
+        self,
+    ) -> None:
+        saved = deepcopy(_PROPOSAL_PACKET_TEMPLATE_CACHE)
+        _PROPOSAL_PACKET_TEMPLATE_CACHE.clear()
+
+        def fake_builder(*, cycle, profile, matured_receipts):
+            return {
+                "cycle": cycle,
+                "profile": profile,
+                "matured": deepcopy(matured_receipts),
+                "nested": {"value": "original"},
+            }
+
+        try:
+            with patch(
+                f"{__name__}._build_proposal_packet", side_effect=fake_builder
+            ) as builder:
+                first = _proposal_packet()
+                first["nested"]["value"] = "mutated"
+                second = _proposal_packet()
+                qualification_first = _proposal_packet(
+                    profile=V32_QUALIFICATION_CONTEXT_PROFILE
+                )
+                qualification_second = _proposal_packet(
+                    profile=V32_QUALIFICATION_CONTEXT_PROFILE
+                )
+                _proposal_packet(cycle=2)
+                _proposal_packet(cycle=2)
+                _proposal_packet(matured_receipts=[{"receipt": "matured"}])
+
+            self.assertEqual("original", second["nested"]["value"])
+            self.assertIsNot(first, second)
+            self.assertIsNot(qualification_first, qualification_second)
+            self.assertEqual(V32_TARGET_CONTEXT_PROFILE, second["profile"])
+            self.assertEqual(
+                V32_QUALIFICATION_CONTEXT_PROFILE,
+                qualification_second["profile"],
+            )
+            self.assertEqual(5, builder.call_count)
+        finally:
+            _PROPOSAL_PACKET_TEMPLATE_CACHE.clear()
+            _PROPOSAL_PACKET_TEMPLATE_CACHE.update(saved)
+
+
+class _FlippingMapping(Mapping[str, object]):
+    """Expose one mapping on first iteration and a different one afterwards."""
+
+    def __init__(self, before: dict, after: dict) -> None:
+        self._before = before
+        self._after = after
+        self._iterations = 0
+
+    def __iter__(self) -> Iterator[str]:
+        self._iterations += 1
+        return iter(self._before if self._iterations == 1 else self._after)
+
+    def __len__(self) -> int:
+        return len(self._before if self._iterations <= 1 else self._after)
+
+    def __getitem__(self, key: str) -> object:
+        source = self._before if self._iterations <= 1 else self._after
+        return source[key]
+
+
+class V32AgentLifecycleMemoTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        packet = _proposal_packet()
+        chain = _stage_chain("PROPOSAL", packet)
+        cls.context = chain[0]
+        cls.delivery = chain[2]
+
+    def test_lifecycle_memo_is_scope_local_content_bound_and_failures_are_not_cached(
+        self,
+    ) -> None:
+        context = self.context
+        delivery = self.delivery
+        original_builder = lifecycle.build_v32_agent_delivery_v1
+        with patch.object(
+            lifecycle,
+            "build_v32_agent_delivery_v1",
+            wraps=original_builder,
+        ) as builder:
+            with v32_lifecycle_verification_scope_v1():
+                verify_v32_agent_delivery_v1(
+                    delivery, agent_input_context=context
+                )
+                with v32_lifecycle_verification_scope_v1():
+                    verify_v32_agent_delivery_v1(
+                        delivery, agent_input_context=context
+                    )
+                self.assertEqual(builder.call_count, 1)
+
+                same_digest_tamper = deepcopy(delivery)
+                same_digest_tamper["payload_utf8"] += "tamper"
+                with self.assertRaises(V32AgentLifecycleError):
+                    verify_v32_agent_delivery_v1(
+                        same_digest_tamper,
+                        agent_input_context=context,
+                    )
+                with self.assertRaises(V32AgentLifecycleError):
+                    verify_v32_agent_delivery_v1(
+                        same_digest_tamper,
+                        agent_input_context=context,
+                    )
+
+                resigned_binding_tamper = deepcopy(delivery)
+                resigned_binding_tamper["agent_input_context_binding"][
+                    "physical_sha256"
+                ] = "0" * 64
+                resigned_binding_tamper = self_digest(
+                    resigned_binding_tamper,
+                    AGENT_DELIVERY_DIGEST_FIELD,
+                )
+                with self.assertRaises(V32AgentLifecycleError):
+                    verify_v32_agent_delivery_v1(
+                        resigned_binding_tamper,
+                        agent_input_context=context,
+                    )
+                failed_call_count = builder.call_count
+                with self.assertRaises(V32AgentLifecycleError):
+                    verify_v32_agent_delivery_v1(
+                        resigned_binding_tamper,
+                        agent_input_context=context,
+                    )
+                self.assertGreater(builder.call_count, failed_call_count)
+
+                flipping_after = deepcopy(delivery)
+                flipping_after["payload_utf8"] += "flip-after-key"
+                flipping = _FlippingMapping(delivery, flipping_after)
+                with patch.object(
+                    lifecycle,
+                    "verify_self_digest",
+                    wraps=lifecycle.verify_self_digest,
+                ) as self_digest_verifier:
+                    with self.assertRaises(V32AgentLifecycleError):
+                        verify_v32_agent_delivery_v1(
+                            flipping,
+                            agent_input_context=context,
+                        )
+                    first_failure_calls = self_digest_verifier.call_count
+                    with self.assertRaises(V32AgentLifecycleError):
+                        verify_v32_agent_delivery_v1(
+                            _FlippingMapping(delivery, flipping_after),
+                            agent_input_context=context,
+                        )
+                    self.assertGreater(
+                        self_digest_verifier.call_count,
+                        first_failure_calls,
+                    )
+
+            before_out_of_scope = builder.call_count
+            verify_v32_agent_delivery_v1(
+                delivery, agent_input_context=context
+            )
+            self.assertGreater(builder.call_count, before_out_of_scope)
+
+    def test_lifecycle_memo_async_child_cannot_reuse_parent_scope(self) -> None:
+        context = self.context
+        delivery = self.delivery
+        original_builder = lifecycle.build_v32_agent_delivery_v1
+
+        async def scenario() -> None:
+            child_ready = asyncio.Event()
+            release_child = asyncio.Event()
+
+            async def child() -> None:
+                child_ready.set()
+                await release_child.wait()
+                verify_v32_agent_delivery_v1(
+                    delivery, agent_input_context=context
+                )
+
+            with v32_lifecycle_verification_scope_v1():
+                verify_v32_agent_delivery_v1(
+                    delivery, agent_input_context=context
+                )
+                task = asyncio.create_task(child())
+                await child_ready.wait()
+            release_child.set()
+            await task
+
+        with patch.object(
+            lifecycle,
+            "build_v32_agent_delivery_v1",
+            wraps=original_builder,
+        ) as builder:
+            asyncio.run(scenario())
+            self.assertEqual(builder.call_count, 2)
+
+    def test_lifecycle_memo_key_and_verifier_share_one_strict_snapshot(
+        self,
+    ) -> None:
+        context = self.context
+        delivery = deepcopy(self.delivery)
+        delivery_before_mutation = deepcopy(delivery)
+        original_builder = lifecycle.build_v32_agent_delivery_v1
+        original_canonical_bytes = lifecycle.canonical_bytes
+        key_completed = False
+
+        def canonicalize_then_mutate_original(value):
+            nonlocal key_completed
+            encoded = original_canonical_bytes(value)
+            if (
+                not key_completed
+                and type(value) is dict
+                and set(value) == {"args", "kwargs"}
+            ):
+                key_completed = True
+                delivery["payload_utf8"] += "mutated-after-key"
+            return encoded
+
+        with patch.object(
+            lifecycle,
+            "build_v32_agent_delivery_v1",
+            wraps=original_builder,
+        ) as builder, v32_lifecycle_verification_scope_v1(), patch.object(
+            lifecycle,
+            "canonical_bytes",
+            side_effect=canonicalize_then_mutate_original,
+        ):
+            self.assertEqual(
+                verify_v32_agent_delivery_v1(
+                    delivery, agent_input_context=context
+                ),
+                delivery_before_mutation[AGENT_DELIVERY_DIGEST_FIELD],
+            )
+            self.assertTrue(key_completed)
+            self.assertEqual(builder.call_count, 1)
+
+            # The later mutation of the caller-owned dict cannot alter the
+            # already-verified snapshot or its content key.
+            verify_v32_agent_delivery_v1(
+                delivery_before_mutation,
+                agent_input_context=context,
+            )
+            self.assertEqual(builder.call_count, 1)
+
+            with patch.object(
+                lifecycle,
+                "verify_self_digest",
+                wraps=lifecycle.verify_self_digest,
+            ) as self_digest_verifier:
+                with self.assertRaises(V32AgentLifecycleError):
+                    verify_v32_agent_delivery_v1(
+                        delivery,
+                        agent_input_context=context,
+                    )
+                first_failure_calls = self_digest_verifier.call_count
+                with self.assertRaises(V32AgentLifecycleError):
+                    verify_v32_agent_delivery_v1(
+                        delivery,
+                        agent_input_context=context,
+                    )
+                self.assertGreater(
+                    self_digest_verifier.call_count,
+                    first_failure_calls,
+                )
+
+    def test_lifecycle_memo_concurrent_tasks_have_independent_stores(self) -> None:
+        context = self.context
+        delivery = self.delivery
+        original_builder = lifecycle.build_v32_agent_delivery_v1
+
+        async def scenario() -> None:
+            release = asyncio.Event()
+            ready: list[bool] = []
+
+            async def worker() -> None:
+                with v32_lifecycle_verification_scope_v1():
+                    ready.append(True)
+                    if len(ready) == 2:
+                        release.set()
+                    await release.wait()
+                    verify_v32_agent_delivery_v1(
+                        delivery, agent_input_context=context
+                    )
+                    verify_v32_agent_delivery_v1(
+                        delivery, agent_input_context=context
+                    )
+
+            await asyncio.gather(
+                asyncio.create_task(worker()),
+                asyncio.create_task(worker()),
+            )
+
+        with patch.object(
+            lifecycle,
+            "build_v32_agent_delivery_v1",
+            wraps=original_builder,
+        ) as builder:
+            asyncio.run(scenario())
+            self.assertEqual(builder.call_count, 2)
+
 
 
 class V32AgentLifecycleTests(unittest.TestCase):

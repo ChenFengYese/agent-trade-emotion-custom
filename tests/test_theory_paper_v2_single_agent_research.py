@@ -398,7 +398,7 @@ class SingleAgentResearchTests(unittest.TestCase):
                 "theory_source_catalog": [
                     {
                         "source_ref": "CORE_V2_1:16_DYNAMIC_COMPETING_PATHS",
-                        "document": "CORE_TRADING_THEORY_v2_1.md",
+                        "document": "archive/authority/CORE_TRADING_THEORY_v2_1.md",
                     }
                 ],
             },

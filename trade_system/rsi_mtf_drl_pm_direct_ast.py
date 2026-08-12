@@ -67,8 +67,8 @@ class ASTReject(ValueError):
 def validate_authority_files(repo_root: Path) -> None:
     """Fail closed unless the two inputs named by this review slice are exact."""
     expected = {
-        "RSI_MTF_DRL_PM_DIRECT_AST_PROFILE_v0_2_2.md": (PROFILE_SIZE_BYTES, PROFILE_SHA256),
-        "RSI_MTF_DRL_PM_THEORY_ADDENDUM_v0_2_2.md": (SEMANTIC_SOURCE_SIZE_BYTES, SEMANTIC_SOURCE_SHA256),
+        "archive/authority/RSI_MTF_DRL_PM_DIRECT_AST_PROFILE_v0_2_2.md": (PROFILE_SIZE_BYTES, PROFILE_SHA256),
+        "archive/authority/RSI_MTF_DRL_PM_THEORY_ADDENDUM_v0_2_2.md": (SEMANTIC_SOURCE_SIZE_BYTES, SEMANTIC_SOURCE_SHA256),
     }
     for relative, (size, digest) in expected.items():
         raw = (repo_root / relative).read_bytes()

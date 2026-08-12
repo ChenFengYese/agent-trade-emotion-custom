@@ -718,7 +718,7 @@ def _capture_event(
         audience_kinds=(AudienceKind.PASSIVE_AND_RULE_BASED,),
         market_scopes=(symbol,),
         constraints=("point-in-time only", "no account or execution authority"),
-        provenance_refs=("CURRENT_RESEARCH_THEORY_v3_1_DRAFT_FOR_REVIEW.md",),
+        provenance_refs=("theory/history/RESEARCH_THEORY_v3_1_DRAFT_FOR_REVIEW.md",),
         limitations=("This is a system audience, not a claim about market participants.",),
     )
     observed = ObservedInformationFact(
