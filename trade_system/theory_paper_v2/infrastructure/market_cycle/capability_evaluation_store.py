@@ -208,9 +208,7 @@ class FileCapabilityEvaluationStore:
     def _decision_worker(
         self, cycle_id: str, *, required_status: str
     ) -> Mapping[str, Any]:
-        recover = getattr(
-            self._runtime.service, "controller_recover_worker", None
-        )
+        recover = getattr(self._runtime.controller_state, "recover_worker", None)
         if not callable(recover):
             raise CapabilityEvaluationStoreError(
                 "CAPABILITY_DECISION_WORKER_UNAVAILABLE"
@@ -228,6 +226,21 @@ class FileCapabilityEvaluationStore:
             or record.get("status") != required_status
             or not isinstance(record.get("spawn_execution_ref"), str)
             or not record["spawn_execution_ref"]
+            or (
+                required_status == "DISPATCHED"
+                and record.get("output_sha256") is not None
+            )
+            or (
+                required_status == "COMPLETED"
+                and (
+                    not isinstance(record.get("output_sha256"), str)
+                    or len(record["output_sha256"]) != 64
+                    or any(
+                        character not in "0123456789abcdef"
+                        for character in record["output_sha256"]
+                    )
+                )
+            )
         ):
             raise CapabilityEvaluationStoreError(
                 f"CAPABILITY_DECISION_WORKER_{required_status}_REQUIRED"
@@ -362,13 +375,20 @@ class FileCapabilityEvaluationStore:
                             issued_at, assessment_due_at
                         ),
                         "theory_identity": dict(theory_identity),
-                        "output_contract": (
-                            "agent-trade-emotion.v332-capability-assessor-findings"
+                        "output_contract": self._assessor_mailbox.output_contract(
+                            cycle_id=cycle_id,
+                            evidence_kind="GENERAL",
+                            capability_id=capability,
+                            capability_task_path=str(task_path.absolute()),
+                            task_basis=basis,
                         ),
                         "instructions": (
                             "Wait until capability_task_path exists; assess only "
                             "that pre-outcome task, write every fixed criterion in "
-                            "order, and write only the controller task boundary."
+                            "order, read and obey the complete structured "
+                            "output_contract, serialize its result as canonical "
+                            "compact UTF-8 JSON plus exactly one newline, and "
+                            "write only the controller task boundary."
                         ),
                     },
                 )
@@ -541,7 +561,11 @@ class FileCapabilityEvaluationStore:
                 self._repository.load_artifact(cycle_id, "HypothesisRecord")
             )
             worker = self._decision_worker(cycle_id, required_status="COMPLETED")
-            if worker.get("spawn_execution_ref") != task.subject_agent_id:
+            if (
+                worker.get("spawn_execution_ref") != task.subject_agent_id
+                or worker.get("output_sha256")
+                != hypothesis.agent_delivery_sha256
+            ):
                 raise CapabilityEvaluationStoreError(
                     "CAPABILITY_SUBJECT_WORKER_BINDING_MISMATCH"
                 )

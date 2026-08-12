@@ -21,6 +21,10 @@ from trade_system.theory_paper_v2.domain.market_cycle.paper_capability_evaluatio
 from trade_system.theory_paper_v2.infrastructure.market_cycle.paper_capability_evaluation_store import (
     FilePaperCapabilityEvaluationStore,
 )
+from trade_system.theory_paper_v2.infrastructure.market_cycle.capability_assessor_mailbox import (
+    LocalCapabilityAssessorMailbox,
+    OUTPUT_CONTRACT_SCHEMA_ID,
+)
 from trade_system.theory_paper_v2.infrastructure.market_cycle.controller_state import (
     ControllerStateError,
 )
@@ -175,6 +179,31 @@ class V332PaperCapabilityStoreTests(unittest.TestCase):
             task_id="trading-paper-task-001",
             capability_id="TRADING_DECISION",
             assessment_due_at="2026-08-13T12:14:00+00:00",
+        )
+        request = LocalCapabilityAssessorMailbox(
+            self.fixture.runtime_root
+        ).load_request(self.cycle_id)
+        output = request["packet"]["output_contract"]
+        self.assertEqual(OUTPUT_CONTRACT_SCHEMA_ID, output["schema_id"])
+        self.assertEqual(
+            list(PAPER_CAPABILITY_CRITERIA["TRADING_DECISION"]),
+            output["findings"]["criterion_ids"],
+        )
+        self.assertEqual(
+            "RFC8259_CANONICAL_COMPACT_UTF8_SORTED_KEYS_PLUS_ONE_NEWLINE",
+            output["canonical_encoding"],
+        )
+        self.assertEqual(
+            str(
+                (
+                    self.fixture.runtime_root
+                    / "cycles"
+                    / self.cycle_id
+                    / "transport"
+                    / "capability-assessor-findings.json"
+                ).absolute()
+            ),
+            output["output_path"],
         )
         self.fixture.runtime.controller_state.acknowledge_spawn(
             self.cycle_id,
@@ -343,6 +372,15 @@ class V332AttentionCapabilityStoreTests(unittest.TestCase):
             task_id="attention-paper-task-001",
             capability_id="ATTENTION_SCHEDULING",
             assessment_due_at="2026-08-13T12:14:00+00:00",
+        )
+        request = LocalCapabilityAssessorMailbox(
+            self.fixture.runtime_root
+        ).load_request(self.cycle_id)
+        self.assertEqual(
+            ["DECISION_TEXT", "ATTENTION_REQUEST"],
+            request["packet"]["output_contract"]["findings"][
+                "allowed_source_kinds"
+            ],
         )
         self.fixture.runtime.controller_state.acknowledge_spawn(
             self.cycle_id,

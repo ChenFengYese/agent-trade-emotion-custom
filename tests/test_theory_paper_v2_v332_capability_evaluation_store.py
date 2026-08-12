@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta
 import hashlib
 import inspect
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
+from typing import Mapping
 import unittest
 
 from trade_system.theory_paper_v2.domain.contracts.canonical import (
     canonical_digest,
+    loads_json_strict,
 )
 from trade_system.theory_paper_v2.domain.market_cycle.capability_evaluation import (
     CAPABILITY_CRITERIA,
@@ -36,6 +39,9 @@ from trade_system.theory_paper_v2.infrastructure.market_cycle.capability_evaluat
     CapabilityEvaluationStoreError,
     FileCapabilityEvaluationStore,
 )
+from trade_system.theory_paper_v2.infrastructure.market_cycle.capability_assessor_mailbox import (
+    LocalCapabilityAssessorMailbox,
+)
 from trade_system.theory_paper_v2.infrastructure.market_cycle.codex_mailbox import (
     LocalMarketCycleAgentMailbox,
 )
@@ -44,6 +50,11 @@ from trade_system.theory_paper_v2.infrastructure.market_cycle.repository import 
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.runtime import (
     MarketCycleRuntime,
+    build_market_cycle_runtime,
+    initialize_v332_run,
+)
+from trade_system.theory_paper_v2.infrastructure.market_data.raw_capture import (
+    FileRawCaptureStore,
 )
 from trade_system.theory_paper_v2.infrastructure.market_data.okx_profiles import (
     HYPE_OKX_CONTRACT_IDENTITY,
@@ -53,6 +64,9 @@ from trade_system.theory_paper_v2.v32_durable_json import write_once_json
 
 
 _CYCLE = "capability-store-cycle-001"
+_V332_PACKAGE = (
+    Path(__file__).resolve().parents[1] / "theory" / "versions" / "v3.3.2"
+)
 _PACKET = {
     "cycle_id": _CYCLE,
     "sealed": True,
@@ -76,6 +90,9 @@ class _Clock:
 
     def __call__(self) -> str:
         return self.value
+
+    def monotonic_ns(self) -> int:
+        return 1
 
 
 class _ReadGate:
@@ -105,6 +122,9 @@ class _ReadGate:
 class _AssessorController:
     def __init__(self) -> None:
         self.record: dict[str, object] | None = None
+        self.decision_status = "DISPATCHED"
+        self.decision_execution_ref = "codex-task-subject-001"
+        self.decision_output_sha256: str | None = None
 
     def materialize_worker_task(self, cycle_id: str, worker_id: str) -> Path:
         if cycle_id != _CYCLE or worker_id != "capability-assessor-v1":
@@ -153,6 +173,14 @@ class _AssessorController:
     def recover_worker(
         self, cycle_id: str, worker_id: str
     ) -> dict[str, object]:
+        if cycle_id == _CYCLE and worker_id == "decision-v1":
+            return {
+                "cycle_id": cycle_id,
+                "worker_id": worker_id,
+                "status": self.decision_status,
+                "spawn_execution_ref": self.decision_execution_ref,
+                "output_sha256": self.decision_output_sha256,
+            }
         assert self.record is not None
         if cycle_id != _CYCLE or worker_id != "capability-assessor-v1":
             raise AssertionError("unexpected assessor recovery")
@@ -206,8 +234,8 @@ def _raw_ref() -> ArtifactRef:
     )
 
 
-def _snapshot() -> InputSnapshot:
-    raw = _raw_ref()
+def _snapshot(raw: ArtifactRef | None = None) -> InputSnapshot:
+    raw = _raw_ref() if raw is None else raw
 
     def observation(value: object) -> dict[str, object]:
         return {
@@ -399,6 +427,40 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
             for criterion in CAPABILITY_CRITERIA[capability_id]
         )
 
+    @staticmethod
+    def _write_worker_result(
+        *,
+        runtime: MarketCycleRuntime,
+        record: Mapping[str, object],
+        body: str,
+        completed_at: str,
+    ) -> None:
+        task_path = Path(str(record["task_path"]))
+        task = loads_json_strict(task_path.read_bytes())
+        assert isinstance(task, dict)
+        write_once_json(
+            task_path.parent / "result.json",
+            {
+                "schema_id": "agent_trade_emotion_v331_worker_result",
+                "schema_version": "1.0.0",
+                "run_id": runtime.run_manifest.run_id,
+                "cycle_id": _CYCLE,
+                "worker_id": record["worker_id"],
+                "status": "COMPLETED",
+                "started_at": task["timing"]["created_at"],
+                "completed_at": completed_at,
+                "elapsed_seconds": 1,
+                "input_refs": [
+                    {
+                        field: item[field]
+                        for field in ("role", "path", "sha256")
+                    }
+                    for item in task["input_refs"]
+                ],
+                "body_markdown": body,
+            },
+        )
+
     def test_preregister_is_write_once_and_requires_input_sealed_without_delivery(self) -> None:
         self.assertNotIn(
             "assessor_id",
@@ -413,6 +475,21 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
         task = self._preregister("MARKET_ANALYSIS")
         self.assertEqual("codex-task-subject-001", task.subject_agent_id)
         self.assertEqual(self.clock.value, task.created_at)
+        assessor_request = LocalCapabilityAssessorMailbox(
+            self.root
+        ).load_request(_CYCLE)
+        self.assertEqual(
+            LocalCapabilityAssessorMailbox(self.root).output_contract(
+                cycle_id=_CYCLE,
+                evidence_kind="GENERAL",
+                capability_id="MARKET_ANALYSIS",
+                capability_task_path=assessor_request["packet"][
+                    "capability_task_path"
+                ],
+                task_basis=assessor_request["packet"]["task_basis"],
+            ),
+            assessor_request["packet"]["output_contract"],
+        )
         replayed = self._preregister("MARKET_ANALYSIS")
         self.assertEqual(replayed.task_sha256, task.task_sha256)
         self.assertEqual(
@@ -456,7 +533,8 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
             next_stage="ANALYZED",
             next_action="COPY_AGENT_DECISION_TO_PLAN",
         )
-        self.gate.worker_status = "COMPLETED"
+        self.assessor.decision_status = "COMPLETED"
+        self.assessor.decision_output_sha256 = "d" * 64
         self.clock.value = "2026-08-13T12:00:12+00:00"
         self._complete_assessor("MARKET_ANALYSIS")
         assessment = self.store.seal_assessment(
@@ -480,6 +558,7 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
             assessment.assessment_sha256,
         )
         self.assertGreaterEqual(self.gate.calls, 4)
+        self._assert_production_runtime_seals_assessment_without_outcome()
 
     def test_assessment_after_outcome_is_rejected_under_same_cycle_lock(self) -> None:
         self._use_capability_policy("HYPOTHESIS_GENERATION")
@@ -491,7 +570,8 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
             next_stage="ANALYZED",
             next_action="COPY_AGENT_DECISION_TO_PLAN",
         )
-        self.gate.worker_status = "COMPLETED"
+        self.assessor.decision_status = "COMPLETED"
+        self.assessor.decision_output_sha256 = "d" * 64
         hypothesis_ref = self.state.artifact_refs[1]
         due = (
             datetime.fromisoformat(self.snapshot.decision_at)
@@ -573,8 +653,9 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
             next_stage="ANALYZED",
             next_action="COPY_AGENT_DECISION_TO_PLAN",
         )
-        self.gate.worker_status = "COMPLETED"
-        self.gate.execution_ref = "different-codex-task"
+        self.assessor.decision_status = "COMPLETED"
+        self.assessor.decision_execution_ref = "different-codex-task"
+        self.assessor.decision_output_sha256 = "d" * 64
         self.clock.value = "2026-08-13T12:00:12+00:00"
         with self.assertRaisesRegex(
             CapabilityEvaluationStoreError,
@@ -585,6 +666,170 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
                 capability_id="MARKET_ANALYSIS",
                 assessment_id=f"{_CYCLE}.market.assessment",
             )
+        self.assessor.decision_execution_ref = "codex-task-subject-001"
+        self.assessor.decision_output_sha256 = "e" * 64
+        with self.assertRaisesRegex(
+            CapabilityEvaluationStoreError,
+            "SUBJECT_WORKER_BINDING_MISMATCH",
+        ):
+            self.store.seal_assessment(
+                cycle_id=_CYCLE,
+                capability_id="MARKET_ANALYSIS",
+                assessment_id=f"{_CYCLE}.market.assessment",
+            )
+
+    def _assert_production_runtime_seals_assessment_without_outcome(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime_root = Path(temporary) / "capability-production-runtime"
+            policy = replace(
+                _policy("HYPOTHESIS_GENERATION"),
+                experiment_id="capability-production-runtime.policy",
+                run_id=runtime_root.name,
+            )
+            initialize_v332_run(
+                runtime_root,
+                theory_package=_V332_PACKAGE,
+                experiment_policy=policy,
+            )
+            clock = _Clock()
+            runtime = build_market_cycle_runtime(
+                runtime_root=runtime_root,
+                theory_package=_V332_PACKAGE,
+                expected_theory_identity=V332_THEORY_IDENTITY,
+                clock=clock,
+            )
+            state = runtime.service.create(_request())
+            raw_store = FileRawCaptureStore(runtime_root)
+            raw_ref = ArtifactRef.from_dict(
+                raw_store.seal_response(
+                    cycle_id=_CYCLE,
+                    capture_id="production-fixture",
+                    payload=b"production-fixture",
+                    summary={"component_id": "PRODUCTION_REGRESSION_FIXTURE"},
+                )
+            )
+            snapshot = _snapshot(raw_ref)
+            state = runtime.repository.transition(
+                expected=state,
+                artifacts=(snapshot,),
+                next_stage="INPUT_SEALED",
+                next_action="ANALYZE",
+            )
+            pending = runtime.service.run_next(_CYCLE)
+            self.assertEqual("AGENT_DELIVERY_PENDING", pending.pending_reason)
+
+            decision = runtime.service.controller_prepare_worker(
+                _CYCLE, "decision-v1"
+            )
+            decision = runtime.service.controller_mark_worker_spawn_requested(
+                _CYCLE, "decision-v1", str(decision["dispatch_id"])
+            )
+            decision = runtime.service.controller_acknowledge_worker_spawn(
+                _CYCLE,
+                "decision-v1",
+                str(decision["dispatch_id"]),
+                "production-subject-agent",
+            )
+            production_store = FileCapabilityEvaluationStore(
+                runtime, clock=clock
+            )
+            assessor = production_store.prepare_assessor(
+                cycle_id=_CYCLE,
+                task_id=f"{_CYCLE}.hypothesis-generation",
+                capability_id="HYPOTHESIS_GENERATION",
+                assessment_due_at="2026-08-13T12:58:00+00:00",
+            )
+            assessor = runtime.controller_state.acknowledge_spawn(
+                _CYCLE,
+                "capability-assessor-v1",
+                str(assessor["dispatch_id"]),
+                "production-independent-assessor",
+            )
+            task = production_store.preregister(
+                cycle_id=_CYCLE,
+                capability_id="HYPOTHESIS_GENERATION",
+            )
+
+            clock.value = "2026-08-13T12:00:04+00:00"
+            self._write_worker_result(
+                runtime=runtime,
+                record=decision,
+                body=_DECISION,
+                completed_at=clock.value,
+            )
+            self.assertEqual(
+                "CREATED",
+                runtime.service.deliver_agent_decision(
+                    _CYCLE, _DECISION.encode("utf-8")
+                ),
+            )
+            delivery_path = (
+                runtime_root
+                / "cycles"
+                / _CYCLE
+                / "transport"
+                / "agent-delivery.json"
+            )
+            runtime.service.controller_complete_worker(
+                _CYCLE,
+                "decision-v1",
+                str(decision["dispatch_id"]),
+                hashlib.sha256(delivery_path.read_bytes()).hexdigest(),
+            )
+
+            findings_result = {
+                "schema_id": "agent-trade-emotion.v332-capability-assessor-findings",
+                "schema_version": "1.0.0",
+                "cycle_id": _CYCLE,
+                "worker_id": "capability-assessor-v1",
+                "capability_id": "HYPOTHESIS_GENERATION",
+                "task_id": task.task_id,
+                "task_sha256": task.task_sha256,
+                "assessor_execution_ref": task.assessor_id,
+                "completed_at": clock.value,
+                "findings": [
+                    item.to_dict()
+                    for item in self._findings("HYPOTHESIS_GENERATION")
+                ],
+            }
+            findings_path = (
+                runtime_root
+                / "cycles"
+                / _CYCLE
+                / "transport"
+                / "capability-assessor-findings.json"
+            )
+            write_once_json(findings_path, findings_result)
+            self._write_worker_result(
+                runtime=runtime,
+                record=assessor,
+                body="Independent pre-outcome findings sealed.\n",
+                completed_at=clock.value,
+            )
+            runtime.controller_state.complete_worker(
+                _CYCLE,
+                "capability-assessor-v1",
+                str(assessor["dispatch_id"]),
+                hashlib.sha256(findings_path.read_bytes()).hexdigest(),
+            )
+
+            analyzed = runtime.service.run_next(_CYCLE)
+            self.assertTrue(analyzed.changed)
+            self.assertEqual("ANALYZED", analyzed.state.stage)
+            self.assertNotIn(
+                "Outcome",
+                tuple(item.artifact_type for item in analyzed.state.artifact_refs),
+            )
+            clock.value = "2026-08-13T12:00:05+00:00"
+            assessment = production_store.seal_assessment(
+                cycle_id=_CYCLE,
+                capability_id="HYPOTHESIS_GENERATION",
+                assessment_id=f"{_CYCLE}.hypothesis.assessment",
+            )
+            self.assertEqual(task.task_sha256, assessment.task_sha256)
+            self.assertEqual(clock.value, assessment.assessed_at)
 
 
 if __name__ == "__main__":

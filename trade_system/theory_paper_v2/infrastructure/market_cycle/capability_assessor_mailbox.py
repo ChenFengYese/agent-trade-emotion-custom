@@ -19,11 +19,24 @@ from ...domain.contracts.canonical import (
     canonical_digest,
     loads_json_strict,
 )
+from ...domain.market_cycle.capability_evaluation import (
+    CAPABILITY_CRITERIA,
+    FINDING_STATUSES,
+)
+from ...domain.market_cycle.paper_capability_evaluation import (
+    ATTENTION_SCHEDULING_EVIDENCE_SOURCE_KINDS,
+    PAPER_CAPABILITY_CRITERIA,
+    PAPER_EVIDENCE_SOURCE_KINDS,
+    PAPER_FINDING_STATUSES,
+)
 from ...v32_durable_json import write_once_json
 
 
 REQUEST_SCHEMA_ID = "agent-trade-emotion.v332-capability-assessor-request"
 RESULT_SCHEMA_ID = "agent-trade-emotion.v332-capability-assessor-findings"
+OUTPUT_CONTRACT_SCHEMA_ID = (
+    "agent-trade-emotion.v332-capability-assessor-findings-contract"
+)
 SCHEMA_VERSION = "1.0.0"
 REQUEST_NAME = "capability-assessor-request.json"
 RESULT_NAME = "capability-assessor-findings.json"
@@ -58,19 +71,33 @@ _PACKET_FIELDS = frozenset(
         "instructions",
     }
 )
-_RESULT_FIELDS = frozenset(
-    {
-        "schema_id",
-        "schema_version",
-        "cycle_id",
-        "worker_id",
-        "capability_id",
-        "task_id",
-        "task_sha256",
-        "assessor_execution_ref",
-        "completed_at",
-        "findings",
-    }
+_RESULT_FIELD_ORDER = (
+    "schema_id",
+    "schema_version",
+    "cycle_id",
+    "worker_id",
+    "capability_id",
+    "task_id",
+    "task_sha256",
+    "assessor_execution_ref",
+    "completed_at",
+    "findings",
+)
+_RESULT_FIELDS = frozenset(_RESULT_FIELD_ORDER)
+_FINDING_FIELD_ORDER = (
+    "criterion_id",
+    "status",
+    "rationale",
+    "evidence_spans",
+)
+_GENERAL_SPAN_FIELDS = ("start_byte", "end_byte", "utf8_sha256")
+_PAPER_SPAN_FIELDS = (
+    "cycle_id",
+    "source_kind",
+    "source_sha256",
+    "start_byte",
+    "end_byte",
+    "selected_utf8_sha256",
 )
 
 
@@ -119,8 +146,157 @@ class LocalCapabilityAssessorMailbox:
     def result_path(self, cycle_id: str) -> Path:
         return self._path(cycle_id, RESULT_NAME)
 
-    @staticmethod
-    def _validate_packet(packet: Mapping[str, Any]) -> None:
+    def output_contract(
+        self,
+        *,
+        cycle_id: str,
+        evidence_kind: str,
+        capability_id: str,
+        capability_task_path: str,
+        task_basis: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Publish the complete companion findings contract to the assessor."""
+
+        if evidence_kind == "GENERAL":
+            criteria = CAPABILITY_CRITERIA.get(capability_id)
+            statuses = FINDING_STATUSES
+            span_fields = _GENERAL_SPAN_FIELDS
+            source_kinds: tuple[str, ...] = ()
+            span_semantics = (
+                "HALF_OPEN_UTF8_BYTE_RANGE_IN_SEALED_AGENT_DECISION_TEXT"
+            )
+        elif evidence_kind == "PAPER":
+            criteria = PAPER_CAPABILITY_CRITERIA.get(capability_id)
+            statuses = PAPER_FINDING_STATUSES
+            span_fields = _PAPER_SPAN_FIELDS
+            source_kinds = (
+                ATTENTION_SCHEDULING_EVIDENCE_SOURCE_KINDS
+                if capability_id == "ATTENTION_SCHEDULING"
+                else PAPER_EVIDENCE_SOURCE_KINDS
+            )
+            span_semantics = (
+                "HALF_OPEN_UTF8_BYTE_RANGE_IN_EXACT_AGENT_OWNED_SOURCE"
+            )
+        else:
+            criteria = None
+            statuses = frozenset()
+            span_fields = ()
+            source_kinds = ()
+            span_semantics = ""
+        if criteria is None:
+            raise CapabilityAssessorMailboxError(
+                "ASSESSOR_OUTPUT_CONTRACT_CAPABILITY_INVALID"
+            )
+        if type(capability_task_path) is not str or not capability_task_path:
+            raise CapabilityAssessorMailboxError(
+                "ASSESSOR_OUTPUT_CONTRACT_TASK_PATH_INVALID"
+            )
+        if not isinstance(task_basis, Mapping):
+            raise CapabilityAssessorMailboxError(
+                "ASSESSOR_OUTPUT_CONTRACT_TASK_BASIS_INVALID"
+            )
+        cycle_ids = [cycle_id]
+        if evidence_kind == "PAPER":
+            points = task_basis.get("decision_points")
+            if not isinstance(points, list) or not points:
+                raise CapabilityAssessorMailboxError(
+                    "ASSESSOR_OUTPUT_CONTRACT_TASK_BASIS_INVALID"
+                )
+            cycle_ids = []
+            for point in points:
+                if not isinstance(point, Mapping):
+                    raise CapabilityAssessorMailboxError(
+                        "ASSESSOR_OUTPUT_CONTRACT_TASK_BASIS_INVALID"
+                    )
+                point_cycle = point.get("cycle_id")
+                if type(point_cycle) is not str or not point_cycle:
+                    raise CapabilityAssessorMailboxError(
+                        "ASSESSOR_OUTPUT_CONTRACT_TASK_BASIS_INVALID"
+                    )
+                if point_cycle not in cycle_ids:
+                    cycle_ids.append(point_cycle)
+        evidence_sources: list[dict[str, Any]] = []
+        for source_cycle in cycle_ids:
+            transport = self._path(source_cycle, REQUEST_NAME).parent
+            if "DECISION_TEXT" in ({"DECISION_TEXT"} | set(source_kinds)):
+                evidence_sources.append(
+                    {
+                        "cycle_id": source_cycle,
+                        "source_kind": "DECISION_TEXT",
+                        "path": str(
+                            (
+                                self._cycles
+                                / source_cycle
+                                / "artifacts"
+                                / "HypothesisRecord.json"
+                            ).absolute()
+                        ),
+                        "json_pointer": "/agent_decision_text",
+                        "bytes": "UTF8_ENCODING_OF_JSON_STRING_VALUE",
+                    }
+                )
+            if "EXECUTION_INTENT" in source_kinds:
+                evidence_sources.append(
+                    {
+                        "cycle_id": source_cycle,
+                        "source_kind": "EXECUTION_INTENT",
+                        "path": str(
+                            (transport / "paper-execution-intent.json").absolute()
+                        ),
+                        "json_pointer": "",
+                        "bytes": "CANONICAL_DOCUMENT_BYTES_WITHOUT_TRAILING_LF",
+                    }
+                )
+            if "ATTENTION_REQUEST" in source_kinds:
+                evidence_sources.append(
+                    {
+                        "cycle_id": source_cycle,
+                        "source_kind": "ATTENTION_REQUEST",
+                        "path": str((transport / "attention-decision.json").absolute()),
+                        "json_pointer": "",
+                        "bytes": "CANONICAL_DOCUMENT_BYTES_WITHOUT_TRAILING_LF",
+                    }
+                )
+        return {
+            "schema_id": OUTPUT_CONTRACT_SCHEMA_ID,
+            "schema_version": SCHEMA_VERSION,
+            "canonical_encoding": (
+                "RFC8259_CANONICAL_COMPACT_UTF8_SORTED_KEYS_PLUS_ONE_NEWLINE"
+            ),
+            "output_path": str(self.result_path(cycle_id).absolute()),
+            "exact_fields": list(_RESULT_FIELD_ORDER),
+            "fixed_values": {
+                "schema_id": RESULT_SCHEMA_ID,
+                "schema_version": SCHEMA_VERSION,
+                "cycle_id": cycle_id,
+                "worker_id": "capability-assessor-v1",
+                "capability_id": capability_id,
+            },
+            "dynamic_values": {
+                "task_id": f"{capability_task_path}#/document/task_id",
+                "task_sha256": f"{capability_task_path}#/document_sha256",
+                "assessor_execution_ref": (
+                    f"{capability_task_path}#/document/assessor_id"
+                ),
+                "completed_at": "EXACTLY_EQUAL_TO_WORKER_RESULT.completed_at",
+            },
+            "evidence_sources": evidence_sources,
+            "findings": {
+                "cardinality": len(criteria),
+                "order": "EXACT",
+                "criterion_ids": list(criteria),
+                "exact_fields": list(_FINDING_FIELD_ORDER),
+                "allowed_statuses": sorted(statuses),
+                "rationale": "NON_EMPTY_READABLE_UTF8_MAX_16384_BYTES",
+                "demonstrated_requires_nonempty_evidence_spans": True,
+                "evidence_span_exact_fields": list(span_fields),
+                "evidence_span_semantics": span_semantics,
+                "allowed_source_kinds": list(source_kinds),
+                "selected_bytes_sha256_must_match": True,
+            },
+        }
+
+    def _validate_packet(self, packet: Mapping[str, Any]) -> None:
         if (
             not isinstance(packet, Mapping)
             or frozenset(packet) != _PACKET_FIELDS
@@ -135,12 +311,26 @@ class LocalCapabilityAssessorMailbox:
             or not packet["capability_task_path"]
             or type(packet.get("subject_agent_id")) is not str
             or not packet["subject_agent_id"]
-            or packet.get("output_contract") != RESULT_SCHEMA_ID
+            or not isinstance(packet.get("output_contract"), Mapping)
             or type(packet.get("instructions")) is not str
             or not packet["instructions"].strip()
             or type(packet.get("policy_sha256")) is not str
             or _SHA256_RE.fullmatch(packet["policy_sha256"]) is None
         ):
+            raise CapabilityAssessorMailboxError("ASSESSOR_REQUEST_PACKET_INVALID")
+        try:
+            expected_output = self.output_contract(
+                cycle_id=str(packet["cycle_id"]),
+                evidence_kind=str(packet["evidence_kind"]),
+                capability_id=str(packet["capability_id"]),
+                capability_task_path=str(packet["capability_task_path"]),
+                task_basis=packet["task_basis"],
+            )
+        except (KeyError, CapabilityAssessorMailboxError) as exc:
+            raise CapabilityAssessorMailboxError(
+                "ASSESSOR_REQUEST_PACKET_INVALID"
+            ) from exc
+        if dict(packet["output_contract"]) != expected_output:
             raise CapabilityAssessorMailboxError("ASSESSOR_REQUEST_PACKET_INVALID")
         issued = _time(packet.get("issued_at"), code="ASSESSOR_REQUEST_TIME_INVALID")
         due = _time(
@@ -239,6 +429,7 @@ class LocalCapabilityAssessorMailbox:
 __all__ = [
     "CapabilityAssessorMailboxError",
     "LocalCapabilityAssessorMailbox",
+    "OUTPUT_CONTRACT_SCHEMA_ID",
     "REQUEST_NAME",
     "REQUEST_SCHEMA_ID",
     "RESULT_NAME",

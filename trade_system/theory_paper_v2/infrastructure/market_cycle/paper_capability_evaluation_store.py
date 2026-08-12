@@ -556,13 +556,21 @@ class FilePaperCapabilityEvaluationStore:
                             issued_at, assessment_due_at
                         ),
                         "theory_identity": dict(theory_identity),
-                        "output_contract": (
-                            "agent-trade-emotion.v332-capability-assessor-findings"
+                        "output_contract": self._assessor_mailbox.output_contract(
+                            cycle_id=anchor,
+                            evidence_kind="PAPER",
+                            capability_id=capability_id,
+                            capability_task_path=str(
+                                self._path(capability_id, "TASK").absolute()
+                            ),
+                            task_basis=basis,
                         ),
                         "instructions": (
-                            "Wait until capability_task_path exists; assess only "
-                            "that pre-outcome task, write every fixed criterion in "
-                            "order, and write only the controller task boundary."
+                            "Read packet.output_contract. Wait until "
+                            "capability_task_path exists; assess only that "
+                            "pre-outcome task, write every fixed criterion in "
+                            "order, serialize exactly as required, and write only "
+                            "the controller task boundary."
                         ),
                     },
                 )
