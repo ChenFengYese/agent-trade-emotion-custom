@@ -133,88 +133,10 @@ class _TypedMissingOutcome:
 
 
 def _dispatch_worker(runtime: object, cycle_id: str, worker_id: str) -> None:
-    """Create one existing controller task envelope for a scripted Agent fixture."""
+    """Use the production controller materializer for a scripted Agent fixture."""
 
-    specs = {
-        "decision-v1": {
-            "request_name": "agent-request.json",
-            "worker_contract": "V331_AGENT_FIRST_DECISION_READABLE_V1",
-            "task_kind": "DECISION",
-            "stage": "INPUT_SEALED",
-            "input_role": "agent_request_and_non_authoritative_calculations",
-        },
-        "review-v1": {
-            "request_name": "agent-review-request.json",
-            "worker_contract": "V331_AGENT_FIRST_REVIEW_READABLE_V1",
-            "task_kind": "REVIEW",
-            "stage": "OUTCOME_SEALED",
-            "input_role": "review_request",
-        },
-    }
-    spec = specs[worker_id]
-    runtime_root = runtime.runtime_root
-    request_path = (
-        runtime_root
-        / "cycles"
-        / cycle_id
-        / "transport"
-        / spec["request_name"]
-    )
-    request_raw = request_path.read_bytes()
-    request = loads_json_strict(request_raw)
-    packet = request["packet"]
-    if worker_id == "review-v1":
-        created_at = packet["review_requested_at"]
-        deadline_at = packet["review_due_at"]
-    else:
-        created_at = "2026-08-13T12:00:15+00:00"
-        deadline_at = (
-            datetime.fromisoformat(created_at)
-            + timedelta(seconds=packet["time_budget_seconds"])
-        ).isoformat()
-    task_path = runtime_root / "agents" / f"{cycle_id}--{worker_id}" / "task.json"
-    task_path.parent.mkdir(parents=True)
-    task = {
-        "schema_id": "agent_trade_emotion_v331_worker_task",
-        "schema_version": "1.0.0",
-        "worker_contract_identity": spec["worker_contract"],
-        "run_id": runtime.run_manifest.run_id,
-        "cycle_id": cycle_id,
-        "worker_id": worker_id,
-        "task_kind": spec["task_kind"],
-        "stage": spec["stage"],
-        "identities": {
-            "agent_contract_identity": runtime.run_manifest.contract_identity,
-            "implementation_sha256": runtime.run_manifest.implementation_sha256,
-            "run_manifest_sha256": runtime.run_manifest.initial_open_raw_sha256,
-            "theory_manifest_sha256": runtime.run_manifest.theory_manifest_sha256,
-            "experiment_contract_sha256": "0" * 64,
-        },
-        "experiment_identity": runtime.run_manifest.experiment_identity,
-        "timing": {
-            "created_at": created_at,
-            "not_before_at": created_at,
-            "frozen_deadline_at": deadline_at,
-            "hard_stop_seconds": packet["time_budget_seconds"],
-        },
-        "input_refs": [
-            {
-                "role": spec["input_role"],
-                "path": str(request_path.resolve(strict=True)),
-                "sha256": hashlib.sha256(request_raw).hexdigest(),
-                "available_at": created_at,
-            }
-        ],
-        "write_boundary": {
-            "worker_root": str(task_path.parent.resolve()),
-            "events_path": str((task_path.parent / "events.jsonl").resolve()),
-            "result_path": str((task_path.parent / "result.json").resolve()),
-            "worker_may_write_only": ["events.jsonl", "result.json"],
-        },
-    }
-    task_path.write_bytes(canonical_bytes(task) + b"\n")
     prepared = runtime.service.controller_prepare_worker(
-        cycle_id, worker_id, task_path
+        cycle_id, worker_id
     )
     dispatch_id = prepared["dispatch_id"]
     runtime.service.controller_mark_worker_spawn_requested(

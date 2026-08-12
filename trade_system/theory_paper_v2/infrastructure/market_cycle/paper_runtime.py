@@ -1,0 +1,933 @@
+"""Minimal local-paper composition for one V3.3.2 HYPE trading Agent.
+
+This module is deliberately a thin use-case layer over the existing market
+cycle, attention, admitted-data, and paper-ledger owners.  It has no exchange
+order transport and cannot turn a paper intent into an external side effect.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from typing import Any, Mapping
+
+from ...application.market_cycle.agent_session import AgentSessionService
+from ...application.market_cycle.attention import AttentionService
+from ...application.market_cycle.paper import (
+    PaperTradingService,
+    replay_paper_account,
+)
+from ...domain.market_cycle.attention import AgentRegistry, AttentionRequest
+from ...domain.market_cycle.paper import (
+    FundingSettlementModelV1,
+    PaperAccountVersionV1,
+    PaperCostModelV1,
+    PaperExecutionIntentV1,
+)
+from ...domain.market_cycle.theory import V332_THEORY_IDENTITY
+from ..market_data.okx_profiles import (
+    HYPE_OKX_CONTRACT_IDENTITY,
+    HYPE_OKX_DATA_PROFILE,
+    HYPE_OKX_INSTRUMENT_ID,
+    HYPE_OKX_PROFILE_ID,
+    build_hype_data_profile_service,
+)
+from ..market_data.paper_evidence import (
+    AdmittedAssetSlicePaperMarketEvidence,
+    PaperAssetEvidenceBinding,
+)
+from ..market_data.raw_capture import FileRawCaptureStore
+from .attention_repository import FileAttentionRepository
+from .attention_decision_mailbox import (
+    IssuedAttentionDecisionRequest,
+    LocalAttentionDecisionMailbox,
+)
+from .paper_authority import SealedCyclePaperDecisionAuthority
+from .paper_intent_mailbox import (
+    IssuedPaperExecutionIntentRequest,
+    LocalPaperExecutionIntentMailbox,
+)
+from .paper_ledger import FilePaperLedger
+from .funding_scheduler import (
+    AdmittedSliceFundingScheduler,
+    FundingScheduleResultV1,
+)
+from .repository import MarketCycleRepositoryError
+from .runtime import MarketCycleRuntime
+
+
+class V332PaperRuntimeError(RuntimeError):
+    """The local-paper composition cannot prove an exact required binding."""
+
+
+def _moment(value: str, *, code: str) -> datetime:
+    try:
+        result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (AttributeError, ValueError) as exc:
+        raise V332PaperRuntimeError(code) from exc
+    if result.tzinfo is None or result.utcoffset() is None:
+        raise V332PaperRuntimeError(code)
+    return result
+
+
+def _decimal(value: object, *, code: str) -> Decimal:
+    if not isinstance(value, str):
+        raise V332PaperRuntimeError(code)
+    try:
+        result = Decimal(value)
+    except (InvalidOperation, ValueError) as exc:
+        raise V332PaperRuntimeError(code) from exc
+    if not result.is_finite():
+        raise V332PaperRuntimeError(code)
+    return result
+
+
+class V332HypePaperRuntime:
+    """Compose one policy-bound HYPE paper account inside a market-cycle run.
+
+    The setup cycle is an already sealed/admitted data slice used only to bind
+    product economics before the first decision cycle.  Every executable
+    intent is later checked against one exact sealed decision cycle and one
+    exact durable AttentionRequest.
+    """
+
+    external_orders_supported = False
+
+    def __init__(self, runtime: MarketCycleRuntime, *, setup_cycle_id: str) -> None:
+        if not isinstance(runtime, MarketCycleRuntime):
+            raise V332PaperRuntimeError("V332_PAPER_RUNTIME_INVALID")
+        policy = runtime.experiment_policy
+        if (
+            runtime.identity != V332_THEORY_IDENTITY
+            or policy is None
+            or runtime.run_manifest.experiment_identity != policy.policy_sha256
+            or policy.run_id != runtime.run_manifest.run_id
+            or policy.venue_id != "OKX"
+            or policy.instrument_id != HYPE_OKX_INSTRUMENT_ID
+            or policy.market_contract_identity != HYPE_OKX_CONTRACT_IDENTITY
+            or policy.data_profile != HYPE_OKX_DATA_PROFILE.market_data_profile
+        ):
+            raise V332PaperRuntimeError("V332_PAPER_POLICY_IDENTITY_MISMATCH")
+        if (
+            not policy.local_paper_authorized
+            or policy.paper_account is None
+            or policy.testnet_authorized
+            or policy.live_authorized
+            or policy.private_credentials_authorized
+            or policy.external_orders_authorized
+            or policy.funds_authorized
+        ):
+            raise V332PaperRuntimeError("V332_PAPER_AUTHORITY_FORBIDDEN")
+        if not isinstance(setup_cycle_id, str) or not setup_cycle_id:
+            raise V332PaperRuntimeError("V332_PAPER_SETUP_CYCLE_INVALID")
+
+        account_policy = policy.paper_account
+        if (
+            account_policy["setup_cycle_id"] != setup_cycle_id
+            or account_policy["account_mode"] != "LINEAR_PERP"
+            or account_policy["base_currency"] != "USDT"
+            or account_policy["agent_generation"] != 1
+        ):
+            raise V332PaperRuntimeError("V332_PAPER_ACCOUNT_POLICY_UNSUPPORTED")
+        try:
+            cost_model = PaperCostModelV1(**dict(account_policy["cost_model"]))
+        except (TypeError, ValueError) as exc:
+            raise V332PaperRuntimeError("V332_PAPER_COST_MODEL_INVALID") from exc
+
+        profiles = build_hype_data_profile_service(
+            raw_store=FileRawCaptureStore(runtime.runtime_root)
+        )
+        setup_replay = profiles.replay(
+            HYPE_OKX_PROFILE_ID,
+            cycle_id=setup_cycle_id,
+        )
+        if setup_replay.status != "ADMITTED" or setup_replay.data_slice is None:
+            raise V332PaperRuntimeError("V332_PAPER_SETUP_SLICE_NOT_ADMITTED")
+        setup_slice = setup_replay.data_slice
+        if (
+            setup_slice.instrument_identity.venue_symbol
+            != HYPE_OKX_INSTRUMENT_ID
+            or setup_slice.instrument_identity.venue != "OKX"
+            or setup_slice.instrument_identity.contract_semantics
+            != "LINEAR_PERPETUAL_SWAP"
+        ):
+            raise V332PaperRuntimeError("V332_PAPER_SETUP_PRODUCT_MISMATCH")
+
+        attention_repository = FileAttentionRepository(
+            runtime.runtime_root / "attention"
+        )
+        self._runtime = runtime
+        self._policy = policy
+        self._account_policy = account_policy
+        self._cost_model = cost_model
+        self._profiles = profiles
+        self._setup_cycle_id = setup_cycle_id
+        self._setup_slice = setup_slice
+        self._ledger = FilePaperLedger(runtime.runtime_root / "paper")
+        self._sessions = AgentSessionService(attention_repository)
+        self._attention = AttentionService(attention_repository)
+
+    @property
+    def account_id(self) -> str:
+        return str(self._account_policy["account_id"])
+
+    @property
+    def logical_agent_id(self) -> str:
+        return str(self._account_policy["logical_agent_id"])
+
+    @property
+    def agent_generation(self) -> int:
+        return int(self._account_policy["agent_generation"])
+
+    def _evidence(self, *cycle_ids: str) -> AdmittedAssetSlicePaperMarketEvidence:
+        unique = tuple(dict.fromkeys((self._setup_cycle_id, *cycle_ids)))
+        return AdmittedAssetSlicePaperMarketEvidence(
+            profiles=self._profiles,
+            bindings=(
+                PaperAssetEvidenceBinding(
+                    symbol=HYPE_OKX_INSTRUMENT_ID,
+                    profile_id=HYPE_OKX_PROFILE_ID,
+                    cycle_ids=unique,
+                ),
+            ),
+        )
+
+    def setup(
+        self,
+        *,
+        physical_task_id: str,
+        continuity_nonce: str,
+        registered_at: str | None = None,
+        opened_at: str | None = None,
+    ) -> PaperAccountVersionV1:
+        """Register the sole Agent and open its raw-bound LINEAR_PERP account."""
+
+        trusted_now = self._runtime.controller_state.trusted_now()
+        # Retained parameters are non-authoritative declarations for callers
+        # migrating from the earlier API. They never influence registry or
+        # account chronology; only the runtime/controller clock is persisted.
+        del registered_at, opened_at
+        registered_at = trusted_now
+        opened_at = trusted_now
+        registered = _moment(
+            registered_at, code="V332_PAPER_REGISTERED_AT_INVALID"
+        )
+        opened = _moment(opened_at, code="V332_PAPER_OPENED_AT_INVALID")
+        if (
+            registered > opened
+            or opened < _moment(
+                self._setup_slice.sealed_at,
+                code="V332_PAPER_SETUP_SLICE_TIME_INVALID",
+            )
+            or opened < _moment(
+                self._policy.starts_at,
+                code="V332_PAPER_POLICY_START_INVALID",
+            )
+        ):
+            raise V332PaperRuntimeError("V332_PAPER_SETUP_TIME_ORDER_INVALID")
+
+        evidence = self._evidence()
+        instrument_spec = evidence.latest_instrument_spec(
+            HYPE_OKX_INSTRUMENT_ID,
+            "LINEAR_PERP",
+            available_by=opened_at,
+        )
+        if (
+            instrument_spec is None
+            or instrument_spec.parameter_status != "OBSERVED_RAW_BOUND"
+            or not evidence.verifies_instrument_spec(
+                instrument_spec, available_by=opened_at
+            )
+        ):
+            raise V332PaperRuntimeError("V332_PAPER_INSTRUMENT_SPEC_UNVERIFIED")
+
+        registry = AgentRegistry(
+            logical_agent_id=self.logical_agent_id,
+            symbol=HYPE_OKX_INSTRUMENT_ID,
+            generation=self.agent_generation,
+            continuity_nonce=continuity_nonce,
+            physical_task_id=physical_task_id,
+            status="ACTIVE",
+            registered_at=registered_at,
+        )
+        # All policy, time, data, product and model checks above are read-only.
+        # Registration is idempotent, so an interrupted setup can be retried.
+        self._sessions.register(registry)
+        paper = PaperTradingService(
+            self._ledger,
+            cost_models=(self._cost_model,),
+            market_evidence=evidence,
+            carry_evidence=evidence,
+            require_execution_intent=True,
+            max_position_notional=self._account_policy[
+                "max_position_notional"
+            ],
+        )
+        account = paper.open_account(
+            account_id=self.account_id,
+            account_mode="LINEAR_PERP",
+            owner_logical_agent_id=self.logical_agent_id,
+            owner_agent_generation=self.agent_generation,
+            base_currency="USDT",
+            permitted_symbol=HYPE_OKX_INSTRUMENT_ID,
+            max_leverage=str(self._account_policy["max_leverage"]),
+            initial_balance=str(self._account_policy["initial_balance"]),
+            opened_at=opened_at,
+            instrument_spec=instrument_spec,
+        )
+        self._require_account(account)
+        return account
+
+    def _policy_end_at(self) -> str:
+        return (
+            _moment(self._policy.starts_at, code="V332_PAPER_POLICY_START_INVALID")
+            + timedelta(seconds=self._policy.duration_seconds)
+        ).isoformat()
+
+    def _paper_action_hard_stop(self, decision_cycle_id: str) -> str:
+        try:
+            plan = self._runtime.repository.load_artifact(
+                decision_cycle_id, "BehaviorPlan"
+            )
+        except MarketCycleRepositoryError as exc:
+            raise V332PaperRuntimeError("V332_PAPER_PLAN_NOT_SEALED") from exc
+        outcome_due_at = plan.get("outcome_due_at")
+        if not isinstance(outcome_due_at, str):
+            raise V332PaperRuntimeError("V332_PAPER_PLAN_TIME_INVALID")
+        return min(
+            (outcome_due_at, self._policy_end_at()),
+            key=lambda value: _moment(
+                value, code="V332_PAPER_ACTION_HARD_STOP_INVALID"
+            ),
+        )
+
+    def _require_action_window(
+        self,
+        decision_cycle_id: str,
+        *,
+        issued_at: str | None = None,
+        valid_until: str | None = None,
+        received_at: str | None = None,
+    ) -> str:
+        hard_stop = self._paper_action_hard_stop(decision_cycle_id)
+        trusted_now = self._runtime.controller_state.trusted_now()
+        now = _moment(trusted_now, code="V332_PAPER_TRUSTED_CLOCK_INVALID")
+        stop = _moment(hard_stop, code="V332_PAPER_ACTION_HARD_STOP_INVALID")
+        if now >= stop:
+            raise V332PaperRuntimeError("V332_PAPER_ACTION_WINDOW_EXPIRED")
+        if issued_at is not None and issued_at != trusted_now:
+            raise V332PaperRuntimeError("V332_PAPER_CALLER_TIME_FORBIDDEN")
+        if valid_until is not None and _moment(
+            valid_until, code="V332_PAPER_ACTION_WINDOW_INVALID"
+        ) > stop:
+            raise V332PaperRuntimeError("V332_PAPER_ACTION_WINDOW_EXCEEDS_HARD_STOP")
+        if received_at is not None and _moment(
+            received_at, code="V332_PAPER_RECEIPT_TIME_INVALID"
+        ) >= stop:
+            raise V332PaperRuntimeError("V332_PAPER_ACTION_RECEIVED_AFTER_HARD_STOP")
+        return hard_stop
+
+    def _require_account(
+        self, account: PaperAccountVersionV1 | None = None
+    ) -> PaperAccountVersionV1:
+        records = self._ledger.load_records(self.account_id)
+        if not records:
+            raise V332PaperRuntimeError("V332_PAPER_ACCOUNT_NOT_OPENED")
+        replayed = replay_paper_account(records) if account is None else account
+        if (
+            replayed.account_id != self.account_id
+            or replayed.account_mode != "LINEAR_PERP"
+            or replayed.owner_logical_agent_id != self.logical_agent_id
+            or replayed.owner_agent_generation != self.agent_generation
+            or replayed.base_currency != "USDT"
+            or replayed.permitted_symbol != HYPE_OKX_INSTRUMENT_ID
+            or replayed.initial_balance
+            != str(self._account_policy["initial_balance"])
+            or replayed.max_leverage != str(self._account_policy["max_leverage"])
+        ):
+            raise V332PaperRuntimeError("V332_PAPER_ACCOUNT_POLICY_MISMATCH")
+        evidence = self._evidence()
+        if not evidence.verifies_instrument_spec(
+            replayed.instrument_spec,
+            available_by=replayed.last_fact_at,
+        ):
+            raise V332PaperRuntimeError("V332_PAPER_ACCOUNT_SPEC_DRIFT")
+        registry = self._sessions.current(self.logical_agent_id)
+        if (
+            registry.symbol != HYPE_OKX_INSTRUMENT_ID
+            or registry.generation != self.agent_generation
+        ):
+            raise V332PaperRuntimeError("V332_PAPER_AGENT_GENERATION_DRIFT")
+        return replayed
+
+    def _require_decision_worker_identity(self, decision_cycle_id: str) -> str:
+        """Bind paper-side Agent actions to the actual controller dispatch."""
+
+        try:
+            dispatch = self._runtime.controller_state.recover_worker(
+                decision_cycle_id, "decision-v1"
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise V332PaperRuntimeError(
+                "V332_PAPER_DECISION_WORKER_NOT_PROVEN"
+            ) from exc
+        execution_ref = dispatch.get("spawn_execution_ref")
+        registry = self._sessions.current(self.logical_agent_id)
+        if (
+            dispatch.get("status") != "COMPLETED"
+            or not isinstance(execution_ref, str)
+            or not execution_ref
+            or registry.physical_task_id != execution_ref
+            or registry.generation != self.agent_generation
+            or registry.symbol != HYPE_OKX_INSTRUMENT_ID
+        ):
+            raise V332PaperRuntimeError(
+                "V332_PAPER_DECISION_WORKER_IDENTITY_MISMATCH"
+            )
+        return execution_ref
+
+    def _persist_decision_attention(
+        self,
+        decision_cycle_id: str,
+        request: AttentionRequest,
+        *,
+        received_at: str,
+    ) -> AttentionRequest:
+        """Persist the Agent's exact attention reference to one sealed decision."""
+
+        account = self._require_account()
+        if not isinstance(request, AttentionRequest):
+            raise V332PaperRuntimeError("V332_PAPER_ATTENTION_REQUEST_INVALID")
+        registry = self._sessions.current(self.logical_agent_id)
+        if (
+            decision_cycle_id == self._setup_cycle_id
+            or request.logical_agent_id != self.logical_agent_id
+            or request.agent_generation != self.agent_generation
+            or request.continuity_nonce != registry.continuity_nonce
+            or request.symbol != HYPE_OKX_INSTRUMENT_ID
+            or request.hypothesis_or_episode_ref != decision_cycle_id
+            or request.position_and_open_order_ref != self.account_id
+        ):
+            raise V332PaperRuntimeError("V332_PAPER_ATTENTION_BINDING_MISMATCH")
+        try:
+            cycle_request = self._runtime.repository.load_request(decision_cycle_id)
+            hypothesis = self._runtime.repository.load_artifact(
+                decision_cycle_id, "HypothesisRecord"
+            )
+        except MarketCycleRepositoryError as exc:
+            raise V332PaperRuntimeError(
+                "V332_PAPER_DECISION_NOT_SEALED"
+            ) from exc
+        if (
+            cycle_request.instrument_id != HYPE_OKX_INSTRUMENT_ID
+            or cycle_request.contract_identity != HYPE_OKX_CONTRACT_IDENTITY
+            or _moment(cycle_request.requested_at, code="V332_PAPER_CYCLE_TIME_INVALID")
+            <= _moment(account.last_fact_at, code="V332_PAPER_ACCOUNT_TIME_INVALID")
+            or hypothesis.get("cycle_id") != decision_cycle_id
+            or not isinstance(hypothesis.get("sealed_at"), str)
+            or _moment(request.issued_at, code="V332_PAPER_ATTENTION_TIME_INVALID")
+            < _moment(
+                str(hypothesis["sealed_at"]),
+                code="V332_PAPER_HYPOTHESIS_TIME_INVALID",
+            )
+        ):
+            raise V332PaperRuntimeError("V332_PAPER_DECISION_BINDING_INVALID")
+        replay = self._profiles.replay(
+            HYPE_OKX_PROFILE_ID,
+            cycle_id=decision_cycle_id,
+        )
+        if (
+            replay.status != "ADMITTED"
+            or replay.data_slice is None
+            or request.data_cursor != replay.data_slice.data_cursor
+        ):
+            raise V332PaperRuntimeError("V332_PAPER_DECISION_DATA_NOT_ADMITTED")
+        return self._attention.submit_request(
+            request, received_at=received_at
+        )
+
+    def issue_attention_decision_request(
+        self,
+        mailbox: LocalAttentionDecisionMailbox,
+        *,
+        decision_cycle_id: str,
+        issued_at: str,
+        valid_until: str,
+    ) -> IssuedAttentionDecisionRequest:
+        """Freeze facts for the Agent without choosing its attention policy."""
+
+        self._require_account()
+        self._require_decision_worker_identity(decision_cycle_id)
+        self._require_action_window(
+            decision_cycle_id,
+            issued_at=issued_at,
+            valid_until=valid_until,
+        )
+        expected_root = (
+            self._runtime.runtime_root / "cycles" / decision_cycle_id / "transport"
+        )
+        if (
+            not isinstance(mailbox, LocalAttentionDecisionMailbox)
+            or mailbox.decision_request_path(decision_cycle_id)
+            != expected_root / "attention-decision-request.json"
+        ):
+            raise V332PaperRuntimeError(
+                "V332_PAPER_ATTENTION_MAILBOX_SCOPE_MISMATCH"
+            )
+        replay = self._profiles.replay(
+            HYPE_OKX_PROFILE_ID, cycle_id=decision_cycle_id
+        )
+        if replay.status != "ADMITTED" or replay.data_slice is None:
+            raise V332PaperRuntimeError("V332_PAPER_DECISION_DATA_NOT_ADMITTED")
+        return mailbox.issue_request(
+            decision_cycle_id,
+            data_slice=replay.data_slice,
+            issued_at=issued_at,
+            valid_until=valid_until,
+        )
+
+    def receive_and_bind_attention(
+        self,
+        mailbox: LocalAttentionDecisionMailbox,
+        *,
+        decision_cycle_id: str,
+    ) -> AttentionRequest:
+        """Persist only an Agent-authored, trusted-receipt attention request."""
+
+        self._require_decision_worker_identity(decision_cycle_id)
+        expected_root = (
+            self._runtime.runtime_root / "cycles" / decision_cycle_id / "transport"
+        )
+        if (
+            not isinstance(mailbox, LocalAttentionDecisionMailbox)
+            or mailbox.decision_request_path(decision_cycle_id)
+            != expected_root / "attention-decision-request.json"
+            or mailbox.decision_path(decision_cycle_id)
+            != expected_root / "attention-decision.json"
+            or mailbox.receipt_path(decision_cycle_id)
+            != expected_root / "attention-decision-receipt.json"
+        ):
+            raise V332PaperRuntimeError(
+                "V332_PAPER_ATTENTION_MAILBOX_SCOPE_MISMATCH"
+            )
+        self._require_action_window(decision_cycle_id)
+        received = mailbox.receive(decision_cycle_id)
+        self._require_action_window(
+            decision_cycle_id, received_at=received.received_at
+        )
+        return self._persist_decision_attention(
+            decision_cycle_id,
+            received.request,
+            received_at=received.received_at,
+        )
+
+    def _authority(
+        self, decision_cycle_id: str
+    ) -> SealedCyclePaperDecisionAuthority:
+        return SealedCyclePaperDecisionAuthority(
+            sessions=self._sessions,
+            attention=self._attention,
+            cycle_repository=self._runtime.repository,
+            agent_cycle_bindings={
+                self.logical_agent_id: (decision_cycle_id,)
+            },
+        )
+
+    def receive_and_submit_intent(
+        self,
+        mailbox: LocalPaperExecutionIntentMailbox,
+        *,
+        decision_cycle_id: str,
+    ) -> PaperAccountVersionV1:
+        """Receive one write-once local intent and apply its trusted receipt.
+
+        Accepting the mailbox rather than a caller-constructed domain object
+        prevents the composition from treating a supplied ``received_at`` as
+        trusted.  Both mailbox paths must be the exact current run/cycle paths.
+        """
+
+        self._require_decision_worker_identity(decision_cycle_id)
+        if not isinstance(mailbox, LocalPaperExecutionIntentMailbox):
+            raise V332PaperRuntimeError("V332_PAPER_INTENT_MAILBOX_INVALID")
+        expected_root = (
+            self._runtime.runtime_root / "cycles" / decision_cycle_id / "transport"
+        )
+        if (
+            mailbox.intent_request_path(decision_cycle_id)
+            != expected_root / "paper-execution-intent-request.json"
+            or mailbox.intent_path(decision_cycle_id)
+            != expected_root / "paper-execution-intent.json"
+            or mailbox.receipt_path(decision_cycle_id)
+            != expected_root / "paper-execution-intent-receipt.json"
+        ):
+            raise V332PaperRuntimeError("V332_PAPER_INTENT_MAILBOX_SCOPE_MISMATCH")
+        self._require_action_window(decision_cycle_id)
+        received = mailbox.receive(decision_cycle_id)
+        self._require_action_window(
+            decision_cycle_id, received_at=received.received_at
+        )
+        if (
+            received.intent.decision_cycle_id != decision_cycle_id
+            or len(received.intent_document_sha256) != 64
+            or len(received.receipt_sha256) != 64
+        ):
+            raise V332PaperRuntimeError("V332_PAPER_INTENT_RECEIPT_INVALID")
+        return self._submit_received_intent(
+            received.intent,
+            received_at=received.received_at,
+        )
+
+    def issue_execution_intent_request(
+        self,
+        mailbox: LocalPaperExecutionIntentMailbox,
+        *,
+        decision_cycle_id: str,
+        issued_at: str,
+        valid_until: str,
+    ) -> IssuedPaperExecutionIntentRequest:
+        """Freeze the mailbox-owned request after the BehaviorPlan is sealed."""
+
+        account = self._require_account()
+        physical_task_id = self._require_decision_worker_identity(
+            decision_cycle_id
+        )
+        self._require_action_window(
+            decision_cycle_id,
+            issued_at=issued_at,
+            valid_until=valid_until,
+        )
+        expected_root = (
+            self._runtime.runtime_root / "cycles" / decision_cycle_id / "transport"
+        )
+        if (
+            not isinstance(mailbox, LocalPaperExecutionIntentMailbox)
+            or mailbox.intent_request_path(decision_cycle_id)
+            != expected_root / "paper-execution-intent-request.json"
+        ):
+            raise V332PaperRuntimeError("V332_PAPER_INTENT_MAILBOX_SCOPE_MISMATCH")
+        try:
+            hypothesis = self._runtime.repository.load_artifact(
+                decision_cycle_id, "HypothesisRecord"
+            )
+            plan = self._runtime.repository.load_artifact(
+                decision_cycle_id, "BehaviorPlan"
+            )
+        except MarketCycleRepositoryError as exc:
+            raise V332PaperRuntimeError("V332_PAPER_PLAN_NOT_SEALED") from exc
+        if (
+            account.version < 1
+            or not isinstance(hypothesis.get("agent_decision_sha256"), str)
+            or plan.get("cycle_id") != decision_cycle_id
+            or plan.get("agent_decision_sha256")
+            != hypothesis.get("agent_decision_sha256")
+            or _moment(issued_at, code="V332_PAPER_INTENT_REQUEST_TIME_INVALID")
+            < _moment(
+                str(plan.get("sealed_at")),
+                code="V332_PAPER_PLAN_TIME_INVALID",
+            )
+        ):
+            raise V332PaperRuntimeError("V332_PAPER_INTENT_REQUEST_INVALID")
+        return mailbox.issue_request(
+            decision_cycle_id,
+            logical_agent_id=self.logical_agent_id,
+            agent_generation=self.agent_generation,
+            physical_task_id=physical_task_id,
+            decision_sha256=str(hypothesis["agent_decision_sha256"]),
+            issued_at=issued_at,
+            valid_until=valid_until,
+        )
+
+    def materialize_paper_action_worker(
+        self, *, decision_cycle_id: str
+    ) -> Mapping[str, Any]:
+        """Create and prepare the sole controller-authored post-plan task.
+
+        Both sidecar requests must already be create-once.  No caller can
+        supply a task path, identity, deadline, or write boundary.
+        """
+
+        self._require_decision_worker_identity(decision_cycle_id)
+        self._require_action_window(decision_cycle_id)
+        prepared = self._runtime.service.controller_prepare_worker(
+            decision_cycle_id, "paper-action-v1"
+        )
+        return prepared
+
+    def _submit_received_intent(
+        self,
+        execution_intent: PaperExecutionIntentV1,
+        *,
+        received_at: str,
+    ) -> PaperAccountVersionV1:
+        """Apply one verified Agent intent to the local paper ledger only."""
+
+        account = self._require_account()
+        if not isinstance(execution_intent, PaperExecutionIntentV1):
+            raise V332PaperRuntimeError("V332_PAPER_EXECUTION_INTENT_INVALID")
+        records = self._ledger.load_records(self.account_id)
+        prior_intents = tuple(
+            record.payload.get("execution_intent")
+            for record in records
+            if record.event_type in {"INTENT_RECORDED", "COMMAND_ACCEPTED"}
+            and isinstance(record.payload.get("execution_intent"), Mapping)
+            and record.payload["execution_intent"].get("intent_id")
+            == execution_intent.intent_id
+        )
+        if prior_intents:
+            if len(prior_intents) != 1 or prior_intents[0] != execution_intent.to_dict():
+                raise V332PaperRuntimeError("V332_PAPER_EXECUTION_INTENT_CONFLICT")
+            return account
+        command = execution_intent.command
+        if (
+            execution_intent.account_id != self.account_id
+            or execution_intent.logical_agent_id != self.logical_agent_id
+            or execution_intent.agent_generation != self.agent_generation
+            or execution_intent.expected_account_version != account.version
+            or execution_intent.symbol != HYPE_OKX_INSTRUMENT_ID
+            or (
+                command is not None
+                and command.cost_model_id != self._cost_model.model_id
+            )
+        ):
+            raise V332PaperRuntimeError("V332_PAPER_EXECUTION_POLICY_MISMATCH")
+        if (
+            not records
+            or records[-1].record_sha256
+            != execution_intent.ledger_head_record_sha256
+        ):
+            raise V332PaperRuntimeError("V332_PAPER_EXECUTION_LEDGER_HEAD_STALE")
+        risk = execution_intent.risk_budget
+        if (
+            _decimal(risk.get("maximum_loss"), code="V332_PAPER_RISK_INVALID")
+            > _decimal(
+                self._account_policy["max_decision_loss"],
+                code="V332_PAPER_POLICY_RISK_INVALID",
+            )
+            or _decimal(risk.get("notional_cap"), code="V332_PAPER_RISK_INVALID")
+            > _decimal(
+                self._account_policy["max_position_notional"],
+                code="V332_PAPER_POLICY_RISK_INVALID",
+            )
+            or _decimal(
+                risk.get("max_observed_drawdown"),
+                code="V332_PAPER_RISK_INVALID",
+            )
+            > _decimal(
+                self._account_policy["max_observed_drawdown"],
+                code="V332_PAPER_POLICY_RISK_INVALID",
+            )
+        ):
+            raise V332PaperRuntimeError("V332_PAPER_RISK_POLICY_EXCEEDED")
+
+        self._require_recomputed_target_risk(account, execution_intent)
+
+        evidence = self._evidence(execution_intent.decision_cycle_id)
+        paper = PaperTradingService(
+            self._ledger,
+            cost_models=(self._cost_model,),
+            decision_authority=self._authority(
+                execution_intent.decision_cycle_id
+            ),
+            market_evidence=evidence,
+            carry_evidence=evidence,
+            require_execution_intent=True,
+            max_position_notional=self._account_policy[
+                "max_position_notional"
+            ],
+        )
+        return paper.submit_intent(
+            execution_intent,
+            received_at=received_at,
+        )
+
+    def _require_recomputed_target_risk(
+        self,
+        account: PaperAccountVersionV1,
+        execution_intent: PaperExecutionIntentV1,
+    ) -> None:
+        """Recompute exposure from admitted MARK and raw product economics."""
+
+        replay = self._profiles.replay(
+            HYPE_OKX_PROFILE_ID,
+            cycle_id=execution_intent.decision_cycle_id,
+        )
+        if replay.status != "ADMITTED" or replay.data_slice is None:
+            raise V332PaperRuntimeError("V332_PAPER_RISK_MARK_NOT_ADMITTED")
+        mark_value = replay.data_slice.core_observations.get("mark_price", {}).get(
+            "value"
+        )
+        mark = _decimal(mark_value, code="V332_PAPER_RISK_MARK_INVALID")
+        command = execution_intent.command
+        prices = [mark]
+        if command is not None:
+            for candidate in (command.limit_price, command.trigger_price):
+                if candidate is not None:
+                    prices.append(
+                        _decimal(
+                            candidate,
+                            code="V332_PAPER_RISK_COMMAND_PRICE_INVALID",
+                        )
+                    )
+        conservative_price = max(prices)
+        target_quantity = _decimal(
+            execution_intent.target_state.get("signed_quantity"),
+            code="V332_PAPER_RISK_TARGET_INVALID",
+        )
+        pre_quantity = _decimal(
+            execution_intent.pre_state.get("signed_quantity"),
+            code="V332_PAPER_RISK_PRE_STATE_INVALID",
+        )
+        actual_position = next(
+            (
+                item
+                for item in account.positions
+                if item.symbol == execution_intent.symbol
+            ),
+            None,
+        )
+        actual_quantity = Decimal(
+            "0" if actual_position is None else actual_position.quantity
+        )
+        if pre_quantity != actual_quantity:
+            raise V332PaperRuntimeError("V332_PAPER_RISK_PRE_STATE_STALE")
+        if target_quantity < min(actual_quantity, Decimal("0")):
+            # Without a verified protective-stop/bracket fill model, newly
+            # increasing net-short exposure has no finite loss bound.  A short
+            # may only be reduced or closed in this first paper probe.
+            raise V332PaperRuntimeError(
+                "V332_PAPER_UNBOUNDED_SHORT_RISK_FORBIDDEN"
+            )
+        multiplier = Decimal(account.instrument_spec.contract_multiplier)
+        target_notional = abs(target_quantity) * multiplier * conservative_price
+        intent_notional_cap = _decimal(
+            execution_intent.risk_budget.get("notional_cap"),
+            code="V332_PAPER_RISK_INVALID",
+        )
+        policy_notional_cap = _decimal(
+            self._account_policy["max_position_notional"],
+            code="V332_PAPER_POLICY_RISK_INVALID",
+        )
+        if target_notional > min(intent_notional_cap, policy_notional_cap):
+            raise V332PaperRuntimeError(
+                "V332_PAPER_RECOMPUTED_NOTIONAL_CAP_EXCEEDED"
+            )
+        if abs(target_quantity) > abs(actual_quantity):
+            maximum_loss = _decimal(
+                execution_intent.risk_budget.get("maximum_loss"),
+                code="V332_PAPER_RISK_INVALID",
+            )
+            # No verified stop-fill model exists in the first probe. Treat the
+            # full target notional as the only defensible loss stress bound.
+            if target_notional > maximum_loss:
+                raise V332PaperRuntimeError(
+                    "V332_PAPER_FULL_NOTIONAL_STRESS_CAP_EXCEEDED"
+                )
+
+    def advance_funding(
+        self, *, cycle_id: str, coverage_end_at: str
+    ) -> FundingScheduleResultV1:
+        """Advance funding only from one already-admitted immutable slice."""
+
+        account = self._require_account()
+        replay = self._profiles.replay(HYPE_OKX_PROFILE_ID, cycle_id=cycle_id)
+        if replay.status != "ADMITTED" or replay.data_slice is None:
+            raise V332PaperRuntimeError("V332_PAPER_FUNDING_SLICE_NOT_ADMITTED")
+        if (
+            self._cost_model.effective_from is None
+            or self._cost_model.effective_to is None
+        ):
+            raise V332PaperRuntimeError("V332_PAPER_FUNDING_MODEL_WINDOW_UNKNOWN")
+        evidence = self._evidence(cycle_id)
+        service = PaperTradingService(
+            self._ledger,
+            cost_models=(self._cost_model,),
+            market_evidence=evidence,
+            carry_evidence=evidence,
+            require_execution_intent=True,
+            max_position_notional=self._account_policy[
+                "max_position_notional"
+            ],
+        )
+        model = FundingSettlementModelV1(
+            model_id="v332-okx-realized-funding-v1",
+            model_version="v1",
+            price_proxy_method=(
+                "LAST_CONFIRMED_15M_CLOSE_NOT_AFTER_EFFECTIVE_AT"
+            ),
+            cost_model_id=self._cost_model.model_id,
+            cost_model_digest=self._cost_model.model_digest,
+            effective_from=self._cost_model.effective_from,
+            effective_to=self._cost_model.effective_to,
+        )
+        return AdmittedSliceFundingScheduler(
+            ledger=self._ledger, service=service
+        ).run(
+            account_id=account.account_id,
+            coverage_end_at=coverage_end_at,
+            data_slice=replay.data_slice,
+            settlement_model=model,
+        )
+
+    def observe_latest(
+        self, *, cycle_id: str, granularity: str
+    ) -> PaperAccountVersionV1:
+        """Advance the ledger with the latest admitted QUOTE or MARK slice."""
+
+        account = self._require_account()
+        if granularity not in {"QUOTE", "MARK"}:
+            raise V332PaperRuntimeError("V332_PAPER_OBSERVATION_KIND_INVALID")
+        evidence = self._evidence(cycle_id)
+        market = (
+            evidence.latest_order_book_slice(HYPE_OKX_INSTRUMENT_ID)
+            if granularity == "QUOTE"
+            else evidence.latest_mark_slice(HYPE_OKX_INSTRUMENT_ID)
+        )
+        if market is None:
+            raise V332PaperRuntimeError("V332_PAPER_OBSERVATION_NOT_ADMITTED")
+        paper = PaperTradingService(
+            self._ledger,
+            cost_models=(self._cost_model,),
+            market_evidence=evidence,
+            carry_evidence=evidence,
+            require_execution_intent=True,
+            max_position_notional=self._account_policy[
+                "max_position_notional"
+            ],
+        )
+        return paper.observe(
+            account_id=self.account_id,
+            expected_account_version=account.version,
+            market=market,
+        )
+
+    def status(self) -> Mapping[str, Any]:
+        """Return a read-only operational view without creating missing facts."""
+
+        records = self._ledger.load_records(self.account_id)
+        account = None if not records else self._require_account().to_dict()
+        projection = self._sessions.status(self.logical_agent_id)
+        return {
+            "schema_id": "agent-trade-emotion.v332-hype-paper-runtime-status",
+            "schema_version": "1.0.0",
+            "run_id": self._runtime.run_manifest.run_id,
+            "experiment_policy_sha256": self._policy.policy_sha256,
+            "setup_cycle_id": self._setup_cycle_id,
+            "setup_slice_sealed_at": self._setup_slice.sealed_at,
+            "external_orders_supported": False,
+            "account": account,
+            "agent_registry": (
+                None
+                if projection.registry is None
+                else projection.registry.to_dict()
+            ),
+            "attention_request_ids": sorted(projection.requests),
+            "ledger_revision": len(records),
+            "ledger_head_record_sha256": (
+                None if not records else records[-1].record_sha256
+            ),
+            "cost_model": self._cost_model.to_dict(),
+            "cost_model_sha256": self._cost_model.model_digest,
+        }
+
+
+__all__ = ["V332HypePaperRuntime", "V332PaperRuntimeError"]

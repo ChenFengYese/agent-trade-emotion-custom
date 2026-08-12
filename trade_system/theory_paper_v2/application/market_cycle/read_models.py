@@ -286,6 +286,8 @@ def project_paper_account(
 def project_paper_cost_effect(
     account: PaperAccountVersionV1,
     records: Sequence[PaperLedgerRecordV1],
+    *,
+    evaluation_cutoff_at: str | None = None,
 ) -> PaperCostEffectViewV1:
     fills = tuple(
         record.payload["fill"]
@@ -308,6 +310,40 @@ def project_paper_cost_effect(
     borrow = Decimal(account.borrow_paid)
     known_cash_cost = fee + funding + borrow
     known_result = Decimal(account.realized_pnl) - known_cash_cost
+    if evaluation_cutoff_at is None:
+        economic_times = [records[0].occurred_at] if records else []
+        for record in records:
+            if record.event_type == "MARKET_OBSERVED":
+                market = record.payload.get("market")
+                observed_at = (
+                    market.get("observed_at")
+                    if isinstance(market, Mapping)
+                    else record.payload.get("observed_at")
+                )
+                if isinstance(observed_at, str):
+                    economic_times.append(observed_at)
+            elif record.event_type == "FILL_RECORDED":
+                fill = record.payload.get("fill")
+                if isinstance(fill, Mapping) and isinstance(
+                    fill.get("observed_at"), str
+                ):
+                    economic_times.append(fill["observed_at"])
+            elif record.event_type == "CARRY_ACCRUED":
+                accrual = record.payload.get("accrual")
+                if isinstance(accrual, Mapping) and accrual.get("status") in {
+                    "MODELED",
+                    "OBSERVED",
+                } and isinstance(accrual.get("effective_at"), str):
+                    economic_times.append(accrual["effective_at"])
+        evaluation_cutoff_at = max(
+            economic_times,
+            key=lambda value: datetime.fromisoformat(
+                value.replace("Z", "+00:00")
+            ),
+        )
+    cutoff = datetime.fromisoformat(
+        evaluation_cutoff_at.replace("Z", "+00:00")
+    )
     def component_complete(prefix: str) -> bool:
         status = getattr(account, f"{prefix}_coverage_status")
         if status == "NOT_APPLICABLE":
@@ -317,7 +353,7 @@ def project_paper_cost_effect(
             status == "COMPLETE"
             and end_at is not None
             and datetime.fromisoformat(end_at.replace("Z", "+00:00"))
-            >= datetime.fromisoformat(account.last_fact_at.replace("Z", "+00:00"))
+            >= cutoff
         )
 
     carry_complete = all(

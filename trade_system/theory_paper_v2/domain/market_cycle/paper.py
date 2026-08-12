@@ -48,6 +48,7 @@ PAPER_TERMINAL_ORDER_STATES = frozenset(
 PAPER_EVENT_TYPES = frozenset(
     {
         "ACCOUNT_OPENED",
+        "INTENT_RECORDED",
         "COMMAND_ACCEPTED",
         "ORDER_OPENED",
         "ORDER_UPDATED",
@@ -58,6 +59,7 @@ PAPER_EVENT_TYPES = frozenset(
         "FILL_RECORDED",
         "MARKET_OBSERVED",
         "CARRY_ACCRUED",
+        "FUNDING_COVERAGE_ADVANCED",
     }
 )
 PAPER_ACCOUNT_MODES = frozenset({"LINEAR_PERP", "CASH_SPOT"})
@@ -67,6 +69,29 @@ PAPER_COST_STATUSES = frozenset({"MODELED", "OBSERVED", "UNKNOWN", "NOT_APPLICAB
 PAPER_UNSOURCED_COST_STATUSES = frozenset({"UNKNOWN", "NOT_APPLICABLE"})
 PAPER_CARRY_COVERAGE_STATUSES = frozenset({"COMPLETE", "PARTIAL", "UNKNOWN", "NOT_APPLICABLE"})
 PAPER_QUANTITY_BASES = frozenset({"BASE_UNITS", "CONTRACTS"})
+PAPER_AGENT_ACTIONS = frozenset(
+    {
+        "WATCH",
+        "WAIT",
+        "CONDITIONAL",
+        "PROBE",
+        "OPEN",
+        "HOLD",
+        "ADD",
+        "REDUCE",
+        "HARVEST",
+        "CLOSE",
+        "REENTRY_PENDING",
+        "REENTER",
+        "HEDGE",
+        "PROTECT",
+        "CANCEL",
+        "OTHER",
+    }
+)
+PAPER_POSITION_ROLES = frozenset(
+    {"CORE", "TACTICAL", "HEDGE", "PROBE", "RUNNER", "CASH_FLAT", "OTHER"}
+)
 
 _IDENTIFIER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _SYMBOL_RE = re.compile(r"[A-Z0-9][A-Z0-9._-]{0,63}")
@@ -360,6 +385,335 @@ class PaperCommandV1:
                 key: value[key]
                 for key in expected
                 if key not in {"schema_id", "schema_version"}
+            }
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PaperExecutionIntentV1:
+    """Agent-owned transition semantics plus an optional exact paper command.
+
+    A research decision may be valid but non-executable.  In that case
+    ``command`` remains ``None`` and the system records the absence rather than
+    manufacturing order fields.  An executable intent binds every command
+    field, account head and transition description before the paper service
+    may apply it.
+    """
+
+    intent_id: str
+    execution_intent_request_sha256: str
+    decision_request_sha256: str
+    paper_context_sha256: str
+    ledger_head_record_sha256: str
+    decision_cycle_id: str
+    decision_sha256: str
+    account_id: str
+    logical_agent_id: str
+    agent_generation: int
+    expected_account_version: int
+    symbol: str
+    authored_at: str
+    valid_until: str
+    action: str
+    episode_id: str
+    transition_id: str
+    tranche_id: str | None
+    role: str
+    pre_state: Mapping[str, Any]
+    target_state: Mapping[str, Any]
+    position_delta: Mapping[str, Any]
+    evidence_delta: str
+    activation: str
+    hard_invalidation: str
+    risk_budget: Mapping[str, Any]
+    command: PaperCommandV1 | None
+
+    def __post_init__(self) -> None:
+        for field_name in (
+            "intent_id",
+            "decision_cycle_id",
+            "account_id",
+            "logical_agent_id",
+            "episode_id",
+            "transition_id",
+        ):
+            object.__setattr__(
+                self,
+                field_name,
+                _identifier(getattr(self, field_name), field=field_name),
+            )
+        object.__setattr__(
+            self,
+            "execution_intent_request_sha256",
+            _sha256(
+                self.execution_intent_request_sha256,
+                field="execution_intent_request_sha256",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "decision_request_sha256",
+            _sha256(
+                self.decision_request_sha256, field="decision_request_sha256"
+            ),
+        )
+        object.__setattr__(
+            self,
+            "paper_context_sha256",
+            _sha256(self.paper_context_sha256, field="paper_context_sha256"),
+        )
+        object.__setattr__(
+            self,
+            "ledger_head_record_sha256",
+            _sha256(
+                self.ledger_head_record_sha256,
+                field="ledger_head_record_sha256",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "decision_sha256",
+            _sha256(self.decision_sha256, field="decision_sha256"),
+        )
+        if type(self.agent_generation) is not int or self.agent_generation < 1:
+            raise PaperContractError("intent agent_generation must be >= 1")
+        if (
+            type(self.expected_account_version) is not int
+            or self.expected_account_version < 1
+        ):
+            raise PaperContractError("intent expected_account_version must be >= 1")
+        object.__setattr__(self, "symbol", _symbol(self.symbol))
+        authored_at = _timestamp(self.authored_at, field="intent.authored_at")
+        valid_until = _timestamp(self.valid_until, field="intent.valid_until")
+        if datetime.fromisoformat(valid_until.replace("Z", "+00:00")) <= datetime.fromisoformat(
+            authored_at.replace("Z", "+00:00")
+        ):
+            raise PaperContractError("intent valid_until must be after authored_at")
+        if self.action not in PAPER_AGENT_ACTIONS:
+            raise PaperContractError("intent action is unsupported")
+        if self.tranche_id is not None:
+            object.__setattr__(
+                self,
+                "tranche_id",
+                _identifier(self.tranche_id, field="tranche_id"),
+            )
+        if self.role not in PAPER_POSITION_ROLES:
+            raise PaperContractError("intent role is unsupported")
+        for field_name in (
+            "pre_state",
+            "target_state",
+            "position_delta",
+            "risk_budget",
+        ):
+            value = getattr(self, field_name)
+            if not isinstance(value, Mapping) or not value:
+                raise PaperContractError(f"intent {field_name} must be a non-empty object")
+            object.__setattr__(
+                self,
+                field_name,
+                _freeze_json(value, field=f"intent.{field_name}"),
+            )
+        try:
+            raw_values = (
+                self.pre_state["signed_quantity"],
+                self.target_state["signed_quantity"],
+                self.position_delta["signed_quantity_change"],
+                self.risk_budget["maximum_loss"],
+                self.risk_budget["notional_cap"],
+                self.risk_budget["max_observed_drawdown"],
+            )
+            if not all(isinstance(value, str) for value in raw_values):
+                raise ValueError
+            (
+                pre_quantity,
+                target_quantity,
+                quantity_change,
+                maximum_loss,
+                notional_cap,
+                drawdown_cap,
+            ) = (Decimal(value) for value in raw_values)
+        except (KeyError, InvalidOperation, ValueError) as exc:
+            raise PaperContractError(
+                "intent state and risk quantities must be canonical decimals"
+            ) from exc
+        for value, field_name in (
+            (pre_quantity, "pre_state.signed_quantity"),
+            (target_quantity, "target_state.signed_quantity"),
+            (quantity_change, "position_delta.signed_quantity_change"),
+            (maximum_loss, "risk_budget.maximum_loss"),
+            (notional_cap, "risk_budget.notional_cap"),
+            (drawdown_cap, "risk_budget.max_observed_drawdown"),
+        ):
+            if canonical_decimal(value) != str(
+                self.pre_state["signed_quantity"]
+                if field_name == "pre_state.signed_quantity"
+                else self.target_state["signed_quantity"]
+                if field_name == "target_state.signed_quantity"
+                else self.position_delta["signed_quantity_change"]
+                if field_name == "position_delta.signed_quantity_change"
+                else self.risk_budget[field_name.split(".", 1)[1]]
+            ):
+                raise PaperContractError(f"intent {field_name} is not canonical")
+        if target_quantity - pre_quantity != quantity_change:
+            raise PaperContractError("intent position delta does not reconcile")
+        if maximum_loss <= 0 or notional_cap <= 0 or drawdown_cap <= 0:
+            raise PaperContractError("intent risk budgets must be positive")
+        for field_name in (
+            "evidence_delta",
+            "activation",
+            "hard_invalidation",
+        ):
+            value = getattr(self, field_name)
+            if not isinstance(value, str) or not value.strip() or len(value) > 16_384:
+                raise PaperContractError(f"intent {field_name} must be readable text")
+        non_executable_actions = {
+            "WATCH",
+            "WAIT",
+            "CONDITIONAL",
+            "HOLD",
+            "REENTRY_PENDING",
+            "OTHER",
+        }
+        if self.command is not None:
+            if self.action in non_executable_actions:
+                raise PaperContractError(
+                    "non-executable action cannot carry a paper command"
+                )
+            if not isinstance(self.command, PaperCommandV1):
+                raise PaperContractError("intent command must be PaperCommandV1")
+            command = self.command
+            if (
+                command.command_id != self.intent_id
+                or command.decision_cycle_id != self.decision_cycle_id
+                or command.decision_sha256 != self.decision_sha256
+                or command.account_id != self.account_id
+                or command.logical_agent_id != self.logical_agent_id
+                or command.agent_generation != self.agent_generation
+                or command.expected_account_version != self.expected_account_version
+                or command.symbol != self.symbol
+                or command.submitted_at != self.authored_at
+                or (
+                    command.expires_at is not None
+                    and datetime.fromisoformat(
+                        command.expires_at.replace("Z", "+00:00")
+                    )
+                    > datetime.fromisoformat(valid_until.replace("Z", "+00:00"))
+                )
+            ):
+                raise PaperContractError("intent command binding mismatch")
+            if self.command.command_type == "CANCEL":
+                if self.action != "CANCEL" or quantity_change != 0:
+                    raise PaperContractError(
+                        "cancel intent cannot change target position"
+                    )
+            else:
+                signed_command_quantity = Decimal(self.command.quantity or "0") * (
+                    Decimal("1") if self.command.side == "BUY" else Decimal("-1")
+                )
+                if signed_command_quantity != quantity_change:
+                    raise PaperContractError(
+                        "intent command quantity does not match position delta"
+                    )
+        elif self.action not in non_executable_actions:
+            raise PaperContractError("action requires an exact paper command")
+        elif quantity_change != 0 or target_quantity != pre_quantity:
+            raise PaperContractError(
+                "non-executable action cannot change target position"
+            )
+
+    @property
+    def intent_sha256(self) -> str:
+        return canonical_digest(self.to_dict())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_id": "agent-trade-emotion.paper-execution-intent",
+            "schema_version": "1.2.0",
+            "intent_id": self.intent_id,
+            "execution_intent_request_sha256": (
+                self.execution_intent_request_sha256
+            ),
+            "decision_request_sha256": self.decision_request_sha256,
+            "paper_context_sha256": self.paper_context_sha256,
+            "ledger_head_record_sha256": self.ledger_head_record_sha256,
+            "decision_cycle_id": self.decision_cycle_id,
+            "decision_sha256": self.decision_sha256,
+            "account_id": self.account_id,
+            "logical_agent_id": self.logical_agent_id,
+            "agent_generation": self.agent_generation,
+            "expected_account_version": self.expected_account_version,
+            "symbol": self.symbol,
+            "authored_at": self.authored_at,
+            "valid_until": self.valid_until,
+            "action": self.action,
+            "episode_id": self.episode_id,
+            "transition_id": self.transition_id,
+            "tranche_id": self.tranche_id,
+            "role": self.role,
+            "pre_state": _thaw_json(self.pre_state),
+            "target_state": _thaw_json(self.target_state),
+            "position_delta": _thaw_json(self.position_delta),
+            "evidence_delta": self.evidence_delta,
+            "activation": self.activation,
+            "hard_invalidation": self.hard_invalidation,
+            "risk_budget": _thaw_json(self.risk_budget),
+            "command": None if self.command is None else self.command.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> "PaperExecutionIntentV1":
+        fields = frozenset(
+            {
+                "schema_id",
+                "schema_version",
+                "intent_id",
+                "execution_intent_request_sha256",
+                "decision_request_sha256",
+                "paper_context_sha256",
+                "ledger_head_record_sha256",
+                "decision_cycle_id",
+                "decision_sha256",
+                "account_id",
+                "logical_agent_id",
+                "agent_generation",
+                "expected_account_version",
+                "symbol",
+                "authored_at",
+                "valid_until",
+                "action",
+                "episode_id",
+                "transition_id",
+                "tranche_id",
+                "role",
+                "pre_state",
+                "target_state",
+                "position_delta",
+                "evidence_delta",
+                "activation",
+                "hard_invalidation",
+                "risk_budget",
+                "command",
+            }
+        )
+        if not isinstance(value, Mapping) or frozenset(value) != fields:
+            raise PaperContractError("paper execution intent fields mismatch")
+        if (
+            value["schema_id"] != "agent-trade-emotion.paper-execution-intent"
+            or value["schema_version"] != "1.2.0"
+        ):
+            raise PaperContractError("paper execution intent schema mismatch")
+        return cls(
+            **{
+                **{
+                    key: value[key]
+                    for key in fields
+                    - {"schema_id", "schema_version", "command"}
+                },
+                "command": (
+                    None
+                    if value["command"] is None
+                    else PaperCommandV1.from_dict(value["command"])
+                ),
             }
         )
 
@@ -898,6 +1252,8 @@ class CarryAccrualV1:
     coverage_status: str
     coverage_start_at: str
     coverage_end_at: str
+    settlement_model: "FundingSettlementModelV1 | Mapping[str, Any] | None" = None
+    price_proxy_observed_at: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "accrual_id", _identifier(self.accrual_id, field="accrual_id"))
@@ -994,9 +1350,246 @@ class CarryAccrualV1:
             )
         if self.coverage_status == "COMPLETE" and self.status not in {"MODELED", "OBSERVED"}:
             raise PaperContractError("complete carry coverage requires a sourced amount")
+        model = self.settlement_model
+        if isinstance(model, Mapping):
+            model = FundingSettlementModelV1.from_dict(model)
+            object.__setattr__(self, "settlement_model", model)
+        if model is None:
+            if self.price_proxy_observed_at is not None:
+                raise PaperContractError(
+                    "carry price proxy time requires a settlement model"
+                )
+        else:
+            if not isinstance(model, FundingSettlementModelV1):
+                raise PaperContractError("carry settlement_model is invalid")
+            if self.kind != "FUNDING" or self.status != "OBSERVED":
+                raise PaperContractError(
+                    "settlement model is only valid for observed funding"
+                )
+            object.__setattr__(
+                self,
+                "price_proxy_observed_at",
+                _timestamp(
+                    self.price_proxy_observed_at,
+                    field="carry.price_proxy_observed_at",
+                ),
+            )
+            proxy_at = datetime.fromisoformat(
+                self.price_proxy_observed_at.replace("Z", "+00:00")
+            )
+            if proxy_at > effective_at:
+                raise PaperContractError(
+                    "funding price proxy must be observable by effective_at"
+                )
+            if not (
+                datetime.fromisoformat(model.effective_from.replace("Z", "+00:00"))
+                <= effective_at
+                <= datetime.fromisoformat(model.effective_to.replace("Z", "+00:00"))
+            ):
+                raise PaperContractError(
+                    "funding settlement model is not effective at accrual"
+                )
 
     def to_dict(self) -> dict[str, Any]:
-        return {field: getattr(self, field) for field in self.__dataclass_fields__}
+        return {
+            field: (
+                self.settlement_model.to_dict()
+                if field == "settlement_model" and self.settlement_model is not None
+                else getattr(self, field)
+            )
+            for field in self.__dataclass_fields__
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class FundingSettlementModelV1:
+    """Frozen method used to turn an observed funding row into paper cashflow."""
+
+    model_id: str
+    model_version: str
+    price_proxy_method: str
+    cost_model_id: str
+    cost_model_digest: str
+    effective_from: str
+    effective_to: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "model_id", _identifier(self.model_id, field="funding_model.model_id"))
+        object.__setattr__(
+            self,
+            "model_version",
+            _identifier(self.model_version, field="funding_model.model_version"),
+        )
+        if self.price_proxy_method != "LAST_CONFIRMED_15M_CLOSE_NOT_AFTER_EFFECTIVE_AT":
+            raise PaperContractError("funding price_proxy_method is unsupported")
+        object.__setattr__(
+            self,
+            "cost_model_id",
+            _identifier(self.cost_model_id, field="funding_model.cost_model_id"),
+        )
+        object.__setattr__(
+            self,
+            "cost_model_digest",
+            _sha256(
+                self.cost_model_digest, field="funding_model.cost_model_digest"
+            ),
+        )
+        object.__setattr__(
+            self,
+            "effective_from",
+            _timestamp(self.effective_from, field="funding_model.effective_from"),
+        )
+        object.__setattr__(
+            self,
+            "effective_to",
+            _timestamp(self.effective_to, field="funding_model.effective_to"),
+        )
+        if datetime.fromisoformat(self.effective_to.replace("Z", "+00:00")) <= datetime.fromisoformat(
+            self.effective_from.replace("Z", "+00:00")
+        ):
+            raise PaperContractError("funding model effective window must be forward")
+
+    @property
+    def model_digest(self) -> str:
+        return canonical_digest(self._digest_payload())
+
+    def _digest_payload(self) -> dict[str, Any]:
+        return {
+            "model_id": self.model_id,
+            "model_version": self.model_version,
+            "price_proxy_method": self.price_proxy_method,
+            "cost_model_id": self.cost_model_id,
+            "cost_model_digest": self.cost_model_digest,
+            "effective_from": self.effective_from,
+            "effective_to": self.effective_to,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**self._digest_payload(), "model_digest": self.model_digest}
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> "FundingSettlementModelV1":
+        expected = {
+            "model_id",
+            "model_version",
+            "price_proxy_method",
+            "cost_model_id",
+            "cost_model_digest",
+            "effective_from",
+            "effective_to",
+            "model_digest",
+        }
+        if not isinstance(value, Mapping) or set(value) != expected:
+            raise PaperContractError("funding settlement model fields mismatch")
+        model = cls(**{key: value[key] for key in expected - {"model_digest"}})
+        if value["model_digest"] != model.model_digest:
+            raise PaperContractError("funding settlement model digest mismatch")
+        return model
+
+
+@dataclass(frozen=True, slots=True)
+class FundingCoverageAdvanceV1:
+    """Non-cash proof that every settled funding event in a window is booked."""
+
+    advance_id: str
+    account_id: str
+    symbol: str
+    coverage_start_at: str
+    coverage_end_at: str
+    available_at: str
+    settlement_model: FundingSettlementModelV1 | Mapping[str, Any]
+    funding_history_source_sha256: str
+    price_proxy_source_sha256: str
+    history_boundary_before_at: str
+    history_boundary_after_at: str
+    event_effective_ats: tuple[str, ...]
+    event_accrual_sha256s: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "advance_id", _identifier(self.advance_id, field="advance_id"))
+        object.__setattr__(self, "account_id", _identifier(self.account_id, field="account_id"))
+        object.__setattr__(self, "symbol", _symbol(self.symbol))
+        for field_name in (
+            "coverage_start_at",
+            "coverage_end_at",
+            "available_at",
+            "history_boundary_before_at",
+            "history_boundary_after_at",
+        ):
+            object.__setattr__(
+                self,
+                field_name,
+                _timestamp(getattr(self, field_name), field=f"funding_coverage.{field_name}"),
+            )
+        start = datetime.fromisoformat(self.coverage_start_at.replace("Z", "+00:00"))
+        end = datetime.fromisoformat(self.coverage_end_at.replace("Z", "+00:00"))
+        available = datetime.fromisoformat(self.available_at.replace("Z", "+00:00"))
+        before = datetime.fromisoformat(self.history_boundary_before_at.replace("Z", "+00:00"))
+        after = datetime.fromisoformat(self.history_boundary_after_at.replace("Z", "+00:00"))
+        if not before < start < end < after <= available:
+            raise PaperContractError(
+                "funding coverage requires strict before/after history boundaries"
+            )
+        model = self.settlement_model
+        if isinstance(model, Mapping):
+            model = FundingSettlementModelV1.from_dict(model)
+            object.__setattr__(self, "settlement_model", model)
+        if not isinstance(model, FundingSettlementModelV1):
+            raise PaperContractError("funding coverage settlement_model is invalid")
+        if not (
+            datetime.fromisoformat(model.effective_from.replace("Z", "+00:00"))
+            <= start
+            and end
+            <= datetime.fromisoformat(model.effective_to.replace("Z", "+00:00"))
+        ):
+            raise PaperContractError("funding model does not cover the coverage window")
+        for field_name in (
+            "funding_history_source_sha256",
+            "price_proxy_source_sha256",
+        ):
+            object.__setattr__(
+                self,
+                field_name,
+                _sha256(getattr(self, field_name), field=f"funding_coverage.{field_name}"),
+            )
+        effective_ats = tuple(
+            _timestamp(value, field="funding_coverage.event_effective_ats")
+            for value in self.event_effective_ats
+        )
+        if effective_ats != tuple(sorted(effective_ats, key=lambda value: datetime.fromisoformat(value.replace("Z", "+00:00")))):
+            raise PaperContractError("funding coverage event times must be ordered")
+        if len(effective_ats) != len(set(effective_ats)):
+            raise PaperContractError("funding coverage event times must be unique")
+        if any(
+            not start <= datetime.fromisoformat(value.replace("Z", "+00:00")) <= end
+            for value in effective_ats
+        ):
+            raise PaperContractError("funding coverage event time is outside window")
+        accrual_hashes = tuple(
+            _sha256(value, field="funding_coverage.event_accrual_sha256s")
+            for value in self.event_accrual_sha256s
+        )
+        if len(effective_ats) != len(accrual_hashes):
+            raise PaperContractError("funding coverage event binding lengths differ")
+        object.__setattr__(self, "event_effective_ats", effective_ats)
+        object.__setattr__(self, "event_accrual_sha256s", accrual_hashes)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "advance_id": self.advance_id,
+            "account_id": self.account_id,
+            "symbol": self.symbol,
+            "coverage_start_at": self.coverage_start_at,
+            "coverage_end_at": self.coverage_end_at,
+            "available_at": self.available_at,
+            "settlement_model": self.settlement_model.to_dict(),
+            "funding_history_source_sha256": self.funding_history_source_sha256,
+            "price_proxy_source_sha256": self.price_proxy_source_sha256,
+            "history_boundary_before_at": self.history_boundary_before_at,
+            "history_boundary_after_at": self.history_boundary_after_at,
+            "event_effective_ats": list(self.event_effective_ats),
+            "event_accrual_sha256s": list(self.event_accrual_sha256s),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -1248,15 +1841,69 @@ class PaperLedgerRecordV1:
         object.__setattr__(self, "occurred_at", _timestamp(self.occurred_at, field="occurred_at"))
         object.__setattr__(self, "payload", _freeze_json(self.payload, field="payload"))
         if self.event_type == "COMMAND_ACCEPTED":
-            if set(self.payload) != {"command"} or not isinstance(
-                self.payload.get("command"), Mapping
+            if (
+                set(self.payload) not in (
+                    {"command"},
+                    {"command", "execution_intent", "accepted_at"},
+                )
+                or not isinstance(self.payload.get("command"), Mapping)
             ):
                 raise PaperContractError("paper command event payload mismatch")
             command = PaperCommandV1.from_dict(self.payload["command"])
             if command.account_id != self.account_id:
                 raise PaperContractError("paper command event account mismatch")
-            if command.submitted_at != self.occurred_at:
+            if "execution_intent" in self.payload:
+                value = self.payload["execution_intent"]
+                if not isinstance(value, Mapping):
+                    raise PaperContractError("paper execution intent payload mismatch")
+                intent = PaperExecutionIntentV1.from_dict(value)
+                if intent.command is None or intent.command != command:
+                    raise PaperContractError("paper execution intent command mismatch")
+                accepted_at = _timestamp(
+                    self.payload.get("accepted_at"), field="accepted_at"
+                )
+                if (
+                    accepted_at != self.occurred_at
+                    or datetime.fromisoformat(
+                        accepted_at.replace("Z", "+00:00")
+                    )
+                    < datetime.fromisoformat(
+                        command.submitted_at.replace("Z", "+00:00")
+                    )
+                ):
+                    raise PaperContractError(
+                        "paper command event receipt time mismatch"
+                    )
+            elif command.submitted_at != self.occurred_at:
                 raise PaperContractError("paper command event time mismatch")
+        if self.event_type == "INTENT_RECORDED":
+            if (
+                set(self.payload) != {"execution_intent"}
+                or not isinstance(self.payload.get("execution_intent"), Mapping)
+            ):
+                raise PaperContractError("paper intent event payload mismatch")
+            intent = PaperExecutionIntentV1.from_dict(
+                self.payload["execution_intent"]
+            )
+            if intent.command is not None:
+                raise PaperContractError(
+                    "paper intent event must be non-executable"
+                )
+            if intent.account_id != self.account_id:
+                raise PaperContractError("paper intent event account mismatch")
+            received_at = datetime.fromisoformat(
+                self.occurred_at.replace("Z", "+00:00")
+            )
+            if not (
+                datetime.fromisoformat(
+                    intent.authored_at.replace("Z", "+00:00")
+                )
+                <= received_at
+                <= datetime.fromisoformat(
+                    intent.valid_until.replace("Z", "+00:00")
+                )
+            ):
+                raise PaperContractError("paper intent event receipt time mismatch")
         object.__setattr__(self, "record_sha256", _sha256(self.record_sha256, field="record_sha256"))
         if canonical_digest(self._digest_payload()) != self.record_sha256:
             raise PaperContractError("record_sha256 does not bind the record")

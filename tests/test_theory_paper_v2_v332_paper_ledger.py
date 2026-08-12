@@ -683,6 +683,154 @@ class V332PaperLedgerTests(unittest.TestCase):
         self.assertEqual(fill["fee"], "0.040004")
         self.assertEqual(fill["impact_cost"], "0.02")
 
+    def test_modeled_impact_never_executes_beyond_agent_limit(self) -> None:
+        initial_cash = self.service.load_account("hype-paper").cash_balance
+        buy = self.service.submit(
+            self._command(
+                command_id="buy-at-exact-limit",
+                version=1,
+                command_type="LIMIT",
+                limit_price="100",
+            )
+        )
+        buy = self.service.observe(
+            account_id="hype-paper",
+            expected_account_version=buy.version,
+            market=self._quote(
+                observed_at="2026-08-12T12:01:01+00:00",
+                bid="99.9",
+                ask="100",
+            ),
+        )
+        buy_order = next(
+            order for order in buy.orders if order.command_id == "buy-at-exact-limit"
+        )
+        self.assertEqual("UNRESOLVED", buy_order.state)
+        self.assertEqual(
+            "MODELED_IMPACT_EXCEEDS_LIMIT_PRICE",
+            buy_order.resolution_reason,
+        )
+        self.assertEqual((), buy.positions)
+        self.assertEqual(initial_cash, buy.cash_balance)
+
+        sell = self.service.submit(
+            self._command(
+                command_id="sell-at-exact-limit",
+                version=buy.version,
+                command_type="LIMIT",
+                side="SELL",
+                limit_price="100",
+                submitted_at="2026-08-12T12:02:00+00:00",
+            )
+        )
+        sell = self.service.observe(
+            account_id="hype-paper",
+            expected_account_version=sell.version,
+            market=self._quote(
+                observed_at="2026-08-12T12:02:01+00:00",
+                bid="100",
+                ask="100.1",
+            ),
+        )
+        sell_order = next(
+            order for order in sell.orders if order.command_id == "sell-at-exact-limit"
+        )
+        self.assertEqual("UNRESOLVED", sell_order.state)
+        self.assertEqual(
+            "MODELED_IMPACT_EXCEEDS_LIMIT_PRICE",
+            sell_order.resolution_reason,
+        )
+        self.assertEqual((), sell.positions)
+        self.assertEqual(initial_cash, sell.cash_balance)
+
+        opened = self.service.submit(
+            self._command(
+                command_id="position-for-limit-reduce",
+                version=sell.version,
+                submitted_at="2026-08-12T12:03:00+00:00",
+            )
+        )
+        opened = self.service.observe(
+            account_id="hype-paper",
+            expected_account_version=opened.version,
+            market=self._quote(
+                observed_at="2026-08-12T12:03:01+00:00",
+                bid="99.9",
+                ask="100",
+            ),
+        )
+        cash_after_open = opened.cash_balance
+        position_before_reduce = opened.positions[0]
+        reduced = self.service.submit(
+            self._command(
+                command_id="reduce-at-exact-limit",
+                version=opened.version,
+                command_type="LIMIT_REDUCE",
+                side="SELL",
+                quantity="2",
+                limit_price="100",
+                reduce_only=True,
+                submitted_at="2026-08-12T12:04:00+00:00",
+            )
+        )
+        reduced = self.service.observe(
+            account_id="hype-paper",
+            expected_account_version=reduced.version,
+            market=self._quote(
+                observed_at="2026-08-12T12:04:01+00:00",
+                bid="100",
+                ask="100.1",
+            ),
+        )
+        reduce_order = next(
+            order
+            for order in reduced.orders
+            if order.command_id == "reduce-at-exact-limit"
+        )
+        self.assertEqual("UNRESOLVED", reduce_order.state)
+        self.assertEqual(
+            "MODELED_IMPACT_EXCEEDS_LIMIT_PRICE",
+            reduce_order.resolution_reason,
+        )
+        self.assertEqual(position_before_reduce, reduced.positions[0])
+        self.assertEqual(cash_after_open, reduced.cash_balance)
+
+    def test_system_position_notional_cap_is_enforced_on_actual_fill(self) -> None:
+        capped = PaperTradingService(
+            self.ledger,
+            cost_models=(self.model,),
+            decision_authority=self.authority,
+            market_evidence=self.market_evidence,
+            carry_evidence=_CarryEvidence(),
+            max_position_notional="150",
+        )
+        submitted = capped.submit(
+            self._command(command_id="over-frozen-cap", version=1)
+        )
+        result = capped.observe(
+            account_id="hype-paper",
+            expected_account_version=submitted.version,
+            market=self._quote(
+                observed_at="2026-08-12T12:01:01+00:00",
+                bid="99.9",
+                ask="100",
+            ),
+        )
+        self.assertEqual((), result.positions)
+        self.assertEqual("10000", result.cash_balance)
+        self.assertEqual("0", result.reserved_margin)
+        self.assertEqual("UNRESOLVED", result.orders[0].state)
+        self.assertEqual(
+            "MAX_POSITION_NOTIONAL_EXCEEDED_AT_FILL",
+            result.orders[0].resolution_reason,
+        )
+        self.assertFalse(
+            any(
+                record.event_type == "FILL_RECORDED"
+                for record in self.ledger.load_records("hype-paper")
+            )
+        )
+
     def test_competing_reduce_orders_terminalize_after_position_is_consumed(self) -> None:
         state = self.service.submit(self._command(command_id="position", version=1))
         state = self.service.observe(

@@ -1249,6 +1249,41 @@ class ControllerStateTests(unittest.TestCase):
 
 
 class MarketCycleRuntimeBoundaryTests(unittest.TestCase):
+    def test_implementation_identity_includes_durable_and_canonical_safety_dependencies(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            project_root = Path(temporary)
+            implementation_directories = (
+                "trade_system/theory_paper_v2/application/market_cycle",
+                "trade_system/theory_paper_v2/domain/market_cycle",
+                "trade_system/theory_paper_v2/infrastructure/market_cycle",
+                "trade_system/theory_paper_v2/infrastructure/market_data",
+            )
+            for relative in implementation_directories:
+                directory = project_root / relative
+                directory.mkdir(parents=True)
+                (directory / "owner.py").write_text("OWNER = 1\n", encoding="utf-8")
+            safety_files = (
+                "trade_system/theory_paper_v2/presentation/market_cycle.py",
+                "trade_system/theory_paper_v2/domain/contracts/canonical.py",
+                "trade_system/theory_paper_v2/v32_durable_json.py",
+            )
+            for relative in safety_files:
+                path = project_root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("VALUE = 1\n", encoding="utf-8")
+
+            baseline = current_implementation_identity(project_root)
+            for relative in safety_files[1:]:
+                with self.subTest(relative=relative):
+                    path = project_root / relative
+                    path.write_text("VALUE = 2\n", encoding="utf-8")
+                    self.assertNotEqual(
+                        current_implementation_identity(project_root), baseline
+                    )
+                    path.write_text("VALUE = 1\n", encoding="utf-8")
+
     market_contract_identity = "OKX:BTC-USDT-SWAP:SWAP"
 
     @staticmethod
@@ -1758,7 +1793,6 @@ class MarketCycleRuntimeBoundaryTests(unittest.TestCase):
                 lambda: service.controller_prepare_worker(
                     request.cycle_id,
                     "decision-v1",
-                    runtime_root / "agents" / "task.md",
                 ),
                 lambda: service.controller_expire_worker(
                     request.cycle_id, "decision-v1"

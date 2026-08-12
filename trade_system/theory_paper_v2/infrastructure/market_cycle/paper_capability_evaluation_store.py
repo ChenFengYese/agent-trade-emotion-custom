@@ -1,0 +1,555 @@
+"""Durable, fact-rebuilt storage for V3.3.2 paper capability assessment."""
+
+from __future__ import annotations
+
+from contextlib import ExitStack
+from pathlib import Path
+import stat
+from typing import Any, Callable, Mapping, Sequence, TypeVar
+
+from ...application.market_cycle.agent_session import AgentSessionService
+from ...application.market_cycle.attention import AttentionService
+from ...application.market_cycle.paper_capability_evaluation import (
+    AttentionSchedulingEvidenceInputV1,
+    PaperCapabilityEvidenceInputV1,
+    PaperDecisionEvidenceInputV1,
+    build_pre_outcome_paper_capability_assessment,
+    build_pre_outcome_paper_capability_task,
+)
+from ...domain.contracts.canonical import canonical_bytes, canonical_digest, loads_json_strict
+from ...domain.market_cycle.contracts import (
+    ArtifactRef,
+    BehaviorPlan,
+    HypothesisRecord,
+    InputSnapshot,
+)
+from ...domain.market_cycle.experiment import ExperimentPolicyV1
+from ...domain.market_cycle.paper import PaperExecutionIntentV1
+from ...domain.market_cycle.paper_capability_evaluation import (
+    PAPER_CAPABILITY_IDS,
+    PaperCapabilityFindingV1,
+    PreOutcomePaperCapabilityAssessmentV1,
+    PreOutcomePaperCapabilityTaskV1,
+)
+from ...v32_durable_json import write_once_json
+from .attention_decision_mailbox import LocalAttentionDecisionMailbox
+from .attention_repository import FileAttentionRepository
+from .clock import SystemUTCMonotonicClock
+from .paper_intent_mailbox import LocalPaperExecutionIntentMailbox
+from .paper_ledger import FilePaperLedger
+from .runtime import MarketCycleRuntime
+
+
+_ENTRY_SCHEMA = "agent-trade-emotion.v332-paper-capability-store-entry"
+_ENTRY_VERSION = "1.0.0"
+_T = TypeVar("_T", PreOutcomePaperCapabilityTaskV1, PreOutcomePaperCapabilityAssessmentV1)
+
+
+class PaperCapabilityEvaluationStoreError(RuntimeError):
+    """A durable paper-capability fact or pre-outcome boundary is invalid."""
+
+
+class FilePaperCapabilityEvaluationStore:
+    """Rebuild evaluation evidence from existing owners; never accept fact digests."""
+
+    def __init__(
+        self,
+        runtime: MarketCycleRuntime,
+        *,
+        clock: Callable[[], str] | None = None,
+    ) -> None:
+        if not isinstance(runtime, MarketCycleRuntime):
+            raise PaperCapabilityEvaluationStoreError("PAPER_CAPABILITY_RUNTIME_INVALID")
+        trusted = SystemUTCMonotonicClock() if clock is None else clock
+        if not callable(trusted):
+            raise PaperCapabilityEvaluationStoreError("PAPER_CAPABILITY_CLOCK_INVALID")
+        self._runtime = runtime
+        self._repository = runtime.repository
+        self._clock = trusted
+        self._ledger = FilePaperLedger(runtime.runtime_root / "paper")
+        attention_repository = FileAttentionRepository(runtime.runtime_root / "attention")
+        self._sessions = AgentSessionService(attention_repository)
+        attention = AttentionService(attention_repository)
+        self._attention_mailbox = LocalAttentionDecisionMailbox(
+            runtime.repository.root,
+            cycle_repository=runtime.repository,
+            attention=attention,
+            clock=trusted,
+        )
+        self._intent_mailbox = LocalPaperExecutionIntentMailbox(
+            runtime.repository.root, clock=trusted
+        )
+
+    def _policy(self, capability_id: str) -> ExperimentPolicyV1:
+        policy = self._runtime.experiment_policy
+        if (
+            capability_id not in PAPER_CAPABILITY_IDS
+            or not isinstance(policy, ExperimentPolicyV1)
+            or policy.phase != "CAPABILITY_PILOT"
+            or policy.capability_ids != (capability_id,)
+            or not policy.local_paper_authorized
+            or policy.paper_account is None
+            or self._runtime.run_manifest.experiment_identity != policy.policy_sha256
+        ):
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_SINGLETON_POLICY_REQUIRED"
+            )
+        return policy
+
+    def _path(self, capability_id: str, kind: str) -> Path:
+        if capability_id not in PAPER_CAPABILITY_IDS or kind not in {"TASK", "ASSESSMENT"}:
+            raise PaperCapabilityEvaluationStoreError("PAPER_CAPABILITY_PATH_INVALID")
+        return (
+            self._runtime.runtime_root
+            / "paper-capability-evaluation"
+            / capability_id.lower()
+            / f"{kind.lower()}.json"
+        )
+
+    @staticmethod
+    def _read_document(path: Path, *, code: str) -> tuple[dict[str, Any], bytes]:
+        try:
+            metadata = path.lstat()
+            if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+                raise OSError
+            raw = path.read_bytes()
+            value = loads_json_strict(raw)
+        except (OSError, ValueError, FileNotFoundError) as exc:
+            raise PaperCapabilityEvaluationStoreError(code) from exc
+        if canonical_bytes(value) + b"\n" != raw:
+            raise PaperCapabilityEvaluationStoreError(code)
+        return value, raw
+
+    @staticmethod
+    def _snapshot_ref(state: object) -> ArtifactRef:
+        values = tuple(
+            item for item in getattr(state, "artifact_refs", ())
+            if isinstance(item, ArtifactRef) and item.artifact_type == "InputSnapshot"
+        )
+        if len(values) != 1:
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_SNAPSHOT_REF_INVALID"
+            )
+        return values[0]
+
+    def _worker_ref(self, cycle_id: str) -> str:
+        try:
+            worker = self._runtime.controller_state.recover_worker(
+                cycle_id, "decision-v1"
+            )
+        except Exception as exc:
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_CONTROLLER_WORKER_UNAVAILABLE"
+            ) from exc
+        if (
+            not isinstance(worker, Mapping)
+            or worker.get("status") != "COMPLETED"
+            or not isinstance(worker.get("spawn_execution_ref"), str)
+            or not worker["spawn_execution_ref"]
+        ):
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_CONTROLLER_WORKER_NOT_COMPLETED"
+            )
+        return str(worker["spawn_execution_ref"])
+
+    def _paper_evidence(
+        self,
+        cycle_id: str,
+        *,
+        policy: ExperimentPolicyV1,
+        require_complete: bool,
+    ) -> PaperDecisionEvidenceInputV1:
+        self._runtime.service.verify_cycle_read(cycle_id)
+        state = self._repository.load_state(cycle_id)
+        artifact_types = tuple(item.artifact_type for item in state.artifact_refs)
+        if "HypothesisRecord" not in artifact_types or "BehaviorPlan" not in artifact_types:
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_DECISION_NOT_SEALED"
+            )
+        if require_complete and (
+            state.stage != "COMPLETE"
+            or not {"Outcome", "Review"}.issubset(artifact_types)
+        ):
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_PRIOR_CYCLE_NOT_COMPLETE"
+            )
+        if not require_complete and "Outcome" in artifact_types:
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_OUTCOME_ALREADY_SEALED"
+            )
+        snapshot_ref = self._snapshot_ref(state)
+        snapshot = InputSnapshot.from_dict(
+            self._repository.load_artifact(cycle_id, "InputSnapshot")
+        )
+        hypothesis = HypothesisRecord.from_dict(
+            self._repository.load_artifact(cycle_id, "HypothesisRecord")
+        )
+        request_document = self._runtime.mailbox.request(cycle_id)
+        if not isinstance(request_document, Mapping):
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_AGENT_REQUEST_MISSING"
+            )
+        packet = request_document.get("packet")
+        context = packet.get("paper_context") if isinstance(packet, Mapping) else None
+        if not isinstance(context, Mapping):
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_CONTEXT_MISSING"
+            )
+        try:
+            received_intent = self._intent_mailbox.receive(cycle_id)
+            received_attention = self._attention_mailbox.receive(cycle_id)
+        except ValueError as exc:
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_AGENT_SIDECAR_INVALID"
+            ) from exc
+        intent = received_intent.intent
+        intent_request, _ = self._read_document(
+            self._intent_mailbox.intent_request_path(cycle_id),
+            code="PAPER_CAPABILITY_INTENT_REQUEST_INVALID",
+        )
+        physical_task_id = intent_request.get("physical_task_id")
+        worker_ref = self._worker_ref(cycle_id)
+        try:
+            registry = self._sessions.current(intent.logical_agent_id)
+        except ValueError as exc:
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_AGENT_REGISTRY_MISSING"
+            ) from exc
+        if (
+            physical_task_id != worker_ref
+            or registry.physical_task_id != worker_ref
+            or registry.logical_agent_id != intent.logical_agent_id
+            or registry.generation != intent.agent_generation
+            or registry.symbol != intent.symbol
+        ):
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_PHYSICAL_TASK_BINDING_MISMATCH"
+            )
+        assert policy.paper_account is not None
+        records = self._ledger.load_records(str(policy.paper_account["account_id"]))
+        pre_index = intent.expected_account_version - 1
+        post_index = intent.expected_account_version
+        if pre_index < 0 or post_index >= len(records):
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_LEDGER_TRANSITION_MISSING"
+            )
+        pre, post = records[pre_index], records[post_index]
+        if post.payload.get("execution_intent") != intent.to_dict():
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_LEDGER_INTENT_MISMATCH"
+            )
+        return PaperDecisionEvidenceInputV1(
+            snapshot=snapshot,
+            snapshot_ref=snapshot_ref,
+            request_document=request_document,
+            paper_context=context,
+            hypothesis=hypothesis,
+            execution_intent_request_document=intent_request,
+            execution_intent=intent,
+            pre_ledger_head=pre,
+            post_ledger_head=post,
+            attention_request=received_attention.request,
+            cycle_stage=state.stage,
+        )
+
+    def _attention_evidence(
+        self, cycle_id: str, *, policy: ExperimentPolicyV1
+    ) -> AttentionSchedulingEvidenceInputV1:
+        self._runtime.service.verify_cycle_read(cycle_id)
+        state = self._repository.load_state(cycle_id)
+        artifact_types = tuple(item.artifact_type for item in state.artifact_refs)
+        if "HypothesisRecord" not in artifact_types or "BehaviorPlan" not in artifact_types:
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_DECISION_NOT_SEALED"
+            )
+        if "Outcome" in artifact_types:
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_OUTCOME_ALREADY_SEALED"
+            )
+        snapshot_ref = self._snapshot_ref(state)
+        snapshot = InputSnapshot.from_dict(
+            self._repository.load_artifact(cycle_id, "InputSnapshot")
+        )
+        hypothesis = HypothesisRecord.from_dict(
+            self._repository.load_artifact(cycle_id, "HypothesisRecord")
+        )
+        behavior_plan = BehaviorPlan.from_dict(
+            self._repository.load_artifact(cycle_id, "BehaviorPlan")
+        )
+        request_document = self._runtime.mailbox.request(cycle_id)
+        if not isinstance(request_document, Mapping):
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_AGENT_REQUEST_MISSING"
+            )
+        packet = request_document.get("packet")
+        context = packet.get("paper_context") if isinstance(packet, Mapping) else None
+        if not isinstance(context, Mapping):
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_CONTEXT_MISSING"
+            )
+        try:
+            received_attention = self._attention_mailbox.receive(cycle_id)
+        except ValueError as exc:
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_ATTENTION_SIDECAR_INVALID"
+            ) from exc
+        attention_request_document, _ = self._read_document(
+            self._attention_mailbox.decision_request_path(cycle_id),
+            code="PAPER_CAPABILITY_ATTENTION_REQUEST_INVALID",
+        )
+        attention_receipt_document, _ = self._read_document(
+            self._attention_mailbox.receipt_path(cycle_id),
+            code="PAPER_CAPABILITY_ATTENTION_RECEIPT_INVALID",
+        )
+        worker_ref = self._worker_ref(cycle_id)
+        request = received_attention.request
+        try:
+            registry = self._sessions.current(request.logical_agent_id)
+        except ValueError as exc:
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_AGENT_REGISTRY_MISSING"
+            ) from exc
+        if (
+            registry.physical_task_id != worker_ref
+            or registry.logical_agent_id != request.logical_agent_id
+            or registry.generation != request.agent_generation
+            or registry.continuity_nonce != request.continuity_nonce
+            or registry.symbol != request.symbol
+        ):
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_PHYSICAL_TASK_BINDING_MISMATCH"
+            )
+        assert policy.paper_account is not None
+        records = self._ledger.load_records(str(policy.paper_account["account_id"]))
+        head = context.get("ledger_head")
+        revision = head.get("revision") if isinstance(head, Mapping) else None
+        if type(revision) is not int or revision < 1 or revision > len(records):
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_LEDGER_HEAD_MISSING"
+            )
+        pre = records[revision - 1]
+        if not isinstance(head, Mapping) or head.get("record_sha256") != pre.record_sha256:
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_LEDGER_HEAD_MISMATCH"
+            )
+        return AttentionSchedulingEvidenceInputV1(
+            snapshot=snapshot,
+            snapshot_ref=snapshot_ref,
+            request_document=request_document,
+            paper_context=context,
+            hypothesis=hypothesis,
+            behavior_plan=behavior_plan,
+            pre_ledger_head=pre,
+            attention_decision_request_document=attention_request_document,
+            attention_request=request,
+            attention_receipt_document=attention_receipt_document,
+            current_agent=registry,
+        )
+
+    def _evidence(
+        self,
+        cycle_id: str,
+        *,
+        capability_id: str,
+        policy: ExperimentPolicyV1,
+        require_complete: bool = False,
+    ) -> PaperCapabilityEvidenceInputV1:
+        if capability_id == "ATTENTION_SCHEDULING":
+            return self._attention_evidence(cycle_id, policy=policy)
+        return self._paper_evidence(
+            cycle_id,
+            policy=policy,
+            require_complete=require_complete,
+        )
+
+    @staticmethod
+    def _entry(document: Mapping[str, Any], kind: str) -> dict[str, Any]:
+        return {
+            "schema_id": _ENTRY_SCHEMA,
+            "schema_version": _ENTRY_VERSION,
+            "entry_type": kind,
+            "document_sha256": canonical_digest(document),
+            "document": dict(document),
+        }
+
+    @classmethod
+    def _read_entry(cls, path: Path, *, kind: str, model: type[_T]) -> _T:
+        value, _ = cls._read_document(path, code=f"PAPER_CAPABILITY_{kind}_INVALID")
+        document = value.get("document")
+        if (
+            frozenset(value)
+            != {"schema_id", "schema_version", "entry_type", "document_sha256", "document"}
+            or value.get("schema_id") != _ENTRY_SCHEMA
+            or value.get("schema_version") != _ENTRY_VERSION
+            or value.get("entry_type") != kind
+            or not isinstance(document, Mapping)
+            or value.get("document_sha256") != canonical_digest(document)
+        ):
+            raise PaperCapabilityEvaluationStoreError(
+                f"PAPER_CAPABILITY_{kind}_INVALID"
+            )
+        try:
+            result = model.from_dict(document)
+        except (TypeError, ValueError) as exc:
+            raise PaperCapabilityEvaluationStoreError(
+                f"PAPER_CAPABILITY_{kind}_INVALID"
+            ) from exc
+        expected = result.task_sha256 if kind == "TASK" else result.assessment_sha256
+        if expected != value["document_sha256"]:
+            raise PaperCapabilityEvaluationStoreError(
+                f"PAPER_CAPABILITY_{kind}_HASH_MISMATCH"
+            )
+        return result
+
+    def _facts(
+        self, cycle_ids: Sequence[str], *, capability_id: str, policy: ExperimentPolicyV1
+    ) -> tuple[PaperCapabilityEvidenceInputV1, ...]:
+        cycles = tuple(cycle_ids)
+        if len(cycles) != len(set(cycles)) or not cycles:
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_CYCLES_INVALID"
+            )
+        if (capability_id == "TRADING_DECISION" and len(cycles) != 1) or (
+            capability_id == "POSITION_MANAGEMENT" and len(cycles) < 2
+        ) or (
+            capability_id == "ATTENTION_SCHEDULING" and len(cycles) < 1
+        ):
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_CYCLE_CARDINALITY_INVALID"
+            )
+        return tuple(
+            self._evidence(
+                cycle,
+                capability_id=capability_id,
+                policy=policy,
+                require_complete=(
+                    capability_id == "POSITION_MANAGEMENT"
+                    and index < len(cycles) - 1
+                ),
+            )
+            for index, cycle in enumerate(cycles)
+        )
+
+    def preregister(
+        self,
+        *,
+        cycle_ids: Sequence[str],
+        task_id: str,
+        capability_id: str,
+        assessor_id: str,
+        assessment_due_at: str,
+    ) -> PreOutcomePaperCapabilityTaskV1:
+        policy = self._policy(capability_id)
+        cycles = tuple(cycle_ids)
+        with ExitStack() as stack:
+            for cycle in sorted(set(cycles)):
+                stack.enter_context(self._repository.locked(cycle))
+            facts = self._facts(cycles, capability_id=capability_id, policy=policy)
+            subject = self._worker_ref(cycles[0])
+            created_at = self._clock()
+            if not isinstance(created_at, str):
+                raise PaperCapabilityEvaluationStoreError(
+                    "PAPER_CAPABILITY_CLOCK_RESULT_INVALID"
+                )
+            task = build_pre_outcome_paper_capability_task(
+                task_id=task_id,
+                capability_id=capability_id,
+                policy=policy,
+                evidence_points=facts,
+                subject_agent_id=subject,
+                assessor_id=assessor_id,
+                created_at=created_at,
+                assessment_due_at=assessment_due_at,
+            )
+            try:
+                write_once_json(self._path(capability_id, "TASK"), self._entry(task.to_dict(), "TASK"))
+            except (OSError, ValueError) as exc:
+                raise PaperCapabilityEvaluationStoreError(
+                    "PAPER_CAPABILITY_TASK_WRITE_ONCE_CONFLICT"
+                ) from exc
+            persisted = self._read_entry(
+                self._path(capability_id, "TASK"),
+                kind="TASK",
+                model=PreOutcomePaperCapabilityTaskV1,
+            )
+            if persisted.task_sha256 != task.task_sha256:
+                raise PaperCapabilityEvaluationStoreError(
+                    "PAPER_CAPABILITY_TASK_READBACK_MISMATCH"
+                )
+            return persisted
+
+    def seal_assessment(
+        self,
+        *,
+        cycle_ids: Sequence[str],
+        capability_id: str,
+        assessment_id: str,
+        assessor_id: str,
+        findings: Sequence[PaperCapabilityFindingV1],
+    ) -> PreOutcomePaperCapabilityAssessmentV1:
+        policy = self._policy(capability_id)
+        cycles = tuple(cycle_ids)
+        with ExitStack() as stack:
+            for cycle in sorted(set(cycles)):
+                stack.enter_context(self._repository.locked(cycle))
+            task = self._read_entry(
+                self._path(capability_id, "TASK"),
+                kind="TASK",
+                model=PreOutcomePaperCapabilityTaskV1,
+            )
+            if assessor_id != task.assessor_id:
+                raise PaperCapabilityEvaluationStoreError(
+                    "PAPER_CAPABILITY_ASSESSOR_MISMATCH"
+                )
+            facts = self._facts(cycles, capability_id=capability_id, policy=policy)
+            assessed_at = self._clock()
+            if not isinstance(assessed_at, str):
+                raise PaperCapabilityEvaluationStoreError(
+                    "PAPER_CAPABILITY_CLOCK_RESULT_INVALID"
+                )
+            assessment = build_pre_outcome_paper_capability_assessment(
+                assessment_id=assessment_id,
+                task=task,
+                policy=policy,
+                evidence_points=facts,
+                assessed_at=assessed_at,
+                findings=findings,
+            )
+            try:
+                write_once_json(
+                    self._path(capability_id, "ASSESSMENT"),
+                    self._entry(assessment.to_dict(), "ASSESSMENT"),
+                )
+            except (OSError, ValueError) as exc:
+                raise PaperCapabilityEvaluationStoreError(
+                    "PAPER_CAPABILITY_ASSESSMENT_WRITE_ONCE_CONFLICT"
+                ) from exc
+            persisted = self._read_entry(
+                self._path(capability_id, "ASSESSMENT"),
+                kind="ASSESSMENT",
+                model=PreOutcomePaperCapabilityAssessmentV1,
+            )
+            if persisted.assessment_sha256 != assessment.assessment_sha256:
+                raise PaperCapabilityEvaluationStoreError(
+                    "PAPER_CAPABILITY_ASSESSMENT_READBACK_MISMATCH"
+                )
+            return persisted
+
+    def load_task(self, capability_id: str) -> PreOutcomePaperCapabilityTaskV1:
+        self._policy(capability_id)
+        return self._read_entry(
+            self._path(capability_id, "TASK"), kind="TASK", model=PreOutcomePaperCapabilityTaskV1
+        )
+
+    def load_assessment(
+        self, capability_id: str
+    ) -> PreOutcomePaperCapabilityAssessmentV1:
+        self._policy(capability_id)
+        return self._read_entry(
+            self._path(capability_id, "ASSESSMENT"),
+            kind="ASSESSMENT",
+            model=PreOutcomePaperCapabilityAssessmentV1,
+        )
+
+
+__all__ = ["FilePaperCapabilityEvaluationStore", "PaperCapabilityEvaluationStoreError"]

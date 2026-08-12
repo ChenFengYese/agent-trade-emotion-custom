@@ -30,16 +30,23 @@ from ...domain.market_cycle.contracts import (
     VerifiedMemoryItem,
     normalize_verified_memory_items,
 )
+from ...domain.market_cycle.experiment import (
+    ExperimentPolicyError,
+    ExperimentPolicyV1,
+)
 from ...domain.market_cycle.theory import (
     CURRENT_THEORY_IDENTITY,
+    V332_THEORY_IDENTITY,
     TheoryIdentity,
     TheoryIdentityError,
     require_supported_theory_identity,
 )
-from ...v32_durable_json import write_once_json
+from ...v32_durable_json import ensure_directory_tree, write_once_json
 from ..market_data.optional_context import OkxOptionalContextMarketData
 from ..market_data.okx_profiles import (
     HYPE_OKX_CONTRACT_IDENTITY,
+    HYPE_OKX_DATA_PROFILE,
+    HYPE_OKX_INSTRUMENT_ID,
     HYPE_OKX_PROFILE_ID,
     HypeOkxPublicCollector,
     build_hype_data_profile_service,
@@ -51,6 +58,8 @@ from .clock import SystemUTCMonotonicClock
 from .codex_mailbox import LocalMarketCycleAgentMailbox
 from .controller_state import FileControllerState
 from .okx_outcome import OkxMarkOutcome
+from .paper_context import PaperDecisionContextProvider
+from .paper_ledger import FilePaperLedger
 from .repository import FileCycleRepository, MarketCycleRepositoryError
 from .theory_package import FileTheoryPackageLoader
 
@@ -62,6 +71,8 @@ DEFAULT_RUNTIME_ROOT = (
 )
 
 RUN_MANIFEST_RELATIVE_PATH = Path("controller/run.json")
+EXPERIMENT_POLICY_RELATIVE_PATH = Path("controller/experiment-policy.json")
+_EXPERIMENT_POLICY_MAX_BYTES = 256 * 1024
 RUN_MANIFEST_SCHEMA_ID = "agent_trade_emotion_v331_runtime_run"
 RUN_MANIFEST_SCHEMA_VERSION = "1.0.0"
 RUN_MANIFEST_STATUSES = frozenset({"OPEN", "CLOSED"})
@@ -120,6 +131,8 @@ _IMPLEMENTATION_DIRECTORIES = (
 )
 _IMPLEMENTATION_SINGLE_FILES = (
     "trade_system/theory_paper_v2/presentation/market_cycle.py",
+    "trade_system/theory_paper_v2/domain/contracts/canonical.py",
+    "trade_system/theory_paper_v2/v32_durable_json.py",
 )
 MEMORY_CONTEXT_RELATIVE_PATH = Path("controller/memory-context.json")
 MEMORY_CONTEXT_SCHEMA_ID = "agent_trade_emotion_v331_memory_context"
@@ -357,6 +370,109 @@ def initialize_run_identity_seal(
     return write_once_json(
         path, run_identity_seal_document(runtime_root, manifest)
     )
+
+
+def initialize_v332_run(
+    runtime_root: Path | str,
+    *,
+    theory_package: Path | str,
+    experiment_policy: ExperimentPolicyV1,
+) -> FrozenRunManifest:
+    """Create one fresh V3.3.2 run bound to a create-once experiment policy.
+
+    The caller chooses the exact run path and policy.  This function creates no
+    market request and performs no network, paper, account, or order action.
+    A partially initialized root is never reused; callers must choose a new
+    run id after any failure.
+    """
+
+    if not isinstance(experiment_policy, ExperimentPolicyV1):
+        raise MarketCycleRuntimeError("EXPERIMENT_POLICY_REQUIRED")
+    root = Path(runtime_root).absolute()
+    if root.name != experiment_policy.run_id:
+        raise MarketCycleRuntimeError("EXPERIMENT_POLICY_RUN_ROOT_MISMATCH")
+    package_path = Path(theory_package).absolute()
+    if not package_path.is_dir():
+        raise MarketCycleRuntimeError("THEORY_PACKAGE_REQUIRED")
+    package = FileTheoryPackageLoader(package_path).load(V332_THEORY_IDENTITY)
+    if (
+        experiment_policy.venue_id != "OKX"
+        or experiment_policy.instrument_id != HYPE_OKX_INSTRUMENT_ID
+        or experiment_policy.market_contract_identity != HYPE_OKX_CONTRACT_IDENTITY
+        or experiment_policy.data_profile
+        != HYPE_OKX_DATA_PROFILE.market_data_profile
+    ):
+        raise MarketCycleRuntimeError("EXPERIMENT_POLICY_MARKET_NOT_ADMITTED")
+    if root.exists() or root.is_symlink():
+        raise MarketCycleRuntimeError("RUN_ROOT_ALREADY_EXISTS")
+    ensure_directory_tree(root.parent)
+    try:
+        os.mkdir(root, 0o700)
+    except FileExistsError as exc:
+        raise MarketCycleRuntimeError("RUN_ROOT_ALREADY_EXISTS") from exc
+    ensure_directory_tree(root / RUN_MANIFEST_RELATIVE_PATH.parent)
+    write_once_json(
+        root / EXPERIMENT_POLICY_RELATIVE_PATH,
+        experiment_policy.to_dict(),
+    )
+    implementation_sha256 = current_implementation_identity()
+    manifest_document = {
+        "schema_id": RUN_MANIFEST_SCHEMA_ID,
+        "schema_version": RUN_MANIFEST_SCHEMA_VERSION,
+        "run_id": root.name,
+        "theory_manifest_sha256": package.identity.manifest_digest,
+        "implementation_sha256": implementation_sha256,
+        "contract_identity": V332_RUNTIME_CONTRACT_IDENTITY,
+        "market_contract_identity": HYPE_OKX_CONTRACT_IDENTITY,
+        "experiment_identity": experiment_policy.policy_sha256,
+        "status": "OPEN",
+    }
+    raw = canonical_bytes(manifest_document) + b"\n"
+    write_once_json(root / RUN_MANIFEST_RELATIVE_PATH, manifest_document)
+    manifest = FrozenRunManifest(
+        run_id=root.name,
+        theory_manifest_sha256=package.identity.manifest_digest,
+        implementation_sha256=implementation_sha256,
+        contract_identity=V332_RUNTIME_CONTRACT_IDENTITY,
+        market_contract_identity=HYPE_OKX_CONTRACT_IDENTITY,
+        experiment_identity=experiment_policy.policy_sha256,
+        status="OPEN",
+        raw_sha256=_sha256(raw),
+    )
+    initialize_run_identity_seal(root, manifest)
+    return manifest
+
+
+def _read_experiment_policy(
+    runtime_root: Path, manifest: FrozenRunManifest
+) -> ExperimentPolicyV1:
+    path = runtime_root / EXPERIMENT_POLICY_RELATIVE_PATH
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError as exc:
+        raise MarketCycleRuntimeError("EXPERIMENT_POLICY_MISSING") from exc
+    if (
+        stat.S_ISLNK(metadata.st_mode)
+        or not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_size <= 0
+        or metadata.st_size > _EXPERIMENT_POLICY_MAX_BYTES
+    ):
+        raise MarketCycleRuntimeError("EXPERIMENT_POLICY_UNSAFE")
+    raw = path.read_bytes()
+    try:
+        value = loads_json_strict(raw)
+        if not isinstance(value, Mapping) or canonical_bytes(value) + b"\n" != raw:
+            raise MarketCycleRuntimeError("EXPERIMENT_POLICY_NONCANONICAL")
+        policy = ExperimentPolicyV1.from_dict(value)
+    except (CanonicalContractError, ExperimentPolicyError) as exc:
+        raise MarketCycleRuntimeError("EXPERIMENT_POLICY_INVALID") from exc
+    if (
+        policy.run_id != manifest.run_id
+        or policy.market_contract_identity != manifest.market_contract_identity
+        or policy.policy_sha256 != manifest.experiment_identity
+    ):
+        raise MarketCycleRuntimeError("EXPERIMENT_POLICY_IDENTITY_MISMATCH")
+    return policy
 
 
 def _validate_run_identity_seal(
@@ -955,15 +1071,16 @@ class ManifestBoundCycleService:
         self,
         cycle_id: str,
         worker_id: str,
-        task_path: Path | str,
         *,
         next_slot_at: str | None = None,
     ) -> Mapping[str, Any]:
-        with self._repository.locked(cycle_id):
-            self._require_cycle_binding(cycle_id, require_open=True)
-            return self._service.controller_prepare_worker(
-                cycle_id, worker_id, task_path, next_slot_at=next_slot_at
-            )
+        self._require_cycle_binding(cycle_id, require_open=True)
+        task_path = self._service.controller_materialize_worker_task(
+            cycle_id, worker_id
+        )
+        return self._service.controller_prepare_worker(
+            cycle_id, worker_id, task_path, next_slot_at=next_slot_at
+        )
 
     def controller_mark_worker_spawn_requested(
         self, cycle_id: str, worker_id: str, dispatch_id: str
@@ -1017,12 +1134,11 @@ class ManifestBoundCycleService:
     def controller_prepare_agent_decision(
         self,
         cycle_id: str,
-        task_path: Path | str,
         *,
         next_slot_at: str | None = None,
     ) -> Mapping[str, Any]:
         return self.controller_prepare_worker(
-            cycle_id, "decision-v1", task_path, next_slot_at=next_slot_at
+            cycle_id, "decision-v1", next_slot_at=next_slot_at
         )
 
     def controller_mark_spawn_requested(
@@ -1069,6 +1185,7 @@ class MarketCycleRuntime:
     controller_state: FileControllerState
     identity: TheoryIdentity
     run_manifest: FrozenRunManifest
+    experiment_policy: ExperimentPolicyV1 | None
     verified_memory: tuple[VerifiedMemoryItem, ...]
     runtime_root: Path
 
@@ -1110,6 +1227,27 @@ def build_market_cycle_runtime(
         implementation_sha256=implementation_identity,
         expected_contract_identity=_runtime_contract_identity(identity),
     )
+    experiment_policy: ExperimentPolicyV1 | None = None
+    if identity == V332_THEORY_IDENTITY:
+        policy_path = root / EXPERIMENT_POLICY_RELATIVE_PATH
+        try:
+            policy_path.lstat()
+        except FileNotFoundError:
+            if (
+                len(manifest.experiment_identity) == 64
+                and all(
+                    character in "0123456789abcdef"
+                    for character in manifest.experiment_identity
+                )
+            ):
+                raise MarketCycleRuntimeError("EXPERIMENT_POLICY_MISSING")
+        else:
+            experiment_policy = _read_experiment_policy(root, manifest)
+        if allow_public_collection and (
+            experiment_policy is None
+            or not experiment_policy.public_data_authorized
+        ):
+            raise MarketCycleRuntimeError("PUBLIC_COLLECTION_NOT_AUTHORIZED_BY_POLICY")
     gate = RunManifestGate(root, manifest, expected_theory_identity=identity)
     verified_memory = load_verified_memory_context(
         root, expected_theory_identity=identity
@@ -1126,6 +1264,7 @@ def build_market_cycle_runtime(
         raw_capture_verifier=raw_store,
     )
     transport = OkxPublicTransport(raw_sink=raw_store, clock=runtime_clock)
+    profile_service = None
     if identity == CURRENT_THEORY_IDENTITY:
         market_data: MarketDataPort = OkxOptionalContextMarketData(
             core=OkxBaselineMarketData(transport=transport),
@@ -1137,8 +1276,9 @@ def build_market_cycle_runtime(
                 "V332_MARKET_DATA_PROFILE_NOT_ADMITTED:"
                 f"{manifest.market_contract_identity}"
             )
+        profile_service = build_hype_data_profile_service(raw_store=raw_store)
         market_data = AssetDataProfileMarketDataAdapter(
-            service=build_hype_data_profile_service(raw_store=raw_store),
+            service=profile_service,
             profile_id=HYPE_OKX_PROFILE_ID,
             collector=(
                 HypeOkxPublicCollector(transport=transport)
@@ -1153,7 +1293,28 @@ def build_market_cycle_runtime(
             True if identity == CURRENT_THEORY_IDENTITY else allow_public_collection
         ),
     )
-    mailbox = LocalMarketCycleAgentMailbox(cycles_root, clock=runtime_clock)
+    decision_context = None
+    if experiment_policy is not None and experiment_policy.local_paper_authorized:
+        if profile_service is None or experiment_policy.paper_account is None:
+            raise MarketCycleRuntimeError("V332_PAPER_CONTEXT_CONFIGURATION_INVALID")
+        decision_context = PaperDecisionContextProvider(
+            ledger=FilePaperLedger(root / "paper"),
+            profiles=profile_service,
+            profile_id=HYPE_OKX_PROFILE_ID,
+            account_id=str(experiment_policy.paper_account["account_id"]),
+            paper_account_policy=experiment_policy.paper_account,
+            experiment_policy_sha256=experiment_policy.policy_sha256,
+            cycle_repository=repository,
+        )
+    mailbox = LocalMarketCycleAgentMailbox(
+        cycles_root,
+        clock=runtime_clock,
+        local_paper_authorized=bool(
+            experiment_policy is not None
+            and experiment_policy.local_paper_authorized
+        ),
+        decision_context=decision_context,
+    )
     controller_state = FileControllerState(
         root,
         run_id=manifest.run_id,
@@ -1176,6 +1337,7 @@ def build_market_cycle_runtime(
         theory_fragments=package.hot_path_fragments,
         verified_memory=verified_memory,
         controller_dispatch=controller_state,
+        decision_context=decision_context,
     )
     service = ManifestBoundCycleService(
         service=application_service,
@@ -1189,6 +1351,7 @@ def build_market_cycle_runtime(
         controller_state=controller_state,
         identity=package.identity,
         run_manifest=manifest,
+        experiment_policy=experiment_policy,
         verified_memory=verified_memory,
         runtime_root=root,
     )
@@ -1199,6 +1362,7 @@ __all__ = [
     "V332_RUNTIME_CONTRACT_IDENTITY",
     "DEFAULT_RUNTIME_ROOT",
     "DEFAULT_THEORY_PACKAGE",
+    "EXPERIMENT_POLICY_RELATIVE_PATH",
     "CYCLE_RUN_BINDING_RELATIVE_PATH",
     "CYCLE_RUN_BINDING_SCHEMA_ID",
     "CYCLE_RUN_BINDING_SCHEMA_VERSION",
@@ -1222,6 +1386,7 @@ __all__ = [
     "RunManifestGate",
     "build_market_cycle_runtime",
     "current_implementation_identity",
+    "initialize_v332_run",
     "initialize_run_identity_seal",
     "load_verified_memory_context",
     "run_identity_seal_document",

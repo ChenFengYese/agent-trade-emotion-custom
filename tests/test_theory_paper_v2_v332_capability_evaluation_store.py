@@ -1,0 +1,501 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+import hashlib
+from pathlib import Path
+from types import SimpleNamespace
+import tempfile
+import unittest
+
+from trade_system.theory_paper_v2.domain.contracts.canonical import (
+    canonical_digest,
+)
+from trade_system.theory_paper_v2.domain.market_cycle.capability_evaluation import (
+    CAPABILITY_CRITERIA,
+    BlindCapabilityTaskV1,
+    CapabilityFindingV1,
+    PreOutcomeCapabilityAssessmentV1,
+)
+from trade_system.theory_paper_v2.domain.market_cycle.contracts import (
+    ArtifactRef,
+    BehaviorPlan,
+    CycleRequest,
+    HypothesisRecord,
+    InputSnapshot,
+    Outcome,
+)
+from trade_system.theory_paper_v2.domain.market_cycle.experiment import (
+    EXPERIMENT_MISSING_DATA_POLICY,
+    ExperimentPolicyV1,
+)
+from trade_system.theory_paper_v2.domain.market_cycle.theory import (
+    V332_THEORY_IDENTITY,
+)
+from trade_system.theory_paper_v2.infrastructure.market_cycle.capability_evaluation_store import (
+    CapabilityEvaluationStoreError,
+    FileCapabilityEvaluationStore,
+)
+from trade_system.theory_paper_v2.infrastructure.market_cycle.codex_mailbox import (
+    LocalMarketCycleAgentMailbox,
+)
+from trade_system.theory_paper_v2.infrastructure.market_cycle.repository import (
+    FileCycleRepository,
+)
+from trade_system.theory_paper_v2.infrastructure.market_cycle.runtime import (
+    MarketCycleRuntime,
+)
+from trade_system.theory_paper_v2.infrastructure.market_data.okx_profiles import (
+    HYPE_OKX_CONTRACT_IDENTITY,
+    HYPE_OKX_DATA_PROFILE,
+)
+from trade_system.theory_paper_v2.v32_durable_json import write_once_json
+
+
+_CYCLE = "capability-store-cycle-001"
+_PACKET = {"cycle_id": _CYCLE, "sealed": True}
+_REQUEST_DOCUMENT = {
+    "packet": _PACKET,
+    "packet_sha256": canonical_digest(_PACKET),
+}
+_DECISION = (
+    "状态与覆盖明确；事实和推论分层。\n"
+    "假说A与假说B互斥，均给出证伪和区分信号。\n"
+    "ACTION=WAIT\n"
+    "POSITION=flat\n"
+)
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.value = "2026-08-13T12:00:03+00:00"
+
+    def __call__(self) -> str:
+        return self.value
+
+
+class _ReadGate:
+    def __init__(self) -> None:
+        self.calls = 0
+        self.worker_status = "DISPATCHED"
+        self.execution_ref = "codex-task-subject-001"
+
+    def verify_cycle_read(self, cycle_id: str) -> None:
+        if cycle_id != _CYCLE:
+            raise AssertionError("unexpected cycle")
+        self.calls += 1
+
+    def controller_recover_worker(
+        self, cycle_id: str, worker_id: str
+    ) -> dict[str, object]:
+        if cycle_id != _CYCLE or worker_id != "decision-v1":
+            raise AssertionError("unexpected worker")
+        return {
+            "cycle_id": cycle_id,
+            "worker_id": worker_id,
+            "status": self.worker_status,
+            "spawn_execution_ref": self.execution_ref,
+        }
+
+
+def _policy(capability_id: str = "MARKET_ANALYSIS") -> ExperimentPolicyV1:
+    return ExperimentPolicyV1(
+        experiment_id="capability-store-pilot-001",
+        run_id="capability-store-run-001",
+        phase="CAPABILITY_PILOT",
+        venue_id="OKX",
+        instrument_id=HYPE_OKX_DATA_PROFILE.instrument_id,
+        market_contract_identity=HYPE_OKX_CONTRACT_IDENTITY,
+        data_profile=HYPE_OKX_DATA_PROFILE.market_data_profile,
+        starts_at="2026-08-13T11:59:00+00:00",
+        duration_seconds=3600,
+        decision_horizon_seconds=3600,
+        outcome_tolerance_seconds=60,
+        base_sampling_seconds=300,
+        active_sampling_seconds=60,
+        capability_ids=(capability_id,),
+        public_data_authorized=True,
+        local_paper_authorized=False,
+        testnet_authorized=False,
+        live_authorized=False,
+        private_credentials_authorized=False,
+        external_orders_authorized=False,
+        funds_authorized=False,
+        paper_account=None,
+        evaluation={
+            "mode": "INDEPENDENT_CAPABILITY_PILOT",
+            "total_score_enabled": False,
+            "actual_execution_status": "NOT_APPLICABLE_NOT_AUTHORIZED",
+            "predictive_claim": "NOT_EVALUATED",
+            "continuity_claim": "NOT_TESTED",
+        },
+        missing_data_policy=EXPERIMENT_MISSING_DATA_POLICY,
+        restart_if=("FUTURE_DATA_LEAKAGE",),
+        continue_if=("OPTIONAL_DATA_TYPED_UNKNOWN",),
+    )
+
+
+def _raw_ref() -> ArtifactRef:
+    return ArtifactRef(
+        artifact_type="RawCapture",
+        artifact_id=f"{_CYCLE}.raw",
+        path="raw/input/body.bin",
+        size_bytes=1,
+        sha256=hashlib.sha256(b"x").hexdigest(),
+    )
+
+
+def _snapshot() -> InputSnapshot:
+    raw = _raw_ref()
+
+    def observation(value: object) -> dict[str, object]:
+        return {
+            "value": value,
+            "available_at": "2026-08-13T12:00:00+00:00",
+            "raw_sha256": raw.sha256,
+        }
+
+    bars = observation([])
+    bars["last_closed_at"] = "2026-08-13T12:00:00+00:00"
+    return InputSnapshot(
+        snapshot_id=f"{_CYCLE}.snapshot",
+        cycle_id=_CYCLE,
+        request_id=f"{_CYCLE}.request",
+        source_cutoff_at="2026-08-13T12:00:00+00:00",
+        decision_at="2026-08-13T12:00:01+00:00",
+        sealed_at="2026-08-13T12:00:02+00:00",
+        venue_id="OKX",
+        instrument_id=HYPE_OKX_DATA_PROFILE.instrument_id,
+        contract_identity=HYPE_OKX_CONTRACT_IDENTITY,
+        analysis_profile="COLD",
+        data_profile=HYPE_OKX_DATA_PROFILE.market_data_profile,
+        outcome_horizon_seconds=3600,
+        outcome_tolerance_seconds=60,
+        lawful_actions=("WAIT", "LONG_REFERENCE", "SHORT_REFERENCE"),
+        core_observations={
+            "server_time": observation("2026-08-13T12:00:00+00:00"),
+            "instrument": observation(HYPE_OKX_DATA_PROFILE.instrument_id),
+            "mark_price": observation("42.5"),
+            "closed_15m_bars": bars,
+        },
+        optional_observations={},
+        unknowns=("CONTINUOUS_ORDER_FLOW_UNKNOWN",),
+        raw_refs=(raw,),
+        source_health=(),
+        theory_identity=V332_THEORY_IDENTITY,
+    )
+
+
+def _request() -> CycleRequest:
+    return CycleRequest(
+        request_id=f"{_CYCLE}.request",
+        cycle_id=_CYCLE,
+        requested_at="2026-08-13T12:00:00+00:00",
+        venue_id="OKX",
+        instrument_id=HYPE_OKX_DATA_PROFILE.instrument_id,
+        contract_identity=HYPE_OKX_CONTRACT_IDENTITY,
+        analysis_profile="COLD",
+        data_profile=HYPE_OKX_DATA_PROFILE.market_data_profile,
+        outcome_horizon_seconds=3600,
+        outcome_tolerance_seconds=60,
+        lawful_actions=("WAIT", "LONG_REFERENCE", "SHORT_REFERENCE"),
+        theory_identity=V332_THEORY_IDENTITY,
+    )
+
+
+def _hypothesis(snapshot: InputSnapshot, snapshot_ref: ArtifactRef) -> HypothesisRecord:
+    raw = _DECISION.encode("utf-8")
+    return HypothesisRecord(
+        record_id=f"{_CYCLE}.hypotheses",
+        cycle_id=_CYCLE,
+        input_snapshot_ref=snapshot_ref,
+        decision_at=snapshot.decision_at,
+        agent_delivered_at="2026-08-13T12:00:10+00:00",
+        sealed_at="2026-08-13T12:00:10+00:00",
+        outcome_horizon_seconds=3600,
+        outcome_tolerance_seconds=60,
+        agent_request_sha256=canonical_digest(_PACKET),
+        agent_delivery_path="transport/agent-delivery.json",
+        agent_delivery_sha256="d" * 64,
+        agent_decision_text=_DECISION,
+        agent_decision_size_bytes=len(raw),
+        agent_decision_sha256=hashlib.sha256(raw).hexdigest(),
+        projection_status="AVAILABLE",
+        projection_reason=None,
+        hypothesis_index=("假说A", "假说B"),
+        agent_action_text="ACTION=WAIT",
+        agent_position_text="POSITION=flat",
+        lawful_actions=snapshot.lawful_actions,
+        unresolved_unknowns=snapshot.unknowns,
+        theory_identity=V332_THEORY_IDENTITY,
+    )
+
+
+class CapabilityEvaluationStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.repository = FileCycleRepository(self.root / "cycles")
+        state = self.repository.create(_request())
+        self.snapshot = _snapshot()
+        self.state = self.repository.transition(
+            expected=state,
+            artifacts=(self.snapshot,),
+            next_stage="INPUT_SEALED",
+            next_action="ANALYZE",
+        )
+        self.mailbox = LocalMarketCycleAgentMailbox(
+            self.repository.root, clock=_Clock()
+        )
+        write_once_json(
+            self.repository.root / _CYCLE / "transport" / "agent-request.json",
+            _REQUEST_DOCUMENT,
+        )
+        self.policy = _policy()
+        self.gate = _ReadGate()
+        self.runtime = MarketCycleRuntime(
+            service=self.gate,  # type: ignore[arg-type]
+            repository=self.repository,
+            mailbox=self.mailbox,
+            controller_state=object(),  # type: ignore[arg-type]
+            identity=V332_THEORY_IDENTITY,
+            run_manifest=SimpleNamespace(
+                experiment_identity=self.policy.policy_sha256,
+                run_id=self.policy.run_id,
+            ),
+            experiment_policy=self.policy,
+            verified_memory=(),
+            runtime_root=self.root,
+        )
+        self.clock = _Clock()
+        self.store = FileCapabilityEvaluationStore(
+            self.runtime, clock=self.clock
+        )
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def _preregister(self, capability_id: str) -> BlindCapabilityTaskV1:
+        return self.store.preregister(
+            cycle_id=_CYCLE,
+            task_id=f"{_CYCLE}.{capability_id.lower()}",
+            capability_id=capability_id,
+            assessor_id="assessor-independent-001",
+            assessment_due_at="2026-08-13T12:59:00+00:00",
+        )
+
+    def _use_capability_policy(self, capability_id: str) -> None:
+        self.policy = _policy(capability_id)
+        self.runtime = MarketCycleRuntime(
+            service=self.gate,  # type: ignore[arg-type]
+            repository=self.repository,
+            mailbox=self.mailbox,
+            controller_state=object(),  # type: ignore[arg-type]
+            identity=V332_THEORY_IDENTITY,
+            run_manifest=SimpleNamespace(
+                experiment_identity=self.policy.policy_sha256,
+                run_id=self.policy.run_id,
+            ),
+            experiment_policy=self.policy,
+            verified_memory=(),
+            runtime_root=self.root,
+        )
+        self.store = FileCapabilityEvaluationStore(
+            self.runtime, clock=self.clock
+        )
+
+    @staticmethod
+    def _findings(capability_id: str) -> tuple[CapabilityFindingV1, ...]:
+        return tuple(
+            CapabilityFindingV1(
+                criterion_id=criterion,
+                status="UNRESOLVED",
+                rationale="conservative pre-outcome assessor result",
+            )
+            for criterion in CAPABILITY_CRITERIA[capability_id]
+        )
+
+    def test_preregister_is_write_once_and_requires_input_sealed_without_delivery(self) -> None:
+        task = self._preregister("MARKET_ANALYSIS")
+        self.assertEqual("codex-task-subject-001", task.subject_agent_id)
+        self.assertEqual(self.clock.value, task.created_at)
+        replayed = self._preregister("MARKET_ANALYSIS")
+        self.assertEqual(replayed.task_sha256, task.task_sha256)
+        self.assertEqual(
+            BlindCapabilityTaskV1.from_dict(task.to_dict()).task_sha256,
+            task.task_sha256,
+        )
+        with self.assertRaisesRegex(
+            CapabilityEvaluationStoreError, "TASK_WRITE_ONCE_CONFLICT"
+        ):
+            self.store.preregister(
+                cycle_id=_CYCLE,
+                task_id=f"{_CYCLE}.different-task",
+                capability_id="MARKET_ANALYSIS",
+                assessor_id="assessor-independent-001",
+                assessment_due_at="2026-08-13T12:59:00+00:00",
+            )
+
+        write_once_json(
+            self.repository.root / _CYCLE / "transport" / "agent-delivery.json",
+            {"present": True},
+        )
+        with self.assertRaisesRegex(
+            CapabilityEvaluationStoreError, "PREREGISTRATION_WINDOW_CLOSED"
+        ):
+            self._preregister("MARKET_ANALYSIS")
+
+    def test_assessment_requires_task_and_hypothesis_then_round_trips_hash(self) -> None:
+        self._preregister("MARKET_ANALYSIS")
+        with self.assertRaisesRegex(
+            CapabilityEvaluationStoreError, "HYPOTHESIS_NOT_SEALED"
+        ):
+            self.store.seal_assessment(
+                cycle_id=_CYCLE,
+                capability_id="MARKET_ANALYSIS",
+                assessment_id=f"{_CYCLE}.market.assessment",
+                findings=self._findings("MARKET_ANALYSIS"),
+            )
+
+        hypothesis = _hypothesis(self.snapshot, self.state.artifact_refs[0])
+        self.state = self.repository.transition(
+            expected=self.state,
+            artifacts=(hypothesis,),
+            next_stage="ANALYZED",
+            next_action="COPY_AGENT_DECISION_TO_PLAN",
+        )
+        self.gate.worker_status = "COMPLETED"
+        self.clock.value = "2026-08-13T12:00:12+00:00"
+        assessment = self.store.seal_assessment(
+            cycle_id=_CYCLE,
+            capability_id="MARKET_ANALYSIS",
+            assessment_id=f"{_CYCLE}.market.assessment",
+            findings=self._findings("MARKET_ANALYSIS"),
+        )
+        self.assertEqual(self.clock.value, assessment.assessed_at)
+        replayed = self.store.load_assessment(_CYCLE, "MARKET_ANALYSIS")
+        self.assertEqual(replayed.assessment_sha256, assessment.assessment_sha256)
+        idempotent = self.store.seal_assessment(
+            cycle_id=_CYCLE,
+            capability_id="MARKET_ANALYSIS",
+            assessment_id=f"{_CYCLE}.market.assessment",
+            findings=self._findings("MARKET_ANALYSIS"),
+        )
+        self.assertEqual(idempotent.assessment_sha256, assessment.assessment_sha256)
+        self.assertEqual(
+            PreOutcomeCapabilityAssessmentV1.from_dict(
+                assessment.to_dict()
+            ).assessment_sha256,
+            assessment.assessment_sha256,
+        )
+        self.assertGreaterEqual(self.gate.calls, 4)
+
+    def test_assessment_after_outcome_is_rejected_under_same_cycle_lock(self) -> None:
+        self._use_capability_policy("HYPOTHESIS_GENERATION")
+        self._preregister("HYPOTHESIS_GENERATION")
+        hypothesis = _hypothesis(self.snapshot, self.state.artifact_refs[0])
+        self.state = self.repository.transition(
+            expected=self.state,
+            artifacts=(hypothesis,),
+            next_stage="ANALYZED",
+            next_action="COPY_AGENT_DECISION_TO_PLAN",
+        )
+        self.gate.worker_status = "COMPLETED"
+        hypothesis_ref = self.state.artifact_refs[1]
+        due = (
+            datetime.fromisoformat(self.snapshot.decision_at)
+            + timedelta(seconds=self.snapshot.outcome_horizon_seconds)
+        ).isoformat()
+        plan = BehaviorPlan(
+            plan_id=f"{_CYCLE}.plan",
+            cycle_id=_CYCLE,
+            hypothesis_record_ref=hypothesis_ref,
+            decision_at=hypothesis.decision_at,
+            agent_delivered_at=hypothesis.agent_delivered_at,
+            sealed_at="2026-08-13T12:00:11+00:00",
+            risk_mode="REFERENCE",
+            execution_mapping="NOT_READY",
+            executable_quantity=None,
+            agent_request_sha256=hypothesis.agent_request_sha256,
+            agent_delivery_path=hypothesis.agent_delivery_path,
+            agent_delivery_sha256=hypothesis.agent_delivery_sha256,
+            agent_decision_text=hypothesis.agent_decision_text,
+            agent_decision_size_bytes=hypothesis.agent_decision_size_bytes,
+            agent_decision_sha256=hypothesis.agent_decision_sha256,
+            projection_status=hypothesis.projection_status,
+            projection_reason=hypothesis.projection_reason,
+            hypothesis_index=hypothesis.hypothesis_index,
+            agent_action_text=hypothesis.agent_action_text,
+            agent_position_text=hypothesis.agent_position_text,
+            outcome_due_at=due,
+            outcome_tolerance_seconds=hypothesis.outcome_tolerance_seconds,
+            theory_identity=V332_THEORY_IDENTITY,
+        )
+        self.state = self.repository.transition(
+            expected=self.state,
+            artifacts=(plan,),
+            next_stage="PLAN_SEALED",
+            next_action="WAIT_FOR_OUTCOME",
+        )
+        self.state = self.repository.transition(
+            expected=self.state,
+            artifacts=(),
+            next_stage="OUTCOME_DUE",
+            next_action="CAPTURE_OUTCOME",
+        )
+        outcome = Outcome(
+            outcome_id=f"{_CYCLE}.outcome",
+            cycle_id=_CYCLE,
+            behavior_plan_ref=self.state.artifact_refs[2],
+            due_at=due,
+            tolerance_seconds=60,
+            observed_at=due,
+            sealed_at=due,
+            terminal_status="TYPED_MISSING",
+            endpoint_observation=None,
+            typed_missing="UNKNOWN_COVERAGE_LOSS",
+            path_observations={},
+            raw_refs=(),
+            theory_identity=V332_THEORY_IDENTITY,
+        )
+        self.state = self.repository.transition(
+            expected=self.state,
+            artifacts=(outcome,),
+            next_stage="OUTCOME_SEALED",
+            next_action="REVIEW",
+        )
+        with self.assertRaisesRegex(
+            CapabilityEvaluationStoreError, "OUTCOME_ALREADY_SEALED"
+        ):
+            self.store.seal_assessment(
+                cycle_id=_CYCLE,
+                capability_id="HYPOTHESIS_GENERATION",
+                assessment_id=f"{_CYCLE}.hypothesis.assessment",
+                findings=self._findings("HYPOTHESIS_GENERATION"),
+            )
+
+    def test_assessment_rejects_a_different_completed_subject_worker(self) -> None:
+        self._preregister("MARKET_ANALYSIS")
+        hypothesis = _hypothesis(self.snapshot, self.state.artifact_refs[0])
+        self.state = self.repository.transition(
+            expected=self.state,
+            artifacts=(hypothesis,),
+            next_stage="ANALYZED",
+            next_action="COPY_AGENT_DECISION_TO_PLAN",
+        )
+        self.gate.worker_status = "COMPLETED"
+        self.gate.execution_ref = "different-codex-task"
+        self.clock.value = "2026-08-13T12:00:12+00:00"
+        with self.assertRaisesRegex(
+            CapabilityEvaluationStoreError,
+            "SUBJECT_WORKER_BINDING_MISMATCH",
+        ):
+            self.store.seal_assessment(
+                cycle_id=_CYCLE,
+                capability_id="MARKET_ANALYSIS",
+                assessment_id=f"{_CYCLE}.market.assessment",
+                findings=self._findings("MARKET_ANALYSIS"),
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

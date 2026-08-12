@@ -324,6 +324,15 @@ def evaluate_completed_cycle_operationally(
         raise OperationalEvaluationContractError(
             "V3.3.2 operational evaluation identity is required"
         )
+    experiment_policy = runtime.experiment_policy
+    if (
+        experiment_policy is None
+        or experiment_policy.phase != "CAPABILITY_PILOT"
+        or experiment_policy.capability_ids != ("OPERATIONAL_EVALUATION",)
+    ):
+        raise OperationalEvaluationContractError(
+            "operational evaluation requires a singleton capability pilot policy"
+        )
     try:
         manifest = runtime.service.verify_cycle_read(cycle_id)
         request = runtime.repository.load_request(cycle_id)

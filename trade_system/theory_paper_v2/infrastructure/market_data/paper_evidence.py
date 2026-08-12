@@ -18,6 +18,7 @@ from ...domain.contracts.canonical import canonical_decimal, canonical_digest
 from ...domain.market_cycle.data import AssetDataSliceV1
 from ...domain.market_cycle.paper import (
     CarryAccrualV1,
+    FundingCoverageAdvanceV1,
     InstrumentSpecV1,
     PaperMarketSliceV1,
 )
@@ -543,17 +544,57 @@ class AdmittedAssetSlicePaperMarketEvidence:
             funding_sha256 = _observation_sha256(
                 funding, code="PAPER_FUNDING_RAW_BINDING_INVALID"
             )
-            mark = data_slice.core_observations["mark_price"]
-            mark_sha256 = _observation_sha256(
-                mark, code="PAPER_MARK_RAW_BINDING_INVALID"
-            )
-            mark_value = _positive_decimal(
-                mark.get("value"), code="PAPER_MARK_PRICE_INVALID"
-            )
-            mark_observed_at = str(mark.get("observed_at"))
+            model = accrual.settlement_model
+            if model is None:
+                price_observation = data_slice.core_observations["mark_price"]
+                price_sha256 = _observation_sha256(
+                    price_observation, code="PAPER_MARK_RAW_BINDING_INVALID"
+                )
+                price_available_at = str(price_observation.get("available_at"))
+                reference_price = canonical_decimal(
+                    _positive_decimal(
+                        price_observation.get("value"),
+                        code="PAPER_MARK_PRICE_INVALID",
+                    )
+                )
+                price_observed_at = str(price_observation.get("observed_at"))
+            else:
+                price_observation = data_slice.core_observations[
+                    "closed_15m_bars"
+                ]
+                price_sha256 = _observation_sha256(
+                    price_observation, code="PAPER_CANDLES_RAW_BINDING_INVALID"
+                )
+                price_available_at = str(price_observation.get("available_at"))
+                bar_rows = price_observation.get("value")
+                if not isinstance(bar_rows, (tuple, list)) or not bar_rows:
+                    raise PaperMarketEvidenceConfigurationError(
+                        "PAPER_CANDLES_INVALID"
+                    )
+                eligible = [
+                    _mapping(row, code="PAPER_CANDLE_INVALID")
+                    for row in bar_rows
+                    if isinstance(row, Mapping)
+                    and isinstance(row.get("closed_at"), str)
+                    and _moment(str(row["closed_at"]))
+                    <= _moment(accrual.effective_at)
+                ]
+                if not eligible:
+                    continue
+                proxy = max(
+                    eligible, key=lambda row: _moment(str(row["closed_at"]))
+                )
+                price_observed_at = str(proxy["closed_at"])
+                reference_price = canonical_decimal(
+                    _positive_decimal(
+                        proxy.get("close"), code="PAPER_CANDLE_CLOSE_INVALID"
+                    )
+                )
+                if accrual.price_proxy_observed_at != price_observed_at:
+                    continue
             if _moment(accrual.available_at) < max(
                 _moment(str(funding.get("available_at"))),
-                _moment(str(mark.get("available_at"))),
+                _moment(price_available_at),
                 _moment(data_slice.sealed_at),
             ):
                 continue
@@ -571,14 +612,128 @@ class AdmittedAssetSlicePaperMarketEvidence:
                 if (
                     row.get("instrument_id") == accrual.symbol
                     and isinstance(effective_at, str)
-                    and effective_at == mark_observed_at
                     and accrual.effective_at == effective_at
                     and accrual.rate == rate
                     and accrual.rate_source_sha256 == funding_sha256
-                    and accrual.reference_price == canonical_decimal(mark_value)
-                    and accrual.price_source_sha256 == mark_sha256
+                    and accrual.reference_price == reference_price
+                    and accrual.price_source_sha256 == price_sha256
+                    and (
+                        model is not None
+                        or effective_at == price_observed_at
+                    )
                 ):
                     return True
+        return False
+
+    def verifies_funding_coverage(
+        self, advance: FundingCoverageAdvanceV1
+    ) -> bool:
+        """Prove a COMPLETE interval from one after-window official history.
+
+        The history must contain strict rows on both sides of the window.  This
+        makes a ten-row truncation visible instead of interpreting absence as
+        zero.  Closed 15-minute bars supply the frozen, pre-event price proxy.
+        """
+
+        if not isinstance(advance, FundingCoverageAdvanceV1):
+            return False
+        binding = self._bindings.get(advance.symbol)
+        if binding is None:
+            return False
+        start = _moment(advance.coverage_start_at)
+        end = _moment(advance.coverage_end_at)
+        for cycle_id in binding.cycle_ids:
+            replay = self._profiles.replay(binding.profile_id, cycle_id=cycle_id)
+            if replay.status != "ADMITTED" or replay.data_slice is None:
+                continue
+            data_slice = replay.data_slice
+            funding = data_slice.optional_observations.get(
+                "okx_funding_rate_history"
+            )
+            if funding is None:
+                continue
+            bars = data_slice.core_observations["closed_15m_bars"]
+            funding_sha256 = _observation_sha256(
+                funding, code="PAPER_FUNDING_RAW_BINDING_INVALID"
+            )
+            bars_sha256 = _observation_sha256(
+                bars, code="PAPER_CANDLES_RAW_BINDING_INVALID"
+            )
+            if (
+                funding_sha256 != advance.funding_history_source_sha256
+                or bars_sha256 != advance.price_proxy_source_sha256
+                or _moment(advance.available_at)
+                < max(
+                    _moment(str(funding.get("available_at"))),
+                    _moment(str(bars.get("available_at"))),
+                    _moment(data_slice.sealed_at),
+                )
+                or _moment(str(funding.get("available_at"))) <= end
+            ):
+                continue
+            raw_rows = funding.get("value")
+            if not isinstance(raw_rows, (tuple, list)) or not raw_rows:
+                raise PaperMarketEvidenceConfigurationError(
+                    "PAPER_FUNDING_HISTORY_INVALID"
+                )
+            rows = tuple(
+                _mapping(row, code="PAPER_FUNDING_RECORD_INVALID")
+                for row in raw_rows
+            )
+            if any(row.get("instrument_id") != advance.symbol for row in rows):
+                raise PaperMarketEvidenceConfigurationError(
+                    "PAPER_FUNDING_RECORD_SYMBOL_MISMATCH"
+                )
+            times = tuple(
+                str(row["provider_as_of"])
+                for row in rows
+                if isinstance(row.get("provider_as_of"), str)
+            )
+            if len(times) != len(rows) or len(times) != len(set(times)):
+                raise PaperMarketEvidenceConfigurationError(
+                    "PAPER_FUNDING_RECORD_TIME_INVALID"
+                )
+            before = tuple(value for value in times if _moment(value) < start)
+            after = tuple(value for value in times if _moment(value) > end)
+            if not before or not after:
+                continue
+            nearest_before = max(before, key=_moment)
+            nearest_after = min(after, key=_moment)
+            inside = tuple(
+                sorted(
+                    (
+                        value
+                        for value in times
+                        if start <= _moment(value) <= end
+                    ),
+                    key=_moment,
+                )
+            )
+            if (
+                nearest_before != advance.history_boundary_before_at
+                or nearest_after != advance.history_boundary_after_at
+                or inside != advance.event_effective_ats
+            ):
+                continue
+            raw_bar_rows = bars.get("value")
+            if not isinstance(raw_bar_rows, (tuple, list)) or not raw_bar_rows:
+                raise PaperMarketEvidenceConfigurationError(
+                    "PAPER_CANDLES_INVALID"
+                )
+            closed = tuple(
+                _mapping(row, code="PAPER_CANDLE_INVALID")
+                for row in raw_bar_rows
+            )
+            if any(
+                not any(
+                    isinstance(row.get("closed_at"), str)
+                    and _moment(str(row["closed_at"])) <= _moment(event_at)
+                    for row in closed
+                )
+                for event_at in inside
+            ):
+                continue
+            return True
         return False
 
     def verifies_market_slice(self, market: PaperMarketSliceV1) -> bool:

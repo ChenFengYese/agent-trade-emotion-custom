@@ -9,6 +9,7 @@ from typing import Any, Mapping, Protocol, Sequence, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ...domain.market_cycle.contracts import (
+        ArtifactRef,
         BehaviorPlan,
         CycleRequest,
         HypothesisRecord,
@@ -134,9 +135,10 @@ class AgentPacket:
     decision_deadline_at: str
     token_budget: int
     time_budget_seconds: int
+    paper_context: Mapping[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        value = {
             "cycle_id": self.cycle_id,
             "request_id": self.request_id,
             "theory_identity": dict(self.theory_identity),
@@ -152,6 +154,24 @@ class AgentPacket:
             "token_budget": self.token_budget,
             "time_budget_seconds": self.time_budget_seconds,
         }
+        if self.paper_context is not None:
+            value["paper_context"] = dict(self.paper_context)
+        return value
+
+
+class DecisionContextPort(Protocol):
+    """Build a read-only, decision-time context from existing fact owners."""
+
+    def context(
+        self, snapshot: InputSnapshot, snapshot_ref: ArtifactRef
+    ) -> Mapping[str, Any] | None: ...
+
+    def verifies_context(
+        self,
+        snapshot: InputSnapshot,
+        snapshot_ref: ArtifactRef,
+        context: Mapping[str, Any],
+    ) -> bool: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,6 +278,8 @@ class ControllerDispatchPort(Protocol):
 
     def status(self) -> Mapping[str, Any]: ...
 
+    def trusted_now(self) -> str: ...
+
     def schedule_event(
         self,
         event_id: str,
@@ -271,6 +293,10 @@ class ControllerDispatchPort(Protocol):
     ) -> Mapping[str, Any]: ...
 
     def resolve_event(self, event_id: str) -> Mapping[str, Any]: ...
+
+    def materialize_worker_task(
+        self, cycle_id: str, worker_id: str
+    ) -> Path: ...
 
     def prepare_worker(
         self,
@@ -369,6 +395,7 @@ __all__ = [
     "AgentReviewPending",
     "ClockPort",
     "ControllerDispatchPort",
+    "DecisionContextPort",
     "CycleRepository",
     "MarketCaptureRequest",
     "MarketCyclePortError",

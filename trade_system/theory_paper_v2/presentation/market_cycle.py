@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 from typing import Any, Mapping, Sequence
 
-from ..domain.contracts.canonical import canonical_bytes
+from ..domain.contracts.canonical import canonical_bytes, loads_json_strict
 from ..domain.market_cycle.contracts import (
     LAWFUL_REFERENCE_ACTIONS,
     MARKET_DATA_PROFILES,
@@ -17,6 +17,7 @@ from ..domain.market_cycle.evidence import (
     EvidencePolicy,
     V332_EVIDENCE_POLICY_ID,
 )
+from ..domain.market_cycle.experiment import ExperimentPolicyV1
 from ..domain.market_cycle.theory import (
     CURRENT_THEORY_IDENTITY,
     V332_THEORY_IDENTITY,
@@ -34,6 +35,7 @@ from ..infrastructure.market_cycle.runtime import (
     DEFAULT_RUNTIME_ROOT,
     DEFAULT_THEORY_PACKAGE,
     build_market_cycle_runtime,
+    initialize_v332_run,
 )
 from ..infrastructure.market_cycle.operational_evaluation import (
     evaluate_completed_cycle_operationally,
@@ -52,8 +54,9 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="market-cycle",
         description=(
-            "Identity-bound public-data, Agent-first reference research cycle. No account, order, "
-            "credential, paper or live authority is provided."
+            "Identity-bound public-data, Agent-first research cycle. V3.3.2 public collection "
+            "requires a frozen experiment policy; this CLI never grants external account, order, "
+            "credential, testnet, live or funds authority."
         ),
     )
     parser.add_argument(
@@ -86,6 +89,15 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     commands = parser.add_subparsers(dest="command", required=True)
+
+    initialize = commands.add_parser(
+        "initialize-run",
+        help=(
+            "create one fresh V3.3.2 run and bind its canonical experiment policy; "
+            "performs no network, paper, account or order action"
+        ),
+    )
+    initialize.add_argument("policy_file", type=Path)
 
     create = commands.add_parser("create", help="create a request; performs no network I/O")
     create.add_argument("cycle_id")
@@ -200,7 +212,6 @@ def _parser() -> argparse.ArgumentParser:
     prepare.add_argument(
         "worker_id", choices=("daily-deep-v1", "decision-v1", "review-v1")
     )
-    prepare.add_argument("task_file", type=Path)
     prepare.add_argument("--next-slot-at")
 
     spawn = commands.add_parser(
@@ -271,6 +282,32 @@ def main(argv: Sequence[str] | None = None) -> int:
     theory_package = args.theory_package
     if theory_package is None and expected_identity == V332_THEORY_IDENTITY:
         theory_package = _DEFAULT_V332_THEORY_PACKAGE
+    if args.command == "initialize-run":
+        if expected_identity != V332_THEORY_IDENTITY:
+            raise ValueError("initialize-run is available only for V3.3.2")
+        if args.allow_public_collection:
+            raise ValueError("initialize-run does not collect public data")
+        policy_path = args.policy_file
+        if policy_path.is_symlink() or not policy_path.is_file():
+            raise ValueError("experiment policy file is not a safe regular file")
+        raw = policy_path.read_bytes()
+        value = loads_json_strict(raw)
+        if canonical_bytes(value) + b"\n" != raw:
+            raise ValueError("experiment policy file must be canonical JSON with newline")
+        policy = ExperimentPolicyV1.from_dict(value)
+        manifest = initialize_v332_run(
+            args.runtime_root,
+            theory_package=theory_package,
+            experiment_policy=policy,
+        )
+        _write(
+            {
+                "run_manifest": manifest.to_dict(),
+                "run_manifest_identity_sha256": manifest.identity_sha256,
+                "experiment_policy_sha256": policy.policy_sha256,
+            }
+        )
+        return 0
     runtime = build_market_cycle_runtime(
         runtime_root=args.runtime_root,
         theory_package=theory_package,
@@ -399,7 +436,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             runtime.service.controller_prepare_worker(
                 args.cycle_id,
                 args.worker_id,
-                args.task_file,
                 next_slot_at=args.next_slot_at,
             )
         )

@@ -103,6 +103,7 @@ class AttentionProjection:
     revision: int
     registry: AgentRegistry | None
     requests: Mapping[str, AttentionRequest]
+    request_accepted_ats: Mapping[str, str]
     request_statuses: Mapping[str, str]
     receipts: Mapping[str, WakeReceipt]
     dispatches: Mapping[str, WakeDispatch]
@@ -143,6 +144,7 @@ def _empty_projection(logical_agent_id: str) -> AttentionProjection:
         revision=0,
         registry=None,
         requests=empty,
+        request_accepted_ats=empty,
         request_statuses=empty,
         receipts=empty,
         dispatches=empty,
@@ -159,6 +161,7 @@ def _replay_attention_projection(
     events = repository.replay(logical_agent_id)
     registry: AgentRegistry | None = None
     requests: dict[str, AttentionRequest] = {}
+    request_accepted_ats: dict[str, str] = {}
     statuses: dict[str, str] = {}
     receipts: dict[str, WakeReceipt] = {}
     dispatches: dict[str, WakeDispatch] = {}
@@ -199,9 +202,30 @@ def _replay_attention_projection(
             raise AttentionApplicationError("ATTENTION_AGENT_REGISTRY_REQUIRED")
 
         if event.event_type == _EVENT_REQUEST_SUBMITTED:
-            if frozenset(payload) != {"request"}:
+            if frozenset(payload) not in (
+                frozenset({"request"}),
+                frozenset({"request", "accepted_at"}),
+            ):
                 raise AttentionApplicationError("ATTENTION_REQUEST_REPLAY_INVALID")
             request = AttentionRequest.from_dict(payload["request"])
+            accepted_at = payload.get("accepted_at", request.issued_at)
+            accepted = _timestamp(
+                accepted_at, code="ATTENTION_REQUEST_ACCEPTED_AT_INVALID"
+            )
+            issued = _timestamp(
+                request.issued_at, code="ATTENTION_ISSUED_AT_INVALID"
+            )
+            latest = _timestamp(
+                request.latest, code="ATTENTION_LATEST_TIME_INVALID"
+            )
+            if (
+                event.occurred_at != accepted_at
+                or accepted < issued
+                or accepted > latest
+            ):
+                raise AttentionApplicationError(
+                    "ATTENTION_REQUEST_RECEIPT_TIME_INVALID"
+                )
             if (
                 request.logical_agent_id != logical_agent_id
                 or request.symbol != registry.symbol
@@ -224,6 +248,7 @@ def _replay_attention_projection(
                     raise AttentionApplicationError("ATTENTION_ACTIVE_DISPATCH_NOT_SUPERSEDABLE")
                 statuses[active_request_id] = "SUPERSEDED"
             requests[request.request_id] = request
+            request_accepted_ats[request.request_id] = accepted_at
             statuses[request.request_id] = "PENDING"
             active_request_id = request.request_id
             continue
@@ -246,10 +271,14 @@ def _replay_attention_projection(
             issued = _timestamp(
                 request.issued_at, code="ATTENTION_ISSUED_AT_INVALID"
             )
+            accepted = _timestamp(
+                request_accepted_ats[receipt.request_id],
+                code="ATTENTION_REQUEST_ACCEPTED_AT_INVALID",
+            )
             latest = _timestamp(
                 request.latest, code="ATTENTION_LATEST_TIME_INVALID"
             )
-            if decided < issued:
+            if decided < issued or decided < accepted:
                 raise AttentionApplicationError("ATTENTION_RECEIPT_BEFORE_REQUEST")
             if receipt.decision == "EXPIRED":
                 if decided <= latest:
@@ -270,6 +299,10 @@ def _replay_attention_projection(
                 if (
                     _timestamp(scheduled, code="ATTENTION_SCHEDULE_TIME_INVALID")
                     < _timestamp(request.earliest, code="ATTENTION_EARLIEST_TIME_INVALID")
+                    or _timestamp(scheduled, code="ATTENTION_SCHEDULE_TIME_INVALID")
+                    < accepted
+                    or _timestamp(scheduled, code="ATTENTION_SCHEDULE_TIME_INVALID")
+                    < decided
                     or _timestamp(scheduled, code="ATTENTION_SCHEDULE_TIME_INVALID")
                     > _timestamp(request.latest, code="ATTENTION_LATEST_TIME_INVALID")
                     or active_request_id != request.request_id
@@ -373,6 +406,7 @@ def _replay_attention_projection(
         revision=revision,
         registry=registry,
         requests=MappingProxyType(dict(requests)),
+        request_accepted_ats=MappingProxyType(dict(request_accepted_ats)),
         request_statuses=MappingProxyType(dict(statuses)),
         receipts=MappingProxyType(dict(receipts)),
         dispatches=MappingProxyType(dict(dispatches)),
@@ -407,15 +441,30 @@ class AttentionService:
         self,
         request: AttentionRequest,
         *,
+        received_at: str | None = None,
         expected_revision: int | None = None,
     ) -> AttentionRequest:
         if not isinstance(request, AttentionRequest):
             raise AttentionApplicationError("ATTENTION_REQUEST_INVALID")
         state = self.status(request.logical_agent_id)
+        trusted_received_at = request.issued_at if received_at is None else received_at
+        accepted = _timestamp(
+            trusted_received_at, code="ATTENTION_REQUEST_ACCEPTED_AT_INVALID"
+        )
+        issued = _timestamp(request.issued_at, code="ATTENTION_ISSUED_AT_INVALID")
+        latest = _timestamp(request.latest, code="ATTENTION_LATEST_TIME_INVALID")
+        if accepted < issued:
+            raise AttentionApplicationError("ATTENTION_REQUEST_RECEIPT_BEFORE_ISSUED")
+        if accepted > latest:
+            raise AttentionApplicationError("ATTENTION_REQUEST_EXPIRED")
         existing = state.requests.get(request.request_id)
         if existing is not None:
             if existing != request:
                 raise AttentionApplicationError("ATTENTION_REQUEST_ID_CONFLICT")
+            if state.request_accepted_ats[request.request_id] != trusted_received_at:
+                raise AttentionApplicationError(
+                    "ATTENTION_REQUEST_RECEIPT_TIME_CONFLICT"
+                )
             return existing
         if state.registry is None:
             raise AttentionApplicationError("ATTENTION_AGENT_REGISTRY_REQUIRED")
@@ -438,8 +487,11 @@ class AttentionService:
             expected_revision=self._expected(state, expected_revision),
             event_id=f"request:{request.request_id}",
             event_type=_EVENT_REQUEST_SUBMITTED,
-            occurred_at=request.issued_at,
-            payload={"request": request.to_dict()},
+            occurred_at=trusted_received_at,
+            payload={
+                "request": request.to_dict(),
+                "accepted_at": trusted_received_at,
+            },
         )
         return request
 
@@ -478,8 +530,12 @@ class AttentionService:
             raise AttentionApplicationError("ATTENTION_REQUEST_NOT_ACTIVE")
         decided = _timestamp(decided_at, code="ATTENTION_DECIDED_AT_INVALID")
         issued = _timestamp(request.issued_at, code="ATTENTION_ISSUED_AT_INVALID")
+        accepted = _timestamp(
+            state.request_accepted_ats[request_id],
+            code="ATTENTION_REQUEST_ACCEPTED_AT_INVALID",
+        )
         latest = _timestamp(request.latest, code="ATTENTION_LATEST_TIME_INVALID")
-        if decided < issued:
+        if decided < issued or decided < accepted:
             raise AttentionApplicationError("ATTENTION_RECEIPT_BEFORE_REQUEST")
         if decision == "EXPIRED":
             if decided <= latest:
@@ -491,9 +547,15 @@ class AttentionService:
             scheduled = _timestamp(
                 scheduled_wake_at, code="ATTENTION_SCHEDULE_TIME_INVALID"
             )
-            if scheduled < _timestamp(
-                request.earliest, code="ATTENTION_EARLIEST_TIME_INVALID"
-            ) or scheduled > latest:
+            if (
+                scheduled
+                < _timestamp(
+                    request.earliest, code="ATTENTION_EARLIEST_TIME_INVALID"
+                )
+                or scheduled < accepted
+                or scheduled < decided
+                or scheduled > latest
+            ):
                 raise AttentionApplicationError("ATTENTION_RECEIPT_WINDOW_INVALID")
 
         self._repository.compare_and_swap(

@@ -1,7 +1,7 @@
 # V3.3.2 Agent-first 市场实验与纸面交易系统蓝图
 
 更新日期：2026-08-13
-状态：V3.3.2 candidate.3 理论保持冻结；离线系统基础已在独立 worktree 实现并待用户审查；V3.3.1 R4 仍在原 checkout 隔离运行且不构成 V3.3.2 证据；前向市场、交易与仓位效果未评价
+状态：V3.3.2 candidate.3 理论保持冻结；HYPE 公开数据与本地 paper 已由用户后续独立授权；系统基线已实现待提交和首次真实 Agent 实证；24 小时批次未启动；V3.3.1 R4 仍在原 checkout 隔离运行且不构成 V3.3.2 证据
 需求入口：[`requirements/CURRENT.md`](../requirements/CURRENT.md)
 legacy 代码基线：`0de6bf87ae3d065205d337ad8996881b159f91f6`；该提交不包含当前
 V3.3.0 未提交冻结包，不能作为新理论恢复点
@@ -9,6 +9,8 @@ V3.3.0 未提交冻结包，不能作为新理论恢复点
 ## 1. 结论
 
 当前目标是在 `trade_system/theory_paper_v2` 现有四层内原地演进为简化纸面交易工作台，不复制第二套平台。每个资产的交易 Agent 独占市场认知、竞争假说、动作、点位/止盈止损、仓位、注意力节奏和复盘；监控 Agent只管理生命周期与请求；系统只负责公开数据、PIT、时间、封存、纸面账户/订单/成交、日志和展示。
+
+用户后续对 HYPE 公开数据和本地 paper 的独立授权，覆盖冻结理论形成时“暂不启动 paper”的早期实施范围，但不修改 candidate.3 理论正文。当前系统已把单项/24 小时实验政策、Agent-owned intent/attention、分项能力评价、严格 funding coverage 与 continuity/recovery 证据接入同一主路；这些实现必须先经真实 Agent transport 与运行事实验证，不能由合同或 fixture 推导为能力成立。
 
 旧 hypothesis-only、严格 proposal schema、确定性动作优先级和 system-authored Review 已退出目标架构。Agent 的 UTF-8 可读原文是权威语义；机器 envelope 与索引只服务身份、检索和审计，不能选择、补造、覆盖或拒绝市场观点。
 
@@ -19,7 +21,7 @@ V3.3.0 未提交冻结包，不能作为新理论恢复点
 | 项目 | 定义 |
 |---|---|
 | 用户目的 | 快速形成市场判断、产生前瞻样本、观察结果、用真实表现迭代理论 |
-| 系统结果 | 单一、可替换、低耦合的数据与纸面交易主链；本轮完成离线预封存数据、注意力、账本、估值和成本归因基础 |
+| 系统结果 | 单一、可替换、低耦合的数据与纸面交易主链；本轮完成数据、Agent sidecar、账本、评价、funding coverage 与被动连续性证据基础 |
 | 核心功能 | 多资产数据快照、单资产 Agent、注意力请求、纸面账户/订单/成交、五工件、outcome、review、日志展示 |
 | 增强功能 | OI、funding、盘口、成交、宏观、新闻、情绪、链上与跨资产数据 |
 | 延后功能 | 共享资本分配、testnet、真实账户、live、盈利优化 |
@@ -704,16 +706,22 @@ CORE_4 的单个 cycle 只有同时满足 4/4 admitted、零 PIT 违规、raw �
 
 当前状态是：
 
-- SYSTEM_FOUNDATION_IMPLEMENTED_OFFLINE_REVIEW_CANDIDATE；
+- SYSTEM_FOUNDATION_IMPLEMENTED_PENDING_BASELINE_COMMIT_AND_FIRST_REAL_AGENT_EVIDENCE；
 - MINIMAL_IN_GOAL_RESUME_PROBE_PASS；
 - HYPE_SEALED_DATA_PROFILE_ADMITTED_TO_SHARED_RUNTIME；
 - SNDK_PRODUCTS_SEPARATED_PROFILE_NOT_ADMITTED；
-- ATTENTION_PAPER_LEDGER_AND_READ_ONLY_WORKBENCH_IMPLEMENTED_OFFLINE；
+- EXPERIMENT_SINGLETON_AND_CONTINUITY_24H_POLICIES_IMPLEMENTED；
+- AGENT_OWNED_PAPER_INTENT_ATTENTION_AND_CROSS_CYCLE_CONTEXT_IMPLEMENTED；
+- PRE_OUTCOME_MARKET_HYPOTHESIS_TRADING_POSITION_ATTENTION_EVALUATION_IMPLEMENTED；
+- STRICT_FUNDING_SCHEDULER_AND_PASSIVE_CONTINUITY_RECOVERY_EVIDENCE_IMPLEMENTED；
+- ATTENTION_PAPER_LEDGER_AND_READ_ONLY_WORKBENCH_IMPLEMENTED；
 - EXPLICIT_OPT_IN_HYPE_HTTP_COLLECTION_IMPLEMENTED_NOT_RUN；
 - FULL_V332_OUTCOME_REVIEW_AND_EXACT_DECISION_CYCLE_BINDING_VERIFIED_OFFLINE；
 - OPERATIONAL_EVALUATION_FACTS_IMPLEMENTED_NO_SCORE；
-- MARKET_AND_POSITION_EFFECT_NOT_EVALUATED；
-- NO_FORWARD_PAPER_TESTNET_LIVE_OR_ACCOUNT_AUTHORITY。
+- REAL_AGENT_TRANSPORT_AND_FORWARD_CAPABILITY_PILOTS_NOT_YET_RUN；
+- ORDERED_PATH_STATIC_COMPARATOR_AND_POLICY_EFFECT_NOT_EVALUATED；
+- CONTINUITY_IS_PASSIVE_CHECKPOINT_NOT_RUNNER_AND_RUN_CLOSE_UNKNOWN；
+- HYPE_PUBLIC_DATA_AND_LOCAL_PAPER_AUTHORIZED_NO_TESTNET_LIVE_EXTERNAL_ORDER_OR_FUNDS_AUTHORITY。
 
 用户选择由一个持续监控 Goal 管理多个按资产隔离的交易 Agent。交易 Agent 自己判断现在是否继续盯盘、何时值得再次进入；监控 Agent只做请求登记、运行准入、到期派发和整合记录；确定性系统只做数据、时钟、账本和机械执行，不理解市场。
 
@@ -738,12 +746,17 @@ CORE_4 的单个 cycle 只有同时满足 4/4 admitted、零 PIT 违规、raw �
 | 唯一 runtime | V3.3.1 默认 identity 不变；V3.3.2 使用独立 theory/runtime contract identity，仍复用同一 `CycleService`、Repository 与 raw store |
 | HYPE 数据 | sealed raw 经产品身份、closed bar、PIT、freshness、单位、claim ceiling 与 typed UNKNOWN 后进入 `AssetDataSlice/InputSnapshot`；公共 HTTP collector 只在显式授权 flag 下写入同一 raw owner，输入与 Outcome 默认均不联网 |
 | SNDK 数据 | 正股 SNDK、Backed SNDKx、Kraken SNDKx/USD 与 OKX SNDK-USDT-SWAP 分离；未证明的映射保持 `NOT_ADMITTED` |
-| Attention | 每逻辑 Agent 独立 hash-chain/CAS 请求流，支持 supersede、expire、prepared dispatch、ACK、generation+1 与恢复 capsule；不含市场 selector |
-| Paper | 隔离子账户、七类命令、版本/幂等、保守 fill、成本状态、仓位/保证金与重放；命令必须绑定当前 Agent 代际、唯一 decision cycle 与封存决策，行情与合约乘数必须由 admitted slice 派生；仅模拟事实，不接外部订单 |
+| Experiment | 单项 pilot 强制一个 capability；24 小时 policy 强制 86,400 秒；公共数据、本地 paper、风险上限、缺失与继续/重开规则均由 create-once policy digest 绑定 |
+| Agent context / sidecar | 每轮 packet 带精确账户、ledger prefix、订单/成交、估值、成本和上一 intent/decision；同一 physical Agent task 通过 write-once sidecar 声明 paper intent 与 attention，系统不得代写语义 |
+| Attention | 每逻辑 Agent 独立 hash-chain/CAS 请求流，支持 supersede、expire、prepared dispatch、ACK、generation+1 与恢复 capsule；不含市场 selector；Agent 请求进入被动 continuity 记录 |
+| Paper | 隔离子账户、七类命令和 commandless WAIT/HOLD/WATCH intent、版本/幂等、保守 fill、成本状态、仓位/保证金与重放；命令必须绑定当前 Agent task/代际、唯一 decision cycle 与封存决策；仅模拟事实，不接外部订单 |
+| Capability evaluation | 市场/假说及交易/仓位/注意力分别建立 outcome 前、精确 UTF-8 原文和事实 heads 绑定的分项任务/评价；DATA/SYSTEM/recovery/E0 只按运行事实验收，不做语义评分或总分 |
+| Funding | scheduler 仅在官方 history 严格括住窗口前后边界、history 返回的窗口内结算点按有效仓位逐点入账并使用事前冻结的 closed-15m MARK proxy 时闭合 `COMPLETE`；否则为 `PARTIAL/UNKNOWN` |
+| Continuity / recovery | 不可变 checkpoint 记录 base 与 Agent attention 槽、owner heads、故障探针和重复副作用；它不是 runner，不能唤醒 Agent 或关闭 run，当前 finalization 明示 `UNKNOWN_RUN_CLOSURE_API_UNAVAILABLE` |
 | Workbench | Agent、账户、订单/成交、MARK 估值、成本归因与组合从账本/主 raw 重建；五工件进入同一只读时间线，不另建事实 owner |
 | E0 Evaluation | 由权威 runtime 验证 run-binding/COMPLETE 五工件并重放输入与 Outcome raw，计算终点位移；paper/attention 与其余十四维效果保持 `CENSORED/NOT_EVALUATED/N/A`，不解析 Agent 原文为命中、不输出总分 |
 
-这些是离线工程证据，不证明真实连续数据、Agent 交易判断、仓位政策效果、真实成交成本、成本后收益或长期无人值守。
+这些是实现与离线工程证据，不证明真实 Agent transport、连续数据、交易判断、仓位政策效果、真实成交成本、成本后收益或长期无人值守。首次前向能力 pilot 和 24 小时连续批次都尚未启动。
 
 ### 14.2 四类 owner
 
@@ -884,12 +897,14 @@ Goal 是持续目标容器，不等于精确定时器。当前最小探针依赖
 | WakeDispatch | PREPARED、APPROVED、WAITING、DISPATCHED、ACKNOWLEDGED、COMPLETED/EXPIRED |
 | ResumeCapsule | 最近假说、episode、仓位、订单、数据游标、未完成义务和原文引用 |
 | MonitorCheckpoint | revision、待处理请求、earliest due、活跃派发 |
+| ContinuityCheckpoint | 绝对 base slot 或 Agent attention slot、scheduled/observed、terminal attempt、各事实 owner head 与 hash-chain |
+| RecoveryProbe/Observation | 事前故障点、故障前后 owner heads、禁止重复副作用、继续或重开裁决 |
 | PaperAccountVersion | 子账户版本、余额、占用、仓位、订单和最后操作身份 |
 | SharedContextVersion | 宏观快照、资产数据游标、覆盖和 UNKNOWN |
 
 派发状态必须先落盘再调用 Agent；ACK 和完成也分别落盘。恢复时根据 revision 与 request_id 去重。物理 task id 不是永久身份，永久身份是 logical_agent_id + generation。
 
-监控 Goal可以等待最早到期请求，收到新请求后重算 earliest due。若应用退出或 Goal 不再 active，系统只能保留待办并报告 NEEDS_EXTERNAL_REACTIVATION；在外部恢复机制获得单独证据前，不宣称完全无人值守。
+监控 Goal可以等待最早到期请求，收到新请求后重算 earliest due。continuity store 只在外部 runner 到达 base/attention 时记录事实、校验 owner heads 并按冻结规则标记继续或重开；它本身不等待、不派发、不唤醒。若应用退出或 Goal 不再 active，系统只能保留待办并报告 `NEEDS_EXTERNAL_REACTIVATION`；当前也没有权威 run-close API，因此 coverage 终态仍为 `UNKNOWN_RUN_CLOSURE_API_UNAVAILABLE`，不能据此宣称完全无人值守或 24 小时已完成。
 
 ### 14.8 简化数据与纸面交易工作台
 
@@ -936,7 +951,7 @@ Goal 是持续目标容器，不等于精确定时器。当前最小探针依赖
 - LINEAR_PERP 的未实现损益为 `(mark-entry) × signed_quantity × contract_multiplier`，净值为现金加未实现损益；CASH_SPOT 净值为现金加标记库存；
 - contract multiplier 由 admitted instrument raw 绑定；未执行 tick/lot/minimum 约束的 fill 只标 `PAPER_MODELED_ARITHMETIC`；
 - spread 与 impact 已体现在买 ask/卖 bid 后的纸面成交价，仅做归因，绝不再次扣现金；fee 和有来源的 funding/borrow 各扣一次；
-- funding 必须绑定有效时点仓位、已实现 rate、对应时点 MARK 与来源 SHA；当前单条历史记录只证明一个 `PARTIAL` 点，不能声称连续完整。只有逐条验证全部应结算事件后才能闭合覆盖窗口；窗口不连续或未延伸到估值时点时，完整成本后净值为 `UNKNOWN`。LINEAR_PERP funding 缺证据时只能为 `UNKNOWN`、不能伪装成 `NOT_APPLICABLE`；当前 LINEAR_PERP borrow 与全额 CASH_SPOT carry 为 `NOT_APPLICABLE`；
+- funding scheduler 必须用官方 history 严格证明查询结果跨过目标窗口的前后边界，枚举 history 返回的窗口内结算点，按每个有效时点的实际纸面仓位逐点入账，并绑定事前冻结的 closed-15m MARK proxy、rate/MARK raw SHA 与覆盖窗口；只有这些条件全部成立才返回 `COMPLETE`。单点、边界不足、历史截断、缺 MARK/仓位状态或遗漏入账点均为 `PARTIAL/UNKNOWN`，完整成本后净值继续为 `UNKNOWN`。LINEAR_PERP funding 缺证据不能伪装成零或 `NOT_APPLICABLE`；当前 LINEAR_PERP borrow 与全额 CASH_SPOT carry 为 `NOT_APPLICABLE`；
 - 回撤从初始净值、耐久账户版本与明确 MARK 点重放，只称“观测点最大回撤下界”；多账户只有同步权益曲线才计算组合回撤；
 - 清算缓冲只在带独立参数集 ID 的显式维护保证金率、扣减和清算费预留齐备时给出模型值；产品乘数仍必须 raw-bound，风险参数只标 `MODELED_EXPLICIT_PARAMETERS`；否则 `UNKNOWN`，不推导交易所强平价。
 
@@ -955,7 +970,7 @@ Goal 是持续目标容器，不等于精确定时器。当前最小探针依赖
 
 日志分别记录市场 raw/slice、Agent 原文、AttentionRequest/Receipt/Dispatch、paper command/order/fill/account、系统故障与 Review。UI 只是投影，账本和冻结原文才是事实 owner。
 
-Operational evaluation 是可删除重建的只读事实包，不是第七个工作台事实 owner。E0 只陈述经 runtime/run-binding 与 raw 重放确认的终点位移和 Outcome 覆盖，不接收任意 paper/attention 投影；没有事前 label、ordered path 或 comparator 时，方向命中、路径、动作效用和仓位政策一律不评分。Paper/attention 效果只能由 E1 在冻结 ledger head、Agent/资产绑定和对照后加入。
+Operational evaluation 是可删除重建的只读事实包，不是第七个工作台事实 owner。DATA/SYSTEM/recovery/E0 只陈述经 runtime、owner heads 与 raw/ledger 重放确认的运行事实，不接受语义打分。市场/假说/交易/仓位/注意力能力另由独立 assessor 在 bound Outcome 到期前，按冻结 criteria 和精确原文 span 分项记录 `DEMONSTRATED/NOT_DEMONSTRATED/UNRESOLVED`；这不是外部信息技术隔离下的盲评，也不能推导预测、泛化或盈利。没有 ordered path 与 comparator 时，动作效用和仓位政策效果继续不评价。
 
 ### 14.10 失败模式与责任归因
 
@@ -980,9 +995,9 @@ Operational evaluation 是可删除重建的只读事实包，不是第七个工
 当前实现保持在现有四层：
 
 - Presentation：工作台与明确命令；
-- Application：监控 Goal、Agent lifecycle、AttentionRequest、paper use cases；
-- Domain：纸面账户/订单状态合同与不侵权边界；市场决定仍是 Agent 原文；
-- Infrastructure：公共数据、时间、Repository、纸面账本和日志。
+- Application：监控 Goal、Agent lifecycle、AttentionRequest、paper use cases 与能力评价装配；
+- Domain：experiment、纸面账户/订单/intent、能力评价、continuity/recovery 纯合同与不侵权边界；市场决定仍是 Agent 原文；
+- Infrastructure：公共数据、时间、Repository、Agent sidecar、纸面账本、funding scheduler、被动 continuity checkpoint 和日志。
 
 不新增第二套核心、动态 plugin/mod、市场 signal scheduler 或隐藏组合 allocator。
 
@@ -991,11 +1006,12 @@ Operational evaluation 是可删除重建的只读事实包，不是第七个工
 用户已选择在不影响 R4 的独立 branch/worktree 中开发。当前顺序与结果为：
 
 1. candidate.3 原字节保持冻结，并建立 V3.3.2 implementation/run identity；
-2. HYPE data profile、SNDK 身份图、双逻辑 Agent、HYPE 隔离虚拟子账户、请求账本、纸面订单与只读工作台已实现；SNDK 账户门因 profile 未准入而失败关闭；
-3. deterministic fixtures 用于验证请求去重、恢复、账户版本、行情游标、订单状态、保守成交、账本重放、完整 V3.3.2 Review 与 operational evaluation 重建；
-4. 公共 HTTP collector 已有显式 opt-in composition，但当前停在离线验收，未获授权也未运行；
-5. 后续多次实战暴露不足时，一次只改一个 owner：数据真实性/账务优先，其次 runtime/attention，再是 fill/成本、动作/仓位，最后才是市场理论；
-6. 只有纸面证据显示必要，才单独讨论共享资本、更多资产或 testnet；live 与真实账户始终另行授权。
+2. 用户后续独立授权 HYPE 公开数据与本地 paper；该范围不改变冻结理论，也不授权 testnet/live、私有凭据、外部订单或资金；
+3. HYPE profile、SNDK 身份图、实验政策、Agent sidecar/context、HYPE 隔离账户、attention/paper 账本、分项评价、funding scheduler、被动 continuity/recovery 与只读工作台已实现；SNDK 账户门失败关闭；
+4. deterministic fixtures 只验证合同、恢复、账务和重放；真实 native Agent transport、DATA/SYSTEM/recovery/E0 与五类语义能力尚未取得首次前向实证；
+5. 先提交稳定基线，再完成运行事实 pilots，随后完成语义能力 pilots；问题按 owner 修复并复测后，补 ordered path 与 `STATIC_NO_TRANSITION`；
+6. 只有全部必要门通过才冻结并启动新的 24 小时批次；发生污染连续性的停止线则保留旧批次并重开，不拼接样本；
+7. 后续不足一次只改一个 owner：数据真实性/账务优先，其次 runtime/attention，再是 fill/成本、动作/仓位，最后才是市场理论。
 
 当前离线验收状态：
 
@@ -1003,25 +1019,28 @@ Operational evaluation 是可删除重建的只读事实包，不是第七个工
 |---|---|
 | 两资产 Agent 与请求不串线、账户按准入隔离 | 离线 fixture 已覆盖；只有已准入 HYPE 可开户并产生绑定 paper 命令，SNDK 开户和命令失败关闭 |
 | 同一请求幂等、过期、supersede、prepared/ACK/recovery | 本地耐久合同已覆盖；真实外部 transport 与完全 idle 唤醒未证明 |
-| 进程重启后从日志恢复 | attention、paper 与工作台重放已覆盖；应用退出后的自动再激活仍为 `NEEDS_EXTERNAL_REACTIVATION` |
-| 余额、仓位、订单、成交和成本对账 | 离线账本覆盖；基于 MARK 的未实现 P&L/净值/杠杆、账户版本回撤、显式参数清算缓冲与 fee/spread/impact/carry 归因可重放；真实 fill/funding/borrow 效果仍为 UNKNOWN |
+| 进程重启后从日志恢复 | attention、paper 与工作台重放及 recovery probe 已覆盖；continuity 是被动 checkpoint，应用退出后的自动再激活仍为 `NEEDS_EXTERNAL_REACTIVATION`，run close 为 UNKNOWN |
+| 余额、仓位、订单、成交和成本对账 | 离线账本覆盖；基于 MARK 的估值与成本归因可重放；funding 只有严格 history 边界、逐点账本和 closed-15m proxy 才完整；真实 fill/funding/borrow 效果仍为 UNKNOWN |
 | 数据与决定 PIT | HYPE sealed HTTP profile 覆盖；SNDK 与连续流未准入 |
 | 工作台从持久事实重建 | attention/paper/估值/成本投影从账本重放；HYPE 数据与合约乘数从同一 sealed raw store 重放；五工件从 CycleRepository 重放；SNDK 数据页仍为空且明确未准入 |
 | 监控层不改写 Agent 决策 | 合同拒绝 monitor 注入市场/仓位字段 |
 | E0 评价事实可重放 | runtime/run-binding、policy、COMPLETE 五工件与输入/Outcome raw 经权威主路重放；终点缺失不制造零，paper/attention 未评价，actual execution 固定 N/A |
-| 市场、仓位、注意力效果 | `NOT_EVALUATED`，必须由后续前瞻 paper 样本独立评价 |
+| 五类 Agent 能力 | outcome 前分项评价合同已实现；尚无真实 Agent 样本，不能声明市场、假说、交易、动态仓位或注意力能力成立 |
+| 仓位政策、路径与真实成本效果 | `NOT_EVALUATED`；仍需 ordered path、静态对照与前向样本，真实 spread/impact/fill/funding/borrow 仍未知 |
 
-因此当前可声明“V3.3.2 离线系统基础和模拟交易账本可审查”，不能声明 Agent 已具备有效动态交易能力、长期自主监控、真实可成交性、收益改善或最优交易路径。
+因此当前可声明“V3.3.2 系统基线已实现待提交和首次真实 Agent 实证”，不能声明 Agent 已具备有效动态交易能力、24 小时连续性、真实可成交性、收益改善或最优交易路径。
 
 ### 14.13 最小实验分层与当前门
 
-只准备两层，不把烟雾验证升级解释成市场实验：
+各门使用独立 run/policy，不把系统事实、语义能力和连续运行混成一个结论：
 
 | 层级 | 最小安排 | 当前状态 | 能回答 / 不能回答 |
 |---|---|---|---|
-| E0 Operational smoke | 单 HYPE-USDT-SWAP、单 cycle、约 20 分钟、OKX 公共 HTTP、一个 COLD 决策与到期 Review；允许 Agent `WAIT`，无外部订单，全部 raw 与评价事实封存 | `READY_PENDING_EXPLICIT_PUBLIC_COLLECTION_AUTHORIZATION` | 能回答采集/PIT/五工件/Review/终点评价能否前向闭环；不能回答方向准确、动态交易或盈利 |
-| E1 Forward paper calibration | 单 HYPE Agent、隔离虚拟账户、多个 decision point、Agent 自选 attention、机械 paper 订单、同路径静态仓位对照 | `BLOCKED` | 尚缺事前 policy digest、neutral band/lead label、ordered path、样本/缺失规则、资金费完整覆盖策略与 paper 授权 |
+| Runtime facts | 单 HYPE、真实 native Agent transport，分别验证 DATA_ADMISSION、SYSTEM_EXECUTION、RECOVERY_REPLAY 与 E0 五工件/Outcome→Review 重放 | `AUTHORIZED_NOT_RUN` | 回答公开数据、Agent transport、系统恢复和评价事实能否闭环；不回答市场能力 |
+| Pre-outcome semantic pilots | 每个 singleton policy 只评 MARKET_ANALYSIS、HYPOTHESIS_GENERATION、TRADING_DECISION、POSITION_MANAGEMENT 或 ATTENTION_SCHEDULING；仓位至少两个新 cycle、同账户/Agent/episode | `IMPLEMENTED_NOT_RUN` | 只回答该绑定样本是否展示冻结 criteria；不回答预测、泛化、盈利或政策效果 |
+| Ordered-path comparator gate | 对可评价 paper decision 封存未来有序路径，并事前建立同 entry/initial size/initial stop/expiry/cost 的 `STATIC_NO_TRANSITION` | `NOT_IMPLEMENTED` | 为动态仓位政策效果提供对照；无结构化参数或路径不辨时保持 `NOT_EVALUATED/CENSORED` |
+| 24h integrated continuity | 新 run、单 HYPE 隔离 paper、86,400 秒、base 槽与 Agent attention 槽、污染则重开且不拼接 | `NOT_STARTED` | 只能在完整批次后评价连续运行事实与本批次 paper 路径；仍不证明真实成交或长期盈利 |
 
-E0 的拟议停止线：身份/PIT/未来泄漏、raw 或五工件摘要不一致、默认授权门被绕过、Outcome/Review 无法重放、任何外部账户/订单副作用。网络或可选数据缺失按既定规则写 `UNKNOWN/TYPED_MISSING`；不得临时换来源、补写结果或强迫 Agent 开仓。
+共同停止线：身份/PIT/未来泄漏、raw/五工件/ledger hash 不一致、未授权外部副作用、重复 Agent/command、错过 Agent attention window 或 continuity owner head 破坏。网络或可选数据缺失按 policy 写 `UNKNOWN/TYPED_MISSING`；不得临时换来源、补写结果或强迫 Agent 开仓。可继续问题保留原事实；污染连续性的问题关闭旧批次并新建 run/account/clock，不拼接结果。
 
-只有 E0 的事实链通过，才冻结 E1 规则。E1 至少比较 Agent 实际仓位轨迹与同 entry/initial size/initial stop/expiry/cost 假设的 `STATIC_NO_TRANSITION`，并分开报告方向、路径、时机、动作、仓位、风险、churn、paper execution 与 attention；没有结构化 entry/stop/expiry 的样本保持 `NOT_EVALUATED`。
+执行顺序固定为：提交稳定基线 → 真实 Agent transport/data/system/recovery/E0 → 五类语义能力 pilots → ordered path 与静态对照 → 冻结并启动 24 小时批次。任何前门失败先在同 owner 修复并复测，不能用后门结果掩盖。

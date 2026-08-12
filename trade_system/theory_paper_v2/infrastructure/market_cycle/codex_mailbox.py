@@ -71,6 +71,11 @@ _DECISION_INSTRUCTIONS = (
     "The system will construct the transport envelope and will not rewrite your decision text.",
     "No account facts, credentials, orders, funds, paper, testnet, or live execution are authorized.",
 )
+_LOCAL_PAPER_DECISION_INSTRUCTIONS = (
+    *_DECISION_INSTRUCTIONS[:-1],
+    "This run authorizes only a separately supplied, digest-bound local paper account context and Agent-authored paper execution intent; this market packet alone cannot create a paper command.",
+    "No private account facts, credentials, external orders, funds, testnet, or live execution are authorized.",
+)
 _REVIEW_INSTRUCTIONS = (
     "Review the exact original InputSnapshot, AgentDecision, HypothesisRecord, BehaviorPlan, and system-recorded Outcome using the complete verified theory context.",
     "Return one readable UTF-8 review in JSON, Markdown, plain text, or any mixed structure you choose.",
@@ -79,7 +84,13 @@ _REVIEW_INSTRUCTIONS = (
     "The system will preserve your review verbatim and will not infer, rewrite, or write back theory conclusions.",
     "No account facts, credentials, orders, funds, paper, testnet, or live execution are authorized.",
 )
+_LOCAL_PAPER_REVIEW_INSTRUCTIONS = (
+    *_REVIEW_INSTRUCTIONS[:-1],
+    "Review any separately supplied, digest-bound local paper facts as paper evidence only; do not describe paper fill as actual execution.",
+    "No private account facts, credentials, external orders, funds, testnet, or live execution are authorized.",
+)
 _AGENT_PACKET_FIELDS = frozenset(field.name for field in fields(AgentPacket))
+_AGENT_PACKET_BASE_FIELDS = _AGENT_PACKET_FIELDS - {"paper_context"}
 _AGENT_REVIEW_PACKET_FIELDS = frozenset(
     field.name for field in fields(AgentReviewPacket)
 )
@@ -92,9 +103,47 @@ class MarketCycleAgentMailboxError(ValueError):
 class LocalMarketCycleAgentMailbox:
     """Transport one Agent decision and one post-Outcome review per cycle."""
 
-    def __init__(self, root: Path, *, clock: Callable[[], str]) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        clock: Callable[[], str],
+        local_paper_authorized: bool = False,
+        decision_context: object | None = None,
+    ) -> None:
+        if type(local_paper_authorized) is not bool:
+            raise MarketCycleAgentMailboxError(
+                "MARKET_CYCLE_LOCAL_PAPER_AUTHORITY_INVALID"
+            )
         self._root = Path(root)
         self._clock = clock
+        if decision_context is not None and not callable(
+            getattr(decision_context, "context", None)
+        ):
+            raise MarketCycleAgentMailboxError(
+                "MARKET_CYCLE_DECISION_CONTEXT_PORT_INVALID"
+            )
+        if decision_context is not None and not callable(
+            getattr(decision_context, "verifies_context", None)
+        ):
+            raise MarketCycleAgentMailboxError(
+                "MARKET_CYCLE_DECISION_CONTEXT_PORT_INVALID"
+            )
+        if local_paper_authorized and decision_context is None:
+            raise MarketCycleAgentMailboxError(
+                "MARKET_CYCLE_LOCAL_PAPER_CONTEXT_REQUIRED"
+            )
+        self._decision_context = decision_context
+        self._decision_instructions = (
+            _LOCAL_PAPER_DECISION_INSTRUCTIONS
+            if local_paper_authorized
+            else _DECISION_INSTRUCTIONS
+        )
+        self._review_instructions = (
+            _LOCAL_PAPER_REVIEW_INSTRUCTIONS
+            if local_paper_authorized
+            else _REVIEW_INSTRUCTIONS
+        )
 
     @staticmethod
     def _cycle(value: str) -> str:
@@ -178,9 +227,8 @@ class LocalMarketCycleAgentMailbox:
             ) from exc
         return dict(value), raw
 
-    @classmethod
     def _request_snapshot(
-        cls, request: Mapping[str, Any], *, cycle_id: str
+        self, request: Mapping[str, Any], *, cycle_id: str
     ) -> InputSnapshot:
         if (
             set(request)
@@ -197,13 +245,18 @@ class LocalMarketCycleAgentMailbox:
             or request.get("schema_id") != _REQUEST_SCHEMA
             or request.get("schema_version") != _SCHEMA_VERSION
             or request.get("cycle_id") != cycle_id
-            or request.get("instructions") != list(_DECISION_INSTRUCTIONS)
+            or request.get("instructions") != list(self._decision_instructions)
         ):
             raise MarketCycleAgentMailboxError("MARKET_CYCLE_AGENT_REQUEST_INVALID")
         packet = request.get("packet")
+        expected_packet_fields = (
+            _AGENT_PACKET_FIELDS
+            if self._decision_context is not None
+            else _AGENT_PACKET_BASE_FIELDS
+        )
         if (
             not isinstance(packet, Mapping)
-            or frozenset(packet) != _AGENT_PACKET_FIELDS
+            or frozenset(packet) != expected_packet_fields
         ):
             raise MarketCycleAgentMailboxError("MARKET_CYCLE_AGENT_REQUEST_INVALID")
         try:
@@ -239,18 +292,19 @@ class LocalMarketCycleAgentMailbox:
             raise MarketCycleAgentMailboxError(
                 "MARKET_CYCLE_AGENT_REQUEST_INVALID"
             ) from exc
-        snapshot_ref = cls._artifact_reference(
+        snapshot_ref = self._artifact_reference(
             packet.get("input_snapshot_ref"),
             snapshot,
             artifact_type="InputSnapshot",
             artifact_id=snapshot.snapshot_id,
             error_code="MARKET_CYCLE_AGENT_REQUEST_INVALID",
         )
-        cls._validate_auxiliary_context(
+        self._validate_auxiliary_context(
             packet,
             snapshot=snapshot,
             snapshot_ref=snapshot_ref,
             error_code="MARKET_CYCLE_AGENT_REQUEST_INVALID",
+            include_paper_context=self._decision_context is not None,
         )
         if (
             snapshot.cycle_id != cycle_id
@@ -263,8 +317,8 @@ class LocalMarketCycleAgentMailbox:
             or packet["time_budget_seconds"]
             > int(
                 (
-                    cls._outcome_due_at(snapshot)
-                    - cls._timestamp(
+                    self._outcome_due_at(snapshot)
+                    - self._timestamp(
                         snapshot.sealed_at,
                         error_code="MARKET_CYCLE_AGENT_REQUEST_INVALID",
                     )
@@ -330,8 +384,7 @@ class LocalMarketCycleAgentMailbox:
     def _review_text(cls, raw: bytes) -> tuple[str, int, str]:
         return cls._verbatim_text(raw, kind="REVIEW", maximum_bytes=_MAX_REVIEW_BYTES)
 
-    @staticmethod
-    def _request_document(packet: AgentPacket) -> dict[str, Any]:
+    def _request_document(self, packet: AgentPacket) -> dict[str, Any]:
         packet_value = packet.to_dict()
         packet_bytes = canonical_bytes(packet_value)
         packet_size = len(packet_bytes)
@@ -347,7 +400,7 @@ class LocalMarketCycleAgentMailbox:
             "packet_sha256": hashlib.sha256(packet_bytes).hexdigest(),
             "packet_size_bytes": packet_size,
             "packet": packet_value,
-            "instructions": list(_DECISION_INSTRUCTIONS),
+            "instructions": list(self._decision_instructions),
         }
 
     @staticmethod
@@ -383,13 +436,14 @@ class LocalMarketCycleAgentMailbox:
             raise MarketCycleAgentMailboxError(error_code)
         return reference
 
-    @staticmethod
     def _validate_auxiliary_context(
+        self,
         packet: Mapping[str, Any],
         *,
         snapshot: InputSnapshot,
         snapshot_ref: ArtifactRef,
         error_code: str,
+        include_paper_context: bool = False,
     ) -> None:
         """Rebuild non-authoritative inputs to detect a re-signed corrupt sidecar."""
 
@@ -403,19 +457,29 @@ class LocalMarketCycleAgentMailbox:
             expected_calculations = calculate_multitimeframe_context(
                 snapshot, snapshot_ref
             ).to_dict()
+            supplied_paper_context = packet.get("paper_context")
+            paper_context_valid = (
+                True
+                if not include_paper_context
+                else self._decision_context is not None
+                and isinstance(supplied_paper_context, Mapping)
+                and self._decision_context.verifies_context(
+                    snapshot, snapshot_ref, supplied_paper_context
+                )
+            )
         except (CanonicalContractError, TypeError, ValueError) as exc:
             raise MarketCycleAgentMailboxError(error_code) from exc
         if (
             supplied_memory != expected_memory
             or packet.get("deterministic_calculations") != expected_calculations
+            or not paper_context_valid
         ):
             raise MarketCycleAgentMailboxError(error_code)
 
-    @classmethod
     def _review_request_document(
-        cls, packet: AgentReviewPacket, *, review_requested_at: str
+        self, packet: AgentReviewPacket, *, review_requested_at: str
     ) -> dict[str, Any]:
-        requested = cls._timestamp(
+        requested = self._timestamp(
             review_requested_at,
             error_code="MARKET_CYCLE_AGENT_REVIEW_REQUEST_INVALID",
         )
@@ -439,12 +503,11 @@ class LocalMarketCycleAgentMailbox:
             "packet_sha256": hashlib.sha256(packet_bytes).hexdigest(),
             "packet_size_bytes": packet_size,
             "packet": packet_value,
-            "instructions": list(_REVIEW_INSTRUCTIONS),
+            "instructions": list(self._review_instructions),
         }
 
-    @classmethod
     def _review_context(
-        cls, request: Mapping[str, Any], *, cycle_id: str
+        self, request: Mapping[str, Any], *, cycle_id: str
     ) -> tuple[BehaviorPlan, ArtifactRef, Outcome, ArtifactRef, datetime]:
         if (
             set(request)
@@ -460,7 +523,7 @@ class LocalMarketCycleAgentMailbox:
             or request.get("schema_id") != _REVIEW_REQUEST_SCHEMA
             or request.get("schema_version") != _SCHEMA_VERSION
             or request.get("cycle_id") != cycle_id
-            or request.get("instructions") != list(_REVIEW_INSTRUCTIONS)
+            or request.get("instructions") != list(self._review_instructions)
         ):
             raise MarketCycleAgentMailboxError(
                 "MARKET_CYCLE_AGENT_REVIEW_REQUEST_INVALID"
@@ -527,31 +590,31 @@ class LocalMarketCycleAgentMailbox:
             raise MarketCycleAgentMailboxError(
                 "MARKET_CYCLE_AGENT_REVIEW_REQUEST_INVALID"
             ) from exc
-        snapshot_ref = cls._artifact_reference(
+        snapshot_ref = self._artifact_reference(
             packet.get("input_snapshot_ref"),
             snapshot,
             artifact_type="InputSnapshot",
             artifact_id=snapshot.snapshot_id,
         )
-        record_ref = cls._artifact_reference(
+        record_ref = self._artifact_reference(
             packet.get("hypothesis_record_ref"),
             record,
             artifact_type="HypothesisRecord",
             artifact_id=record.record_id,
         )
-        cls._validate_auxiliary_context(
+        self._validate_auxiliary_context(
             packet,
             snapshot=snapshot,
             snapshot_ref=snapshot_ref,
             error_code="MARKET_CYCLE_AGENT_REVIEW_REQUEST_INVALID",
         )
-        plan_ref = cls._artifact_reference(
+        plan_ref = self._artifact_reference(
             packet.get("behavior_plan_ref"),
             plan,
             artifact_type="BehaviorPlan",
             artifact_id=plan.plan_id,
         )
-        outcome_ref = cls._artifact_reference(
+        outcome_ref = self._artifact_reference(
             packet.get("outcome_ref"),
             outcome,
             artifact_type="Outcome",
@@ -594,15 +657,15 @@ class LocalMarketCycleAgentMailbox:
             raise MarketCycleAgentMailboxError(
                 "MARKET_CYCLE_AGENT_REVIEW_REQUEST_INVALID"
             )
-        requested_at = cls._timestamp(
+        requested_at = self._timestamp(
             packet.get("review_requested_at"),
             error_code="MARKET_CYCLE_AGENT_REVIEW_REQUEST_INVALID",
         )
-        review_due_at = cls._timestamp(
+        review_due_at = self._timestamp(
             packet.get("review_due_at"),
             error_code="MARKET_CYCLE_AGENT_REVIEW_REQUEST_INVALID",
         )
-        outcome_sealed_at = cls._timestamp(
+        outcome_sealed_at = self._timestamp(
             outcome.sealed_at,
             error_code="MARKET_CYCLE_AGENT_REVIEW_REQUEST_INVALID",
         )

@@ -285,7 +285,7 @@ def _state_at_mark(
 
 
 def _component_complete_at(
-    account: PaperAccountVersionV1, prefix: str, available_at: str
+    account: PaperAccountVersionV1, prefix: str, economic_at: str
 ) -> bool:
     status = getattr(account, f"{prefix}_coverage_status")
     if status == "NOT_APPLICABLE":
@@ -293,7 +293,47 @@ def _component_complete_at(
     end_at = getattr(account, f"{prefix}_coverage_end_at")
     return status == "COMPLETE" and end_at is not None and _timestamp(
         end_at, field=f"account.{prefix}_coverage_end_at"
-    ) >= _timestamp(available_at, field="market.available_at")
+    ) >= _timestamp(economic_at, field="market.observed_at")
+
+
+def _state_for_current_mark(
+    history: Sequence[PaperAccountVersionV1],
+    current: PaperAccountVersionV1,
+    mark: _KnownMark,
+) -> PaperAccountVersionV1 | None:
+    """Use the last economic state at the mark plus later non-cash coverage.
+
+    Funding coverage may become provable only after the economic mark time.  A
+    later coverage-only ledger version can certify that earlier cutoff, but a
+    later order, fill, intent, market observation or carry cash event cannot be
+    backfilled into it.
+    """
+
+    base = _state_at_mark(history, mark)
+    if base is None:
+        return None
+    if base.version == current.version:
+        return current
+    later = tuple(item for item in history if item.version > base.version)
+    if not later or later[-1].version != current.version:
+        return None
+    for previous, item in zip((base, *later[:-1]), later, strict=True):
+        if (
+            item.cash_balance != previous.cash_balance
+            or item.reserved_margin != previous.reserved_margin
+            or item.realized_pnl != previous.realized_pnl
+            or item.fees_paid != previous.fees_paid
+            or item.funding_paid != previous.funding_paid
+            or item.borrow_paid != previous.borrow_paid
+            or item.positions != previous.positions
+            or item.orders != previous.orders
+            or item.applied_command_ids != previous.applied_command_ids
+            or item.last_market_observed_at != previous.last_market_observed_at
+            or item.last_market_available_at != previous.last_market_available_at
+            or item.last_market_source_sha256 != previous.last_market_source_sha256
+        ):
+            return None
+    return current
 
 
 def project_paper_valuation(
@@ -359,19 +399,19 @@ def project_paper_valuation(
             liquidation_parameter_source_ref=risk_source_ref,
         )
 
-    current_fact_at = _timestamp(account.last_fact_at, field="account.last_fact_at")
-    latest_mark_at = _timestamp(marks[-1].available_at, field="market.available_at")
-    if latest_mark_at < current_fact_at:
+    current = marks[-1]
+    valuation_account = _state_for_current_mark(history, account, current)
+    if valuation_account is None:
         return PaperValuationProjectionV1(
             account_id=account.account_id,
             account_version=account.version,
             account_mode=account.account_mode,
             symbol=account.permitted_symbol,
             status="UNKNOWN_MARK_PREDATES_CURRENT_ACCOUNT_VERSION",
-            observed_at=marks[-1].observed_at,
-            available_at=marks[-1].available_at,
-            source_sha256=marks[-1].source_sha256,
-            mark=canonical_decimal(marks[-1].mark),
+            observed_at=current.observed_at,
+            available_at=current.available_at,
+            source_sha256=current.source_sha256,
+            mark=canonical_decimal(current.mark),
             unrealized_pnl=None,
             equity_before_unknown_costs=None,
             carry_coverage_status=carry_coverage_status,
@@ -401,10 +441,9 @@ def project_paper_valuation(
             continue
         _, equity, _ = _equity_at(historical, item.mark)
         equities.append(equity)
-    current = marks[-1]
-    unrealized, equity, gross = _equity_at(account, current.mark)
+    unrealized, equity, gross = _equity_at(valuation_account, current.mark)
     carry_is_complete = all(
-        _component_complete_at(account, prefix, current.available_at)
+        _component_complete_at(valuation_account, prefix, current.observed_at)
         for prefix in ("funding", "borrow")
     )
     complete = equity if carry_is_complete else None

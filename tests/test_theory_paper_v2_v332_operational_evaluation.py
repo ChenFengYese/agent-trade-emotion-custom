@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta
 import hashlib
 from pathlib import Path
@@ -7,9 +8,13 @@ import tempfile
 import unittest
 
 from tests.test_theory_paper_v2_v332_hype_data import _json, _seal_core
+from tests.test_theory_paper_v2_v332_experiment_runtime import (
+    _V332_PACKAGE,
+    _policy as _experiment_policy,
+)
 from tests.test_theory_paper_v2_v332_offline_e2e import (
     _TypedMissingOutcome,
-    _build_offline_runtime,
+    _FixedRuntimeClock,
     _deliver_and_complete_decision,
     _deliver_and_complete_review,
     _v332_request,
@@ -33,16 +38,24 @@ from trade_system.theory_paper_v2.domain.market_cycle.evidence import (
     V332_EVIDENCE_POLICY_ID,
 )
 from trade_system.theory_paper_v2.domain.market_cycle.theory import (
+    V332_THEORY_IDENTITY,
     V332_THEORY_REVISION,
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.operational_evaluation import (
     evaluate_completed_cycle_operationally,
+)
+from trade_system.theory_paper_v2.infrastructure.market_cycle.runtime import (
+    build_market_cycle_runtime,
+    initialize_v332_run,
 )
 from trade_system.theory_paper_v2.infrastructure.market_data.okx_transport import (
     MARK_PRICE_PATH,
     MAX_PUBLIC_RESPONSE_BYTES,
     PUBLIC_ROUTE_POLICY_ID,
     build_public_get_request,
+)
+from trade_system.theory_paper_v2.infrastructure.market_data.raw_capture import (
+    FileRawCaptureStore,
 )
 
 
@@ -55,6 +68,28 @@ def _policy() -> EvidencePolicy:
         policy_id=V332_EVIDENCE_POLICY_ID,
         theory_revision=V332_THEORY_REVISION,
     )
+
+
+def _build_operational_runtime(root: Path):  # noqa: ANN202
+    policy = replace(
+        _experiment_policy(root.name),
+        capability_ids=("OPERATIONAL_EVALUATION",),
+        local_paper_authorized=False,
+        paper_account=None,
+    )
+    initialize_v332_run(
+        root,
+        theory_package=_V332_PACKAGE,
+        experiment_policy=policy,
+    )
+    clock = _FixedRuntimeClock()
+    runtime = build_market_cycle_runtime(
+        runtime_root=root,
+        theory_package=_V332_PACKAGE,
+        expected_theory_identity=V332_THEORY_IDENTITY,
+        clock=clock,
+    )
+    return runtime, FileRawCaptureStore(root), clock
 
 
 def _seal_observed_outcome(
@@ -126,7 +161,7 @@ class V332OperationalEvaluationTests(unittest.TestCase):
     def _completed_fixture(
         self, root: Path, *, outcome_mode: str
     ) -> tuple[object, str]:
-        runtime, raw_store, clock = _build_offline_runtime(root)
+        runtime, raw_store, clock = _build_operational_runtime(root)
         cycle_id = f"v332-operational-{outcome_mode.lower()}"
         runtime.service.create(_v332_request(cycle_id))
         _seal_core(raw_store, cycle_id=cycle_id)

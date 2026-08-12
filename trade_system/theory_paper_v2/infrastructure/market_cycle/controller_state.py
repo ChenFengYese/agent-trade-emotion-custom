@@ -22,8 +22,17 @@ from ...domain.contracts.canonical import (
     canonical_bytes,
     loads_json_strict,
 )
+from ...domain.market_cycle.attention import (
+    AttentionContractError,
+    AttentionRequest,
+)
+from ...domain.market_cycle.paper import (
+    PaperContractError,
+    PaperExecutionIntentV1,
+)
 from ...v32_durable_json import (
     atomic_replace_json,
+    ensure_directory_tree,
     exclusive_lock_file,
     write_once_json,
 )
@@ -76,6 +85,18 @@ _WORKERS = {
         "completion_field": "delivered_at",
         "expiry_reason": "CONTROLLER_DECISION_DEADLINE_EXPIRED",
     },
+    "paper-action-v1": {
+        "task_kind": "PAPER_ACTION",
+        "contract": "V332_AGENT_PAPER_ACTION_READABLE_V1",
+        "stage": "PLAN_SEALED",
+        "request_name": "attention-decision-request.json",
+        "request_schema": "agent-trade-emotion.attention-decision-request",
+        "request_role": "sealed_attention_decision_request",
+        "output_name": "result.json",
+        "output_schema": "agent_trade_emotion_v331_worker_result",
+        "completion_field": "completed_at",
+        "expiry_reason": "CONTROLLER_PAPER_ACTION_DEADLINE_EXPIRED",
+    },
     "review-v1": {
         "task_kind": "REVIEW",
         "contract": "V331_AGENT_FIRST_REVIEW_READABLE_V1",
@@ -92,6 +113,39 @@ _WORKERS = {
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _IDENTITY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/+\-]{0,511}$")
 _SAFE_CYCLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+\-]{0,255}$")
+_RUN_BINDING_SCHEMA_ID = "agent_trade_emotion_v331_cycle_run_binding"
+_RUN_BINDING_SCHEMA_VERSION = "1.0.0"
+_RUN_BINDING_FIELDS = frozenset(
+    {
+        "schema_id",
+        "schema_version",
+        "cycle_id",
+        "run_manifest_identity_sha256",
+        "run_id",
+        "theory_manifest_sha256",
+        "implementation_sha256",
+        "contract_identity",
+        "market_contract_identity",
+        "experiment_identity",
+    }
+)
+_PAPER_ACTION_INPUTS = (
+    (
+        "sealed_attention_decision_request",
+        "attention-decision-request.json",
+        "agent-trade-emotion.attention-decision-request",
+    ),
+    (
+        "sealed_paper_execution_intent_request",
+        "paper-execution-intent-request.json",
+        "agent-trade-emotion.paper-execution-intent-request",
+    ),
+)
+_PAPER_ACTION_OUTPUTS = (
+    "attention-decision.json",
+    "paper-execution-intent.json",
+)
+_TASK_RECEIPT_NAME = "controller-task-receipt.json"
 
 
 class ControllerStateError(RuntimeError):
@@ -108,6 +162,17 @@ def _sha256(value: Any, *, code: str) -> str:
     if type(value) is not str or _SHA256_RE.fullmatch(value) is None:
         raise ControllerStateError(code)
     return value
+
+
+def _experiment_contract_sha256(identity: str) -> str:
+    """Normalize policy digests while keeping named legacy runs deterministic."""
+
+    if _SHA256_RE.fullmatch(identity):
+        return identity
+    suffix = identity.rsplit("@", 1)
+    if len(suffix) == 2 and _SHA256_RE.fullmatch(suffix[1]):
+        return suffix[1]
+    return hashlib.sha256(identity.encode("utf-8", errors="strict")).hexdigest()
 
 
 def _timestamp(value: Any, *, code: str) -> datetime:
@@ -332,6 +397,11 @@ class FileControllerState:
     def _now(self) -> tuple[str, datetime]:
         value = self._clock()
         return value, _timestamp(value, code="CONTROLLER_CLOCK_INVALID")
+
+    def trusted_now(self) -> str:
+        """Expose only the controller's trusted wall clock, never caller time."""
+
+        return self._now()[0]
 
     @staticmethod
     def _dispatch_key(cycle_id: str, worker_id: str) -> str:
@@ -728,6 +798,376 @@ class FileControllerState:
             raise ControllerStateError("CONTROLLER_WORKER_REQUEST_INVALID")
         return path.resolve(strict=True), raw, request, packet
 
+    def _read_paper_action_requests(
+        self, cycle_id: str
+    ) -> dict[str, Any]:
+        """Read the two create-once post-plan requests as one task input set."""
+
+        refs: list[dict[str, str]] = []
+        documents: dict[str, Mapping[str, Any]] = {}
+        raws: dict[str, bytes] = {}
+        paths: dict[str, Path] = {}
+        issued: list[datetime] = []
+        valid_until: list[datetime] = []
+        for role, name, schema_id in _PAPER_ACTION_INPUTS:
+            path = self._transport_path(cycle_id, name)
+            raw = _read_regular(
+                path,
+                maximum=_MAX_REQUEST_BYTES,
+                code="CONTROLLER_PAPER_ACTION_REQUEST_INVALID",
+            )
+            try:
+                document = loads_json_strict(raw)
+            except CanonicalContractError as exc:
+                raise ControllerStateError(
+                    "CONTROLLER_PAPER_ACTION_REQUEST_INVALID"
+                ) from exc
+            if (
+                canonical_bytes(document) + b"\n" != raw
+                or document.get("schema_id") != schema_id
+                or document.get("schema_version") != "1.0.0"
+                or document.get("cycle_id") != cycle_id
+            ):
+                raise ControllerStateError(
+                    "CONTROLLER_PAPER_ACTION_REQUEST_INVALID"
+                )
+            issued_at = _timestamp(
+                document.get("issued_at"),
+                code="CONTROLLER_PAPER_ACTION_REQUEST_INVALID",
+            )
+            deadline = _timestamp(
+                document.get("valid_until"),
+                code="CONTROLLER_PAPER_ACTION_REQUEST_INVALID",
+            )
+            if deadline <= issued_at:
+                raise ControllerStateError(
+                    "CONTROLLER_PAPER_ACTION_REQUEST_INVALID"
+                )
+            resolved = path.resolve(strict=True)
+            refs.append(
+                {
+                    "role": role,
+                    "path": str(resolved),
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    "available_at": str(document["issued_at"]),
+                }
+            )
+            documents[role] = document
+            raws[role] = raw
+            paths[role] = resolved
+            issued.append(issued_at)
+            valid_until.append(deadline)
+
+        attention = documents["sealed_attention_decision_request"]
+        intent = documents["sealed_paper_execution_intent_request"]
+        shared_fields = (
+            "logical_agent_id",
+            "agent_generation",
+            "account_id",
+            "expected_account_version",
+            "ledger_head_record_sha256",
+            "paper_context_sha256",
+            "decision_request_sha256",
+            "agent_request_document_sha256",
+        )
+        if (
+            any(attention.get(field) != intent.get(field) for field in shared_fields)
+            or attention.get("agent_decision_sha256")
+            != intent.get("decision_sha256")
+            or attention.get("output_relative_path")
+            != "transport/attention-decision.json"
+            or intent.get("output_relative_path")
+            != "transport/paper-execution-intent.json"
+            or not isinstance(intent.get("physical_task_id"), str)
+            or not intent.get("physical_task_id")
+        ):
+            raise ControllerStateError(
+                "CONTROLLER_PAPER_ACTION_REQUEST_BINDING_INVALID"
+            )
+        combined_sha = hashlib.sha256(
+            canonical_bytes(
+                {
+                    "attention_request_sha256": refs[0]["sha256"],
+                    "execution_intent_request_sha256": refs[1]["sha256"],
+                }
+            )
+        ).hexdigest()
+        return {
+            "refs": refs,
+            "documents": documents,
+            "raws": raws,
+            "paths": paths,
+            "not_before": max(issued),
+            "valid_until": min(valid_until),
+            "primary_path": paths["sealed_attention_decision_request"],
+            "primary_raw": raws["sealed_attention_decision_request"],
+            "combined_sha256": combined_sha,
+            "physical_task_id": intent["physical_task_id"],
+        }
+
+    def _paper_action_write_boundary(
+        self, cycle_id: str, worker_root: Path
+    ) -> dict[str, Any]:
+        transport = self._transport_path(
+            cycle_id, "attention-decision.json"
+        ).parent
+        events_path = (worker_root / "events.jsonl").resolve()
+        result_path = (worker_root / "result.json").resolve()
+        attention_path = (transport / "attention-decision.json").resolve()
+        intent_path = (transport / "paper-execution-intent.json").resolve()
+        allowed = [
+            str(events_path),
+            str(result_path),
+            str(attention_path),
+            str(intent_path),
+        ]
+        return {
+            "worker_root": str(worker_root.resolve(strict=True)),
+            "events_path": str(events_path),
+            "result_path": str(result_path),
+            "attention_decision_path": str(attention_path),
+            "paper_execution_intent_path": str(intent_path),
+            "worker_may_write_only": allowed,
+        }
+
+    def _read_run_binding(self, cycle_id: str) -> Mapping[str, Any]:
+        """Read the controller-owned cycle/run binding used to author tasks."""
+
+        path = self._transport_path(cycle_id, "run-binding.json")
+        raw = _read_regular(
+            path,
+            maximum=64 * 1024,
+            code="CONTROLLER_RUN_BINDING_INVALID",
+        )
+        try:
+            value = loads_json_strict(raw)
+        except CanonicalContractError as exc:
+            raise ControllerStateError("CONTROLLER_RUN_BINDING_INVALID") from exc
+        expected = {
+            "schema_id": _RUN_BINDING_SCHEMA_ID,
+            "schema_version": _RUN_BINDING_SCHEMA_VERSION,
+            "cycle_id": cycle_id,
+            "run_manifest_identity_sha256": self._identity[
+                "run_manifest_identity_sha256"
+            ],
+            "run_id": self._identity["run_id"],
+            "theory_manifest_sha256": self._identity["theory_manifest_sha256"],
+            "implementation_sha256": self._identity["implementation_sha256"],
+            "contract_identity": self._identity["contract_identity"],
+            "market_contract_identity": self._identity[
+                "market_contract_identity"
+            ],
+            "experiment_identity": self._identity["experiment_identity"],
+        }
+        if (
+            not isinstance(value, Mapping)
+            or frozenset(value) != _RUN_BINDING_FIELDS
+            or canonical_bytes(value) + b"\n" != raw
+            or dict(value) != expected
+        ):
+            raise ControllerStateError("CONTROLLER_RUN_BINDING_INVALID")
+        return value
+
+    def materialize_worker_task(self, cycle_id: str, worker_id: str) -> Path:
+        """Create the sole production Worker task from sealed controller facts.
+
+        The caller supplies only the cycle and Worker kind.  Run identity,
+        request digest, timing and the write boundary are derived from the
+        create-once run binding and sealed request.  The controller clock only
+        proves that a first materialization is still inside that frozen window.
+        """
+
+        cycle_id = _safe_cycle(cycle_id)
+        worker_id, spec = _worker(worker_id)
+        self._read_run_binding(cycle_id)
+        paper_action = (
+            self._read_paper_action_requests(cycle_id)
+            if worker_id == "paper-action-v1"
+            else None
+        )
+        if paper_action is None:
+            request_path, request_raw, request, packet = self._read_request(
+                cycle_id, spec
+            )
+        else:
+            request_path = paper_action["primary_path"]
+            request_raw = paper_action["primary_raw"]
+            request = {}
+            packet = {}
+        worker_root = self._agents_root / f"{cycle_id}--{worker_id}"
+        task_path = worker_root / "task.json"
+        try:
+            task_path.lstat()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise ControllerStateError(
+                "CONTROLLER_WORKER_TASK_MATERIALIZATION_FAILED"
+            ) from exc
+        else:
+            self._validate_task(cycle_id, worker_id, task_path)
+            return task_path.absolute()
+
+        _, now = self._now()
+
+        budget = packet.get("time_budget_seconds")
+        if worker_id == "paper-action-v1":
+            assert paper_action is not None
+            not_before = paper_action["not_before"]
+            request_deadline = paper_action["valid_until"]
+            if now < not_before or now >= request_deadline:
+                raise ControllerStateError("CONTROLLER_WORKER_DEADLINE_EXPIRED")
+            budget = int((request_deadline - now).total_seconds())
+            if budget <= 0 or budget > 86_400:
+                raise ControllerStateError("CONTROLLER_WORKER_DEADLINE_EXPIRED")
+            not_before_text = not_before.isoformat()
+            created_at_text = now.isoformat()
+            deadline_text = (now + timedelta(seconds=budget)).isoformat()
+        elif type(budget) is not int or budget <= 0 or budget > 86_400:
+            raise ControllerStateError("CONTROLLER_WORKER_REQUEST_INVALID")
+        elif worker_id == "review-v1":
+            not_before_text = packet.get("review_requested_at")
+            request_deadline_text = packet.get("review_due_at")
+            not_before = _timestamp(
+                not_before_text, code="CONTROLLER_WORKER_REQUEST_INVALID"
+            )
+            request_deadline = _timestamp(
+                request_deadline_text, code="CONTROLLER_WORKER_REQUEST_INVALID"
+            )
+            if now < not_before or now >= request_deadline:
+                raise ControllerStateError("CONTROLLER_WORKER_DEADLINE_EXPIRED")
+            created_at_text = now.isoformat()
+            candidate_deadline = min(
+                now + timedelta(seconds=budget), request_deadline
+            )
+            budget = int((candidate_deadline - now).total_seconds())
+            if budget <= 0:
+                raise ControllerStateError("CONTROLLER_WORKER_DEADLINE_EXPIRED")
+            deadline_text = (now + timedelta(seconds=budget)).isoformat()
+        else:
+            snapshot = packet.get("input_snapshot")
+            if not isinstance(snapshot, Mapping):
+                raise ControllerStateError("CONTROLLER_WORKER_REQUEST_INVALID")
+            not_before_text = snapshot.get("sealed_at")
+            not_before = _timestamp(
+                not_before_text, code="CONTROLLER_WORKER_REQUEST_INVALID"
+            )
+            if now < not_before:
+                raise ControllerStateError("CONTROLLER_WORKER_REQUEST_NOT_AVAILABLE")
+            hard_stop = (
+                budget
+                if worker_id == "decision-v1"
+                else min(1800, budget)
+            )
+            candidate_deadline = min(
+                now + timedelta(seconds=hard_stop),
+                _timestamp(
+                    packet.get("decision_deadline_at"),
+                    code="CONTROLLER_WORKER_REQUEST_INVALID",
+                ),
+            )
+            if now >= candidate_deadline:
+                raise ControllerStateError("CONTROLLER_WORKER_DEADLINE_EXPIRED")
+            budget = int((candidate_deadline - now).total_seconds())
+            if budget <= 0:
+                raise ControllerStateError("CONTROLLER_WORKER_DEADLINE_EXPIRED")
+            deadline_text = (now + timedelta(seconds=budget)).isoformat()
+            created_at_text = now.isoformat()
+
+        ensure_directory_tree(worker_root)
+        experiment_identity = self._identity["experiment_identity"]
+        experiment_contract_sha256 = _experiment_contract_sha256(
+            experiment_identity
+        )
+        task = {
+            "schema_id": "agent_trade_emotion_v331_worker_task",
+            "schema_version": "1.0.0",
+            "worker_contract_identity": spec["contract"],
+            "run_id": self._identity["run_id"],
+            "cycle_id": cycle_id,
+            "worker_id": worker_id,
+            "task_kind": spec["task_kind"],
+            "stage": spec["stage"],
+            "identities": {
+                "agent_contract_identity": self._identity["contract_identity"],
+                "implementation_sha256": self._identity[
+                    "implementation_sha256"
+                ],
+                "run_manifest_sha256": self._identity[
+                    "initial_open_run_manifest_sha256"
+                ],
+                "theory_manifest_sha256": self._identity[
+                    "theory_manifest_sha256"
+                ],
+                "experiment_contract_sha256": experiment_contract_sha256,
+            },
+            "experiment_identity": experiment_identity,
+            "timing": {
+                "created_at": created_at_text,
+                "not_before_at": str(not_before_text),
+                "frozen_deadline_at": str(deadline_text),
+                "hard_stop_seconds": budget,
+            },
+            "input_refs": (
+                list(paper_action["refs"])
+                if paper_action is not None
+                else [
+                {
+                    "role": spec["request_role"],
+                    "path": str(request_path),
+                    "sha256": hashlib.sha256(request_raw).hexdigest(),
+                    "available_at": str(not_before_text),
+                }
+                ]
+            ),
+            "write_boundary": (
+                self._paper_action_write_boundary(cycle_id, worker_root)
+                if paper_action is not None
+                else {
+                "worker_root": str(worker_root.resolve(strict=True)),
+                "events_path": str((worker_root / "events.jsonl").resolve()),
+                "result_path": str((worker_root / "result.json").resolve()),
+                "worker_may_write_only": ["events.jsonl", "result.json"],
+                }
+            ),
+        }
+        try:
+            task_result = write_once_json(task_path, task)
+        except (OSError, CanonicalContractError) as exc:
+            raise ControllerStateError(
+                "CONTROLLER_WORKER_TASK_MATERIALIZATION_FAILED"
+            ) from exc
+        if task_result != "CREATED":
+            raise ControllerStateError(
+                "CONTROLLER_WORKER_TASK_PREEXISTED_WITHOUT_RECEIPT"
+            )
+        task_raw = _read_regular(
+            task_path,
+            maximum=_MAX_TASK_BYTES,
+            code="CONTROLLER_WORKER_TASK_INVALID",
+        )
+        receipt = {
+            "schema_id": "agent-trade-emotion.controller-worker-task-receipt",
+            "schema_version": "1.0.0",
+            "run_id": self._identity["run_id"],
+            "cycle_id": cycle_id,
+            "worker_id": worker_id,
+            "task_sha256": hashlib.sha256(task_raw).hexdigest(),
+            "materialized_at": created_at_text,
+            "implementation_sha256": self._identity["implementation_sha256"],
+        }
+        try:
+            write_once_json(worker_root / _TASK_RECEIPT_NAME, receipt)
+        except (OSError, CanonicalContractError) as exc:
+            raise ControllerStateError(
+                "CONTROLLER_WORKER_TASK_RECEIPT_FAILED"
+            ) from exc
+        # Re-read through the normal admission path. A task is admissible only
+        # with the exact controller-owned receipt; an injected task without it
+        # is never adopted on a later call.
+        self._validate_task(cycle_id, worker_id, task_path)
+        return task_path.absolute()
+
     def _validate_task(
         self, cycle_id: str, worker_id: str, task_path: Path | str
     ) -> dict[str, Any]:
@@ -742,7 +1182,8 @@ class FileControllerState:
             "experiment_identity", "timing", "input_refs", "write_boundary",
         }
         if (
-            not required.issubset(task)
+            frozenset(task) != required
+            or canonical_bytes(task) + b"\n" != raw
             or task.get("schema_id") != "agent_trade_emotion_v331_worker_task"
             or task.get("schema_version") != "1.0.0"
             or task.get("worker_contract_identity") != spec["contract"]
@@ -754,6 +1195,9 @@ class FileControllerState:
             or task.get("experiment_identity") != self._identity["experiment_identity"]
         ):
             raise ControllerStateError("CONTROLLER_WORKER_TASK_BINDING_INVALID")
+        self._validate_task_receipt(
+            cycle_id, worker_id, path, raw, task
+        )
         identities = task.get("identities")
         expected = {
             "agent_contract_identity": self._identity["contract_identity"],
@@ -761,16 +1205,22 @@ class FileControllerState:
             "run_manifest_sha256": self._identity["initial_open_run_manifest_sha256"],
             "theory_manifest_sha256": self._identity["theory_manifest_sha256"],
         }
-        if not isinstance(identities, Mapping) or any(
+        if (
+            not isinstance(identities, Mapping)
+            or frozenset(identities)
+            != frozenset((*expected, "experiment_contract_sha256"))
+            or any(
             identities.get(key) != value for key, value in expected.items()
+            )
         ):
             raise ControllerStateError("CONTROLLER_WORKER_TASK_IDENTITY_INVALID")
         experiment_contract = _sha256(
             identities.get("experiment_contract_sha256"),
             code="CONTROLLER_WORKER_TASK_IDENTITY_INVALID",
         )
-        suffix = self._identity["experiment_identity"].rsplit("@", 1)
-        if len(suffix) == 2 and _SHA256_RE.fullmatch(suffix[1]) and suffix[1] != experiment_contract:
+        if experiment_contract != _experiment_contract_sha256(
+            self._identity["experiment_identity"]
+        ):
             raise ControllerStateError("CONTROLLER_WORKER_TASK_IDENTITY_INVALID")
 
         timing = task.get("timing")
@@ -788,37 +1238,102 @@ class FileControllerState:
             or created >= deadline
         ):
             raise ControllerStateError("CONTROLLER_WORKER_TASK_TIMING_INVALID")
-        request_path, request_raw, request, packet = self._read_request(cycle_id, spec)
-        if worker_id == "decision-v1":
+        paper_action = (
+            self._read_paper_action_requests(cycle_id)
+            if worker_id == "paper-action-v1"
+            else None
+        )
+        if paper_action is None:
+            request_path, request_raw, request, packet = self._read_request(
+                cycle_id, spec
+            )
+        else:
+            request_path = paper_action["primary_path"]
+            request_raw = paper_action["primary_raw"]
+            request = {}
+            packet = {}
+        if worker_id == "paper-action-v1":
+            assert paper_action is not None
+            if (
+                not_before != paper_action["not_before"]
+                or deadline != created + timedelta(seconds=hard_stop)
+                or deadline > paper_action["valid_until"]
+            ):
+                raise ControllerStateError(
+                    "CONTROLLER_WORKER_TASK_TIMING_INVALID"
+                )
+        elif worker_id == "decision-v1":
             if (
                 deadline != created + timedelta(seconds=hard_stop)
-                or packet.get("time_budget_seconds") != hard_stop
+                or type(packet.get("time_budget_seconds")) is not int
+                or hard_stop > packet.get("time_budget_seconds")
                 or deadline > _timestamp(packet.get("decision_deadline_at"), code="CONTROLLER_WORKER_REQUEST_INVALID")
             ):
                 raise ControllerStateError("CONTROLLER_WORKER_TASK_TIMING_INVALID")
         elif worker_id == "review-v1":
             if (
-                hard_stop != packet.get("time_budget_seconds")
-                or timing.get("frozen_deadline_at") != packet.get("review_due_at")
+                type(packet.get("time_budget_seconds")) is not int
+                or hard_stop > packet.get("time_budget_seconds")
+                or deadline != created + timedelta(seconds=hard_stop)
+                or deadline > _timestamp(
+                    packet.get("review_due_at"),
+                    code="CONTROLLER_WORKER_REQUEST_INVALID",
+                )
             ):
                 raise ControllerStateError("CONTROLLER_WORKER_TASK_TIMING_INVALID")
-        elif hard_stop != 1800 or deadline != created + timedelta(seconds=hard_stop):
-            raise ControllerStateError("CONTROLLER_WORKER_TASK_TIMING_INVALID")
+        else:
+            decision_deadline = _timestamp(
+                packet.get("decision_deadline_at"),
+                code="CONTROLLER_WORKER_REQUEST_INVALID",
+            )
+            legacy_v331 = (
+                self._identity["contract_identity"]
+                == "V331_AGENT_FIRST_VERBATIM_DECISION_REVIEW_V1"
+            )
+            if legacy_v331:
+                # Preserve the frozen V3.3.1 task envelope, where the 1,800s
+                # worker hard-stop could be capped by an earlier request
+                # deadline without rewriting the declared hard-stop field.
+                invalid_daily_timing = hard_stop != 1800 or deadline > decision_deadline
+            else:
+                invalid_daily_timing = (
+                    type(packet.get("time_budget_seconds")) is not int
+                    or hard_stop > 1800
+                    or hard_stop > packet.get("time_budget_seconds")
+                    or deadline != created + timedelta(seconds=hard_stop)
+                    or deadline > decision_deadline
+                )
+            if invalid_daily_timing:
+                raise ControllerStateError("CONTROLLER_WORKER_TASK_TIMING_INVALID")
 
         refs = task.get("input_refs")
         if not isinstance(refs, list):
             raise ControllerStateError("CONTROLLER_WORKER_TASK_INPUT_REF_INVALID")
-        matches = [
-            item for item in refs
-            if isinstance(item, Mapping) and item.get("role") == spec["request_role"]
-        ]
-        if (
-            len(matches) != 1
-            or matches[0].get("path") != str(request_path)
-            or matches[0].get("sha256") != hashlib.sha256(request_raw).hexdigest()
-            or _timestamp(matches[0].get("available_at"), code="CONTROLLER_WORKER_TASK_INPUT_REF_INVALID") > created
-        ):
-            raise ControllerStateError("CONTROLLER_WORKER_TASK_INPUT_REF_INVALID")
+        if paper_action is not None:
+            if refs != paper_action["refs"]:
+                raise ControllerStateError(
+                    "CONTROLLER_WORKER_TASK_INPUT_REF_INVALID"
+                )
+        else:
+            matches = [
+                item for item in refs
+                if isinstance(item, Mapping)
+                and item.get("role") == spec["request_role"]
+            ]
+            if (
+                len(matches) != 1
+                or matches[0].get("path") != str(request_path)
+                or matches[0].get("sha256")
+                != hashlib.sha256(request_raw).hexdigest()
+                or _timestamp(
+                    matches[0].get("available_at"),
+                    code="CONTROLLER_WORKER_TASK_INPUT_REF_INVALID",
+                )
+                > created
+            ):
+                raise ControllerStateError(
+                    "CONTROLLER_WORKER_TASK_INPUT_REF_INVALID"
+                )
         for item in refs:
             if not isinstance(item, Mapping):
                 raise ControllerStateError("CONTROLLER_WORKER_TASK_INPUT_REF_INVALID")
@@ -832,15 +1347,27 @@ class FileControllerState:
         boundary = task.get("write_boundary")
         worker_root = path.parent.resolve(strict=True)
         result_path = worker_root / "result.json"
-        if (
+        if paper_action is not None:
+            expected_boundary = self._paper_action_write_boundary(
+                cycle_id, worker_root
+            )
+            if boundary != expected_boundary:
+                raise ControllerStateError(
+                    "CONTROLLER_WORKER_TASK_WRITE_BOUNDARY_INVALID"
+                )
+        elif (
             not isinstance(boundary, Mapping)
-            or frozenset(boundary) != {"worker_root", "events_path", "result_path", "worker_may_write_only"}
+            or frozenset(boundary)
+            != {"worker_root", "events_path", "result_path", "worker_may_write_only"}
             or boundary.get("worker_root") != str(worker_root)
             or boundary.get("events_path") != str(worker_root / "events.jsonl")
             or boundary.get("result_path") != str(result_path)
-            or boundary.get("worker_may_write_only") != ["events.jsonl", "result.json"]
+            or boundary.get("worker_may_write_only")
+            != ["events.jsonl", "result.json"]
         ):
-            raise ControllerStateError("CONTROLLER_WORKER_TASK_WRITE_BOUNDARY_INVALID")
+            raise ControllerStateError(
+                "CONTROLLER_WORKER_TASK_WRITE_BOUNDARY_INVALID"
+            )
         return {
             "dispatch_key": self._dispatch_key(cycle_id, worker_id),
             "cycle_id": cycle_id,
@@ -851,10 +1378,58 @@ class FileControllerState:
             "task_sha256": hashlib.sha256(raw).hexdigest(),
             "request_path": str(request_path),
             "request_sha256": hashlib.sha256(request_raw).hexdigest(),
-            "request_packet_sha256": request["packet_sha256"],
+            "request_packet_sha256": (
+                paper_action["combined_sha256"]
+                if paper_action is not None
+                else request["packet_sha256"]
+            ),
             "result_path": str(result_path),
             "hard_stop_at": str(timing["frozen_deadline_at"]),
         }
+
+    def _validate_task_receipt(
+        self,
+        cycle_id: str,
+        worker_id: str,
+        task_path: Path,
+        task_raw: bytes,
+        task: Mapping[str, Any],
+    ) -> None:
+        # V3.3.1's frozen controller contract predates controller-owned task
+        # materialization and must remain byte/behavior compatible for its
+        # isolated runs.  V3.3.2 is the first contract that requires this
+        # anti-injection receipt on every production task.
+        if (
+            self._identity["contract_identity"]
+            == "V331_AGENT_FIRST_VERBATIM_DECISION_REVIEW_V1"
+        ):
+            return
+        receipt_path = task_path.parent / _TASK_RECEIPT_NAME
+        receipt_raw = _read_regular(
+            receipt_path,
+            maximum=64 * 1024,
+            code="CONTROLLER_WORKER_TASK_RECEIPT_MISSING_OR_INVALID",
+        )
+        try:
+            receipt = loads_json_strict(receipt_raw)
+        except CanonicalContractError as exc:
+            raise ControllerStateError(
+                "CONTROLLER_WORKER_TASK_RECEIPT_MISSING_OR_INVALID"
+            ) from exc
+        expected = {
+            "schema_id": "agent-trade-emotion.controller-worker-task-receipt",
+            "schema_version": "1.0.0",
+            "run_id": self._identity["run_id"],
+            "cycle_id": cycle_id,
+            "worker_id": worker_id,
+            "task_sha256": hashlib.sha256(task_raw).hexdigest(),
+            "materialized_at": task.get("timing", {}).get("created_at"),
+            "implementation_sha256": self._identity["implementation_sha256"],
+        }
+        if canonical_bytes(receipt) + b"\n" != receipt_raw or receipt != expected:
+            raise ControllerStateError(
+                "CONTROLLER_WORKER_TASK_RECEIPT_MISSING_OR_INVALID"
+            )
 
     @staticmethod
     def _verify_inputs(record: Mapping[str, Any]) -> None:
@@ -865,6 +1440,26 @@ class FileControllerState:
             or hashlib.sha256(request_raw).hexdigest() != record.get("request_sha256")
         ):
             raise ControllerStateError("CONTROLLER_WORKER_DISPATCH_INPUT_DRIFT")
+        task = _load_relaxed_object(
+            task_raw, code="CONTROLLER_WORKER_TASK_INVALID"
+        )
+        refs = task.get("input_refs")
+        if not isinstance(refs, list):
+            raise ControllerStateError("CONTROLLER_WORKER_DISPATCH_INPUT_DRIFT")
+        for ref in refs:
+            if not isinstance(ref, Mapping):
+                raise ControllerStateError(
+                    "CONTROLLER_WORKER_DISPATCH_INPUT_DRIFT"
+                )
+            raw = _read_regular(
+                Path(str(ref.get("path"))),
+                maximum=_MAX_REQUEST_BYTES,
+                code="CONTROLLER_WORKER_DISPATCH_INPUT_DRIFT",
+            )
+            if hashlib.sha256(raw).hexdigest() != ref.get("sha256"):
+                raise ControllerStateError(
+                    "CONTROLLER_WORKER_DISPATCH_INPUT_DRIFT"
+                )
 
     def _record(self, state: Mapping[str, Any], cycle_id: str, worker_id: str) -> dict[str, Any]:
         key = self._dispatch_key(_safe_cycle(cycle_id), _worker(worker_id)[0])
@@ -1074,6 +1669,13 @@ class FileControllerState:
                 hashlib.sha256(result_raw).hexdigest(),
                 result_completed_at,
             )
+        if record["worker_id"] == "paper-action-v1":
+            self._validate_paper_action_outputs(record)
+            return (
+                result_raw,
+                hashlib.sha256(result_raw).hexdigest(),
+                result_completed_at,
+            )
         output = self._output(record)
         raw, _, _ = output
         try:
@@ -1088,6 +1690,145 @@ class FileControllerState:
         if result.get("body_markdown") != delivery.get(text_field):
             raise ControllerStateError("CONTROLLER_WORKER_RESULT_DELIVERY_MISMATCH")
         return output
+
+    def _validate_paper_action_outputs(
+        self, record: Mapping[str, Any]
+    ) -> None:
+        cycle_id = str(record["cycle_id"])
+        requests = self._read_paper_action_requests(cycle_id)
+        attention_request = requests["documents"][
+            "sealed_attention_decision_request"
+        ]
+        intent_request = requests["documents"][
+            "sealed_paper_execution_intent_request"
+        ]
+        attention_path = self._transport_path(
+            cycle_id, "attention-decision.json"
+        )
+        intent_path = self._transport_path(
+            cycle_id, "paper-execution-intent.json"
+        )
+        attention_raw = _read_regular(
+            attention_path,
+            maximum=_MAX_OUTPUT_BYTES,
+            code="CONTROLLER_PAPER_ACTION_OUTPUT_INVALID",
+        )
+        intent_raw = _read_regular(
+            intent_path,
+            maximum=_MAX_OUTPUT_BYTES,
+            code="CONTROLLER_PAPER_ACTION_OUTPUT_INVALID",
+        )
+        try:
+            attention_document = loads_json_strict(attention_raw)
+            intent_document = loads_json_strict(intent_raw)
+            attention = AttentionRequest.from_dict(attention_document)
+            intent = PaperExecutionIntentV1.from_dict(intent_document)
+        except (
+            CanonicalContractError,
+            AttentionContractError,
+            PaperContractError,
+            TypeError,
+        ) as exc:
+            raise ControllerStateError(
+                "CONTROLLER_PAPER_ACTION_OUTPUT_INVALID"
+            ) from exc
+        if (
+            canonical_bytes(attention_document) + b"\n" != attention_raw
+            or canonical_bytes(intent_document) + b"\n" != intent_raw
+            or attention.logical_agent_id
+            != attention_request.get("logical_agent_id")
+            or attention.agent_generation
+            != attention_request.get("agent_generation")
+            or attention.continuity_nonce
+            != attention_request.get("continuity_nonce")
+            or attention.symbol != attention_request.get("symbol")
+            or attention.hypothesis_or_episode_ref != cycle_id
+            or attention.position_and_open_order_ref
+            != attention_request.get("account_id")
+            or attention.data_cursor != attention_request.get("data_cursor")
+            or attention.supersedes
+            != attention_request.get("required_supersedes")
+            or _timestamp(
+                attention.issued_at,
+                code="CONTROLLER_PAPER_ACTION_OUTPUT_INVALID",
+            )
+            < _timestamp(
+                attention_request.get("issued_at"),
+                code="CONTROLLER_PAPER_ACTION_OUTPUT_INVALID",
+            )
+            or _timestamp(
+                attention.latest_useful_at,
+                code="CONTROLLER_PAPER_ACTION_OUTPUT_INVALID",
+            )
+            > _timestamp(
+                attention_request.get("valid_until"),
+                code="CONTROLLER_PAPER_ACTION_OUTPUT_INVALID",
+            )
+            or intent.decision_cycle_id != cycle_id
+            or intent.execution_intent_request_sha256
+            != hashlib.sha256(
+                requests["raws"]["sealed_paper_execution_intent_request"]
+            ).hexdigest()
+            or intent.logical_agent_id
+            != intent_request.get("logical_agent_id")
+            or intent.agent_generation != intent_request.get("agent_generation")
+            or intent.account_id != intent_request.get("account_id")
+            or intent.expected_account_version
+            != intent_request.get("expected_account_version")
+            or intent.ledger_head_record_sha256
+            != intent_request.get("ledger_head_record_sha256")
+            or intent.paper_context_sha256
+            != intent_request.get("paper_context_sha256")
+            or intent.decision_sha256 != intent_request.get("decision_sha256")
+            or intent.decision_request_sha256
+            != intent_request.get("decision_request_sha256")
+            or intent.symbol != intent_request.get("symbol")
+        ):
+            raise ControllerStateError(
+                "CONTROLLER_PAPER_ACTION_OUTPUT_BINDING_INVALID"
+            )
+
+        # Mailboxes, not the Worker or controller clock, own trusted receipt
+        # time. Completion therefore requires both receipts and binds them to
+        # the exact Agent bytes before releasing the dispatch lane.
+        attention_receipt_raw = _read_regular(
+            self._transport_path(cycle_id, "attention-decision-receipt.json"),
+            maximum=64 * 1024,
+            code="CONTROLLER_PAPER_ACTION_RECEIPT_MISSING_OR_INVALID",
+        )
+        intent_receipt_raw = _read_regular(
+            self._transport_path(
+                cycle_id, "paper-execution-intent-receipt.json"
+            ),
+            maximum=64 * 1024,
+            code="CONTROLLER_PAPER_ACTION_RECEIPT_MISSING_OR_INVALID",
+        )
+        try:
+            attention_receipt = loads_json_strict(attention_receipt_raw)
+            intent_receipt = loads_json_strict(intent_receipt_raw)
+        except CanonicalContractError as exc:
+            raise ControllerStateError(
+                "CONTROLLER_PAPER_ACTION_RECEIPT_MISSING_OR_INVALID"
+            ) from exc
+        if (
+            canonical_bytes(attention_receipt) + b"\n"
+            != attention_receipt_raw
+            or canonical_bytes(intent_receipt) + b"\n" != intent_receipt_raw
+            or attention_receipt.get("cycle_id") != cycle_id
+            or attention_receipt.get("attention_document_sha256")
+            != hashlib.sha256(attention_raw).hexdigest()
+            or attention_receipt.get("attention_request_id")
+            != attention.request_id
+            or not isinstance(attention_receipt.get("received_at"), str)
+            or intent_receipt.get("cycle_id") != cycle_id
+            or intent_receipt.get("intent_document_sha256")
+            != hashlib.sha256(intent_raw).hexdigest()
+            or intent_receipt.get("intent_sha256") != intent.intent_sha256
+            or not isinstance(intent_receipt.get("received_at"), str)
+        ):
+            raise ControllerStateError(
+                "CONTROLLER_PAPER_ACTION_RECEIPT_MISSING_OR_INVALID"
+            )
 
     def acknowledge_spawn(
         self,
@@ -1108,6 +1849,20 @@ class FileControllerState:
                 return deepcopy(record)
             if record["status"] != "SPAWN_REQUESTED":
                 raise ControllerStateError("CONTROLLER_WORKER_SPAWN_ACK_STAGE_INVALID")
+            if worker_id == "paper-action-v1":
+                action_requests = self._read_paper_action_requests(cycle_id)
+                decision = state["worker_dispatches"].get(
+                    self._dispatch_key(cycle_id, "decision-v1")
+                )
+                if (
+                    not isinstance(decision, Mapping)
+                    or decision.get("status") != "COMPLETED"
+                    or decision.get("spawn_execution_ref") != execution_ref
+                    or action_requests.get("physical_task_id") != execution_ref
+                ):
+                    raise ControllerStateError(
+                        "CONTROLLER_PAPER_ACTION_EXECUTION_REF_MISMATCH"
+                    )
             self._verify_inputs(record)
             now, now_dt = self._now()
             deadline = _timestamp(record["hard_stop_at"], code="CONTROLLER_WORKER_DISPATCH_INVALID")
@@ -1203,6 +1958,25 @@ class FileControllerState:
 
     def _output_path_present(self, record: Mapping[str, Any]) -> bool:
         worker_id, spec = _worker(record.get("worker_id"))
+        if worker_id == "paper-action-v1":
+            paths = (
+                Path(record["result_path"]),
+                self._transport_path(
+                    str(record["cycle_id"]), "attention-decision.json"
+                ),
+                self._transport_path(
+                    str(record["cycle_id"]), "paper-execution-intent.json"
+                ),
+                self._transport_path(
+                    str(record["cycle_id"]),
+                    "attention-decision-receipt.json",
+                ),
+                self._transport_path(
+                    str(record["cycle_id"]),
+                    "paper-execution-intent-receipt.json",
+                ),
+            )
+            return all(self._regular_path_present(path) for path in paths)
         path = (
             Path(record["result_path"])
             if worker_id == "daily-deep-v1"
@@ -1215,6 +1989,20 @@ class FileControllerState:
         except OSError as exc:
             raise ControllerStateError("CONTROLLER_WORKER_OUTPUT_PRESENCE_UNAVAILABLE") from exc
         return True
+
+    @staticmethod
+    def _regular_path_present(path: Path) -> bool:
+        try:
+            metadata = path.lstat()
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise ControllerStateError(
+                "CONTROLLER_WORKER_OUTPUT_PRESENCE_UNAVAILABLE"
+            ) from exc
+        return stat.S_ISREG(metadata.st_mode) and not stat.S_ISLNK(
+            metadata.st_mode
+        )
 
     @staticmethod
     def _worker_result_present(record: Mapping[str, Any]) -> bool:
@@ -1291,10 +2079,20 @@ class FileControllerState:
                 if not self._output_path_present(record):
                     action = "EXPIRE" if expired else "WAIT_FOR_OUTPUT"
                 else:
-                    _, digest, _ = self._output(record)
+                    output = (
+                        self._validate_reconciled_output(record)
+                        if worker_id == "paper-action-v1"
+                        else self._output(record)
+                    )
+                    _, digest, _ = output
                     action = "COMPLETE_OUTPUT"
             elif status == "COMPLETED":
-                _, digest, _ = self._output(record)
+                output = (
+                    self._validate_reconciled_output(record)
+                    if worker_id == "paper-action-v1"
+                    else self._output(record)
+                )
+                _, digest, _ = output
                 if digest != record.get("output_sha256"):
                     raise ControllerStateError("CONTROLLER_WORKER_OUTPUT_DRIFT")
                 action = "COMPLETED"

@@ -29,6 +29,7 @@ from .ports import (
     AgentPacket,
     AgentPort,
     ClockPort,
+    DecisionContextPort,
 )
 
 
@@ -103,6 +104,7 @@ def analyze_snapshot(
     clock: ClockPort,
     theory_fragments: Mapping[str, str],
     verified_memory: Sequence[VerifiedMemoryItem | Mapping[str, Any]] = (),
+    decision_context: DecisionContextPort | None = None,
     token_budget: int = 16_000,
     time_budget_seconds: int = 600,
 ) -> HypothesisRecord:
@@ -124,6 +126,11 @@ def analyze_snapshot(
 
     memory_context = snapshot_bound_memory_context(snapshot, verified_memory)
     calculations = calculate_multitimeframe_context(snapshot, snapshot_ref)
+    paper_context = (
+        None
+        if decision_context is None
+        else decision_context.context(snapshot, snapshot_ref)
+    )
     packet = AgentPacket(
         cycle_id=snapshot.cycle_id,
         request_id=snapshot.request_id,
@@ -141,6 +148,7 @@ def analyze_snapshot(
         decision_deadline_at=snapshot.outcome_due_at,
         token_budget=token_budget,
         time_budget_seconds=effective_time_budget_seconds,
+        paper_context=paper_context,
     )
     expected_request_sha256 = hashlib.sha256(
         canonical_bytes(packet.to_dict())

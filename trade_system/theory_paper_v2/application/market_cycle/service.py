@@ -32,6 +32,7 @@ from .ports import (
     ClockPort,
     ControllerDispatchPort,
     CycleRepository,
+    DecisionContextPort,
     MarketCyclePortError,
     MarketDataPort,
     OutcomePort,
@@ -57,11 +58,13 @@ CONTROLLER_REVIEW_DEADLINE_EXPIRED = "CONTROLLER_REVIEW_DEADLINE_EXPIRED"
 _CONTROLLER_WORKER_STAGES = {
     "daily-deep-v1": "INPUT_SEALED",
     "decision-v1": "INPUT_SEALED",
+    "paper-action-v1": "PLAN_SEALED",
     "review-v1": "OUTCOME_SEALED",
 }
 _CONTROLLER_WORKER_EXPIRY_REASONS = {
     "daily-deep-v1": CONTROLLER_DAILY_DEEP_DEADLINE_EXPIRED,
     "decision-v1": CONTROLLER_DECISION_DEADLINE_EXPIRED,
+    "paper-action-v1": "CONTROLLER_PAPER_ACTION_DEADLINE_EXPIRED",
     "review-v1": CONTROLLER_REVIEW_DEADLINE_EXPIRED,
 }
 
@@ -90,6 +93,7 @@ class CycleService:
         outcome: OutcomePort,
         theory_fragments: Mapping[str, str],
         controller_dispatch: ControllerDispatchPort | None = None,
+        decision_context: DecisionContextPort | None = None,
         verified_memory: Iterable[
             VerifiedMemoryItem | Mapping[str, Any]
         ] = (),
@@ -108,6 +112,7 @@ class CycleService:
         self._repository = repository
         self._outcome = outcome
         self._controller_dispatch = controller_dispatch
+        self._decision_context = decision_context
         self._theory_fragments = dict(theory_fragments)
         self._verified_memory = normalize_verified_memory_items(verified_memory)
 
@@ -272,6 +277,21 @@ class CycleService:
             return self._controller_method("prepare_worker")(
                 cycle_id, worker_id, task_path, next_slot_at=next_slot_at
             )
+
+    def controller_materialize_worker_task(
+        self, cycle_id: str, worker_id: str
+    ) -> Path:
+        with self._repository.locked(cycle_id):
+            self._require_worker_stage(cycle_id, worker_id)
+            self._require_worker_output_absent(cycle_id, worker_id)
+            value = self._controller_method("materialize_worker_task")(
+                cycle_id, worker_id
+            )
+            if not isinstance(value, Path):
+                raise MarketCyclePortError(
+                    "MARKET_CYCLE_CONTROLLER_WORKER_TASK_INVALID"
+                )
+            return value
 
     def controller_mark_worker_spawn_requested(
         self, cycle_id: str, worker_id: str, dispatch_id: str
@@ -699,6 +719,7 @@ class CycleService:
                         clock=self._clock,
                         theory_fragments=self._theory_fragments,
                         verified_memory=self._verified_memory,
+                        decision_context=self._decision_context,
                     )
                 except AgentAnalysisPending as exc:
                     return AdvanceResult(
