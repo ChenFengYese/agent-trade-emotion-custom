@@ -12,6 +12,7 @@ from external_data_interface.application.service import ExternalDataService
 from external_data_interface.domain.contracts import CaptureStatus
 from external_data_interface.infrastructure.catalog import SourceCatalog
 from external_data_interface.infrastructure.raw_store import FileRawStore, RawStoreError
+from external_data_interface.infrastructure.websocket_transport import pack_messages
 
 
 class FixedClock:
@@ -44,6 +45,27 @@ class AlphaErrorTransport:
             final_url=request.url,
             stored_url=request.stored_url,
             headers={"content-type": "application/json"},
+            body=body,
+            request_started_at="2026-08-12T12:00:00Z",
+            response_received_at="2026-08-12T12:00:01Z",
+            capture_completed_at="2026-08-12T12:00:02Z",
+        )
+
+
+class OkxWebSocketTransport:
+    def execute(self, request) -> TransportResponse:
+        body = pack_messages(
+            (
+                (1, b'{"event":"subscribe","arg":{"channel":"books","instId":"HYPE-USDT-SWAP"}}'),
+                (1, b'{"arg":{"channel":"books","instId":"HYPE-USDT-SWAP"},"action":"snapshot","data":[{"asks":[],"bids":[],"seqId":1,"ts":"1786536000000"}]}'),
+            )
+        )
+        return TransportResponse(
+            protocol="WEBSOCKET",
+            status_code=101,
+            final_url=request.url,
+            stored_url=request.stored_url,
+            headers={},
             body=body,
             request_started_at="2026-08-12T12:00:00Z",
             response_received_at="2026-08-12T12:00:01Z",
@@ -93,6 +115,40 @@ class RawStoreAndServiceTests(unittest.TestCase):
             audit = store.audit()
             self.assertEqual(audit["invalid_count"], 1)
             self.assertIn("BODY_SHA256_MISMATCH", audit["items"][0]["errors"])
+
+    def test_raw_only_crash_window_is_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = FileRawStore(Path(temporary))
+            request = SourceCatalog().get("okx.server_time").build_request(
+                parameters={}, environment={}, now=FixedClock().now()
+            )
+            response = FakeTransport().execute(request)
+            store.seal_transport(
+                definition=SourceCatalog().get("okx.server_time").definition,
+                request=request,
+                response=response,
+            )
+            audit = store.audit()
+            self.assertEqual(audit["valid_count"], 0)
+            self.assertEqual(audit["invalid_count"], 1)
+            self.assertEqual(audit["items"][0]["completion_status"], "INCOMPLETE")
+            self.assertIn("OBSERVATION_MISSING", audit["items"][0]["errors"])
+
+    def test_okx_websocket_is_not_rejected_for_absent_http_provider_code(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            result = ExternalDataService(
+                catalog=SourceCatalog(),
+                transport=OkxWebSocketTransport(),
+                store=FileRawStore(Path(temporary)),
+                clock=FixedClock(),
+                environment={},
+            ).collect(
+                "okx.order_book_stream",
+                parameters={"instrument": "HYPE-USDT-SWAP"},
+            )
+            self.assertIs(result.status, CaptureStatus.OBSERVED_RAW)
+            self.assertIsNone(result.reason)
+            self.assertEqual(result.summary["data_message_count"], 1)
 
     def test_missing_key_does_not_dispatch_or_create_capture(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

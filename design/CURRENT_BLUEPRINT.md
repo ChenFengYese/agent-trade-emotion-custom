@@ -1,7 +1,7 @@
 # V3.3.2 Agent-first 市场实验与纸面交易系统蓝图
 
-更新日期：2026-08-12
-状态：V3.3.2 candidate.3 理论/系统设计待用户审查；V3.3.1 R4 以隔离身份运行不可执行基线且不构成 V3.3.2 证据；秒级 Goal→子 Agent 恢复探针通过；纸面系统未实现、市场未评价
+更新日期：2026-08-13
+状态：V3.3.2 candidate.3 理论保持冻结；离线系统基础已在独立 worktree 实现并待用户审查；V3.3.1 R4 仍在原 checkout 隔离运行且不构成 V3.3.2 证据；前向市场、交易与仓位效果未评价
 需求入口：[`requirements/CURRENT.md`](../requirements/CURRENT.md)
 legacy 代码基线：`0de6bf87ae3d065205d337ad8996881b159f91f6`；该提交不包含当前
 V3.3.0 未提交冻结包，不能作为新理论恢复点
@@ -19,7 +19,7 @@ V3.3.0 未提交冻结包，不能作为新理论恢复点
 | 项目 | 定义 |
 |---|---|
 | 用户目的 | 快速形成市场判断、产生前瞻样本、观察结果、用真实表现迭代理论 |
-| 系统结果 | 单一、可替换、低耦合的数据与纸面交易主链；本轮只完成设计 |
+| 系统结果 | 单一、可替换、低耦合的数据与纸面交易主链；本轮完成离线预封存数据、注意力和账本基础 |
 | 核心功能 | 多资产数据快照、单资产 Agent、注意力请求、纸面账户/订单/成交、五工件、outcome、review、日志展示 |
 | 增强功能 | OI、funding、盘口、成交、宏观、新闻、情绪、链上与跨资产数据 |
 | 延后功能 | 共享资本分配、testnet、真实账户、live、盈利优化 |
@@ -29,7 +29,7 @@ V3.3.0 未提交冻结包，不能作为新理论恢复点
 
 - HYPE/SNDK 两个逻辑 Agent不串上下文、仓位或请求，初期各用隔离虚拟子账户。
 - 同一 attention request 只派发一次；原 Agent优先恢复，换代有连续 capsule。
-- 纸面账户、订单、成交、止盈止损和 P&L 可以从不可变日志重建并对账。
+- 纸面账户、订单、成交、止盈止损和已实现 P&L 可以从不可变日志重建并对账；未实现 P&L/净值尚未建模。
 - 一个 cycle 仍只有五类市场业务工件；运行、账户和 UI 对象不成为市场决策 owner。
 - 可选数据缺失为 typed UNKNOWN，不阻断核心价格链，也不冒充已获取。
 - 市场、交易、仓位、执行、注意力和 runtime 故障分别评价。
@@ -702,11 +702,13 @@ CORE_4 的单个 cycle 只有同时满足 4/4 admitted、零 PIT 违规、raw �
 
 当前状态是：
 
-- SYSTEM_DESIGN_REVIEW_CANDIDATE；
+- SYSTEM_FOUNDATION_IMPLEMENTED_OFFLINE_REVIEW_CANDIDATE；
 - MINIMAL_IN_GOAL_RESUME_PROBE_PASS；
-- PAPER_RUNTIME_NOT_IMPLEMENTED；
+- HYPE_SEALED_DATA_PROFILE_ADMITTED_TO_SHARED_RUNTIME；
+- SNDK_PRODUCTS_SEPARATED_PROFILE_NOT_ADMITTED；
+- ATTENTION_PAPER_LEDGER_AND_READ_ONLY_WORKBENCH_IMPLEMENTED_OFFLINE；
 - MARKET_AND_POSITION_EFFECT_NOT_EVALUATED；
-- NO_PAPER_TESTNET_LIVE_OR_ACCOUNT_AUTHORITY。
+- NO_FORWARD_PAPER_TESTNET_LIVE_OR_ACCOUNT_AUTHORITY。
 
 用户选择由一个持续监控 Goal 管理多个按资产隔离的交易 Agent。交易 Agent 自己判断现在是否继续盯盘、何时值得再次进入；监控 Agent只做请求登记、运行准入、到期派发和整合记录；确定性系统只做数据、时钟、账本和机械执行，不理解市场。
 
@@ -723,6 +725,19 @@ CORE_4 的单个 cycle 只有同时满足 4/4 admitted、零 PIT 违规、raw �
 | 副作用 | 没有读取/修改项目文件，没有网络、市场、账户或交易动作 |
 
 这个 PASS 只证明：在同一活跃任务树内，秒级请求可以到达，已结束本轮的同一子 Agent 可以被再次调用并保留上下文。它不证明分钟/小时级精确定时、根 Goal 完全 idle 后的外部唤醒、应用重启恢复、请求恰好一次、长期稳定性或任何市场能力。
+
+#### 已实现的离线系统基础
+
+| 能力 | 当前实现与边界 |
+|---|---|
+| 唯一 runtime | V3.3.1 默认 identity 不变；V3.3.2 使用独立 theory/runtime contract identity，仍复用同一 `CycleService`、Repository 与 raw store |
+| HYPE 数据 | sealed raw 经产品身份、closed bar、PIT、freshness、单位、claim ceiling 与 typed UNKNOWN 后进入 `AssetDataSlice/InputSnapshot`；没有网络回退 |
+| SNDK 数据 | 正股 SNDK、Backed SNDKx、Kraken SNDKx/USD 与 OKX SNDK-USDT-SWAP 分离；未证明的映射保持 `NOT_ADMITTED` |
+| Attention | 每逻辑 Agent 独立 hash-chain/CAS 请求流，支持 supersede、expire、prepared dispatch、ACK、generation+1 与恢复 capsule；不含市场 selector |
+| Paper | 隔离子账户、七类命令、版本/幂等、保守 fill、成本状态、仓位/保证金与重放；命令必须绑定当前 Agent 代际/封存决策，行情必须由 admitted slice 派生；仅模拟事实，不接外部订单 |
+| Workbench | Agent、账户、订单/成交与组合从账本重建；HYPE 数据覆盖从同一主 raw store 重放；五工件进入同一只读时间线，不另建事实 owner |
+
+这些是离线工程证据，不证明真实连续数据、Agent 交易判断、仓位政策效果、成本后收益或长期无人值守。
 
 ### 14.2 四类 owner
 
@@ -783,7 +798,7 @@ flowchart TB
 初期资本采用“隔离实验、组合观察”：
 
 - 每个资产有独立虚拟现金、保证金、风险预算、仓位和订单；
-- 组合视图只汇总净值、回撤、净/总敞口、共同风险和可用资金，不干预交易；
+- 组合视图当前只汇总现金、占用、可用额、已实现损益、费用与标的；未实现损益、净值、回撤、净/总敞口和共同风险在估值合同落地前保持 `UNKNOWN`，且不干预交易；
 - 这样可把资产分析/交易能力与组合资本分配能力分开评价；
 - 多 Agent竞争同一资本是后续独立实验，届时才设计最小组合门；不能让监控 Agent顺手成为组合经理。
 
@@ -918,10 +933,10 @@ Goal 是持续目标容器，不等于精确定时器。当前最小探针依赖
 
 1. 市场数据与覆盖：当前值、时钟、来源、延迟、UNKNOWN；
 2. Agent 状态：逻辑身份、generation、最近决定、注意力 mode、下次复核；
-3. 纸面账户与仓位：余额、保证金、角色/tranche、保护、P&L；
+3. 纸面账户与仓位：余额、保证金、数量、均价、已实现 P&L；未实现 P&L、净值与清算缓冲当前明确 `UNKNOWN`；
 4. 订单与成交：open/history、触发、部分成交、取消和 unresolved；
 5. 假说/路径/动作时间线：原文引用、状态转换和 Outcome；
-6. 组合只读视图：两个子账户的总净值、回撤、敞口和共同风险。
+6. 组合只读视图：两个子账户的现金、占用、可用额、已实现 P&L 与费用；总净值、回撤、敞口和共同风险未建模时明确 `UNKNOWN`。
 
 日志分别记录市场 raw/slice、Agent 原文、AttentionRequest/Receipt/Dispatch、paper command/order/fill/account、系统故障与 Review。UI 只是投影，账本和冻结原文才是事实 owner。
 
@@ -943,9 +958,9 @@ Goal 是持续目标容器，不等于精确定时器。当前最小探针依赖
 
 ### 14.11 与现有实现的关系
 
-现有 raw/PIT、Repository/CAS、五工件、controller revision、earliest event、wake ACK 和恢复思想可以复用。旧实现的固定 daily-deep/decision/review Worker、固定事件类型、全局单 active dispatch 和固定槽位不能原样承接 HYPE/SNDK 并发与 Agent 自主注意力。
+现有 raw/PIT、Repository/CAS、五工件、controller revision、earliest event、wake ACK 和恢复原语已经复用。旧固定 daily-deep/decision/review Worker 没有扩建为 V3.3.2 监控中心；多资产 attention 使用独立 append-only owner，避免把固定事件类型和全局单 active dispatch 搬入新路线。
 
-后续实现应在现有四层内原地收缩：
+当前实现保持在现有四层：
 
 - Presentation：工作台与明确命令；
 - Application：监控 Goal、Agent lifecycle、AttentionRequest、paper use cases；
@@ -954,26 +969,28 @@ Goal 是持续目标容器，不等于精确定时器。当前最小探针依赖
 
 不新增第二套核心、动态 plugin/mod、市场 signal scheduler 或隐藏组合 allocator。
 
-### 14.12 后续实现与验收顺序
+### 14.12 当前验收与后续顺序
 
-本轮不开发。用户审查通过后，推荐只走一条主路径：
+用户已选择在不影响 R4 的独立 branch/worktree 中开发。当前顺序与结果为：
 
-1. 冻结 candidate.3 与本节系统合同，建立全新 implementation identity；
-2. 先实现 HYPE/SNDK 两个逻辑 Agent、隔离虚拟子账户、请求账本、纸面订单与只读工作台；
-3. 用无市场的 deterministic fixtures 验证请求去重、恢复、账户版本和订单状态；
-4. 再用公开实时数据做前瞻纸面运行，分别评价市场、动作、仓位、执行、注意力和 runtime；
-5. 多次实战暴露不足后，一次只改一个 owner：市场理论、注意力 policy、仓位 policy、paper fill 模型或 runtime，不用收益结果同时改全部规则；
+1. candidate.3 原字节保持冻结，并建立 V3.3.2 implementation/run identity；
+2. HYPE data profile、SNDK 身份图、双逻辑 Agent、隔离虚拟子账户、请求账本、纸面订单与只读工作台已实现；
+3. deterministic fixtures 用于验证请求去重、恢复、账户版本、行情游标、订单状态、保守成交和账本重放；
+4. 当前停在离线验收，不自动进入公开数据前向 paper；
+5. 后续多次实战暴露不足时，一次只改一个 owner：数据真实性/账务优先，其次 runtime/attention，再是 fill/成本、动作/仓位，最后才是市场理论；
 6. 只有纸面证据显示必要，才单独讨论共享资本、更多资产或 testnet；live 与真实账户始终另行授权。
 
-系统验收至少需要：
+当前离线验收状态：
 
-- 两个资产 Agent可独立、并发地登记和恢复，不串上下文；
-- 同一请求只派发一次，过期和 supersede 正确；
-- Goal/进程中断后能从耐久状态恢复，或诚实报告 NEEDS_EXTERNAL_REACTIVATION；
-- 纸面余额、仓位、订单、成交和 P&L 可对账；
-- 数据切片与所有决定满足 PIT；
-- UI 可从日志重建关键交易时间线；
-- 监控 Agent没有改写任何市场、仓位或注意力决定；
-- 市场能力、仓位效果、注意力效果与 runtime 故障分别评价。
+| 验收项 | 状态 |
+|---|---|
+| 两资产 Agent、请求与账户不串线 | 离线 fixture 已覆盖；只有已准入 HYPE 可产生绑定 paper 命令，SNDK 失败关闭 |
+| 同一请求幂等、过期、supersede、prepared/ACK/recovery | 本地耐久合同已覆盖；真实外部 transport 与完全 idle 唤醒未证明 |
+| 进程重启后从日志恢复 | attention、paper 与工作台重放已覆盖；应用退出后的自动再激活仍为 `NEEDS_EXTERNAL_REACTIVATION` |
+| 余额、仓位、订单、成交和成本对账 | 离线账本覆盖；真实 fill/funding/borrow 仍为 UNKNOWN |
+| 数据与决定 PIT | HYPE sealed HTTP profile 覆盖；SNDK 与连续流未准入 |
+| 工作台从持久事实重建 | attention/paper 投影从账本重放；HYPE 数据覆盖从同一 sealed raw store 重放；五工件从 CycleRepository 重放；SNDK 数据页仍为空且明确未准入 |
+| 监控层不改写 Agent 决策 | 合同拒绝 monitor 注入市场/仓位字段 |
+| 市场、仓位、注意力效果 | `NOT_EVALUATED`，必须由后续前瞻 paper 样本独立评价 |
 
-在这些证据产生前，当前只能声明系统设计完整度提高和秒级局部闭环通过，不能声明动态纸面交易、长期自主监控或最优交易路径已经实现。
+因此当前可声明“V3.3.2 离线系统基础和模拟交易账本可审查”，不能声明 Agent 已具备有效动态交易能力、长期自主监控、真实可成交性、收益改善或最优交易路径。

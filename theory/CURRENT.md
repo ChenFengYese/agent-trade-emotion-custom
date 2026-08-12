@@ -48,5 +48,5 @@ digest_scope = exact MANIFEST.json raw bytes
 - V3.3.1 保持冻结前身，manifest SHA-256 仍为 f34257994438dbbcc1500d09da3f8dfe6d96adaca6bf65abb1fe6499d1148061；旧 run 不恢复、不回填、不用新语义解释。
 - candidate.1 与 candidate.2 均有精确外部恢复归档；candidate.3 冻结后不原地语义修改。
 - 秒级 Goal/子 Agent恢复探针只属于系统局部证据，不是理论或市场证据。
-- V3.3.2 runtime、纸面系统和前瞻实验均未实现/启动。
+- V3.3.2 理论身份保持冻结；runtime、纸面系统和实验状态只由 [requirements/CURRENT.md](../requirements/CURRENT.md) 与 [design/CURRENT_BLUEPRINT.md](../design/CURRENT_BLUEPRINT.md) 管理，不在理论入口重复声明。
 - 当前不能声明预测有效、动态仓位有效、注意力安排有效、成本后盈利、长期自主监控、paper/live 或生产可用。

@@ -9,7 +9,8 @@
     "design/**",
     "requirements/**",
     "reviews/**",
-    "theory/history/**"
+    "theory/history/**",
+    "trade_system/theory_paper_v2/v3.3.2/DEVELOPMENT_PLAN.md"
   ],
   "targets": {
     "focused-runner-contract": {
@@ -516,6 +517,233 @@
       "forbidden_uses": ["不能联网，不能证明 OKX 当前可达、连续覆盖或市场有效。"],
       "manual_only": false,
       "escalation": {"automatic": false, "when": ["数据 DTO 同时改变五工件输入"], "to": ["market-cycle-contracts", "market-cycle-core-e2e"]}
+    },
+    "v332-data-contracts": {
+      "owner": "trade_system/theory_paper_v2/domain/market_cycle/data.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/domain/market_cycle/data.py",
+        "trade_system/theory_paper_v2/application/market_cycle/data_profiles.py",
+        "trade_system/theory_paper_v2/infrastructure/market_data/source_catalog.py",
+        "trade_system/theory_paper_v2/infrastructure/market_data/replay.py",
+        "tests/test_theory_paper_v2_v332_data_contracts.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v332_data_contracts.V332DataContractTests.test_instrument_identity_reuses_existing_artifact_ref",
+        "tests.test_theory_paper_v2_v332_data_contracts.V332DataContractTests.test_instrument_effective_time_cannot_follow_discovery",
+        "tests.test_theory_paper_v2_v332_data_contracts.V332DataContractTests.test_capture_ref_binds_time_request_and_raw_artifact",
+        "tests.test_theory_paper_v2_v332_data_contracts.V332DataContractTests.test_typed_unknown_cannot_be_zero",
+        "tests.test_theory_paper_v2_v332_data_contracts.V332DataContractTests.test_source_catalog_freezes_time_window_and_claim_ceiling",
+        "tests.test_theory_paper_v2_v332_data_contracts.V332DataContractTests.test_profile_lookup_has_no_implicit_btc_fallback",
+        "tests.test_theory_paper_v2_v332_data_contracts.V332DataContractTests.test_raw_only_result_is_explicitly_incomplete"
+      ],
+      "budget_seconds": 10,
+      "use_when": "修改 V3.3.2 asset profile、PIT/unit/raw binding、typed UNKNOWN 或 sealed replay 合同时运行。",
+      "forbidden_uses": ["不能证明公开网络当前可达、连续覆盖或市场有效。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": ["数据投影同时改变 InputSnapshot"], "to": ["v332-hype-data", "market-cycle-contracts"]}
+    },
+    "v332-hype-data": {
+      "owner": "trade_system/theory_paper_v2/infrastructure/market_data/okx_profiles.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/infrastructure/market_data/okx_profiles.py",
+        "tests/test_theory_paper_v2_v332_hype_data.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v332_hype_data.V332HypeDataTests.test_sealed_hype_core_admits_raw_bound_slice_and_pure_projection",
+        "tests.test_theory_paper_v2_v332_hype_data.V332HypeDataTests.test_missing_optional_data_remains_typed_unknown_not_zero",
+        "tests.test_theory_paper_v2_v332_hype_data.V332HypeDataTests.test_instrument_identity_mismatch_fails_closed",
+        "tests.test_theory_paper_v2_v332_hype_data.V332HypeDataTests.test_mark_instrument_mismatch_fails_closed",
+        "tests.test_theory_paper_v2_v332_hype_data.V332HypeDataTests.test_unconfirmed_candle_is_not_admitted_as_closed",
+        "tests.test_theory_paper_v2_v332_hype_data.V332HypeDataTests.test_future_provider_datum_is_rejected",
+        "tests.test_theory_paper_v2_v332_hype_data.V332HypeDataTests.test_cutoff_before_available_at_is_pit_violation",
+        "tests.test_theory_paper_v2_v332_hype_data.V332HypeDataTests.test_old_core_at_later_cutoff_is_stale",
+        "tests.test_theory_paper_v2_v332_hype_data.V332HypeDataTests.test_raw_sha_and_available_at_are_bound_to_sealed_store",
+        "tests.test_theory_paper_v2_v332_hype_data.V332HypeDataTests.test_replay_is_deterministic",
+        "tests.test_theory_paper_v2_v332_hype_data.V332HypeDataTests.test_raw_only_partial_capture_set_is_incomplete_without_network",
+        "tests.test_theory_paper_v2_v332_hype_data.V332HypeDataTests.test_thin_market_data_adapter_keeps_explicit_hype_identity",
+        "tests.test_theory_paper_v2_v332_hype_data.V332HypeDataTests.test_existing_input_snapshot_creator_accepts_v332_hype_slice"
+      ],
+      "budget_seconds": 15,
+      "use_when": "修改 HYPE/OKX 离线准入、确定性 replay 或到既有 InputSnapshot 的投影时运行。",
+      "forbidden_uses": ["只使用注入或已封存 raw；不能证明实时可用或交易质量。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": [], "to": []}
+    },
+    "v332-attention": {
+      "owner": "trade_system/theory_paper_v2/application/market_cycle/attention.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/domain/market_cycle/attention.py",
+        "trade_system/theory_paper_v2/application/market_cycle/attention.py",
+        "trade_system/theory_paper_v2/application/market_cycle/agent_session.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/attention_repository.py",
+        "tests/test_theory_paper_v2_v332_attention.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v332_attention.V332AttentionLifecycleTests.test_exactly_once_dispatch_ack_and_prepared_recovery",
+        "tests.test_theory_paper_v2_v332_attention.V332AttentionLifecycleTests.test_supersede_then_expire_never_dispatches_old_or_late_request",
+        "tests.test_theory_paper_v2_v332_attention.V332AttentionLifecycleTests.test_generation_plus_one_recovers_same_logical_agent_from_capsule",
+        "tests.test_theory_paper_v2_v332_attention.V332AttentionLifecycleTests.test_assets_have_isolated_streams_and_symbol_bindings",
+        "tests.test_theory_paper_v2_v332_attention.V332AttentionLifecycleTests.test_repository_compare_and_swap_rejects_stale_writer",
+        "tests.test_theory_paper_v2_v332_attention.V332AttentionLifecycleTests.test_restart_replay_restores_request_receipt_packet_and_dispatch",
+        "tests.test_theory_paper_v2_v332_attention.V332AttentionLifecycleTests.test_monitor_cannot_mutate_or_smuggle_agent_market_fields"
+      ],
+      "budget_seconds": 15,
+      "use_when": "修改逻辑 Agent、注意力请求、派发、ACK、恢复、CAS 或跨资产隔离时运行。",
+      "forbidden_uses": ["不能证明长时间 idle 后外部唤醒或 Agent 的市场判断正确。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": [], "to": []}
+    },
+    "v332-paper-ledger": {
+      "owner": "trade_system/theory_paper_v2/application/market_cycle/paper.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/domain/market_cycle/paper.py",
+        "trade_system/theory_paper_v2/application/market_cycle/paper.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/paper_ledger.py",
+        "tests/test_theory_paper_v2_v332_paper_ledger.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_market_fill_is_replayable_idempotent_and_cost_explicit",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_version_and_agent_account_isolation_fail_closed",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_limit_partial_fill_then_cancel_records_exact_history",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_reduce_only_rejects_absent_or_oversized_position",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_reduce_fill_releases_margin_and_records_realized_pnl",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_market_without_observable_size_is_unresolved_not_filled",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_fill_that_exceeds_isolated_collateral_is_unresolved",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_unordered_bar_that_touches_stop_and_target_does_not_choose_path",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_command_shape_and_ledger_tamper_are_rejected",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_market_cursor_is_durable_and_duplicate_or_regressive_slice_is_rejected",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_one_slice_shares_side_liquidity_and_market_remainder_is_terminal",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_legal_reduce_can_close_into_explicit_collateral_deficit",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_command_time_and_agent_generation_are_monotone",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_command_and_market_require_current_sealed_authority",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_ioc_limit_expires_on_first_eligible_slice_and_limit_cost_is_taker",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_competing_reduce_orders_terminalize_after_position_is_consumed",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_cost_model_without_amount_source_rejects_modeled_or_observed_status",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_replay_rejects_order_identity_that_conflicts_with_account",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_instrument_spec_multiplier_drives_notional_margin_and_pnl"
+      ],
+      "budget_seconds": 15,
+      "use_when": "修改纸面命令、订单、成本、fill、仓位、保证金、append/replay 或对账时运行。",
+      "forbidden_uses": ["纸面 fill 不能冒充真实成交、流动性、收益或交易授权。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": [], "to": []}
+    },
+    "v332-paper-binding": {
+      "owner": "trade_system/theory_paper_v2/infrastructure/market_cycle/paper_authority.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/application/market_cycle/agent_session.py",
+        "trade_system/theory_paper_v2/application/market_cycle/attention.py",
+        "trade_system/theory_paper_v2/application/market_cycle/data_profiles.py",
+        "trade_system/theory_paper_v2/application/market_cycle/paper.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/paper_authority.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/repository.py",
+        "trade_system/theory_paper_v2/infrastructure/market_data/okx_profiles.py",
+        "trade_system/theory_paper_v2/infrastructure/market_data/paper_evidence.py",
+        "tests/test_theory_paper_v2_v332_paper_binding.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v332_paper_binding.V332PaperDecisionAuthorityBindingTests.test_current_generation_and_exact_sealed_decision_are_verified",
+        "tests.test_theory_paper_v2_v332_paper_binding.V332PaperDecisionAuthorityBindingTests.test_constant_unbound_and_stale_generation_decisions_fail_closed",
+        "tests.test_theory_paper_v2_v332_paper_binding.V332PaperMarketEvidenceBindingTests.test_exact_order_book_slice_is_derived_and_fabricated_quote_is_rejected",
+        "tests.test_theory_paper_v2_v332_paper_binding.V332PaperMarketEvidenceBindingTests.test_core_only_slice_yields_non_executable_bar_not_a_fabricated_quote"
+      ],
+      "budget_seconds": 15,
+      "use_when": "修改当前 Agent/封存决策到 paper command，或 admitted asset slice 到 paper market evidence 的只读绑定时运行。",
+      "forbidden_uses": ["只证明离线事实绑定；不能证明 Agent 判断、真实成交或外部交易权限。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": [], "to": []}
+    },
+    "v332-workbench-read-models": {
+      "owner": "trade_system/theory_paper_v2/application/market_cycle/read_models.py",
+      "trigger_paths": [
+        "pyproject.toml",
+        "setup.py",
+        "trade_system/theory_paper_v2/application/market_cycle/read_models.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/projections.py",
+        "trade_system/theory_paper_v2/presentation/market_workbench.py",
+        "tests/test_theory_paper_v2_v332_hype_data.py",
+        "tests/test_theory_paper_v2_v332_workbench.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v332_workbench.V332WorkbenchTests.test_six_view_snapshot_is_rebuildable_and_does_not_append_facts",
+        "tests.test_theory_paper_v2_v332_workbench.V332WorkbenchTests.test_cli_rebuilds_data_coverage_from_primary_sealed_raw"
+      ],
+      "budget_seconds": 10,
+      "use_when": "修改六个只读工作台视图、projection 重建或 JSON 展示时运行。",
+      "forbidden_uses": ["投影不是事实 owner，不能写注意力、账户、订单或市场决定。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": [], "to": []}
+    },
+    "v332-sndk-identity": {
+      "owner": "trade_system/theory_paper_v2/domain/market_cycle/instruments.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/domain/market_cycle/instruments.py",
+        "tests/test_theory_paper_v2_v332_sndk_identity.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v332_sndk_identity.V332SndkIdentityTests.test_three_market_surfaces_remain_distinct",
+        "tests.test_theory_paper_v2_v332_sndk_identity.V332SndkIdentityTests.test_okx_perpetual_does_not_inherit_backed_identity",
+        "tests.test_theory_paper_v2_v332_sndk_identity.V332SndkIdentityTests.test_unobserved_okx_state_is_unknown_not_absent"
+      ],
+      "budget_seconds": 5,
+      "use_when": "修改 SNDK underlying、SNDKx token/spot 与 OKX derivative 的身份关系时运行。",
+      "forbidden_uses": ["不得把经济代理、同名代码或可达端点当成同一产品身份。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": [], "to": []}
+    },
+    "v332-offline-e2e": {
+      "owner": "tests/test_theory_paper_v2_v332_offline_e2e.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/domain/market_cycle/theory.py",
+        "trade_system/theory_paper_v2/domain/market_cycle/data.py",
+        "trade_system/theory_paper_v2/domain/market_cycle/attention.py",
+        "trade_system/theory_paper_v2/domain/market_cycle/paper.py",
+        "trade_system/theory_paper_v2/application/market_cycle/analysis.py",
+        "trade_system/theory_paper_v2/application/market_cycle/data_profiles.py",
+        "trade_system/theory_paper_v2/application/market_cycle/attention.py",
+        "trade_system/theory_paper_v2/application/market_cycle/agent_session.py",
+        "trade_system/theory_paper_v2/application/market_cycle/paper.py",
+        "trade_system/theory_paper_v2/application/market_cycle/read_models.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/runtime.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/theory_package.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/attention_repository.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/paper_ledger.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/paper_authority.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/projections.py",
+        "trade_system/theory_paper_v2/infrastructure/market_data/okx_profiles.py",
+        "trade_system/theory_paper_v2/infrastructure/market_data/paper_evidence.py",
+        "tests/test_theory_paper_v2_v332_hype_data.py",
+        "tests/test_theory_paper_v2_v332_paper_binding.py",
+        "tests/test_theory_paper_v2_v332_offline_e2e.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v332_offline_e2e.V332OfflineEndToEndTests.test_hype_data_two_agents_two_accounts_and_workbench_replay"
+      ],
+      "budget_seconds": 30,
+      "use_when": "V3.3.2 数据、双 Agent、隔离账户或工作台跨层合同共同变化后，只运行这一条离线闭环。",
+      "forbidden_uses": ["不联网、不运行真实 Agent、不证明预测、收益、长期调度或真实成交。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": [], "to": []}
+    },
+    "v332-external-data-diagnostic": {
+      "owner": "tests/test_theory_paper_v2_v332_external_data_diagnostic.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/v3.3.2/external_data_interface/application/service.py",
+        "trade_system/theory_paper_v2/v3.3.2/external_data_interface/infrastructure/catalog.py",
+        "trade_system/theory_paper_v2/v3.3.2/external_data_interface/infrastructure/raw_store.py",
+        "trade_system/theory_paper_v2/v3.3.2/tests/test_raw_store_and_service.py",
+        "tests/test_theory_paper_v2_v332_external_data_diagnostic.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v332_external_data_diagnostic.V332ExternalDataDiagnosticTests.test_okx_websocket_does_not_require_http_provider_code",
+        "tests.test_theory_paper_v2_v332_external_data_diagnostic.V332ExternalDataDiagnosticTests.test_raw_only_capture_audits_as_incomplete_and_invalid",
+        "tests.test_theory_paper_v2_v332_external_data_diagnostic.V332ExternalDataDiagnosticTests.test_order_book_stream_claim_keeps_sequence_checks_unknown"
+      ],
+      "budget_seconds": 10,
+      "use_when": "修改 V3.3.2 外置诊断采集原型的完成性审计、WS provider 判断或 claim ceiling 时运行。",
+      "forbidden_uses": ["该模块仍是迁移/诊断边界，不是主 MarketDataPort、连续 L2 或生产采集证明。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": [], "to": []}
     },
     "market-cycle-core-e2e": {
       "owner": "trade_system/theory_paper_v2/application/market_cycle/service.py",

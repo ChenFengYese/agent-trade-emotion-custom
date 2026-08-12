@@ -17,7 +17,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from .theory import (
     CURRENT_THEORY_IDENTITY,
     TheoryIdentity,
-    require_current_theory_identity,
+    require_supported_theory_identity,
 )
 
 
@@ -416,7 +416,7 @@ def _theory_from_dict(value: object) -> TheoryIdentity:
         raise MarketCycleContractError("theory_identity must be an object")
     try:
         identity = TheoryIdentity.from_dict(value)
-        return require_current_theory_identity(identity)
+        return require_supported_theory_identity(identity)
     except ValueError as exc:
         raise MarketCycleContractError(str(exc)) from exc
 
@@ -711,7 +711,7 @@ class CycleRequest:
             invalid = sorted(set(lawful_actions) - set(LAWFUL_REFERENCE_ACTIONS))
             raise MarketCycleContractError(f"unsupported lawful actions: {invalid!r}")
         object.__setattr__(self, "lawful_actions", lawful_actions)
-        require_current_theory_identity(self.theory_identity)
+        require_supported_theory_identity(self.theory_identity)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -922,7 +922,7 @@ class InputSnapshot:
         object.__setattr__(self, "unknowns", unknowns)
         object.__setattr__(self, "raw_refs", raw_refs)
         object.__setattr__(self, "source_health", source_health)
-        require_current_theory_identity(self.theory_identity)
+        require_supported_theory_identity(self.theory_identity)
 
     @property
     def outcome_due_at(self) -> str:
@@ -1442,7 +1442,7 @@ class HypothesisRecord:
         object.__setattr__(self, "agent_position_text", position_text)
         object.__setattr__(self, "lawful_actions", lawful_actions)
         object.__setattr__(self, "unresolved_unknowns", unknowns)
-        require_current_theory_identity(self.theory_identity)
+        require_supported_theory_identity(self.theory_identity)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -1634,7 +1634,7 @@ class BehaviorPlan:
         object.__setattr__(self, "hypothesis_index", hypothesis_index)
         object.__setattr__(self, "agent_action_text", action_text)
         object.__setattr__(self, "agent_position_text", position_text)
-        require_current_theory_identity(self.theory_identity)
+        require_supported_theory_identity(self.theory_identity)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -1804,7 +1804,7 @@ class Outcome:
         object.__setattr__(self, "endpoint_observation", endpoint)
         object.__setattr__(self, "path_observations", path_observations)
         object.__setattr__(self, "raw_refs", raw_refs)
-        require_current_theory_identity(self.theory_identity)
+        require_supported_theory_identity(self.theory_identity)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -2001,7 +2001,7 @@ class Review:
             raise MarketCycleContractError("Review cannot write back into frozen theory")
         object.__setattr__(self, "system_facts", facts)
         object.__setattr__(self, "agent_review_delivery_path", review_delivery_path)
-        require_current_theory_identity(self.theory_identity)
+        require_supported_theory_identity(self.theory_identity)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -2121,7 +2121,7 @@ class RunState:
                 raise MarketCycleContractError("failure RunState must be terminal with no next action")
             _require_nonempty_string(self.failure_reason, field_name="failure_reason")
         object.__setattr__(self, "artifact_refs", references)
-        require_current_theory_identity(self.theory_identity)
+        require_supported_theory_identity(self.theory_identity)
 
     def to_dict(self) -> dict[str, object]:
         return {

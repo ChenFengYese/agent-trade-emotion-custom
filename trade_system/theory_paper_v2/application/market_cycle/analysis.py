@@ -17,6 +17,12 @@ from ...domain.market_cycle.contracts import (
     snapshot_bound_memory_context,
 )
 from ...domain.market_cycle.evidence import calculate_multitimeframe_context
+from ...domain.market_cycle.theory import (
+    CURRENT_THEORY_IDENTITY,
+    TheoryIdentity,
+    V332_THEORY_IDENTITY,
+    require_supported_theory_identity,
+)
 from .ports import (
     AgentAnalysisPending,
     AgentDecision,
@@ -34,6 +40,21 @@ _AGENT_HOT_PATH_THEORY_FILES = (
     "04_EXECUTION_AND_AGENT.md",
     "05_RISK_AND_BOUNDARIES.md",
 )
+_V332_AGENT_HOT_PATH_THEORY_FILES = (
+    "README.md",
+    "00_USER_DIRECTED_EXPERIMENTAL_SCOPE.md",
+    "01_MARKET_COGNITION.md",
+    "02_DYNAMIC_POSITION_MANAGEMENT.md",
+    "03_HYPOTHESIS_SYSTEM.md",
+    "04_EXECUTION_AND_AGENT.md",
+    "05_RISK_AND_BOUNDARIES.md",
+    "08_SANDISK_USDT_TEACHING_CASE.md",
+    "09_STATE_TRANSITION_AND_EVALUATION.md",
+)
+_HOT_PATH_BY_IDENTITY = {
+    CURRENT_THEORY_IDENTITY: _AGENT_HOT_PATH_THEORY_FILES,
+    V332_THEORY_IDENTITY: _V332_AGENT_HOT_PATH_THEORY_FILES,
+}
 
 
 def _timestamp(value: str) -> datetime:
@@ -47,13 +68,21 @@ def _timestamp(value: str) -> datetime:
 
 
 def select_analysis_theory_fragments(
-    fragments: Mapping[str, str], *, analysis_profile: str = "COLD"
+    fragments: Mapping[str, str],
+    *,
+    analysis_profile: str = "COLD",
+    theory_identity: TheoryIdentity = CURRENT_THEORY_IDENTITY,
 ) -> Mapping[str, str]:
     """Return the complete verified COLD package without semantic filtering."""
 
     if analysis_profile != "COLD":
         raise ValueError(f"unsupported analysis profile: {analysis_profile}")
-    if tuple(fragments) != _AGENT_HOT_PATH_THEORY_FILES or not all(
+    try:
+        identity = require_supported_theory_identity(theory_identity)
+    except ValueError as exc:
+        raise ValueError("unsupported theory identity") from exc
+    expected_files = _HOT_PATH_BY_IDENTITY[identity]
+    if tuple(fragments) != expected_files or not all(
         isinstance(name, str)
         and name
         and isinstance(content, str)
@@ -61,7 +90,7 @@ def select_analysis_theory_fragments(
         for name, content in fragments.items()
     ):
         raise ValueError(
-            "verified README and theory owners 01-05 are required in manifest order"
+            "verified theory hot-path documents are required in manifest order"
         )
     return dict(fragments)
 
@@ -100,7 +129,9 @@ def analyze_snapshot(
         request_id=snapshot.request_id,
         theory_identity=snapshot.theory_identity.to_dict(),
         theory_fragments=select_analysis_theory_fragments(
-            theory_fragments, analysis_profile=snapshot.analysis_profile
+            theory_fragments,
+            analysis_profile=snapshot.analysis_profile,
+            theory_identity=snapshot.theory_identity,
         ),
         input_snapshot_ref=snapshot_ref.to_dict(),
         input_snapshot=snapshot.to_dict(),

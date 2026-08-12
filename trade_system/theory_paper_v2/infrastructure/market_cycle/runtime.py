@@ -1,4 +1,4 @@
-"""Identity-gated dependency composition for the V3.3.1 market-cycle route."""
+"""Identity-gated dependency composition for the shared market-cycle route."""
 
 from __future__ import annotations
 
@@ -10,6 +10,10 @@ from pathlib import PurePosixPath
 import stat
 from typing import Any, Mapping
 
+from ...application.market_cycle.data_profiles import (
+    AssetDataProfileMarketDataAdapter,
+)
+from ...application.market_cycle.ports import ClockPort, MarketDataPort
 from ...application.market_cycle.service import AdvanceResult, CycleService
 from ...domain.contracts.canonical import (
     CanonicalContractError,
@@ -26,9 +30,19 @@ from ...domain.market_cycle.contracts import (
     VerifiedMemoryItem,
     normalize_verified_memory_items,
 )
-from ...domain.market_cycle.theory import CURRENT_THEORY_IDENTITY, TheoryIdentity
+from ...domain.market_cycle.theory import (
+    CURRENT_THEORY_IDENTITY,
+    TheoryIdentity,
+    TheoryIdentityError,
+    require_supported_theory_identity,
+)
 from ...v32_durable_json import write_once_json
 from ..market_data.optional_context import OkxOptionalContextMarketData
+from ..market_data.okx_profiles import (
+    HYPE_OKX_CONTRACT_IDENTITY,
+    HYPE_OKX_PROFILE_ID,
+    build_hype_data_profile_service,
+)
 from ..market_data.okx_snapshot import OkxBaselineMarketData
 from ..market_data.okx_transport import OkxPublicTransport
 from ..market_data.raw_capture import FileRawCaptureStore
@@ -51,6 +65,7 @@ RUN_MANIFEST_SCHEMA_ID = "agent_trade_emotion_v331_runtime_run"
 RUN_MANIFEST_SCHEMA_VERSION = "1.0.0"
 RUN_MANIFEST_STATUSES = frozenset({"OPEN", "CLOSED"})
 AGENT_FIRST_CONTRACT_IDENTITY = "V331_AGENT_FIRST_VERBATIM_DECISION_REVIEW_V1"
+V332_RUNTIME_CONTRACT_IDENTITY = "V332_MULTI_ASSET_AGENT_ATTENTION_PAPER_V1"
 _RUN_MANIFEST_MAX_BYTES = 64 * 1024
 _RUN_MANIFEST_FIELDS = frozenset(
     {
@@ -146,6 +161,17 @@ _CYCLE_RUN_BINDING_FIELDS = frozenset(
 
 class MarketCycleRuntimeError(ValueError):
     """The explicit runtime composition or run-identity boundary is invalid."""
+
+
+def _runtime_contract_identity(identity: TheoryIdentity) -> str:
+    """Keep V3.3.1 run bytes distinct from the V3.3.2 system contract."""
+
+    supported = require_supported_theory_identity(identity)
+    return (
+        AGENT_FIRST_CONTRACT_IDENTITY
+        if supported == CURRENT_THEORY_IDENTITY
+        else V332_RUNTIME_CONTRACT_IDENTITY
+    )
 
 
 def _sha256(raw: bytes) -> str:
@@ -431,7 +457,10 @@ def _memory_source_run_root(runtime_root: Path, source_run_id: object) -> Path:
 
 
 def _verified_memory_from_descriptor(
-    runtime_root: Path, descriptor: Mapping[str, Any]
+    runtime_root: Path,
+    descriptor: Mapping[str, Any],
+    *,
+    expected_theory_identity: TheoryIdentity,
 ) -> VerifiedMemoryItem:
     """Derive provenance only from one existing, content-addressed source cycle."""
 
@@ -478,6 +507,8 @@ def _verified_memory_from_descriptor(
         or request.instrument_id != snapshot.instrument_id
         or request.contract_identity != snapshot.contract_identity
         or request.theory_identity != snapshot.theory_identity
+        or request.theory_identity != expected_theory_identity
+        or state.theory_identity != expected_theory_identity
         or source_ref not in state.artifact_refs
     ):
         raise MarketCycleRuntimeError("MEMORY_CONTEXT_SOURCE_IDENTITY_MISMATCH")
@@ -508,7 +539,10 @@ def _verified_memory_from_descriptor(
             raise MarketCycleRuntimeError(
                 "MEMORY_CONTEXT_SOURCE_REVIEW_UNAVAILABLE"
             ) from exc
-        if review.cycle_id != source_cycle_id:
+        if (
+            review.cycle_id != source_cycle_id
+            or review.theory_identity != expected_theory_identity
+        ):
             raise MarketCycleRuntimeError(
                 "MEMORY_CONTEXT_SOURCE_IDENTITY_MISMATCH"
             )
@@ -536,9 +570,17 @@ def _verified_memory_from_descriptor(
     )
 
 
-def load_verified_memory_context(runtime_root: Path | str) -> tuple[VerifiedMemoryItem, ...]:
+def load_verified_memory_context(
+    runtime_root: Path | str,
+    *,
+    expected_theory_identity: TheoryIdentity = CURRENT_THEORY_IDENTITY,
+) -> tuple[VerifiedMemoryItem, ...]:
     """Load an optional all-or-nothing controller descriptor; invalid means UNKNOWN."""
 
+    try:
+        identity = require_supported_theory_identity(expected_theory_identity)
+    except TheoryIdentityError as exc:
+        raise MarketCycleRuntimeError("MEMORY_CONTEXT_THEORY_IDENTITY_INVALID") from exc
     root = Path(runtime_root).absolute()
     descriptor_path = root / MEMORY_CONTEXT_RELATIVE_PATH
     try:
@@ -577,7 +619,13 @@ def load_verified_memory_context(runtime_root: Path | str) -> tuple[VerifiedMemo
                 or frozenset(descriptor) != _MEMORY_ITEM_DESCRIPTOR_FIELDS
             ):
                 raise MarketCycleRuntimeError("MEMORY_CONTEXT_ITEM_INVALID")
-            items.append(_verified_memory_from_descriptor(root, descriptor))
+            items.append(
+                _verified_memory_from_descriptor(
+                    root,
+                    descriptor,
+                    expected_theory_identity=identity,
+                )
+            )
         return normalize_verified_memory_items(items)
     except (CanonicalContractError, OSError, TypeError, UnicodeError, ValueError):
         return ()
@@ -605,6 +653,7 @@ def _read_run_manifest(
     *,
     theory_manifest_sha256: str,
     implementation_sha256: str,
+    expected_contract_identity: str = AGENT_FIRST_CONTRACT_IDENTITY,
 ) -> FrozenRunManifest:
     try:
         root_metadata = runtime_root.lstat()
@@ -666,7 +715,9 @@ def _read_run_manifest(
     contract_identity = _bounded_identity(
         value.get("contract_identity"), field_name="CONTRACT_IDENTITY"
     )
-    if contract_identity != AGENT_FIRST_CONTRACT_IDENTITY:
+    if contract_identity != _bounded_identity(
+        expected_contract_identity, field_name="EXPECTED_CONTRACT_IDENTITY"
+    ):
         raise MarketCycleRuntimeError("RUN_MANIFEST_CONTRACT_IDENTITY_MISMATCH")
     manifest = FrozenRunManifest(
         run_id=run_id,
@@ -694,13 +745,21 @@ class RunManifestGate:
 
     runtime_root: Path
     manifest: FrozenRunManifest
+    expected_theory_identity: TheoryIdentity = CURRENT_THEORY_IDENTITY
 
     def verify(self, *, require_open: bool) -> FrozenRunManifest:
+        try:
+            identity = require_supported_theory_identity(
+                self.expected_theory_identity
+            )
+        except TheoryIdentityError as exc:
+            raise MarketCycleRuntimeError("RUN_THEORY_IDENTITY_INVALID") from exc
         current_implementation = current_implementation_identity()
         observed = _read_run_manifest(
             self.runtime_root,
-            theory_manifest_sha256=CURRENT_THEORY_IDENTITY.manifest_digest,
+            theory_manifest_sha256=identity.manifest_digest,
             implementation_sha256=current_implementation,
+            expected_contract_identity=_runtime_contract_identity(identity),
         )
         if observed.identity_dict() != self.manifest.identity_dict():
             raise MarketCycleRuntimeError("RUN_MANIFEST_IMMUTABLE_IDENTITY_CHANGED")
@@ -783,7 +842,11 @@ class ManifestBoundCycleService:
         request = self._repository.load_request(cycle_id)
         if request.contract_identity != manifest.market_contract_identity:
             raise MarketCycleRuntimeError("RUN_MANIFEST_CYCLE_CONTRACT_MISMATCH")
-        if request.theory_identity.manifest_digest != manifest.theory_manifest_sha256:
+        if (
+            request.theory_identity != self._gate.expected_theory_identity
+            or request.theory_identity.manifest_digest
+            != manifest.theory_manifest_sha256
+        ):
             raise MarketCycleRuntimeError("RUN_MANIFEST_CYCLE_THEORY_MISMATCH")
         self._verify_cycle_binding(manifest, cycle_id=request.cycle_id)
         return manifest
@@ -792,7 +855,11 @@ class ManifestBoundCycleService:
         manifest = self._gate.verify(require_open=True)
         if request.contract_identity != manifest.market_contract_identity:
             raise MarketCycleRuntimeError("RUN_MANIFEST_CREATE_CONTRACT_MISMATCH")
-        if request.theory_identity.manifest_digest != manifest.theory_manifest_sha256:
+        if (
+            request.theory_identity != self._gate.expected_theory_identity
+            or request.theory_identity.manifest_digest
+            != manifest.theory_manifest_sha256
+        ):
             raise MarketCycleRuntimeError("RUN_MANIFEST_CREATE_THEORY_MISMATCH")
         with self._repository.locked(request.cycle_id):
             existing = self._cycle_present(request.cycle_id)
@@ -1009,38 +1076,68 @@ def build_market_cycle_runtime(
     *,
     runtime_root: Path | str = DEFAULT_RUNTIME_ROOT,
     theory_package: Path | str | None = None,
+    expected_theory_identity: TheoryIdentity = CURRENT_THEORY_IDENTITY,
+    clock: ClockPort | None = None,
 ) -> MarketCycleRuntime:
     """Verify frozen run/theory/code identities and wire adapters without network I/O."""
 
+    try:
+        identity = require_supported_theory_identity(expected_theory_identity)
+    except TheoryIdentityError as exc:
+        raise MarketCycleRuntimeError("THEORY_IDENTITY_UNSUPPORTED") from exc
     root = Path(runtime_root).absolute()
-    package_path = DEFAULT_THEORY_PACKAGE if theory_package is None else Path(theory_package)
+    if theory_package is None and identity != CURRENT_THEORY_IDENTITY:
+        raise MarketCycleRuntimeError(
+            "THEORY_PACKAGE_REQUIRED: non-default identity requires an explicit package"
+        )
+    package_path = (
+        DEFAULT_THEORY_PACKAGE if theory_package is None else Path(theory_package)
+    )
     if not package_path.is_dir():
         raise MarketCycleRuntimeError(
-            "THEORY_PACKAGE_REQUIRED: pass the frozen theory/versions/v3.3.1 directory"
+            "THEORY_PACKAGE_REQUIRED: pass the expected frozen theory directory"
         )
-    package = FileTheoryPackageLoader(package_path).load(CURRENT_THEORY_IDENTITY)
+    package = FileTheoryPackageLoader(package_path).load(identity)
     implementation_identity = current_implementation_identity()
     manifest = _read_run_manifest(
         root,
         theory_manifest_sha256=package.identity.manifest_digest,
         implementation_sha256=implementation_identity,
+        expected_contract_identity=_runtime_contract_identity(identity),
     )
-    gate = RunManifestGate(root, manifest)
-    verified_memory = load_verified_memory_context(root)
-    clock = SystemUTCMonotonicClock()
+    gate = RunManifestGate(root, manifest, expected_theory_identity=identity)
+    verified_memory = load_verified_memory_context(
+        root, expected_theory_identity=identity
+    )
+    runtime_clock = SystemUTCMonotonicClock() if clock is None else clock
+    if not callable(runtime_clock) or not callable(
+        getattr(runtime_clock, "monotonic_ns", None)
+    ):
+        raise MarketCycleRuntimeError("RUNTIME_CLOCK_PORT_INVALID")
     cycles_root = root / "cycles"
     raw_store = FileRawCaptureStore(root)
     repository = FileCycleRepository(
         cycles_root,
         raw_capture_verifier=raw_store,
     )
-    transport = OkxPublicTransport(raw_sink=raw_store, clock=clock)
-    market_data = OkxOptionalContextMarketData(
-        core=OkxBaselineMarketData(transport=transport),
-        transport=transport,
-    )
-    outcome = OkxMarkOutcome(transport=transport, clock=clock)
-    mailbox = LocalMarketCycleAgentMailbox(cycles_root, clock=clock)
+    transport = OkxPublicTransport(raw_sink=raw_store, clock=runtime_clock)
+    if identity == CURRENT_THEORY_IDENTITY:
+        market_data: MarketDataPort = OkxOptionalContextMarketData(
+            core=OkxBaselineMarketData(transport=transport),
+            transport=transport,
+        )
+    else:
+        if manifest.market_contract_identity != HYPE_OKX_CONTRACT_IDENTITY:
+            raise MarketCycleRuntimeError(
+                "V332_MARKET_DATA_PROFILE_NOT_ADMITTED:"
+                f"{manifest.market_contract_identity}"
+            )
+        market_data = AssetDataProfileMarketDataAdapter(
+            service=build_hype_data_profile_service(raw_store=raw_store),
+            profile_id=HYPE_OKX_PROFILE_ID,
+        )
+    outcome = OkxMarkOutcome(transport=transport, clock=runtime_clock)
+    mailbox = LocalMarketCycleAgentMailbox(cycles_root, clock=runtime_clock)
     controller_state = FileControllerState(
         root,
         run_id=manifest.run_id,
@@ -1051,13 +1148,13 @@ def build_market_cycle_runtime(
         contract_identity=manifest.contract_identity,
         market_contract_identity=manifest.market_contract_identity,
         experiment_identity=manifest.experiment_identity,
-        clock=clock,
+        clock=runtime_clock,
         allow_initialize=manifest.status == "OPEN",
     )
     application_service = CycleService(
         market_data=market_data,
         agent=mailbox,
-        clock=clock,
+        clock=runtime_clock,
         repository=repository,
         outcome=outcome,
         theory_fragments=package.hot_path_fragments,
@@ -1083,6 +1180,7 @@ def build_market_cycle_runtime(
 
 __all__ = [
     "AGENT_FIRST_CONTRACT_IDENTITY",
+    "V332_RUNTIME_CONTRACT_IDENTITY",
     "DEFAULT_RUNTIME_ROOT",
     "DEFAULT_THEORY_PACKAGE",
     "CYCLE_RUN_BINDING_RELATIVE_PATH",

@@ -340,6 +340,8 @@ class FileRawStore:
                     errors.append("OBSERVATION_CAPTURE_ID_MISMATCH")
                 if observation and observation.get("raw_sha256") != digest:
                     errors.append("OBSERVATION_SHA256_MISMATCH")
+            else:
+                errors.append("OBSERVATION_MISSING")
             items.append(
                 {
                     "capture_id": directory.name,
@@ -354,6 +356,9 @@ class FileRawStore:
                         else None
                     ),
                     "observation_present": observation_path.exists(),
+                    "completion_status": (
+                        "COMPLETE" if observation_path.exists() and not errors else "INCOMPLETE"
+                    ),
                     "valid": not errors,
                     "errors": errors,
                 }

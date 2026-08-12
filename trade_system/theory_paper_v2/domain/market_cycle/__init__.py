@@ -94,6 +94,7 @@ from .theory import (
     THEORY_VERSION,
     TheoryIdentity,
     TheoryIdentityError,
+    V332_THEORY_IDENTITY,
     require_current_theory_identity,
     validate_manifest_contract,
 )
@@ -145,6 +146,7 @@ __all__ = [
     "U_POSITION",
     "U_PREDICTION",
     "U_SPEED",
+    "V332_THEORY_IDENTITY",
     "ArtifactRef",
     "BehaviorPlan",
     "CycleRequest",

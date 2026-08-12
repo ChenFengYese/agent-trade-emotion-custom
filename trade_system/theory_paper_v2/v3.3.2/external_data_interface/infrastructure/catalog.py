@@ -505,7 +505,7 @@ def _sources() -> tuple[SourceAdapter, ...]:
         _definition(
             "okx.order_book_stream", "market_microstructure", "400-level incremental order book", "OKX", AccessMode.NO_AUTH, TransportKind.WEBSOCKET,
             "wss://ws.okx.com:8443/ws/v5/public", _OKX_TERMS, "finite forward capture windows", "forward only", _CAPTURE_TIME,
-            "Sequence-checked public book messages; hidden liquidity and unrecorded history remain unknown", stream=True,
+            "Finite raw public book frames only; sequence continuity, checksum reconstruction, hidden liquidity and unrecorded history remain unknown", stream=True,
         ),
         _okx_ws("books"),
     )

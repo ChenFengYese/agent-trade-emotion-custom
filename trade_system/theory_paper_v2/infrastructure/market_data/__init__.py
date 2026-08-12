@@ -15,11 +15,18 @@ from .okx_transport import (
     OkxPublicTransportError,
     SystemPublicHttpsOpener,
 )
+from .okx_profiles import (
+    HYPE_OKX_DATA_PROFILE,
+    HYPE_OKX_PROFILE_ID,
+    build_hype_data_profile_service,
+)
 from .raw_capture import FileRawCaptureStore, RawCaptureError, RawCaptureSink
 
 __all__ = [
     "BASELINE_PRICE_PROFILE",
     "FileRawCaptureStore",
+    "HYPE_OKX_DATA_PROFILE",
+    "HYPE_OKX_PROFILE_ID",
     "OkxBaselineMarketData",
     "OkxBaselineMarketDataAdapter",
     "OKX_PUBLIC_OPTIONAL_PROFILE",
@@ -30,4 +37,5 @@ __all__ = [
     "RawCaptureError",
     "RawCaptureSink",
     "SystemPublicHttpsOpener",
+    "build_hype_data_profile_service",
 ]

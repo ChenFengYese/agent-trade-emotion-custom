@@ -37,6 +37,9 @@ from trade_system.theory_paper_v2.domain.market_cycle import (
     validate_run_state_transition,
     verified_memory_context,
 )
+from trade_system.theory_paper_v2.domain.market_cycle.theory import (
+    V332_THEORY_IDENTITY,
+)
 
 
 def _sha256(text: str) -> str:
@@ -256,14 +259,49 @@ class MarketCycleContractTest(unittest.TestCase):
         )
 
     def test_current_identity_request_snapshot_and_refs_round_trip(self) -> None:
+        self.assertEqual(self.request.theory_identity, CURRENT_THEORY_IDENTITY)
         self.assertEqual(
             TheoryIdentity.from_dict(CURRENT_THEORY_IDENTITY.to_dict()),
             CURRENT_THEORY_IDENTITY,
+        )
+        self.assertEqual(
+            TheoryIdentity.from_dict(V332_THEORY_IDENTITY.to_dict()),
+            V332_THEORY_IDENTITY,
         )
         changed = CURRENT_THEORY_IDENTITY.to_dict()
         changed["manifest_digest"] = "0" * 64
         with self.assertRaises(TheoryIdentityError):
             TheoryIdentity.from_dict(changed)
+        malformed = V332_THEORY_IDENTITY.to_dict()
+        malformed["theory_version"] = 332
+        with self.assertRaises(TheoryIdentityError):
+            TheoryIdentity.from_dict(malformed)
+
+        v332_request = replace(
+            self.request,
+            request_id="request-v332",
+            cycle_id="cycle-v332",
+            theory_identity=V332_THEORY_IDENTITY,
+        )
+        v332_snapshot = InputSnapshot.seal(
+            v332_request,
+            snapshot_id="snapshot-v332",
+            source_cutoff_at="2026-08-11T00:01:00+00:00",
+            decision_at="2026-08-11T00:01:00+00:00",
+            sealed_at="2026-08-11T00:01:01+00:00",
+            core_observations=self._core_observations(),
+            optional_observations={},
+            unknowns=("ORDER_FLOW:UNKNOWN_NOT_OBSERVED",),
+            raw_refs=(self.raw_ref,),
+            source_health=(),
+        )
+        self.assertEqual(v332_snapshot.theory_identity, V332_THEORY_IDENTITY)
+        self.assertEqual(
+            CycleRequest.from_dict(v332_request.to_dict()), v332_request
+        )
+        self.assertEqual(
+            InputSnapshot.from_dict(v332_snapshot.to_dict()), v332_snapshot
+        )
 
         self.assertEqual(CycleRequest.from_dict(self.request.to_dict()), self.request)
         self.assertEqual(InputSnapshot.from_dict(self.snapshot.to_dict()), self.snapshot)
@@ -436,6 +474,26 @@ class MarketCycleContractTest(unittest.TestCase):
             agent_review_theory_identity=CURRENT_THEORY_IDENTITY,
         )
 
+        with self.assertRaisesRegex(
+            MarketCycleContractError, "same theory identity"
+        ):
+            build_review(
+                plan,
+                self._plan_ref(plan),
+                replace(outcome, theory_identity=V332_THEORY_IDENTITY),
+                self._outcome_ref(outcome),
+                review_id="mixed-identity-review",
+                reviewed_at="2026-08-11T00:16:03+00:00",
+                agent_review_delivered_at="2026-08-11T00:16:03+00:00",
+                agent_review_request_sha256="5" * 64,
+                agent_review_delivery_path="transport/agent-review-delivery.json",
+                agent_review_delivery_sha256="6" * 64,
+                agent_review_text=review_text,
+                agent_review_size_bytes=len(review_text.encode("utf-8")),
+                agent_review_sha256=_sha256(review_text),
+                agent_review_theory_identity=CURRENT_THEORY_IDENTITY,
+            )
+
         self.assertEqual(Outcome.from_dict(outcome.to_dict()), outcome)
         self.assertEqual(Review.from_dict(review.to_dict()), review)
         self.assertEqual(review.projection_status, "UNKNOWN")
@@ -522,6 +580,13 @@ class MarketCycleContractTest(unittest.TestCase):
             failure_reason=None,
         )
         validate_run_state_transition(requested, input_sealed)
+        with self.assertRaisesRegex(
+            MarketCycleContractError, "cannot change theory identity"
+        ):
+            validate_run_state_transition(
+                requested,
+                replace(input_sealed, theory_identity=V332_THEORY_IDENTITY),
+            )
         self.assertEqual(RunState.from_dict(input_sealed.to_dict()), input_sealed)
         record = self._record("WAIT\n")
         illegal = RunState(

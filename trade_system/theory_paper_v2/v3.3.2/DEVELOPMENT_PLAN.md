@@ -1,20 +1,20 @@
 # V3.3.2 最小系统开发计划
 
-版本：`v3.3.2-system-plan-review-candidate.2`
+版本：`v3.3.2-system-foundation-review-candidate.3`
 
 负责人：`V3.3.2 integrator / root`
 
 日期：`2026-08-13`
 
-状态：`FEASIBILITY_PREFLIGHT_PARTIAL_PASS / NOT_IMPLEMENTED / NO_PAPER_RUN_AUTHORITY`
+状态：`PHASE_1_2_IMPLEMENTED_OFFLINE / PHASE_3_NOT_AUTHORIZED / NO_FORWARD_PAPER_TESTNET_LIVE_AUTHORITY`
 
 ## 1. 结论与边界
 
 V3.3.2 的最短可靠开发路线不是继续扩建本目录现有的外置采集原型，而是把其中可复用的来源合同和 adapter 接入现有四层 `market_cycle` 主路，再在同一主路增加独立资产数据、交易 Agent 注意力、纸面账户/订单/成交和只读工作台。`CycleService`、Repository、raw store、CLI 中心和事件基础设施均不得复制第二套。
 
-本计划定义后续开发顺序、合同、检验门和退出路线。经用户批准，已在本目录的 ignored `runtime/feasibility/` 中完成一次公开、无需账户的隔离数据预检与离线系统验证；它没有接入主 runtime，也没有启动 paper/testnet/live、访问账户/凭据、发送订单或使用资金。
+本文既是开发顺序，也是当前实施状态 owner。经用户批准，V3.3.2 已在独立 branch/worktree 接入同一 `market_cycle` 主路并完成离线系统验证；没有启动前向 paper/testnet/live、访问账户/凭据、发送外部订单或使用资金。
 
-当前并发边界：V3.3.1 的 R4 真实实验仍由 Primary 管理。本计划不修改、停止、读取或接管 R4，也不修改其 `requirements`、工作区路由、当前蓝图、运行目录、理论 loader、controller 或 Repository。任何共享运行代码的实施，必须等待 R4 形成耐久 handoff 且 Primary 明确释放对应路径。
+当前并发边界：V3.3.1 R4 仍由 Primary 在原 checkout 管理；原 checkout、分支、run 与冻结摘要不变。所有 V3.3.2 源码、文档和测试只写 sibling worktree，使用独立 identity 和运行根，不停止、读取或接管 R4。
 
 文档 owner 分工固定为：
 
@@ -51,23 +51,23 @@ V3.3.2 的最短可靠开发路线不是继续扩建本目录现有的外置采�
 
 | 范围 | 当前已存在 | 尚未实现 |
 |---|---|---|
-| V3.3.1 主路 | 五工件、`MarketDataPort`、`InputSnapshot`、`FileRawCaptureStore`、Repository/CAS、时钟、controller revision、earliest event、wake ACK、恢复和 Agent 原文封存 | V3.3.2 theory identity、双资产并发、Agent 自主 attention、paper runtime |
-| V3.3.2 外置数据原型 | 70 个来源合同；53 个无账号请求可构造；HTTP/WSS/人工文件；raw-first、SHA-256、脱敏、显式 `UNKNOWN/PROHIBITED/UNOBSERVABLE`；诊断 CLI；20/20 owning tests 通过 | 没有接入主 `MarketDataPort/InputSnapshot`，没有资产 profile、data cursor、共享宏观引用或 source admission |
-| 数据覆盖 | HYPE 与 OKX SNDK 永续各 9 类公开 HTTP raw 已封存并通过哈希审计；Backed、Bybit、Kraken 三份 SNDKx 身份发现 raw 已封存 | 只到 `LIVE_PREFLIGHT_OBSERVED`；没有强语义 `PROFILE_ADMITTED`、连续流或历史完整性证据 |
-| Agent/runtime | 同一活跃任务树内的秒级 WakeRequest→follow-up 恢复探针已通过 | 长期 Goal 定时、完全 idle 后外部唤醒、跨进程恢复、双资产请求并发和恰好一次派发未验证 |
-| 交易/账户 | 理论已定义动作、仓位、transition、execution intent 和评价语义 | paper command、订单状态、fill、账户版本、对账、费用、P&L、日志和 UI 均未实现 |
+| V3.3.1 主路 | 五工件、`MarketDataPort`、`InputSnapshot`、raw store、Repository/CAS、时钟与 Agent 原文封存 | 原 checkout/R4 保持 V3.3.1；开发分支以显式 identity 参数化，不回填旧 run |
+| V3.3.2 外置数据原型 | 来源合同和诊断 CLI；WS provider-code、raw-only completeness 与过度 sequence claim 已纠正 | 仍非 primary runtime；持续 L2 sequence/checksum/gap 未实现 |
+| 数据覆盖 | HYPE sealed raw 已通过强身份、closed-bar、PIT、freshness、单位与 typed UNKNOWN 准入共享 `InputSnapshot` | 连续流和历史完整性未证明；SNDK 只有严格分离的产品图，没有 admitted 行情 profile |
+| Agent/runtime | 耐久 Agent registry/attention/request/dispatch/ACK/generation+1 与双资产隔离已实现 | 完全 idle 后外部再激活和长期 Goal 稳定性未证明 |
+| 交易/账户 | 七类 paper command、当前代际/封存决策与 admitted slice 的实际只读绑定、保守 fill、行情游标、账户版本、成本状态、仓位/保证金、重放和六类只读视图已实现 | 仅 HYPE 离线闭合，SNDK fail closed；未运行前向 paper；真实 fill/funding/borrow/清算、未实现 P&L/净值与效果均未评价 |
 
-已确认的实现问题必须在开发前列入回归门：
+已确认问题及当前处理：
 
-1. 外置原型的默认 OKX builder 隐式使用 `BTC-USDT-SWAP`，没有 HYPE/SNDK profile；
-2. `ExternalDataService` 对所有 `okx.*` 要求 `provider_code`，但 WSS summarizer 不产生该字段；成功 101 + data frame 的 fixture 已确定复现 `OKX_PROVIDER_CODE:None` 误判；
-3. 外置原型自带 HTTP/WSS transport、raw store 和 CLI，继续扩建会形成第二套运行中心；
-4. SNDK 当前代码只有可选股票日线代理；预检虽发现 OKX `SNDK-USDT-SWAP` 与 Kraken `SNDKx/USD`，但两者产品语义不同，尚无正股、SNDKx、venue derivative、session、multiplier 和 basis 的统一强身份合同；
-5. 主 runtime 仍绑定 V3.3.1，当前不能为 V3.3.2 原地改写；
-6. `okx.candles_15m` 的两份目标资产 raw 均含 1 条 `confirm=0` 与 99 条 `confirm=1`，但 catalog 将其称为 closed candles，normalizer 也没有闭合/cutoff admission；
-7. WSS catalog 声称 sequence-checked，但当前没有 `seqId/prevSeqId/checksum/gap` 状态机；
-8. `verify-store` 将缺少 `observation.json` 的 raw-only crash window 仍计为 valid，尚未区分 raw 完整性与 collect 完成性；
-9. CLI 没有正式 replay 命令，当前只在验证脚本中证明 9 份 HYPE raw 的重复解析结果一致。
+1. HYPE profile 使用精确 `HYPE-USDT-SWAP`，任何其他资产 fail closed，不再隐式 BTC 回退；
+2. WSS 与 HTTP provider code 分开，101 + data fixture 不再被误杀；
+3. 外置 transport/store/CLI 保持迁移与诊断边界，primary route 只使用现有 raw store/Repository；
+4. SNDK 正股、SNDKx、Kraken spot 与 OKX derivative 已建立分离身份图，未证关系保持 `IDENTITY_NOT_ESTABLISHED`；
+5. shared runtime 支持 V3.3.1/V3.3.2 精确 identity，V3.3.1 默认行为与原 checkout 不变；
+6. `confirm=0`、future、late、stale、单位或 instrument 错配均不能进入 HYPE slice；
+7. WSS claim 已降为有限 raw frames；sequence/checksum/gap 仍是 Phase 3 阻塞；
+8. raw-only crash window 明确为 `INCOMPLETE/invalid`；
+9. 正式 replay 已进入 HYPE `MarketDataPort`；外置 CLI 仍不承担 primary replay。
 
 ### 3.1 本轮隔离可行性证据
 
@@ -75,14 +75,14 @@ V3.3.2 的最短可靠开发路线不是继续扩建本目录现有的外置采�
 
 | 对象 | 实际结果 | 当前判定 |
 |---|---|---|
-| 离线原型 | 20/20 owning tests PASS；raw→observation→SHA audit 可运行；9 份 HYPE raw 重复解析一致 | `FIXTURE/LOCAL_FEASIBLE`，不等于主系统已接通 |
-| HYPE OKX SWAP | instrument、mark、15m candles、book、trades、OI、funding、taker volume、long/short 共 9/9 `OBSERVED_RAW`；产品 `state=live` | `LIVE_PREFLIGHT_OBSERVED`，尚未 `PROFILE_ADMITTED` |
+| 离线原型 | raw→observation→SHA audit 与诊断回归可运行 | `DIAGNOSTIC_ONLY`，不等于主系统或连续数据 |
+| HYPE OKX SWAP | public HTTP 代表性族已实际可达；sealed core fixture 已经强语义准入 | `OFFLINE_PROFILE_ADMITTED / LIVE_REACHABILITY_OBSERVED`，不等于连续覆盖 |
 | HYPE WSS | 一次有限 order-book stream 连接失败，失败 raw 与 observation 已封存 | `SOURCE_UNAVAILABLE_AT_PROBE`，不阻塞 HTTP 竖切 |
 | OKX SNDK SWAP | 同样 9/9 HTTP raw；发现 `SNDK-USDT-SWAP` 为 live、linear、USDT settled、`ctVal=1 SNDK` | venue derivative 可达，但与 SNDKx/正股关系尚未闭合 |
 | Backed SNDKx | API 唯一确认 `SNDKx / CH1500008748 → SNDK / US80004C2008` | 产品身份可取，响应缺业务 as-of，必须用 receipt/HTTP Date |
 | Bybit SNDKUSDT Spot | `retCode=0` 但 instrument list 为空 | 捕获时点 `NOT_ADMITTED_CURRENT_TRADING_INSTRUMENT` |
 | Kraken SNDKx | 发现 online `SNDKx/USD`、`aclass_base=tokenized_asset`、international venue | instrument identity 可取；不是 SNDKUSDT，行情尚未预检 |
-| 主系统 | 原型中没有 `MarketDataPort/InputSnapshot` consumer，也没有 paper ledger/runtime | `NOT_IMPLEMENTED` |
+| 主系统 | V3.3.2 runtime 经 HYPE profile 生成 `InputSnapshot`，并有 attention、paper ledger 与 workbench | `OFFLINE_FOUNDATION_IMPLEMENTED`，市场和效果未评价 |
 
 ### 3.2 相对 V3.3.1 的数据变化
 
@@ -482,21 +482,21 @@ Goal 是持续目标容器，不是已证明的精确定时器。若监控 Goal 
 
 ## 10. 三阶段最小开发
 
-### 前置门：共享路径释放
+### 前置门：已通过的工作区隔离
 
-只有以下条件全部满足，才允许修改现有 `market_cycle` 共享代码：
+用户已批准从计划进入本地实现，当前门状态为：
 
-1. R4 完成或进入 Primary 明确允许的耐久 handoff；
-2. Primary 释放精确 `owned_paths`；
-3. V3.3.1 run 和理论 bytes 有当前不变性基线；
-4. V3.3.2 使用新的 implementation/run identity；
-5. 用户批准从“计划”进入“实现”。
+1. 原 checkout 先形成基线提交 `421f4ad324fa8d23ca474f34e547f73ad3c83f1d`；
+2. R4 的实现摘要与 V3.3.1 理论摘要在提交前后保持不变；
+3. V3.3.2 只在 sibling worktree 与 `codex/v3.3.2-system-development` 分支修改；
+4. V3.3.2 使用新的 theory/runtime contract identity 和临时运行根；
+5. 原 checkout 不切分支、不载入新模块、不写入 V3.3.2 工件。
 
-在此之前，只能审查和完善本计划，不通过旁路创建第二套系统。
+因此 Phase 1/2 的离线实现已获准；前向公开采集、paper run、testnet/live 仍未授权。
 
-### Phase 1：目标资产数据准入竖切
+### Phase 1：目标资产数据准入竖切（HYPE 离线竖切已实现）
 
-目标：用同一主 `MarketDataPort` 生成 HYPE 与 SNDK/SNDKx 的合法 `AssetDataSlice/InputSnapshot`，不接 Agent 和 paper。
+当前结果：同一主 `FileRawCaptureStore/MarketDataPort` 已能把预先封存的 HYPE raw 生成合法 `AssetDataSlice/InputSnapshot`；SNDK/SNDKx 只完成严格身份分离，未准入行情 profile。runtime 尚不自行连续采集公开数据。
 
 实施顺序：
 
@@ -531,9 +531,9 @@ Mocks/fixtures：`FakeCatalog`、`FakeTransport`、`FixedClock`、`TempRawSink`�
 
 回滚：关闭 V3.3.2 data-profile composition，移除新 adapter 接线；V3.3.1 route 原样可用。raw 证据保留，不双写、不改写。
 
-### Phase 2：离线双 Agent、attention 与纸面账本
+### Phase 2：离线双 Agent、attention 与纸面账本（已实现待审查）
 
-目标：完全使用 deterministic fixtures 验证两个逻辑 Agent、隔离子账户、常见纸面订单、恢复和对账；不访问市场。
+当前结果：使用 deterministic fixtures 完成两个逻辑 Agent、隔离子账户、七类命令、注意力恢复、保守成交、行情游标和账本重放；paper service 的实际只读 adapter 从 Attention/AgentSession、CycleRepository 与 admitted AssetDataSlice 验证当前代际、封存决策和行情，缺失时失败关闭。HYPE 命令与成交已闭合，SNDK 因 profile 未准入而拒绝命令；系统仍不访问市场或外部订单。
 
 实施顺序：
 
@@ -654,14 +654,14 @@ V3.3.1 兼容策略：新合同使用 V3.3.2 identity 和 composition flag；旧
 
 | 项目 | 当前状态 | 停止/处理 |
 |---|---|---|
-| R4 完成与共享路径释放时间 | `UNKNOWN` | 未释放前不改共享 runtime |
-| HYPE 目标源当前 raw | `LIVE_PREFLIGHT_OBSERVED_NOT_ADMITTED` | 9 类 HTTP 可取；先补 closed-bar、单位、freshness 与强身份准入 |
+| R4 与 V3.3.2 路径隔离 | `ISOLATED_WORKTREE_CONFIRMED` | 原 checkout 保持不变；新开发只在 sibling worktree |
+| HYPE 目标源当前 raw | `OFFLINE_PROFILE_ADMITTED / LIVE_PREFLIGHT_OBSERVED` | sealed raw 已通过 closed-bar、单位、freshness 与强身份准入；连续采集未实现 |
 | 当前主机 WSS 稳定性 | `FAILED_IN_CURRENT_BOUNDED_CHECK` | Phase 1 不依赖；修复本地误判后才允许再做一次有限资格检查 |
 | SNDK venue 产品 | `MULTIPLE_PRODUCTS_DISCOVERED` | OKX SNDK swap 与 Kraken SNDKx/USD 分离建模；Bybit SNDKUSDT Spot 当前未发现 |
 | SNDK 正股免费实时 BBO/逐笔/L2 | `UNAVAILABLE_UNDER_CURRENT_SCOPE` | 保持 UNKNOWN，不以网页/昨收替代 |
 | SNDKx 实时 tracking basis | `UNKNOWN` | Kraken行情、正股实时 reference、quote换算、multiplier 与时间未闭合不计算 |
 | 真实 spread/impact/fill/borrow/account fee | `UNKNOWN/NOT_AUTHORIZED` | paper 模型版本化，不冒充真实 |
-| 主 `MarketDataPort/InputSnapshot` 接线 | `NOT_IMPLEMENTED` | R4 释放共享路径后才做唯一 HTTP 竖切，不扩建外置原型 |
+| 主 `MarketDataPort/InputSnapshot` 接线 | `IMPLEMENTED_FOR_PRESEALED_HYPE` | runtime 不会自行采集下一轮 raw；外置原型不作为主路 |
 | 完全 idle 后自动唤醒 | `NOT_PROVEN` | 耐久记录并显示 external reactivation |
 | Agent 能否稳定找到最优路径 | `NOT_EVALUATED` | 只能由后续前瞻多维样本检验 |
 | 仓位政策是否改善收益/回撤 | `NOT_EVALUATED` | 按 decision point、一次一项政策比较 |
@@ -677,6 +677,6 @@ V3.3.1 兼容策略：新合同使用 V3.3.2 identity 和 composition flag；旧
 
 ## 15. 用户审查后的唯一推荐动作
 
-本轮数据与原型可行性已经得到部分正证据。下一项唯一推荐动作是：等待 R4/Primary 释放共享路径后，直接使用本轮封存的 HYPE raw 完成“强身份 + closed/cutoff/单位/freshness admission → 现有 `FileRawCaptureStore` → `MarketDataPort/InputSnapshot`”的离线竖切；同时冻结 SNDK 的三节点产品图，但不继续扩大来源。
+本轮已经消除了“封存的 HYPE raw 能否经严格语义准入进入同一 PIT 主路”以及“attention/paper 是否能在离线事实账本中闭环”两个基础未知。下一项唯一推荐动作是：由用户审查本分支；通过后，再单独批准一个固定时长、仅公开 HYPE 数据、具有明确停止条件的前向 paper 实验。
 
-这条路线先消除当前唯一决定性系统未知：已可取得的目标资产 raw 能否经过严格语义准入进入同一 PIT 主路。竖切通过后，再进入离线 attention 与 paper 账本；当前仍不开发 UI、不运行 paper、不接全部来源。
+该下一步首先补齐 runtime 当前缺少的同一主 raw owner 公共采集入口和真实时间推进，再评价 Agent 的市场、动作、仓位、注意力与成本后结果。SNDK 在产品/basis 未闭合前不参加；testnet/live、账户、凭据和外部订单继续不授权。

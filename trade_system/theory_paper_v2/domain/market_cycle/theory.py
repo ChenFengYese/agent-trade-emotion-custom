@@ -1,8 +1,8 @@
-"""Frozen V3.3.1 Agent-first theory identity contracts.
+"""Frozen theory identity contracts for the shared market-cycle core.
 
 This module contains no file-system access.  Infrastructure is responsible for
-reading raw bytes and calculating digests; the domain only decides whether the
-observed manifest is the one frozen for the current market-cycle contract.
+reading raw bytes and calculating digests; the domain only decides whether an
+observed manifest is one of the explicitly supported frozen packages.
 """
 
 from __future__ import annotations
@@ -22,6 +22,13 @@ THEORY_MANIFEST_DIGEST = (
 THEORY_MANIFEST_SCHEMA_ID = "agent_trade_emotion_theory_manifest"
 THEORY_MANIFEST_SCHEMA_VERSION = "1.0.0"
 
+V332_THEORY_VERSION = "3.3.2"
+V332_THEORY_REVISION = "3.3.2-complete-market-analysis-candidate.3"
+V332_THEORY_MANIFEST_SIZE_BYTES = 6111
+V332_THEORY_MANIFEST_DIGEST = (
+    "a6487a1bcad4a06c9d0c26d82f925da1754f36c435bcc2c504907967e0efdd24"
+)
+
 LEGACY_V32_REVISION = "V3.2.6-five-trap-hardening-candidate"
 LEGACY_V32_SOURCE_SIZE_BYTES = 99647
 LEGACY_V32_SOURCE_SHA256 = (
@@ -30,7 +37,7 @@ LEGACY_V32_SOURCE_SHA256 = (
 
 
 class TheoryIdentityError(ValueError):
-    """The requested or observed package is not the frozen current theory."""
+    """The requested or observed package is not an explicitly frozen theory."""
 
 
 def _require_exact_keys(
@@ -51,6 +58,18 @@ def _require_sha256(value: object, *, field_name: str) -> str:
     return value
 
 
+_SUPPORTED_THEORY_PACKAGES = {
+    (THEORY_VERSION, THEORY_REVISION): (
+        THEORY_MANIFEST_SIZE_BYTES,
+        THEORY_MANIFEST_DIGEST,
+    ),
+    (V332_THEORY_VERSION, V332_THEORY_REVISION): (
+        V332_THEORY_MANIFEST_SIZE_BYTES,
+        V332_THEORY_MANIFEST_DIGEST,
+    ),
+}
+
+
 @dataclass(frozen=True, slots=True)
 class TheoryIdentity:
     """Human-readable version plus the content-addressed package authority."""
@@ -62,18 +81,26 @@ class TheoryIdentity:
     manifest_digest: str
 
     def __post_init__(self) -> None:
-        if self.theory_version != THEORY_VERSION:
-            raise TheoryIdentityError("only the frozen V3.3.1 version is valid on the new route")
-        if self.theory_revision != THEORY_REVISION:
-            raise TheoryIdentityError("theory_revision does not identify the frozen candidate")
+        if not isinstance(self.theory_version, str) or not self.theory_version:
+            raise TheoryIdentityError("theory_version must be a non-empty string")
+        if not isinstance(self.theory_revision, str) or not self.theory_revision:
+            raise TheoryIdentityError("theory_revision must be a non-empty string")
         if self.manifest_algorithm != THEORY_MANIFEST_ALGORITHM:
             raise TheoryIdentityError("manifest_algorithm must be SHA-256")
         if type(self.manifest_size_bytes) is not int or self.manifest_size_bytes <= 0:
             raise TheoryIdentityError("manifest_size_bytes must be a positive integer")
         _require_sha256(self.manifest_digest, field_name="manifest_digest")
-        if self.manifest_size_bytes != THEORY_MANIFEST_SIZE_BYTES:
+        try:
+            expected_size, expected_digest = _SUPPORTED_THEORY_PACKAGES[
+                (self.theory_version, self.theory_revision)
+            ]
+        except KeyError as exc:
+            raise TheoryIdentityError(
+                "theory version/revision does not identify a supported frozen package"
+            ) from exc
+        if self.manifest_size_bytes != expected_size:
             raise TheoryIdentityError("manifest size does not match the frozen package")
-        if self.manifest_digest != THEORY_MANIFEST_DIGEST:
+        if self.manifest_digest != expected_digest:
             raise TheoryIdentityError("manifest digest does not match the frozen package")
 
     @property
@@ -106,14 +133,22 @@ class TheoryIdentity:
             ),
             context="theory_identity",
         )
+        for field_name in (
+            "theory_version",
+            "theory_revision",
+            "manifest_algorithm",
+            "manifest_digest",
+        ):
+            if not isinstance(value[field_name], str):
+                raise TheoryIdentityError(f"{field_name} must be a string")
         if type(value["manifest_size_bytes"]) is not int:
             raise TheoryIdentityError("manifest_size_bytes must be an integer")
         return cls(
-            theory_version=str(value["theory_version"]),
-            theory_revision=str(value["theory_revision"]),
-            manifest_algorithm=str(value["manifest_algorithm"]),
+            theory_version=value["theory_version"],
+            theory_revision=value["theory_revision"],
+            manifest_algorithm=value["manifest_algorithm"],
             manifest_size_bytes=value["manifest_size_bytes"],
-            manifest_digest=str(value["manifest_digest"]),
+            manifest_digest=value["manifest_digest"],
         )
 
 
@@ -125,9 +160,30 @@ CURRENT_THEORY_IDENTITY = TheoryIdentity(
     manifest_digest=THEORY_MANIFEST_DIGEST,
 )
 
+V332_THEORY_IDENTITY = TheoryIdentity(
+    theory_version=V332_THEORY_VERSION,
+    theory_revision=V332_THEORY_REVISION,
+    manifest_algorithm=THEORY_MANIFEST_ALGORITHM,
+    manifest_size_bytes=V332_THEORY_MANIFEST_SIZE_BYTES,
+    manifest_digest=V332_THEORY_MANIFEST_DIGEST,
+)
+
+
+def require_supported_theory_identity(identity: TheoryIdentity) -> TheoryIdentity:
+    """Return *identity* only when it is one of the exact frozen packages."""
+
+    if not isinstance(identity, TheoryIdentity) or identity not in {
+        CURRENT_THEORY_IDENTITY,
+        V332_THEORY_IDENTITY,
+    }:
+        raise TheoryIdentityError(
+            "market-cycle artifacts must bind an explicitly supported theory identity"
+        )
+    return identity
+
 
 def require_current_theory_identity(identity: TheoryIdentity) -> TheoryIdentity:
-    """Return *identity* only when it is exactly the frozen package identity."""
+    """Compatibility guard for callers still pinned to frozen V3.3.1."""
 
     if identity != CURRENT_THEORY_IDENTITY:
         raise TheoryIdentityError("market-cycle artifacts must bind the frozen V3.3.1 identity")
@@ -135,7 +191,11 @@ def require_current_theory_identity(identity: TheoryIdentity) -> TheoryIdentity:
 
 
 def validate_manifest_contract(
-    manifest: Mapping[str, Any], *, raw_size_bytes: int, raw_sha256: str
+    manifest: Mapping[str, Any],
+    *,
+    raw_size_bytes: int,
+    raw_sha256: str,
+    expected: TheoryIdentity = CURRENT_THEORY_IDENTITY,
 ) -> None:
     """Validate manifest identity and its closed document index without doing IO.
 
@@ -145,9 +205,10 @@ def validate_manifest_contract(
     being accepted under the frozen raw-byte digest.
     """
 
-    if type(raw_size_bytes) is not int or raw_size_bytes != THEORY_MANIFEST_SIZE_BYTES:
+    identity = require_supported_theory_identity(expected)
+    if type(raw_size_bytes) is not int or raw_size_bytes != identity.manifest_size_bytes:
         raise TheoryIdentityError("raw manifest size does not match the frozen package")
-    if _require_sha256(raw_sha256, field_name="raw_sha256") != THEORY_MANIFEST_DIGEST:
+    if _require_sha256(raw_sha256, field_name="raw_sha256") != identity.manifest_digest:
         raise TheoryIdentityError("raw manifest digest does not match the frozen package")
     if not isinstance(manifest, Mapping):
         raise TheoryIdentityError("manifest must be an object")
@@ -155,27 +216,28 @@ def validate_manifest_contract(
         raise TheoryIdentityError("unexpected manifest schema_id")
     if manifest.get("schema_version") != THEORY_MANIFEST_SCHEMA_VERSION:
         raise TheoryIdentityError("unexpected manifest schema_version")
-    if manifest.get("theory_version") != THEORY_VERSION:
+    if manifest.get("theory_version") != identity.theory_version:
         raise TheoryIdentityError("manifest theory_version mismatch")
-    if manifest.get("theory_revision") != THEORY_REVISION:
+    if manifest.get("theory_revision") != identity.theory_revision:
         raise TheoryIdentityError("manifest theory_revision mismatch")
     if manifest.get("digest_algorithm") != THEORY_MANIFEST_ALGORITHM:
         raise TheoryIdentityError("manifest digest_algorithm mismatch")
-    if manifest.get("document_count") != 8:
-        raise TheoryIdentityError("the frozen manifest must bind exactly eight documents")
 
+    document_count = manifest.get("document_count")
+    if type(document_count) is not int or document_count <= 0:
+        raise TheoryIdentityError("manifest document_count must be a positive integer")
     documents = manifest.get("documents")
-    if not isinstance(documents, list) or len(documents) != 8:
-        raise TheoryIdentityError("documents must contain the README and seven owners")
-    expected_orders = list(range(8))
+    if not isinstance(documents, list) or len(documents) != document_count:
+        raise TheoryIdentityError("documents must match manifest document_count")
+    expected_orders = list(range(document_count))
     actual_orders = [document.get("order") for document in documents if isinstance(document, Mapping)]
-    if len(actual_orders) != 8 or actual_orders != expected_orders:
-        raise TheoryIdentityError("manifest document order must be the frozen 0..7 order")
+    if len(actual_orders) != document_count or actual_orders != expected_orders:
+        raise TheoryIdentityError("manifest document order must be contiguous from zero")
     paths = [document.get("path") for document in documents if isinstance(document, Mapping)]
     if (
-        len(paths) != 8
+        len(paths) != document_count
         or not all(isinstance(path, str) for path in paths)
-        or len(set(paths)) != 8
+        or len(set(paths)) != document_count
         or paths[0] != "README.md"
     ):
         raise TheoryIdentityError("manifest paths must be unique and start with README.md")
@@ -206,12 +268,27 @@ def validate_manifest_contract(
         if boundary.get(denied) is not False:
             raise TheoryIdentityError(f"frozen manifest must keep {denied}=false")
 
-    legacy = manifest.get("legacy_runtime_compatibility")
-    if not isinstance(legacy, Mapping):
-        raise TheoryIdentityError("legacy_runtime_compatibility is required")
-    if legacy.get("status") != "NOT_COMPATIBLE_READ_ONLY_LEGACY_ROUTE":
-        raise TheoryIdentityError("legacy runtime must remain incompatible and read-only")
-    if legacy.get("size_bytes") != LEGACY_V32_SOURCE_SIZE_BYTES:
-        raise TheoryIdentityError("legacy V3.2.6 size mismatch")
-    if legacy.get("sha256") != LEGACY_V32_SOURCE_SHA256:
-        raise TheoryIdentityError("legacy V3.2.6 digest mismatch")
+    if identity == CURRENT_THEORY_IDENTITY:
+        if document_count != 8:
+            raise TheoryIdentityError("the frozen V3.3.1 manifest must bind eight documents")
+        legacy = manifest.get("legacy_runtime_compatibility")
+        if not isinstance(legacy, Mapping):
+            raise TheoryIdentityError("legacy_runtime_compatibility is required")
+        if legacy.get("status") != "NOT_COMPATIBLE_READ_ONLY_LEGACY_ROUTE":
+            raise TheoryIdentityError("legacy runtime must remain incompatible and read-only")
+        if legacy.get("size_bytes") != LEGACY_V32_SOURCE_SIZE_BYTES:
+            raise TheoryIdentityError("legacy V3.2.6 size mismatch")
+        if legacy.get("sha256") != LEGACY_V32_SOURCE_SHA256:
+            raise TheoryIdentityError("legacy V3.2.6 digest mismatch")
+    else:
+        if document_count != 9:
+            raise TheoryIdentityError("the frozen V3.3.2 manifest must bind nine documents")
+        predecessor = manifest.get("frozen_predecessor")
+        if not isinstance(predecessor, Mapping):
+            raise TheoryIdentityError("frozen_predecessor is required")
+        if (
+            predecessor.get("theory_version") != THEORY_VERSION
+            or predecessor.get("status") != "READ_ONLY_NOT_MODIFIED"
+            or predecessor.get("manifest_sha256") != THEORY_MANIFEST_DIGEST
+        ):
+            raise TheoryIdentityError("V3.3.2 frozen predecessor identity mismatch")
