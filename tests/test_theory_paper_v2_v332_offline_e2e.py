@@ -157,6 +157,27 @@ def _deliver_and_complete_worker(
     body: bytes,
 ) -> None:
     _dispatch_worker(runtime, cycle_id, worker_id)
+    task_path = runtime.runtime_root / "agents" / f"{cycle_id}--{worker_id}" / "task.json"
+    task = loads_json_strict(task_path.read_bytes())
+    result = {
+        "schema_id": "agent_trade_emotion_v331_worker_result",
+        "schema_version": "1.0.0",
+        "run_id": runtime.run_manifest.run_id,
+        "cycle_id": cycle_id,
+        "worker_id": worker_id,
+        "status": "COMPLETED",
+        "started_at": task["timing"]["created_at"],
+        "completed_at": task["timing"]["created_at"],
+        "elapsed_seconds": 0,
+        "input_refs": [
+            {field: item[field] for field in ("role", "path", "sha256")}
+            for item in task["input_refs"]
+        ],
+        "body_markdown": body.decode("utf-8"),
+    }
+    (task_path.parent / "result.json").write_bytes(
+        canonical_bytes(result) + b"\n"
+    )
     if worker_id == "review-v1":
         result = runtime.service.deliver_agent_review(cycle_id, body)
         output_name = "agent-review-delivery.json"
@@ -167,8 +188,6 @@ def _deliver_and_complete_worker(
         text_field = "decision_text"
     if result != "CREATED":
         raise AssertionError(f"unexpected Agent delivery result: {result}")
-    task_path = runtime.runtime_root / "agents" / f"{cycle_id}--{worker_id}" / "task.json"
-    task = loads_json_strict(task_path.read_bytes())
     delivery_path = (
         runtime.runtime_root
         / "cycles"
@@ -177,23 +196,8 @@ def _deliver_and_complete_worker(
         / output_name
     )
     delivery = loads_json_strict(delivery_path.read_bytes())
-    result = {
-        "schema_id": "agent_trade_emotion_v331_worker_result",
-        "schema_version": "1.0.0",
-        "run_id": runtime.run_manifest.run_id,
-        "cycle_id": cycle_id,
-        "worker_id": worker_id,
-        "status": "COMPLETED",
-        "started_at": task["timing"]["created_at"],
-        "completed_at": delivery["delivered_at"],
-        "elapsed_seconds": 0,
-        "input_refs": [
-            {field: item[field] for field in ("role", "path", "sha256")}
-            for item in task["input_refs"]
-        ],
-        "body_markdown": delivery[text_field],
-    }
-    (task_path.parent / "result.json").write_bytes(canonical_bytes(result) + b"\n")
+    if body.decode("utf-8") != delivery[text_field]:
+        raise AssertionError("admitted Worker body changed during delivery")
     dispatch = runtime.service.controller_recover_worker(cycle_id, worker_id)
     runtime.service.controller_complete_worker(
         cycle_id,

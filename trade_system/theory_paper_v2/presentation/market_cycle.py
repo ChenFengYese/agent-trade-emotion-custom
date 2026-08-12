@@ -167,6 +167,23 @@ def _parser() -> argparse.ArgumentParser:
         help="non-authoritative format hint; readable UTF-8 body admission is content-based",
     )
 
+    deliver_worker_result = commands.add_parser(
+        "deliver-worker-result",
+        help=(
+            "V3.3.2 only: validate the controller-materialized result.json "
+            "before creating its immutable decision or review delivery"
+        ),
+    )
+    deliver_worker_result.add_argument("cycle_id")
+    deliver_worker_result.add_argument(
+        "worker_id", choices=("decision-v1", "review-v1")
+    )
+    deliver_worker_result.add_argument(
+        "--media-type",
+        default="text/markdown",
+        help="media type for the admitted verbatim Worker body",
+    )
+
     commands.add_parser(
         "controller-status",
         help="read the durable earliest-event and dispatch state without advancing",
@@ -404,6 +421,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             media_type=args.media_type,
         )
         _write({"cycle_id": args.cycle_id, "delivery_status": status})
+        return 0
+    if args.command == "deliver-worker-result":
+        _write(
+            runtime.service.deliver_worker_result(
+                args.cycle_id,
+                args.worker_id,
+                media_type=args.media_type,
+            )
+        )
         return 0
     if args.command == "controller-status":
         _write(runtime.service.controller_status())

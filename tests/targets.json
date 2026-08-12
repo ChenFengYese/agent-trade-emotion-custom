@@ -966,7 +966,9 @@
         "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_recomputed_notional_and_unbounded_short_reject_before_mutation",
         "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_action_window_rejects_request_and_receipt_at_outcome_hard_stop",
         "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_paper_action_worker_has_exact_sidecar_boundary_and_same_agent",
-        "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_runtime_funding_uses_admitted_slice_and_is_idempotent"
+        "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_runtime_funding_uses_admitted_slice_and_is_idempotent",
+        "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_extra_worker_result_field_is_rejected_before_delivery",
+        "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_valid_worker_result_is_admitted_then_delivered_and_completed"
       ],
       "budget_seconds": 20,
       "use_when": "修改 HYPE local-paper composition、账户 setup、attention/intent 或行情观察闭环时运行。",

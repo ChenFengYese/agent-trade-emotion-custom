@@ -63,6 +63,9 @@ from trade_system.theory_paper_v2.infrastructure.market_cycle.runtime import (
     build_market_cycle_runtime,
     initialize_v332_run,
 )
+from trade_system.theory_paper_v2.infrastructure.market_cycle.controller_state import (
+    ControllerStateError,
+)
 from trade_system.theory_paper_v2.infrastructure.market_data.okx_profiles import (
     HYPE_OKX_INSTRUMENT_ID,
     HYPE_OKX_PROFILE_ID,
@@ -170,6 +173,70 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
             start_offset=candles_offset,
         )
 
+    def _prepare_decision_worker_result(
+        self, cycle_id: str
+    ) -> tuple[dict[str, object], Path, dict[str, object]]:
+        request = replace(
+            _v332_request(cycle_id),
+            requested_at="2026-08-13T12:00:11.750000+00:00",
+        )
+        self.runtime.service.create(request)
+        self._seal_post_account_core(cycle_id)
+        self.clock.current = "2026-08-13T12:00:24+00:00"
+        self.assertEqual(
+            "INPUT_SEALED",
+            self.runtime.service.run_next(cycle_id).state.stage,
+        )
+        self.assertEqual(
+            "AGENT_DELIVERY_PENDING",
+            self.runtime.service.run_next(cycle_id).pending_reason,
+        )
+        prepared = dict(
+            self.runtime.service.controller_prepare_worker(
+                cycle_id, "decision-v1"
+            )
+        )
+        dispatch_id = str(prepared["dispatch_id"])
+        self.runtime.service.controller_mark_worker_spawn_requested(
+            cycle_id, "decision-v1", dispatch_id
+        )
+        self.runtime.service.controller_acknowledge_worker_spawn(
+            cycle_id,
+            "decision-v1",
+            dispatch_id,
+            "scripted-agent:v332-result-contract",
+        )
+        task_path = Path(str(prepared["task_path"]))
+        task = dict(loads_json_strict(task_path.read_bytes()))
+        return prepared, task_path, task
+
+    def _decision_result(
+        self,
+        cycle_id: str,
+        task: dict[str, object],
+    ) -> dict[str, object]:
+        refs = task["input_refs"]
+        assert isinstance(refs, list)
+        return {
+            "schema_id": "agent_trade_emotion_v331_worker_result",
+            "schema_version": "1.0.0",
+            "run_id": self.runtime.run_manifest.run_id,
+            "cycle_id": cycle_id,
+            "worker_id": "decision-v1",
+            "status": "COMPLETED",
+            "started_at": task["timing"]["created_at"],
+            "completed_at": "2026-08-13T12:00:24.100000+00:00",
+            "elapsed_seconds": 0,
+            "input_refs": [
+                {
+                    field: item[field]
+                    for field in ("role", "path", "sha256", "available_at")
+                }
+                for item in refs
+            ],
+            "body_markdown": _DECISION_BYTES.decode("utf-8"),
+        }
+
     def _seal_decision(
         self,
         cycle_id: str = "hype-decision-001",
@@ -204,22 +271,8 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
             dispatch_id,
             "scripted-agent:v332-offline-decision-v1",
         )
-        self.assertEqual(
-            "CREATED",
-            self.runtime.service.deliver_agent_decision(
-                cycle_id, _DECISION_BYTES
-            ),
-        )
         task_path = Path(prepared["task_path"])
         task = loads_json_strict(task_path.read_bytes())
-        delivery_path = (
-            self.runtime_root
-            / "cycles"
-            / cycle_id
-            / "transport"
-            / "agent-delivery.json"
-        )
-        delivery = loads_json_strict(delivery_path.read_bytes())
         result = {
             "schema_id": "agent_trade_emotion_v331_worker_result",
             "schema_version": "1.0.0",
@@ -228,17 +281,32 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
             "worker_id": "decision-v1",
             "status": "COMPLETED",
             "started_at": task["timing"]["created_at"],
-            "completed_at": delivery["delivered_at"],
+            "completed_at": "2026-08-13T12:00:24.100000+00:00",
             "elapsed_seconds": 0,
             "input_refs": [
                 {field: item[field] for field in ("role", "path", "sha256")}
                 for item in task["input_refs"]
             ],
-            "body_markdown": delivery["decision_text"],
+            "body_markdown": _DECISION_BYTES.decode("utf-8"),
         }
         (task_path.parent / "result.json").write_bytes(
             canonical_bytes(result) + b"\n"
         )
+        self.clock.current = "2026-08-13T12:00:24.200000+00:00"
+        self.assertEqual(
+            "CREATED",
+            self.runtime.service.deliver_agent_decision(
+                cycle_id, _DECISION_BYTES
+            ),
+        )
+        delivery_path = (
+            self.runtime_root
+            / "cycles"
+            / cycle_id
+            / "transport"
+            / "agent-delivery.json"
+        )
+        delivery = loads_json_strict(delivery_path.read_bytes())
         self.runtime.service.controller_complete_worker(
             cycle_id,
             "decision-v1",
@@ -449,6 +517,75 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
         self.assertEqual(observed.orders[0].state, "FILLED")
         self.assertEqual(observed.positions[0].quantity, "2")
         self.assertGreater(len(self.paper.status()["ledger_head_record_sha256"]), 0)
+
+    def test_extra_worker_result_field_is_rejected_before_delivery(self) -> None:
+        self._setup_account()
+        cycle_id = "hype-result-extra-field"
+        _, task_path, task = self._prepare_decision_worker_result(cycle_id)
+        invalid = {
+            **self._decision_result(cycle_id, task),
+            "task_kind": "DECISION",
+        }
+        (task_path.parent / "result.json").write_bytes(
+            canonical_bytes(invalid) + b"\n"
+        )
+        delivery_path = (
+            self.runtime_root
+            / "cycles"
+            / cycle_id
+            / "transport"
+            / "agent-delivery.json"
+        )
+
+        with self.assertRaisesRegex(
+            ControllerStateError, "CONTROLLER_WORKER_RESULT_INVALID"
+        ):
+            self.runtime.service.deliver_worker_result(
+                cycle_id, "decision-v1"
+            )
+        self.assertFalse(delivery_path.exists())
+
+    def test_valid_worker_result_is_admitted_then_delivered_and_completed(self) -> None:
+        self._setup_account()
+        cycle_id = "hype-result-admitted"
+        prepared, task_path, task = self._prepare_decision_worker_result(
+            cycle_id
+        )
+        result = self._decision_result(cycle_id, task)
+        (task_path.parent / "result.json").write_bytes(
+            canonical_bytes(result) + b"\n"
+        )
+        self.clock.current = "2026-08-13T12:00:24.200000+00:00"
+
+        delivered = self.runtime.service.deliver_worker_result(
+            cycle_id, "decision-v1"
+        )
+        self.assertEqual("CREATED", delivered["delivery_status"])
+        self.assertNotIn(
+            "body_markdown", delivered["result_admission"]
+        )
+        self.assertEqual(
+            hashlib.sha256(_DECISION_BYTES).hexdigest(),
+            delivered["result_admission"]["body_sha256"],
+        )
+        delivery_path = (
+            self.runtime_root
+            / "cycles"
+            / cycle_id
+            / "transport"
+            / "agent-delivery.json"
+        )
+        delivery = loads_json_strict(delivery_path.read_bytes())
+        self.assertEqual(
+            _DECISION_BYTES.decode("utf-8"), delivery["decision_text"]
+        )
+        completed = self.runtime.service.controller_complete_worker(
+            cycle_id,
+            "decision-v1",
+            str(prepared["dispatch_id"]),
+            hashlib.sha256(delivery_path.read_bytes()).hexdigest(),
+        )
+        self.assertEqual("COMPLETED", completed["status"])
 
     def test_paper_actions_require_the_actual_controller_worker_identity(self) -> None:
         self.paper.setup(

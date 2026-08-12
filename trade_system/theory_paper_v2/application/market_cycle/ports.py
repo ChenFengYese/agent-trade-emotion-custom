@@ -319,6 +319,10 @@ class ControllerDispatchPort(Protocol):
         execution_ref: str,
     ) -> Mapping[str, Any]: ...
 
+    def admit_worker_result_for_delivery(
+        self, cycle_id: str, worker_id: str
+    ) -> Mapping[str, Any]: ...
+
     def complete_worker(
         self,
         cycle_id: str,

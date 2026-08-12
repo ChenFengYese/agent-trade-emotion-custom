@@ -101,6 +101,32 @@ class WorkerMaterializationTests(unittest.TestCase):
         )
         self.assertEqual(task["run_id"], self.root.name)
         self.assertEqual(task["experiment_identity"], "5" * 64)
+        self.assertEqual(task["schema_version"], "2.0.0")
+        self.assertEqual(
+            task["result_contract"]["exact_fields"],
+            [
+                "schema_id",
+                "schema_version",
+                "run_id",
+                "cycle_id",
+                "worker_id",
+                "status",
+                "started_at",
+                "completed_at",
+                "elapsed_seconds",
+                "input_refs",
+                "body_markdown",
+            ],
+        )
+        self.assertFalse(
+            task["result_contract"]["input_refs"][
+                "additional_fields_allowed"
+            ]
+        )
+        self.assertEqual(
+            task["result_contract"]["timing"]["frozen_deadline_at"],
+            "2026-08-13T00:15:00+00:00",
+        )
         self.assertEqual(
             task["timing"],
             {

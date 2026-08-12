@@ -1005,6 +1005,14 @@ class ManifestBoundCycleService:
     ) -> str:
         with self._repository.locked(cycle_id):
             self._require_cycle_binding(cycle_id, require_open=True)
+            if self._gate.expected_theory_identity == V332_THEORY_IDENTITY:
+                value = self._service.deliver_worker_result(
+                    cycle_id,
+                    "decision-v1",
+                    media_type=media_type,
+                    expected_body_bytes=decision_bytes,
+                )
+                return str(value["delivery_status"])
             return self._service.deliver_agent_decision(
                 cycle_id, decision_bytes, media_type=media_type
             )
@@ -1018,8 +1026,35 @@ class ManifestBoundCycleService:
     ) -> str:
         with self._repository.locked(cycle_id):
             self._require_cycle_binding(cycle_id, require_open=True)
+            if self._gate.expected_theory_identity == V332_THEORY_IDENTITY:
+                value = self._service.deliver_worker_result(
+                    cycle_id,
+                    "review-v1",
+                    media_type=media_type,
+                    expected_body_bytes=review_bytes,
+                )
+                return str(value["delivery_status"])
             return self._service.deliver_agent_review(
                 cycle_id, review_bytes, media_type=media_type
+            )
+
+    def deliver_worker_result(
+        self,
+        cycle_id: str,
+        worker_id: str,
+        *,
+        media_type: str = "text/markdown",
+    ) -> Mapping[str, Any]:
+        """V3.3.2-only result admission followed by immutable delivery."""
+
+        with self._repository.locked(cycle_id):
+            self._require_cycle_binding(cycle_id, require_open=True)
+            if self._gate.expected_theory_identity != V332_THEORY_IDENTITY:
+                raise MarketCycleRuntimeError(
+                    "RUN_WORKER_RESULT_DELIVERY_NOT_SUPPORTED"
+                )
+            return self._service.deliver_worker_result(
+                cycle_id, worker_id, media_type=media_type
             )
 
     def run_next(self, cycle_id: str) -> AdvanceResult:
@@ -1102,6 +1137,21 @@ class ManifestBoundCycleService:
             self._require_cycle_binding(cycle_id, require_open=True)
             return self._service.controller_acknowledge_worker_spawn(
                 cycle_id, worker_id, dispatch_id, execution_ref
+            )
+
+    def controller_admit_worker_result_for_delivery(
+        self, cycle_id: str, worker_id: str
+    ) -> Mapping[str, Any]:
+        """Read-only V3.3.2 result admission; creates no delivery."""
+
+        with self._repository.locked(cycle_id):
+            self._require_cycle_binding(cycle_id, require_open=True)
+            if self._gate.expected_theory_identity != V332_THEORY_IDENTITY:
+                raise MarketCycleRuntimeError(
+                    "RUN_WORKER_RESULT_ADMISSION_NOT_SUPPORTED"
+                )
+            return self._service.controller_admit_worker_result_for_delivery(
+                cycle_id, worker_id
             )
 
     def controller_complete_worker(
