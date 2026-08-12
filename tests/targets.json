@@ -395,6 +395,7 @@
       ],
       "selectors": [
         "tests.test_theory_paper_v2_market_cycle_evidence.MarketCycleEvidenceContractTest.test_policy_freezes_four_gates_and_only_allowed_statuses",
+        "tests.test_theory_paper_v2_market_cycle_evidence.MarketCycleEvidenceContractTest.test_v332_policy_requires_explicit_revision_bound_identity",
         "tests.test_theory_paper_v2_market_cycle_evidence.MarketCycleEvidenceContractTest.test_speed_pass_uses_frozen_cold_and_delta_targets",
         "tests.test_theory_paper_v2_market_cycle_evidence.MarketCycleEvidenceContractTest.test_speed_keeps_failures_in_denominator_and_missing_unknown",
         "tests.test_theory_paper_v2_market_cycle_evidence.MarketCycleEvidenceContractTest.test_event_fast_remains_unknown_without_a_frozen_budget",
@@ -497,6 +498,7 @@
         "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleMarketDataTests.test_recovery_request_binding_mismatch_fails_without_network",
         "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleMarketDataTests.test_sink_without_reader_keeps_the_in_process_one_attempt_guard",
         "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleOutcomeTests.test_before_and_after_window_make_no_request_or_substitution",
+        "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleOutcomeTests.test_replay_only_outcome_never_opens_public_network",
         "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleOutcomeTests.test_parameterized_instrument_uses_one_same_measure_mark_request",
         "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleOutcomeTests.test_restart_replays_sealed_outcome_before_reading_late_clock",
         "tests.test_theory_paper_v2_market_cycle_market_data.MarketCycleOutcomeTests.test_empty_or_transport_unavailable_is_terminal_typed_missing",
@@ -545,7 +547,11 @@
     "v332-hype-data": {
       "owner": "trade_system/theory_paper_v2/infrastructure/market_data/okx_profiles.py",
       "trigger_paths": [
+        "trade_system/theory_paper_v2/application/market_cycle/data_profiles.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/runtime.py",
         "trade_system/theory_paper_v2/infrastructure/market_data/okx_profiles.py",
+        "trade_system/theory_paper_v2/infrastructure/market_data/okx_snapshot.py",
+        "trade_system/theory_paper_v2/presentation/market_cycle.py",
         "tests/test_theory_paper_v2_v332_hype_data.py"
       ],
       "selectors": [
@@ -561,6 +567,7 @@
         "tests.test_theory_paper_v2_v332_hype_data.V332HypeDataTests.test_replay_is_deterministic",
         "tests.test_theory_paper_v2_v332_hype_data.V332HypeDataTests.test_raw_only_partial_capture_set_is_incomplete_without_network",
         "tests.test_theory_paper_v2_v332_hype_data.V332HypeDataTests.test_thin_market_data_adapter_keeps_explicit_hype_identity",
+        "tests.test_theory_paper_v2_v332_hype_data.V332HypeDataTests.test_public_collection_requires_explicit_adapter_and_replays_primary_raw",
         "tests.test_theory_paper_v2_v332_hype_data.V332HypeDataTests.test_existing_input_snapshot_creator_accepts_v332_hype_slice"
       ],
       "budget_seconds": 15,
@@ -603,6 +610,7 @@
       ],
       "selectors": [
         "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_market_fill_is_replayable_idempotent_and_cost_explicit",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_cycle_bound_command_round_trips_and_legacy_replay_fails_closed",
         "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_version_and_agent_account_isolation_fail_closed",
         "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_limit_partial_fill_then_cancel_records_exact_history",
         "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_reduce_only_rejects_absent_or_oversized_position",
@@ -652,6 +660,7 @@
       ],
       "selectors": [
         "tests.test_theory_paper_v2_v332_paper_binding.V332PaperDecisionAuthorityBindingTests.test_current_generation_and_exact_sealed_decision_are_verified",
+        "tests.test_theory_paper_v2_v332_paper_binding.V332PaperDecisionAuthorityBindingTests.test_command_cannot_borrow_a_matching_digest_from_another_cycle",
         "tests.test_theory_paper_v2_v332_paper_binding.V332PaperDecisionAuthorityBindingTests.test_constant_unbound_and_stale_generation_decisions_fail_closed",
         "tests.test_theory_paper_v2_v332_paper_binding.V332PaperMarketEvidenceBindingTests.test_exact_order_book_slice_is_derived_and_fabricated_quote_is_rejected",
         "tests.test_theory_paper_v2_v332_paper_binding.V332PaperMarketEvidenceBindingTests.test_core_only_slice_yields_non_executable_bar_not_a_fabricated_quote",
@@ -720,6 +729,41 @@
       "manual_only": false,
       "escalation": {"automatic": false, "when": [], "to": []}
     },
+    "v332-operational-evaluation": {
+      "owner": "trade_system/theory_paper_v2/infrastructure/market_cycle/operational_evaluation.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/domain/market_cycle/contracts.py",
+        "trade_system/theory_paper_v2/domain/market_cycle/evaluation.py",
+        "trade_system/theory_paper_v2/domain/market_cycle/evidence.py",
+        "trade_system/theory_paper_v2/domain/market_cycle/theory.py",
+        "trade_system/theory_paper_v2/application/market_cycle/evaluation.py",
+        "trade_system/theory_paper_v2/application/market_cycle/data_profiles.py",
+        "trade_system/theory_paper_v2/application/market_cycle/source.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/operational_evaluation.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/okx_outcome.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/repository.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/runtime.py",
+        "trade_system/theory_paper_v2/infrastructure/market_data/okx_profiles.py",
+        "trade_system/theory_paper_v2/infrastructure/market_data/okx_transport.py",
+        "trade_system/theory_paper_v2/infrastructure/market_data/raw_capture.py",
+        "trade_system/theory_paper_v2/presentation/market_cycle.py",
+        "tests/test_theory_paper_v2_market_cycle_core.py",
+        "tests/test_theory_paper_v2_v332_offline_e2e.py",
+        "tests/test_theory_paper_v2_v332_operational_evaluation.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v332_operational_evaluation.V332OperationalEvaluationTests.test_typed_missing_rebuild_is_byte_identical_and_never_invents_direction",
+        "tests.test_theory_paper_v2_v332_operational_evaluation.V332OperationalEvaluationTests.test_observed_endpoint_is_replayed_from_exact_raw_before_reporting_displacement",
+        "tests.test_theory_paper_v2_v332_operational_evaluation.V332OperationalEvaluationTests.test_decision_time_raw_cannot_support_a_forged_observed_endpoint",
+        "tests.test_theory_paper_v2_v332_operational_evaluation.V332OperationalEvaluationTests.test_runtime_run_binding_drift_fails_before_facts_are_built",
+        "tests.test_theory_paper_v2_market_cycle_core.MarketCycleCoreTest.test_three_readable_agent_text_formats_round_trip_verbatim"
+      ],
+      "budget_seconds": 15,
+      "use_when": "修改 V3.3.2 runtime/run-binding、五工件或输入/Outcome raw 语义重放的 E0 operational facts 时运行。",
+      "forbidden_uses": ["终点位移不能被解释为预测命中；E0 不纳入 paper/attention 效果、盈利或真实执行。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": [], "to": []}
+    },
     "v332-sndk-identity": {
       "owner": "trade_system/theory_paper_v2/domain/market_cycle/instruments.py",
       "trigger_paths": [
@@ -740,12 +784,14 @@
     "v332-offline-e2e": {
       "owner": "tests/test_theory_paper_v2_v332_offline_e2e.py",
       "trigger_paths": [
+        "trade_system/theory_paper_v2/domain/market_cycle/contracts.py",
         "trade_system/theory_paper_v2/domain/market_cycle/theory.py",
         "trade_system/theory_paper_v2/domain/market_cycle/data.py",
         "trade_system/theory_paper_v2/domain/market_cycle/attention.py",
         "trade_system/theory_paper_v2/domain/market_cycle/paper.py",
         "trade_system/theory_paper_v2/application/market_cycle/analysis.py",
         "trade_system/theory_paper_v2/application/market_cycle/data_profiles.py",
+        "trade_system/theory_paper_v2/application/market_cycle/review.py",
         "trade_system/theory_paper_v2/application/market_cycle/attention.py",
         "trade_system/theory_paper_v2/application/market_cycle/agent_session.py",
         "trade_system/theory_paper_v2/application/market_cycle/paper.py",
@@ -754,6 +800,8 @@
         "trade_system/theory_paper_v2/infrastructure/market_cycle/runtime.py",
         "trade_system/theory_paper_v2/infrastructure/market_cycle/theory_package.py",
         "trade_system/theory_paper_v2/infrastructure/market_cycle/attention_repository.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/codex_mailbox.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/okx_outcome.py",
         "trade_system/theory_paper_v2/infrastructure/market_cycle/paper_ledger.py",
         "trade_system/theory_paper_v2/infrastructure/market_cycle/paper_authority.py",
         "trade_system/theory_paper_v2/infrastructure/market_cycle/projections.py",
@@ -764,6 +812,7 @@
         "tests/test_theory_paper_v2_v332_offline_e2e.py"
       ],
       "selectors": [
+        "tests.test_theory_paper_v2_v332_offline_e2e.V332OfflineEndToEndTests.test_v332_outcome_review_keeps_nine_document_theory_identity",
         "tests.test_theory_paper_v2_v332_offline_e2e.V332OfflineEndToEndTests.test_hype_data_two_agents_admission_gated_accounts_and_workbench_replay"
       ],
       "budget_seconds": 30,

@@ -66,6 +66,8 @@ _DECISION_INSTRUCTIONS = (
     "Return one readable UTF-8 decision in JSON, Markdown, plain text, or any mixed structure you choose.",
     "The published transport capacity for the decision body is 262144 UTF-8 bytes.",
     "You own hypotheses, their updates, the final non-executable reference action, and any entry, stop, targets, or position-management text.",
+    "Treat lawful_actions as reference navigation rather than a closed decision vocabulary; use OTHER_INFORMATION_ACTION for a lawful informational action not enumerated there.",
+    "The system does not choose, normalize, or execute your market decision.",
     "The system will construct the transport envelope and will not rewrite your decision text.",
     "No account facts, credentials, orders, funds, paper, testnet, or live execution are authorized.",
 )

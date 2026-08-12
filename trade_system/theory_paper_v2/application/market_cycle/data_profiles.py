@@ -145,6 +145,14 @@ class AssetDataReplayPort(Protocol):
     ) -> AssetDataReplayResultV1: ...
 
 
+class AssetDataCollectorPort(Protocol):
+    """Explicit opt-in collector that writes only through the primary raw owner."""
+
+    def collect(
+        self, profile: AssetDataProfileV1, *, request: MarketCaptureRequest
+    ) -> None: ...
+
+
 class AssetDataProfileService:
     """Select one explicit profile and ask the injected replay port for it."""
 
@@ -220,15 +228,26 @@ asset_data_slice_to_market_data_observation = project_market_data_observation
 
 
 class AssetDataProfileMarketDataAdapter:
-    """Thin offline ``MarketDataPort`` adapter for one explicitly selected profile."""
+    """Thin ``MarketDataPort`` adapter for one explicitly selected profile.
+
+    The default remains replay-only.  A caller must explicitly inject a
+    collector before an incomplete raw set may cause public acquisition.
+    """
 
     def __init__(
-        self, *, service: AssetDataProfileService, profile_id: str
+        self,
+        *,
+        service: AssetDataProfileService,
+        profile_id: str,
+        collector: AssetDataCollectorPort | None = None,
     ) -> None:
         if not isinstance(service, AssetDataProfileService):
             raise AssetDataProfileError("V332_DATA_PROFILE_SERVICE_INVALID")
         self._service = service
         self._profile = service.require_profile(profile_id)
+        if collector is not None and not callable(getattr(collector, "collect", None)):
+            raise AssetDataProfileError("V332_DATA_COLLECTOR_PORT_INVALID")
+        self._collector = collector
 
     def capture(self, request: MarketCaptureRequest) -> MarketDataObservation:
         if not isinstance(request, MarketCaptureRequest):
@@ -248,6 +267,13 @@ class AssetDataProfileMarketDataAdapter:
             cycle_id=request.cycle_id,
             requested_at=request.requested_at,
         )
+        if result.status == "INCOMPLETE" and self._collector is not None:
+            self._collector.collect(profile, request=request)
+            result = self._service.replay(
+                profile.profile_id,
+                cycle_id=request.cycle_id,
+                requested_at=request.requested_at,
+            )
         if result.status != "ADMITTED" or result.data_slice is None:
             missing = ",".join(result.missing_capture_ids)
             raise AssetDataProfileError(
@@ -258,6 +284,7 @@ class AssetDataProfileMarketDataAdapter:
 
 __all__ = [
     "AssetDataProfileError",
+    "AssetDataCollectorPort",
     "AssetDataProfileMarketDataAdapter",
     "AssetDataProfileService",
     "AssetDataProfileV1",

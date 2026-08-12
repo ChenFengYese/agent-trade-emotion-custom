@@ -34,6 +34,7 @@ from trade_system.theory_paper_v2.domain.market_cycle.theory import (
 )
 from trade_system.theory_paper_v2.domain.market_cycle.contracts import (
     CycleRequest,
+    LAWFUL_REFERENCE_ACTIONS,
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.codex_mailbox import (
     LocalMarketCycleAgentMailbox,
@@ -199,8 +200,13 @@ class MarketCycleCoreTest(unittest.TestCase):
             lawful_actions=(
                 "LONG_REFERENCE",
                 "SHORT_REFERENCE",
+                "WATCH_REFERENCE",
                 "WAIT",
                 "CONDITIONAL_TRIGGER",
+                "OPEN_REFERENCE",
+                "ADD_REFERENCE",
+                "HARVEST_REFERENCE",
+                "HEDGE_REFERENCE",
                 "OTHER_INFORMATION_ACTION",
             ),
         )
@@ -869,6 +875,15 @@ class MarketCycleCoreTest(unittest.TestCase):
             )
             write.assert_called_once_with(expired)
     def test_three_readable_agent_text_formats_round_trip_verbatim(self) -> None:
+        v332_cli = _parser().parse_args(
+            [
+                "--theory-version",
+                "3.3.2",
+                "--allow-public-collection",
+                "create",
+                "hype-forward-pilot",
+            ]
+        )
         create_cli = _parser().parse_args(
             [
                 "create",
@@ -895,12 +910,32 @@ class MarketCycleCoreTest(unittest.TestCase):
                 "application/json",
             ]
         )
+        evaluation_cli = _parser().parse_args(
+            [
+                "--theory-version",
+                "3.3.2",
+                "evaluate-operational",
+                "hype-forward-pilot",
+                "--evaluated-at",
+                "2026-08-13T12:20:00+00:00",
+            ]
+        )
         self.assertEqual(
             create_cli.data_profile,
             "BASELINE_PRICE_PLUS_OKX_PUBLIC_OPTIONAL_V1",
         )
+        self.assertEqual("3.3.2", v332_cli.theory_version)
+        self.assertTrue(v332_cli.allow_public_collection)
+        self.assertIsNone(v332_cli.instrument)
+        self.assertTrue(
+            (market_cycle_cli._DEFAULT_V332_THEORY_PACKAGE / "MANIFEST.json").is_file()
+        )
         self.assertEqual(decision_cli.media_type, "application/json")
         self.assertEqual(review_cli.media_type, "application/json")
+        self.assertEqual(evaluation_cli.command, "evaluate-operational")
+        self.assertEqual(
+            evaluation_cli.evaluated_at, "2026-08-13T12:20:00+00:00"
+        )
         cases = (
             (
                 "markdown-long",
@@ -940,6 +975,28 @@ class MarketCycleCoreTest(unittest.TestCase):
                     )
                     self.assertTrue(
                         any("262144" in line for line in request["instructions"])
+                    )
+                    self.assertTrue(
+                        {
+                            "WATCH_REFERENCE",
+                            "OPEN_REFERENCE",
+                            "ADD_REFERENCE",
+                            "HARVEST_REFERENCE",
+                            "HEDGE_REFERENCE",
+                        }.issubset(LAWFUL_REFERENCE_ACTIONS)
+                    )
+                    self.assertTrue(
+                        any(
+                            "reference navigation" in line
+                            and "OTHER_INFORMATION_ACTION" in line
+                            for line in request["instructions"]
+                        )
+                    )
+                    self.assertTrue(
+                        any(
+                            "does not choose, normalize, or execute" in line
+                            for line in request["instructions"]
+                        )
                     )
                     packet = request["packet"]
                     self.assertIsInstance(packet, dict)

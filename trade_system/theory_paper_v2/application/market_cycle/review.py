@@ -119,7 +119,9 @@ def review_cycle(
         cycle_id=plan.cycle_id,
         theory_identity=plan.theory_identity.to_dict(),
         theory_fragments=select_analysis_theory_fragments(
-            theory_fragments, analysis_profile=analysis_profile
+            theory_fragments,
+            analysis_profile=analysis_profile,
+            theory_identity=plan.theory_identity,
         ),
         input_snapshot_ref=input_snapshot_ref.to_dict(),
         input_snapshot=input_snapshot.to_dict(),

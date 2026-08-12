@@ -305,6 +305,7 @@ class V332WorkbenchTests(unittest.TestCase):
                     account_id="hype-paper",
                     logical_agent_id="hype-trader",
                     agent_generation=1,
+                    decision_cycle_id="workbench-cost-cycle",
                     decision_sha256="1" * 64,
                     expected_account_version=1,
                     symbol="HYPE-USDT-SWAP",

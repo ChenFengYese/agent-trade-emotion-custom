@@ -1,9 +1,9 @@
 """Read-only paper authority bound to durable Agent and cycle facts.
 
 This adapter does not authorize an action by interpreting Agent prose.  It
-only proves that the supplied decision digest belongs to a decision artifact
-already sealed by the existing market-cycle repository for the current
-logical-Agent generation.
+only proves that the supplied decision digest belongs to the exact decision
+cycle named by the command and already sealed by the existing market-cycle
+repository for the current logical-Agent generation.
 """
 
 from __future__ import annotations
@@ -56,11 +56,11 @@ def _bindings(
 class SealedCyclePaperDecisionAuthority:
     """Implement ``PaperDecisionAuthorityPort`` from existing durable facts.
 
-    A digest is accepted only when all three independent bindings agree:
+    A command is accepted only when all three independent bindings agree:
 
     * ``AgentSessionService.current`` reports the command generation;
-    * an immutable AttentionRequest from that generation references the exact
-      explicitly admitted cycle and symbol; and
+    * an immutable AttentionRequest from that generation references the
+      command's exact, explicitly admitted cycle and symbol; and
     * the cycle repository exposes a sealed HypothesisRecord (and, when
       present, the derived BehaviorPlan) carrying the exact digest before the
       command submission time.
@@ -106,7 +106,10 @@ class SealedCyclePaperDecisionAuthority:
         if not isinstance(command, PaperCommandV1):
             return False
         admitted_cycles = self._bindings.get(command.logical_agent_id)
-        if admitted_cycles is None:
+        if (
+            admitted_cycles is None
+            or command.decision_cycle_id not in admitted_cycles
+        ):
             return False
         try:
             registry = self._sessions.current(command.logical_agent_id)
@@ -122,21 +125,21 @@ class SealedCyclePaperDecisionAuthority:
         # An explicit durable Agent-owned reference closes the otherwise
         # missing identity link between a generic market cycle and its logical
         # trading Agent.  Merely finding the same SHA somewhere is insufficient.
-        referenced_cycles = {
-            request.hypothesis_or_episode_ref
-            for request in state.requests.values()
-            if request.agent_generation == command.agent_generation
+        exact_reference_exists = any(
+            request.agent_generation == command.agent_generation
             and request.continuity_nonce == registry.continuity_nonce
             and request.symbol == command.symbol
-            and request.hypothesis_or_episode_ref in admitted_cycles
+            and request.hypothesis_or_episode_ref == command.decision_cycle_id
             and _moment(request.issued_at) <= _moment(command.submitted_at)
-        }
-        for cycle_id in admitted_cycles:
-            if cycle_id not in referenced_cycles:
-                continue
-            if self._cycle_verifies(command, cycle_id=cycle_id):
-                return True
-        return False
+            for request in state.requests.values()
+        )
+        return bool(
+            exact_reference_exists
+            and self._cycle_verifies(
+                command,
+                cycle_id=command.decision_cycle_id,
+            )
+        )
 
     def _cycle_verifies(self, command: PaperCommandV1, *, cycle_id: str) -> bool:
         try:

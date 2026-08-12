@@ -97,7 +97,7 @@
 
 ## Market-cycle 现有实现与 V3.3.2 系统边界
 
-共享 `market_cycle` 仍是唯一核心。V3.3.1 默认 composition 与 R4 保持不变；V3.3.2 通过显式 theory/runtime identity 接入同一五工件、Repository 和 raw store，并新增独立的资产 data-slice、attention、paper ledger 与可重建投影。当前唯一活动市场实验仍是 V3.3.1 R4；V3.3.2 只完成离线系统能力，未启动前向 paper。
+共享 `market_cycle` 仍是唯一核心。V3.3.1 默认 composition 与 R4 保持不变；V3.3.2 通过显式 theory/runtime identity 接入同一五工件、Repository 和 raw store，并新增独立的资产 data-slice、attention、paper ledger、可重建投影与无评分 operational evaluation。当前唯一活动市场实验仍是 V3.3.1 R4；V3.3.2 具备显式 opt-in 公共 HTTP 采集入口，但尚未启动公开前向采集或 paper。
 
 目标主链保持五工件，但决策 owner 正在切换为 Agent：
 
@@ -111,11 +111,12 @@ capture PIT InputSnapshot
 
 - 默认新运行根为 `~/.local/state/agent-trade-emotion/market-cycle`；每个 cycle 的 `request.json`、state head/history/intents、五工件、raw attempts/bundles 和 Agent sidecar 共同构成恢复边界。
 - `CycleService` 拥有逻辑 `RunState` 与合法转换；`Repository` 是唯一物理 writer。旧 store 不双写、不迁移进新 run。
-- V3.3.2 HYPE 路由为 sealed `FileRawCaptureStore` → 强语义 profile → `MarketDataPort/InputSnapshot`；外置 `v3.3.2/external_data_interface` 只作来源合同迁移/诊断，不是第二主路。
-- Attention repository 与 paper ledger 分别拥有运行请求事实和模拟账户事实；paper 命令还必须绑定当前 Agent 代际、已封存决策和准入行情。HYPE 合约乘数、MARK 与可验证 funding 来源由 admitted slice 派生；工作台只读计算未实现 P&L、净值、杠杆、观测点回撤和成本归因，缺口保持 `UNKNOWN`。SNDK 产品图已分离，但 SNDK 行情 profile 尚未准入，因此永续账户不能创建、命令也失败关闭。
+- V3.3.2 HYPE 路由为同一 `FileRawCaptureStore` → 强语义 profile → `MarketDataPort/InputSnapshot`；默认只 replay sealed raw，只有显式 CLI/runtime flag 才调用公共 HTTP collector。输入与 Outcome 共用这条授权门；外置 `v3.3.2/external_data_interface` 只作来源合同迁移/诊断，不是第二主路。
+- Attention repository 与 paper ledger 分别拥有运行请求事实和模拟账户事实；paper 命令必须绑定当前 Agent 代际、唯一 `decision_cycle_id`、已封存决策和准入行情。HYPE 合约乘数、MARK 与可验证 funding 来源由 admitted slice 派生；工作台只读计算未实现 P&L、净值、杠杆、观测点回撤和成本归因，缺口保持 `UNKNOWN`。SNDK 产品图已分离，但 SNDK 行情 profile 尚未准入，因此永续账户不能创建、命令也失败关闭。
+- `infrastructure/market_cycle/operational_evaluation.py` 是 E0 唯一公开评价入口：它验证 runtime/run-binding、读取 COMPLETE 五工件并离线重放 InputSnapshot 与已观察 Outcome 的 raw；`application/domain market_cycle/evaluation.py` 只承载其纯 facts 投影，不解析 Agent 原文、不接收 paper/attention 效果，也不成为新事实 owner。
 - 旧 `COLD` 实现可读但暂停写入；其严格 proposal schema 和确定性 planner 不再是目标合同。`DELTA`、`EVENT_FAST`、`manual_intake.py` 与 checkout 外理论发现仍未实现。
 - 新路由只允许系统处理身份/PIT/未来隔离、迟到、不可读/空白、覆盖损坏和未授权副作用；格式或市场语义缺口封存为质量证据，不终止 cycle。
-- 精确测试入口除既有 market-cycle targets 外，新增 `v332-data-contracts`、`v332-hype-data`、`v332-sndk-identity`、`v332-attention`、`v332-paper-ledger`、`v332-paper-valuation`、`v332-workbench-read-models`、`v332-offline-e2e` 与外置诊断回归；不得因此运行全量 Theory。
+- 精确测试入口除既有 market-cycle targets 外，新增 `v332-data-contracts`、`v332-hype-data`、`v332-sndk-identity`、`v332-attention`、`v332-paper-ledger`、`v332-paper-valuation`、`v332-workbench-read-models`、`v332-operational-evaluation`、`v332-offline-e2e` 与外置诊断回归；不得因此运行全量 Theory。
 
 ## 历史与冻结材料
 

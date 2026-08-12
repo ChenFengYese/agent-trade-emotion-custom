@@ -172,6 +172,7 @@ class PaperCommandV1:
     account_id: str
     logical_agent_id: str
     agent_generation: int
+    decision_cycle_id: str
     decision_sha256: str
     expected_account_version: int
     symbol: str
@@ -197,6 +198,11 @@ class PaperCommandV1:
         )
         if type(self.agent_generation) is not int or self.agent_generation < 1:
             raise PaperContractError("agent_generation must be an integer >= 1")
+        object.__setattr__(
+            self,
+            "decision_cycle_id",
+            _identifier(self.decision_cycle_id, field="decision_cycle_id"),
+        )
         object.__setattr__(
             self,
             "decision_sha256",
@@ -284,11 +290,15 @@ class PaperCommandV1:
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_id": "agent-trade-emotion.paper-command",
-            "schema_version": "1.0.0",
+            # 1.1.0 makes the cycle binding mandatory.  Legacy 1.0.0 commands
+            # are deliberately not upgraded because a digest alone cannot
+            # identify which cycle authorized the action.
+            "schema_version": "1.1.0",
             "command_id": self.command_id,
             "account_id": self.account_id,
             "logical_agent_id": self.logical_agent_id,
             "agent_generation": self.agent_generation,
+            "decision_cycle_id": self.decision_cycle_id,
             "decision_sha256": self.decision_sha256,
             "expected_account_version": self.expected_account_version,
             "symbol": self.symbol,
@@ -304,6 +314,54 @@ class PaperCommandV1:
             "expires_at": self.expires_at,
             "cost_model_id": self.cost_model_id,
         }
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> "PaperCommandV1":
+        """Restore only the exact cycle-bound command schema.
+
+        There is intentionally no compatibility inference for 1.0.0 payloads:
+        choosing a cycle by scanning for the same decision digest would weaken
+        the authority boundary.  Callers must create a new 1.1.0 command with
+        an explicit ``decision_cycle_id``.
+        """
+
+        expected = {
+            "schema_id",
+            "schema_version",
+            "command_id",
+            "account_id",
+            "logical_agent_id",
+            "agent_generation",
+            "decision_cycle_id",
+            "decision_sha256",
+            "expected_account_version",
+            "symbol",
+            "command_type",
+            "side",
+            "quantity",
+            "limit_price",
+            "trigger_price",
+            "target_order_id",
+            "reduce_only",
+            "time_in_force",
+            "submitted_at",
+            "expires_at",
+            "cost_model_id",
+        }
+        if not isinstance(value, Mapping) or set(value) != expected:
+            raise PaperContractError("paper command fields mismatch")
+        if (
+            value["schema_id"] != "agent-trade-emotion.paper-command"
+            or value["schema_version"] != "1.1.0"
+        ):
+            raise PaperContractError("paper command schema mismatch")
+        return cls(
+            **{
+                key: value[key]
+                for key in expected
+                if key not in {"schema_id", "schema_version"}
+            }
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1189,6 +1247,16 @@ class PaperLedgerRecordV1:
             raise PaperContractError("event_type is unsupported")
         object.__setattr__(self, "occurred_at", _timestamp(self.occurred_at, field="occurred_at"))
         object.__setattr__(self, "payload", _freeze_json(self.payload, field="payload"))
+        if self.event_type == "COMMAND_ACCEPTED":
+            if set(self.payload) != {"command"} or not isinstance(
+                self.payload.get("command"), Mapping
+            ):
+                raise PaperContractError("paper command event payload mismatch")
+            command = PaperCommandV1.from_dict(self.payload["command"])
+            if command.account_id != self.account_id:
+                raise PaperContractError("paper command event account mismatch")
+            if command.submitted_at != self.occurred_at:
+                raise PaperContractError("paper command event time mismatch")
         object.__setattr__(self, "record_sha256", _sha256(self.record_sha256, field="record_sha256"))
         if canonical_digest(self._digest_payload()) != self.record_sha256:
             raise PaperContractError("record_sha256 does not bind the record")

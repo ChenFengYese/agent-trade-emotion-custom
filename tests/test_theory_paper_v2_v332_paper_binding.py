@@ -153,6 +153,7 @@ class V332PaperDecisionAuthorityBindingTests(unittest.TestCase):
             "account_id": "paper-btc-account",
             "logical_agent_id": "btc-trader",
             "agent_generation": 1,
+            "decision_cycle_id": self.cycle_id,
             "decision_sha256": self.decision_sha256,
             "expected_account_version": 1,
             "symbol": "BTC-USDT-SWAP",
@@ -174,6 +175,22 @@ class V332PaperDecisionAuthorityBindingTests(unittest.TestCase):
     def test_current_generation_and_exact_sealed_decision_are_verified(self) -> None:
         self.assertEqual(1, self.authority.current_generation("btc-trader"))
         self.assertTrue(self.authority.verifies_decision(self._command()))
+
+    def test_command_cannot_borrow_a_matching_digest_from_another_cycle(self) -> None:
+        multi_cycle_authority = SealedCyclePaperDecisionAuthority(
+            sessions=self.sessions,
+            attention=self.attention,
+            cycle_repository=self.cycles,
+            agent_cycle_bindings={
+                "btc-trader": (self.cycle_id, "another-cycle"),
+            },
+        )
+
+        self.assertFalse(
+            multi_cycle_authority.verifies_decision(
+                self._command(decision_cycle_id="another-cycle")
+            )
+        )
 
     def test_constant_unbound_and_stale_generation_decisions_fail_closed(self) -> None:
         self.assertFalse(

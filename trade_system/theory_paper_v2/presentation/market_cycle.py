@@ -1,4 +1,4 @@
-"""Thin local CLI for the public, non-executable V3.3.1 research cycle."""
+"""Thin local CLI for identity-bound, public, non-executable research cycles."""
 
 from __future__ import annotations
 
@@ -13,6 +13,19 @@ from ..domain.market_cycle.contracts import (
     MARKET_DATA_PROFILES,
     CycleRequest,
 )
+from ..domain.market_cycle.evidence import (
+    EvidencePolicy,
+    V332_EVIDENCE_POLICY_ID,
+)
+from ..domain.market_cycle.theory import (
+    CURRENT_THEORY_IDENTITY,
+    V332_THEORY_IDENTITY,
+    V332_THEORY_REVISION,
+)
+from ..infrastructure.market_data.okx_profiles import (
+    HYPE_OKX_DATA_PROFILE,
+    HYPE_OKX_INSTRUMENT_ID,
+)
 from ..application.market_cycle.service import (
     CONTROLLER_DECISION_DEADLINE_EXPIRED,
 )
@@ -21,6 +34,13 @@ from ..infrastructure.market_cycle.runtime import (
     DEFAULT_RUNTIME_ROOT,
     DEFAULT_THEORY_PACKAGE,
     build_market_cycle_runtime,
+)
+from ..infrastructure.market_cycle.operational_evaluation import (
+    evaluate_completed_cycle_operationally,
+)
+
+_DEFAULT_V332_THEORY_PACKAGE = (
+    Path(__file__).resolve().parents[3] / "theory" / "versions" / "v3.3.2"
 )
 
 
@@ -32,7 +52,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="market-cycle",
         description=(
-            "V3.3.1 public-data, Agent-first reference research cycle. No account, order, "
+            "Identity-bound public-data, Agent-first reference research cycle. No account, order, "
             "credential, paper or live authority is provided."
         ),
     )
@@ -41,6 +61,20 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         default=DEFAULT_RUNTIME_ROOT,
         help="exact run root containing the controller-owned controller/run.json",
+    )
+    parser.add_argument(
+        "--theory-version",
+        choices=("3.3.1", "3.3.2"),
+        default="3.3.1",
+        help="select the exact supported frozen theory identity",
+    )
+    parser.add_argument(
+        "--allow-public-collection",
+        action="store_true",
+        help=(
+            "explicitly allow V3.3.2 HYPE input collection into the primary raw store; "
+            "without this flag V3.3.2 is replay-only"
+        ),
     )
     parser.add_argument(
         "--theory-package",
@@ -55,7 +89,7 @@ def _parser() -> argparse.ArgumentParser:
 
     create = commands.add_parser("create", help="create a request; performs no network I/O")
     create.add_argument("cycle_id")
-    create.add_argument("--instrument", default="BTC-USDT-SWAP")
+    create.add_argument("--instrument")
     create.add_argument("--contract-identity")
     create.add_argument(
         "--analysis-profile",
@@ -65,7 +99,7 @@ def _parser() -> argparse.ArgumentParser:
     create.add_argument(
         "--data-profile",
         choices=tuple(sorted(MARKET_DATA_PROFILES)),
-        default="BASELINE_PRICE",
+        default=None,
         help="frozen public-data profile for this cycle; performs no account access",
     )
     create.add_argument("--horizon-seconds", type=int, default=3600)
@@ -79,6 +113,17 @@ def _parser() -> argparse.ArgumentParser:
 
     status = commands.add_parser("status", help="read one RunState without advancing")
     status.add_argument("cycle_id")
+
+    evaluate = commands.add_parser(
+        "evaluate-operational",
+        help=(
+            "replay one COMPLETE V3.3.2 cycle and emit no-score E0 facts; "
+            "performs no network I/O"
+        ),
+    )
+    evaluate.add_argument("cycle_id")
+    evaluate.add_argument("--evaluated-at", required=True)
+    evaluate.add_argument("--evaluation-id")
 
     request = commands.add_parser("agent-request", help="read the pending Agent sidecar")
     request.add_argument("cycle_id")
@@ -218,12 +263,32 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    expected_identity = (
+        V332_THEORY_IDENTITY
+        if args.theory_version == "3.3.2"
+        else CURRENT_THEORY_IDENTITY
+    )
+    theory_package = args.theory_package
+    if theory_package is None and expected_identity == V332_THEORY_IDENTITY:
+        theory_package = _DEFAULT_V332_THEORY_PACKAGE
     runtime = build_market_cycle_runtime(
         runtime_root=args.runtime_root,
-        theory_package=args.theory_package,
+        theory_package=theory_package,
+        expected_theory_identity=expected_identity,
+        allow_public_collection=args.allow_public_collection,
     )
     if args.command == "create":
         requested_at = SystemUTCMonotonicClock()()
+        instrument = args.instrument or (
+            HYPE_OKX_INSTRUMENT_ID
+            if expected_identity == V332_THEORY_IDENTITY
+            else "BTC-USDT-SWAP"
+        )
+        data_profile = args.data_profile or (
+            HYPE_OKX_DATA_PROFILE.market_data_profile
+            if expected_identity == V332_THEORY_IDENTITY
+            else "BASELINE_PRICE"
+        )
         contract_identity = (
             args.contract_identity or runtime.run_manifest.market_contract_identity
         )
@@ -233,10 +298,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cycle_id=args.cycle_id,
                 requested_at=requested_at,
                 venue_id="OKX",
-                instrument_id=args.instrument,
+                instrument_id=instrument,
                 contract_identity=contract_identity,
                 analysis_profile=args.analysis_profile,
-                data_profile=args.data_profile,
+                data_profile=data_profile,
                 outcome_horizon_seconds=args.horizon_seconds,
                 outcome_tolerance_seconds=args.tolerance_seconds,
                 lawful_actions=LAWFUL_REFERENCE_ACTIONS,
@@ -258,6 +323,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "status":
         _write(runtime.service.status(args.cycle_id).to_dict())
+        return 0
+    if args.command == "evaluate-operational":
+        if expected_identity != V332_THEORY_IDENTITY:
+            raise ValueError("operational evaluation is available only for V3.3.2")
+        facts = evaluate_completed_cycle_operationally(
+            runtime=runtime,
+            cycle_id=args.cycle_id,
+            evaluation_id=(
+                args.evaluation_id or f"{args.cycle_id}.e0-operational-evaluation"
+            ),
+            evaluated_at=args.evaluated_at,
+            evidence_policy=EvidencePolicy(
+                policy_id=V332_EVIDENCE_POLICY_ID,
+                theory_revision=V332_THEORY_REVISION,
+            ),
+        )
+        _write(facts.to_dict())
         return 0
     if args.command == "agent-request":
         runtime.service.verify_cycle_read(args.cycle_id)

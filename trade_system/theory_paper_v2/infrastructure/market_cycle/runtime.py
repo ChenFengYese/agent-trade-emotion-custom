@@ -41,6 +41,7 @@ from ..market_data.optional_context import OkxOptionalContextMarketData
 from ..market_data.okx_profiles import (
     HYPE_OKX_CONTRACT_IDENTITY,
     HYPE_OKX_PROFILE_ID,
+    HypeOkxPublicCollector,
     build_hype_data_profile_service,
 )
 from ..market_data.okx_snapshot import OkxBaselineMarketData
@@ -1078,8 +1079,12 @@ def build_market_cycle_runtime(
     theory_package: Path | str | None = None,
     expected_theory_identity: TheoryIdentity = CURRENT_THEORY_IDENTITY,
     clock: ClockPort | None = None,
+    allow_public_collection: bool = False,
 ) -> MarketCycleRuntime:
-    """Verify frozen run/theory/code identities and wire adapters without network I/O."""
+    """Verify identities and wire adapters; public acquisition is explicit opt-in."""
+
+    if type(allow_public_collection) is not bool:
+        raise MarketCycleRuntimeError("PUBLIC_COLLECTION_MODE_INVALID")
 
     try:
         identity = require_supported_theory_identity(expected_theory_identity)
@@ -1135,8 +1140,19 @@ def build_market_cycle_runtime(
         market_data = AssetDataProfileMarketDataAdapter(
             service=build_hype_data_profile_service(raw_store=raw_store),
             profile_id=HYPE_OKX_PROFILE_ID,
+            collector=(
+                HypeOkxPublicCollector(transport=transport)
+                if allow_public_collection
+                else None
+            ),
         )
-    outcome = OkxMarkOutcome(transport=transport, clock=runtime_clock)
+    outcome = OkxMarkOutcome(
+        transport=transport,
+        clock=runtime_clock,
+        allow_public_collection=(
+            True if identity == CURRENT_THEORY_IDENTITY else allow_public_collection
+        ),
+    )
     mailbox = LocalMarketCycleAgentMailbox(cycles_root, clock=runtime_clock)
     controller_state = FileControllerState(
         root,

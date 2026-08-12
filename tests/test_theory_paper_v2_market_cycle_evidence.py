@@ -23,6 +23,7 @@ from trade_system.theory_paper_v2.domain.market_cycle.evidence import (
     TARGET_NOT_MET,
     UNKNOWN_INCONCLUSIVE,
     UNOBSERVABLE,
+    V332_EVIDENCE_POLICY_ID,
     CoverageComponentSummary,
     CoverageCycleSummary,
     EvidenceContractError,
@@ -36,7 +37,10 @@ from trade_system.theory_paper_v2.domain.market_cycle.evidence import (
     assess_prediction_readiness,
     assess_speed_readiness,
 )
-from trade_system.theory_paper_v2.domain.market_cycle.theory import THEORY_REVISION
+from trade_system.theory_paper_v2.domain.market_cycle.theory import (
+    THEORY_REVISION,
+    V332_THEORY_REVISION,
+)
 
 
 class MarketCycleEvidenceContractTest(unittest.TestCase):
@@ -335,6 +339,17 @@ class MarketCycleEvidenceContractTest(unittest.TestCase):
             self.policy.cold_budget_seconds = 1
         with self.assertRaises(EvidenceContractError):
             EvidencePolicy(delta_budget_seconds=121)
+
+    def test_v332_policy_requires_explicit_revision_bound_identity(self) -> None:
+        policy = EvidencePolicy(
+            policy_id=V332_EVIDENCE_POLICY_ID,
+            theory_revision=V332_THEORY_REVISION,
+        )
+
+        self.assertEqual(V332_THEORY_REVISION, policy.theory_revision)
+        self.assertEqual(V332_EVIDENCE_POLICY_ID, policy.policy_id)
+        with self.assertRaisesRegex(EvidenceContractError, "identity"):
+            EvidencePolicy(theory_revision=V332_THEORY_REVISION)
 
     def test_speed_pass_uses_frozen_cold_and_delta_targets(self) -> None:
         cold = assess_speed_readiness(

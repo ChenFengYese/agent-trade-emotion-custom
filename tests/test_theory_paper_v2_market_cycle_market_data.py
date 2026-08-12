@@ -751,6 +751,28 @@ class MarketCycleOutcomeTests(unittest.TestCase):
         self.assertIsNone(missing.raw_ref)
         self.assertEqual(0, transport.calls)
 
+    def test_replay_only_outcome_never_opens_public_network(self) -> None:
+        class NoCallTransport:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def get_once(self, **kwargs):
+                self.calls += 1
+                raise AssertionError("replay-only outcome must not request")
+
+        transport = NoCallTransport()
+        missing = OkxMarkOutcome(
+            transport=transport,
+            clock=lambda: "2026-08-11T01:00:00Z",
+            allow_public_collection=False,
+        ).observe(self._request())
+        self.assertEqual("MISSING", missing.terminal_status)
+        self.assertEqual(
+            "OUTCOME_PUBLIC_COLLECTION_NOT_AUTHORIZED", missing.missing_reason
+        )
+        self.assertIsNone(missing.raw_ref)
+        self.assertEqual(0, transport.calls)
+
     def test_parameterized_instrument_uses_one_same_measure_mark_request(self) -> None:
         due = datetime(2026, 8, 11, 1, 0, tzinfo=UTC)
         capture_start = due + timedelta(seconds=1)

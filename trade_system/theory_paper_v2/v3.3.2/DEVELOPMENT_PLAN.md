@@ -6,13 +6,13 @@
 
 日期：`2026-08-13`
 
-状态：`PHASE_1_2_IMPLEMENTED_OFFLINE / PHASE_3_NOT_AUTHORIZED / NO_FORWARD_PAPER_TESTNET_LIVE_AUTHORITY`
+状态：`PHASE_1_2_IMPLEMENTED_OFFLINE / E0_OPERATIONAL_SMOKE_READY_NOT_AUTHORIZED / E1_FORWARD_PAPER_BLOCKED / NO_TESTNET_LIVE_AUTHORITY`
 
 ## 1. 结论与边界
 
 V3.3.2 的最短可靠开发路线不是继续扩建本目录现有的外置采集原型，而是把其中可复用的来源合同和 adapter 接入现有四层 `market_cycle` 主路，再在同一主路增加独立资产数据、交易 Agent 注意力、纸面账户/订单/成交和只读工作台。`CycleService`、Repository、raw store、CLI 中心和事件基础设施均不得复制第二套。
 
-本文既是开发顺序，也是当前实施状态 owner。经用户批准，V3.3.2 已在独立 branch/worktree 接入同一 `market_cycle` 主路并完成离线系统验证；没有启动前向 paper/testnet/live、访问账户/凭据、发送外部订单或使用资金。
+本文既是开发顺序，也是当前实施状态 owner。经用户批准，V3.3.2 已在独立 branch/worktree 接入同一 `market_cycle` 主路并完成离线系统验证；显式 opt-in 公共 HTTP 与无评分 evaluation 已实现但未运行，没有启动前向 paper/testnet/live、访问账户/凭据、发送外部订单或使用资金。
 
 当前并发边界：V3.3.1 R4 仍由 Primary 在原 checkout 管理；原 checkout、分支、run 与冻结摘要不变。所有 V3.3.2 源码、文档和测试只写 sibling worktree，使用独立 identity 和运行根，不停止、读取或接管 R4。
 
@@ -53,9 +53,10 @@ V3.3.2 的最短可靠开发路线不是继续扩建本目录现有的外置采�
 |---|---|---|
 | V3.3.1 主路 | 五工件、`MarketDataPort`、`InputSnapshot`、raw store、Repository/CAS、时钟与 Agent 原文封存 | 原 checkout/R4 保持 V3.3.1；开发分支以显式 identity 参数化，不回填旧 run |
 | V3.3.2 外置数据原型 | 来源合同和诊断 CLI；WS provider-code、raw-only completeness 与过度 sequence claim 已纠正 | 仍非 primary runtime；持续 L2 sequence/checksum/gap 未实现 |
-| 数据覆盖 | HYPE sealed raw 已通过强身份、closed-bar、PIT、freshness、单位与 typed UNKNOWN 准入共享 `InputSnapshot` | 连续流和历史完整性未证明；SNDK 只有严格分离的产品图，没有 admitted 行情 profile |
+| 数据覆盖 | HYPE sealed raw 已通过强身份、closed-bar、PIT、freshness、单位与 typed UNKNOWN 准入共享 `InputSnapshot`；显式 opt-in 公共 HTTP collector 写同一 raw owner | collector 尚未前向运行，连续流和历史完整性未证明；SNDK 只有严格分离的产品图，没有 admitted 行情 profile |
 | Agent/runtime | 耐久 Agent registry/attention/request/dispatch/ACK/generation+1 与双资产隔离已实现 | 完全 idle 后外部再激活和长期 Goal 稳定性未证明 |
-| 交易/账户 | 七类 paper command、当前代际/封存决策与 admitted slice 的实际只读绑定、保守 fill、行情游标、账户版本、仓位/保证金、MARK 估值、成本归因、重放和六类只读视图已实现 | 仅 HYPE 离线闭合，SNDK fail closed；未运行前向 paper；真实 fill、impact、funding/borrow 成本、交易所清算与政策效果仍未评价 |
+| 交易/账户 | 七类 paper command、当前代际/唯一 decision cycle/封存决策与 admitted slice 的实际只读绑定、保守 fill、行情游标、账户版本、仓位/保证金、MARK 估值、成本归因、重放和六类只读视图已实现 | 仅 HYPE 离线闭合，SNDK fail closed；未运行前向 paper；真实 fill、impact、funding/borrow 成本、交易所清算与政策效果仍未评价 |
+| 评价 | 无评分 E0 facts 只能从验证过的 runtime/run-binding、COMPLETE 五工件与输入/Outcome raw 重放生成，终点缺失不制造方向或零 | E0 不纳入 paper/attention；无 ordered path、neutral band/lead label、事前 comparator 与正式实验 policy，方向、路径、动作和仓位效果仍未评价 |
 
 已确认问题及当前处理：
 
@@ -65,9 +66,10 @@ V3.3.2 的最短可靠开发路线不是继续扩建本目录现有的外置采�
 4. SNDK 正股、SNDKx、Kraken spot 与 OKX derivative 已建立分离身份图，未证关系保持 `IDENTITY_NOT_ESTABLISHED`；
 5. shared runtime 支持 V3.3.1/V3.3.2 精确 identity，V3.3.1 默认行为与原 checkout 不变；
 6. `confirm=0`、future、late、stale、单位或 instrument 错配均不能进入 HYPE slice；
-7. WSS claim 已降为有限 raw frames；sequence/checksum/gap 仍是 Phase 3 阻塞；
+7. WSS claim 已降为有限 raw frames；sequence/checksum/gap 不阻塞 HTTP operational smoke，但在评价连续盘口/path/impact 前仍是阻塞；
 8. raw-only crash window 明确为 `INCOMPLETE/invalid`；
 9. 正式 replay 已进入 HYPE `MarketDataPort`；外置 CLI 仍不承担 primary replay。
+10. V3.3.2 runtime/CLI 只有显式 flag 才采集公共 HTTP；默认输入和 Outcome 都只 replay sealed raw；九文档 Outcome→Review 已完整回归。
 
 ### 3.1 本轮隔离可行性证据
 
@@ -131,7 +133,7 @@ flowchart TB
 | Application | TradingAgentSession | 给单资产 Agent 组装连续上下文并封存原文 | wake packet、data delta | decision refs | scripted Agent port |
 | Application | AttentionService | 请求登记、审批、到期派发、恢复；不判断市场 | Agent attention request | receipt/dispatch | fake clock/dispatcher |
 | Application | PaperTradingService | 处理纸面命令、订单观察、成交和对账 | paper command、market slice | ledger/account version | fake quotes/repository |
-| Application | EvaluationService | 生成十四维评价所需事实视图 | sealed artifacts、ledger | non-authoritative measures | fixed fixtures |
+| Infrastructure + Application | E0 EvaluationService | 由 runtime gate 验证 run-binding/COMPLETE 工件，重放输入与 Outcome raw，再生成十四维无评分 facts | verified runtime、sealed artifacts/raw | content-addressed non-authoritative measures | fixed fixtures |
 | Domain | InstrumentIdentity | 产品、venue、underlying、quote/settle 和 session 身份 | provider metadata | immutable identity | pure fixture |
 | Domain | Data contracts | raw ref、source health、slice、cursor、shared context | normalized facts | immutable value objects | pure fixtures |
 | Domain | Attention contracts | logical Agent、request、receipt、dispatch、resume state | Agent original intent | durable state | pure state machine |
@@ -404,7 +406,7 @@ parse_status / gap_status / source_health
 - 前向本地切片是当前动态实验的权威历史；未验证的 provider 历史覆盖不得补写成完整；
 - 一个主源加一个事前认可备源；两者失败后停止，不批量换路线。
 
-Phase 1 的离线闭环不依赖 WebSocket；持续前向 paper 之前，目标资产流必须单独通过有限流式准入。当前主机曾出现 WSS 连接失败，因此失败应保持 `SOURCE_UNAVAILABLE`，不能扩大为绕过工程。
+Phase 1 离线闭环与 E0 HTTP operational smoke 不依赖 WebSocket。只有 E1 要评价分钟内 path、盘口连续性或 impact 时，对应目标资产流才必须先通过有限流式准入。当前主机曾出现 WSS 连接失败，因此失败应保持 `SOURCE_UNAVAILABLE`，不能扩大为绕过工程。
 
 ## 7. 纸面撮合、成本和账务规则
 
@@ -513,7 +515,7 @@ Goal 是持续目标容器，不是已证明的精确定时器。若监控 Goal 
 
 ### Phase 1：目标资产数据准入竖切（HYPE 离线竖切已实现）
 
-当前结果：同一主 `FileRawCaptureStore/MarketDataPort` 已能把预先封存的 HYPE raw 生成合法 `AssetDataSlice/InputSnapshot`；SNDK/SNDKx 只完成严格身份分离，未准入行情 profile。runtime 尚不自行连续采集公开数据。
+当前结果：同一主 `FileRawCaptureStore/MarketDataPort` 已能把预先封存的 HYPE raw 生成合法 `AssetDataSlice/InputSnapshot`；显式 opt-in composition 可在缺 raw 时使用现有公共 HTTP transport 采集一次并随即从同一 store replay。默认输入与 Outcome 都不联网。SNDK/SNDKx 只完成严格身份分离，未准入行情 profile；持续 cadence/scheduler 尚未实现或运行。
 
 实施顺序：
 
@@ -582,29 +584,36 @@ Mocks：`FakeClock`、`FakeDispatcher`、`ScriptedAgentPort`、`FakeQuoteSlice`�
 
 回滚：关闭 attention/paper composition；保留 append-only 工件用于诊断；五工件与 raw core 不回滚。
 
-### Phase 3：受控公开数据与前向纸面闭环
+### Phase 3：受控 operational smoke 与前向纸面校准
 
-目标：在用户另行授权“公开数据前向采集 + 本地 paper run”后，才运行 HYPE 与已准入 SNDK profile，并用只读工作台审查动态行为。
+目标分两门：先在用户另行授权公开采集后运行一个不评分的 HYPE operational smoke；只有其事实链通过并另行冻结评价政策/取得 paper 授权，才进入 HYPE 前向纸面校准。SNDK profile 未准入前不参加任一门。
 
 进入条件：
 
 - Phase 1/2 局部门全部通过；
 - HYPE 主源 public HTTP admitted；
-- 目标流式来源完成有限连接、断线、重连、sequence gap 和重放资格；
+- E0 operational smoke 只使用已准入 HTTP snapshot/endpoint，不要求 WSS/L2；E1 若评价分钟内 path/impact，才要求相应流式来源完成有限连接、断线、重连、sequence gap 和重放资格；
 - SNDK venue pair 与 product/multiplier 已实际发现；若未发现，SNDK 不运行且不得以股票代理替代；
 - 公开数据条款和地区适用性已核对；
-- 用户单独批准前向 paper 范围、时长和数据来源。
+- 用户先单独批准 E0 公共采集范围与约 20 分钟时长；E1 另需批准本地 paper 范围、虚拟风险上限和数据来源。
 
 最小工作台只提供六个投影：数据/覆盖、Agent 状态、账户/仓位、订单/成交、假说/动作/Outcome 时间线、组合只读视图。
 
-运行验收：
+E0 运行验收：
 
-1. raw→slice→Agent decision→attention/paper→Outcome→Review 全链可追溯；
-2. 两个 Agent 可独立登记和恢复，不串上下文；
-3. paper 账务每日可由 ledger 重建并对账；
-4. stale/断流/外部不活跃明确显示，不静默使用旧数据；
-5. 市场、动作、仓位、执行、注意力和 runtime 分开报告；
-6. 不输出盈利承诺，不把 paper 结果描述为真实执行。
+1. 单 HYPE raw→slice→Agent decision→Outcome→Review→operational evaluation 全链可追溯并可字节重建；
+2. 只有显式 public-collection flag 才允许网络，关闭时输入与 Outcome 均无请求；
+3. stale/断流/缺 Outcome 明确显示，不静默使用旧数据或制造方向；
+4. Agent 可选择 `WAIT`，不得为测试 paper 强迫开仓；
+5. 不评分、不输出盈利承诺、不把终点位移描述为预测命中。
+
+E1 额外进入条件与验收：
+
+1. 冻结可验证的 experiment-policy digest：neutral band、Agent lead 标签、样本/窗口/horizon、缺失/重叠规则、初始资金/最大杠杆、成本模型、停止线；
+2. 每个 decision 取得 ordered future path，HTTP 粗粒度无法决定的区间内顺序保持 `CENSORED`；
+3. paper command 精确绑定 decision cycle；Agent packet包含当前账户、仓位、open orders、最近 fill 与 evaluation context；
+4. 事前建立同 entry/initial size/initial stop/expiry/cost 的 `STATIC_NO_TRANSITION` 对照；缺结构化参数的 decision 为 `NOT_EVALUATED`；
+5. 市场、动作、仓位、执行、注意力和 runtime 分开报告；actual execution 始终 N/A。
 
 回滚：停止新采集、monitor 和 paper command intake；保留 raw、Agent 原文与 ledger；UI 可移除且不影响任何事实 owner。
 
@@ -641,6 +650,7 @@ Mocks：`FakeClock`、`FakeDispatcher`、`ScriptedAgentPort`、`FakeQuoteSlice`�
 | `v332-sndkx-data` | SNDK identity/multiplier/venue adapter | `<2 min` |
 | `v332-attention` | request/dispatch/recovery | `<2 min` |
 | `v332-paper-ledger` | order/fill/account/reconcile | `<5 min` |
+| `v332-operational-evaluation` | runtime/run-binding/policy/artifact/input+Outcome raw facts | `<2 min` |
 | `v332-offline-e2e` | 唯一双 Agent 离线闭环 | `<10 min` |
 
 规则：
@@ -673,7 +683,7 @@ V3.3.1 兼容策略：新合同使用 V3.3.2 identity 和 composition flag；旧
 | 项目 | 当前状态 | 停止/处理 |
 |---|---|---|
 | R4 与 V3.3.2 路径隔离 | `ISOLATED_WORKTREE_CONFIRMED` | 原 checkout 保持不变；新开发只在 sibling worktree |
-| HYPE 目标源当前 raw | `OFFLINE_PROFILE_ADMITTED / LIVE_PREFLIGHT_OBSERVED` | sealed raw 已通过 closed-bar、单位、freshness 与强身份准入；连续采集未实现 |
+| HYPE 目标源当前 raw | `OFFLINE_PROFILE_ADMITTED / LIVE_PREFLIGHT_OBSERVED / OPT_IN_COLLECTOR_IMPLEMENTED_NOT_RUN` | sealed raw 已通过 closed-bar、单位、freshness 与强身份准入；只允许显式 opt-in 单次采集，持续 cadence 未实现 |
 | 当前主机 WSS 稳定性 | `FAILED_IN_CURRENT_BOUNDED_CHECK` | Phase 1 不依赖；修复本地误判后才允许再做一次有限资格检查 |
 | SNDK venue 产品 | `MULTIPLE_PRODUCTS_DISCOVERED` | OKX SNDK swap 与 Kraken SNDKx/USD 分离建模；Bybit SNDKUSDT Spot 当前未发现 |
 | SNDK 正股免费实时 BBO/逐笔/L2 | `UNAVAILABLE_UNDER_CURRENT_SCOPE` | 保持 UNKNOWN，不以网页/昨收替代 |
@@ -682,10 +692,11 @@ V3.3.1 兼容策略：新合同使用 V3.3.2 identity 和 composition flag；旧
 | 真实 spread/impact/fill/funding/borrow/account fee 效果 | `UNKNOWN/NOT_EVALUATED` | 尚无前向或账户成交样本；paper 模型不冒充真实 |
 | 未实现 P&L、净值、有效杠杆与回撤 | `IMPLEMENTED_FOR_EXPLICIT_MARK` | 缺 MARK、成本覆盖或同步权益曲线时相应结果为 UNKNOWN |
 | 清算缓冲 | `MODELED_WHEN_PARAMETERS_EXPLICIT` | 缺维护保证金率/扣减/清算费预留时 UNKNOWN；不输出交易所强平价 |
-| 主 `MarketDataPort/InputSnapshot` 接线 | `IMPLEMENTED_FOR_PRESEALED_HYPE` | runtime 不会自行采集下一轮 raw；外置原型不作为主路 |
+| 主 `MarketDataPort/InputSnapshot` 接线 | `IMPLEMENTED_FOR_PRESEALED_AND_EXPLICIT_OPT_IN_HYPE` | 默认不会联网；持续采样/下一轮调度未实现；外置原型不作为主路 |
 | 完全 idle 后自动唤醒 | `NOT_PROVEN` | 耐久记录并显示 external reactivation |
 | Agent 能否稳定找到最优路径 | `NOT_EVALUATED` | 只能由后续前瞻多维样本检验 |
 | 仓位政策是否改善收益/回撤 | `NOT_EVALUATED` | 按 decision point、一次一项政策比较 |
+| E0 operational evaluation | `IMPLEMENTED_RUNTIME_BOUND_NO_SCORE` | 仅经 runtime 与 raw 重放确认的 cycle/终点事实；paper/attention、path/comparator 与效果保持 NOT_EVALUATED |
 
 出现下列任一情况即停止扩展：
 
@@ -698,6 +709,6 @@ V3.3.1 兼容策略：新合同使用 V3.3.2 identity 和 composition flag；旧
 
 ## 15. 用户审查后的唯一推荐动作
 
-本轮已经消除了“封存的 HYPE raw 能否经严格语义准入进入同一 PIT 主路”以及“attention/paper 是否能在离线事实账本中闭环”两个基础未知。下一项唯一推荐动作是：由用户审查本分支；通过后，再单独批准一个固定时长、仅公开 HYPE 数据、具有明确停止条件的前向 paper 实验。
+本轮已经消除了“封存的 HYPE raw 能否经严格语义准入进入同一 PIT 主路”“公共采集是否必须显式授权”“V3.3.2 是否能完整 Review”以及“runtime/五工件/原始结果能否在禁网重放后生成无评分客观事实”四个基础未知。下一项唯一推荐动作是：由用户审查本分支；通过后，只批准一个约 20 分钟、单 HYPE、单 cycle、公开 HTTP、无外部订单的 E0 operational smoke。
 
-该下一步首先补齐 runtime 当前缺少的同一主 raw owner 公共采集入口和真实时间推进，再评价 Agent 的市场、动作、仓位、注意力与成本后结果。SNDK 在产品/basis 未闭合前不参加；testnet/live、账户、凭据和外部订单继续不授权。
+E0 只评价系统链路；它不能评价 Agent 市场能力或动态仓位。通过后再冻结 E1 的 policy digest、ordered path 与 `STATIC_NO_TRANSITION` 对照，另行请求前向 paper 授权。SNDK 在产品/basis 未闭合前不参加；testnet/live、账户、凭据和外部订单继续不授权。

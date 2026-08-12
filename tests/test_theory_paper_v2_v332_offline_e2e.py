@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta
 from pathlib import Path
+from datetime import datetime, timedelta
 import hashlib
 import tempfile
 import unittest
@@ -16,6 +16,9 @@ from trade_system.theory_paper_v2.application.market_cycle.attention import (
 from trade_system.theory_paper_v2.application.market_cycle.paper import (
     PaperTradingError,
     PaperTradingService,
+)
+from trade_system.theory_paper_v2.application.market_cycle.ports import (
+    OutcomeObservation,
 )
 from trade_system.theory_paper_v2.domain.contracts.canonical import (
     canonical_bytes,
@@ -85,40 +88,101 @@ _DECISION_BYTES = (
     b"POSITION=paper-only 2 contracts; protective actions remain Agent-owned.\n"
 )
 _DECISION_SHA = hashlib.sha256(_DECISION_BYTES).hexdigest()
+_REVIEW_BYTES = (
+    b"V3.3.2 review: keep the original hypothesis conditional and retain "
+    b"unobserved path facts as UNKNOWN.\n"
+)
+_V332_THEORY_FILES = (
+    "README.md",
+    "00_USER_DIRECTED_EXPERIMENTAL_SCOPE.md",
+    "01_MARKET_COGNITION.md",
+    "02_DYNAMIC_POSITION_MANAGEMENT.md",
+    "03_HYPOTHESIS_SYSTEM.md",
+    "04_EXECUTION_AND_AGENT.md",
+    "05_RISK_AND_BOUNDARIES.md",
+    "08_SANDISK_USDT_TEACHING_CASE.md",
+    "09_STATE_TRANSITION_AND_EVALUATION.md",
+)
 
 
 class _FixedRuntimeClock:
+    def __init__(self) -> None:
+        self.current = "2026-08-13T12:00:15+00:00"
+
     def __call__(self) -> str:
-        return "2026-08-13T12:00:15+00:00"
+        return self.current
 
     def monotonic_ns(self) -> int:
         return 1
 
 
-def _dispatch_decision_worker(runtime: object, cycle_id: str) -> None:
-    """Create the existing controller task envelope for one scripted Agent fixture."""
+class _TypedMissingOutcome:
+    def observe(self, request: object) -> OutcomeObservation:
+        due_at = getattr(request, "due_at")
+        return OutcomeObservation(
+            observed_at=due_at,
+            effective_at=None,
+            available_at=None,
+            terminal_status="MISSING",
+            value=None,
+            unit=None,
+            missing_reason="UNKNOWN_OFFLINE_REVIEW_FIXTURE",
+            raw_ref=None,
+            source_health=(),
+        )
 
+
+def _dispatch_worker(runtime: object, cycle_id: str, worker_id: str) -> None:
+    """Create one existing controller task envelope for a scripted Agent fixture."""
+
+    specs = {
+        "decision-v1": {
+            "request_name": "agent-request.json",
+            "worker_contract": "V331_AGENT_FIRST_DECISION_READABLE_V1",
+            "task_kind": "DECISION",
+            "stage": "INPUT_SEALED",
+            "input_role": "agent_request_and_non_authoritative_calculations",
+        },
+        "review-v1": {
+            "request_name": "agent-review-request.json",
+            "worker_contract": "V331_AGENT_FIRST_REVIEW_READABLE_V1",
+            "task_kind": "REVIEW",
+            "stage": "OUTCOME_SEALED",
+            "input_role": "review_request",
+        },
+    }
+    spec = specs[worker_id]
     runtime_root = runtime.runtime_root
-    request_path = runtime_root / "cycles" / cycle_id / "transport" / "agent-request.json"
+    request_path = (
+        runtime_root
+        / "cycles"
+        / cycle_id
+        / "transport"
+        / spec["request_name"]
+    )
     request_raw = request_path.read_bytes()
     request = loads_json_strict(request_raw)
     packet = request["packet"]
-    created_at = "2026-08-13T12:00:15+00:00"
-    budget = packet["time_budget_seconds"]
-    deadline_at = (
-        datetime.fromisoformat(created_at) + timedelta(seconds=budget)
-    ).isoformat()
-    task_path = runtime_root / "agents" / f"{cycle_id}--decision-v1" / "task.json"
+    if worker_id == "review-v1":
+        created_at = packet["review_requested_at"]
+        deadline_at = packet["review_due_at"]
+    else:
+        created_at = "2026-08-13T12:00:15+00:00"
+        deadline_at = (
+            datetime.fromisoformat(created_at)
+            + timedelta(seconds=packet["time_budget_seconds"])
+        ).isoformat()
+    task_path = runtime_root / "agents" / f"{cycle_id}--{worker_id}" / "task.json"
     task_path.parent.mkdir(parents=True)
     task = {
         "schema_id": "agent_trade_emotion_v331_worker_task",
         "schema_version": "1.0.0",
-        "worker_contract_identity": "V331_AGENT_FIRST_DECISION_READABLE_V1",
+        "worker_contract_identity": spec["worker_contract"],
         "run_id": runtime.run_manifest.run_id,
         "cycle_id": cycle_id,
-        "worker_id": "decision-v1",
-        "task_kind": "DECISION",
-        "stage": "INPUT_SEALED",
+        "worker_id": worker_id,
+        "task_kind": spec["task_kind"],
+        "stage": spec["stage"],
         "identities": {
             "agent_contract_identity": runtime.run_manifest.contract_identity,
             "implementation_sha256": runtime.run_manifest.implementation_sha256,
@@ -131,14 +195,14 @@ def _dispatch_decision_worker(runtime: object, cycle_id: str) -> None:
             "created_at": created_at,
             "not_before_at": created_at,
             "frozen_deadline_at": deadline_at,
-            "hard_stop_seconds": budget,
+            "hard_stop_seconds": packet["time_budget_seconds"],
         },
         "input_refs": [
             {
-                "role": "agent_request_and_non_authoritative_calculations",
+                "role": spec["input_role"],
                 "path": str(request_path.resolve(strict=True)),
                 "sha256": hashlib.sha256(request_raw).hexdigest(),
-                "available_at": packet["input_snapshot"]["sealed_at"],
+                "available_at": created_at,
             }
         ],
         "write_boundary": {
@@ -150,31 +214,45 @@ def _dispatch_decision_worker(runtime: object, cycle_id: str) -> None:
     }
     task_path.write_bytes(canonical_bytes(task) + b"\n")
     prepared = runtime.service.controller_prepare_worker(
-        cycle_id, "decision-v1", task_path
+        cycle_id, worker_id, task_path
     )
     dispatch_id = prepared["dispatch_id"]
     runtime.service.controller_mark_worker_spawn_requested(
-        cycle_id, "decision-v1", dispatch_id
+        cycle_id, worker_id, dispatch_id
     )
     runtime.service.controller_acknowledge_worker_spawn(
         cycle_id,
-        "decision-v1",
+        worker_id,
         dispatch_id,
-        "scripted-agent:v332-offline-e2e",
+        f"scripted-agent:v332-offline-{worker_id}",
     )
 
 
-def _deliver_and_complete_decision(runtime: object, cycle_id: str) -> None:
-    _dispatch_decision_worker(runtime, cycle_id)
-    runtime.service.deliver_agent_decision(cycle_id, _DECISION_BYTES)
-    task_path = runtime.runtime_root / "agents" / f"{cycle_id}--decision-v1" / "task.json"
+def _deliver_and_complete_worker(
+    runtime: object,
+    cycle_id: str,
+    worker_id: str,
+    body: bytes,
+) -> None:
+    _dispatch_worker(runtime, cycle_id, worker_id)
+    if worker_id == "review-v1":
+        result = runtime.service.deliver_agent_review(cycle_id, body)
+        output_name = "agent-review-delivery.json"
+        text_field = "review_text"
+    else:
+        result = runtime.service.deliver_agent_decision(cycle_id, body)
+        output_name = "agent-delivery.json"
+        text_field = "decision_text"
+    if result != "CREATED":
+        raise AssertionError(f"unexpected Agent delivery result: {result}")
+    task_path = runtime.runtime_root / "agents" / f"{cycle_id}--{worker_id}" / "task.json"
     task = loads_json_strict(task_path.read_bytes())
     delivery_path = (
         runtime.runtime_root
         / "cycles"
         / cycle_id
         / "transport"
-        / "agent-delivery.json"
+        / output_name
     )
     delivery = loads_json_strict(delivery_path.read_bytes())
     result = {
@@ -182,7 +260,7 @@ def _deliver_and_complete_decision(runtime: object, cycle_id: str) -> None:
         "schema_version": "1.0.0",
         "run_id": runtime.run_manifest.run_id,
         "cycle_id": cycle_id,
-        "worker_id": "decision-v1",
+        "worker_id": worker_id,
         "status": "COMPLETED",
         "started_at": task["timing"]["created_at"],
         "completed_at": delivery["delivered_at"],
@@ -191,15 +269,27 @@ def _deliver_and_complete_decision(runtime: object, cycle_id: str) -> None:
             {field: item[field] for field in ("role", "path", "sha256")}
             for item in task["input_refs"]
         ],
-        "body_markdown": delivery["decision_text"],
+        "body_markdown": delivery[text_field],
     }
     (task_path.parent / "result.json").write_bytes(canonical_bytes(result) + b"\n")
-    dispatch = runtime.service.controller_recover_worker(cycle_id, "decision-v1")
+    dispatch = runtime.service.controller_recover_worker(cycle_id, worker_id)
     runtime.service.controller_complete_worker(
         cycle_id,
-        "decision-v1",
+        worker_id,
         dispatch["dispatch_id"],
         hashlib.sha256(delivery_path.read_bytes()).hexdigest(),
+    )
+
+
+def _deliver_and_complete_decision(runtime: object, cycle_id: str) -> None:
+    _deliver_and_complete_worker(
+        runtime, cycle_id, "decision-v1", _DECISION_BYTES
+    )
+
+
+def _deliver_and_complete_review(runtime: object, cycle_id: str) -> None:
+    _deliver_and_complete_worker(
+        runtime, cycle_id, "review-v1", _REVIEW_BYTES
     )
 
 
@@ -231,69 +321,151 @@ def _seal_execution_book(store: FileRawCaptureStore, *, cycle_id: str) -> None:
     )
 
 
+def _build_offline_runtime(runtime_root: Path) -> tuple[object, FileRawCaptureStore, _FixedRuntimeClock]:
+    runtime_root.mkdir()
+    raw_store = FileRawCaptureStore(runtime_root)
+    manifest_document = {
+        "schema_id": RUN_MANIFEST_SCHEMA_ID,
+        "schema_version": RUN_MANIFEST_SCHEMA_VERSION,
+        "run_id": runtime_root.name,
+        "theory_manifest_sha256": V332_THEORY_IDENTITY.manifest_digest,
+        "implementation_sha256": current_implementation_identity(),
+        "contract_identity": V332_RUNTIME_CONTRACT_IDENTITY,
+        "market_contract_identity": HYPE_OKX_CONTRACT_IDENTITY,
+        "experiment_identity": "V332_OFFLINE_SYSTEM_FEASIBILITY",
+        "status": "OPEN",
+    }
+    manifest_raw = canonical_bytes(manifest_document) + b"\n"
+    manifest_path = runtime_root / RUN_MANIFEST_RELATIVE_PATH
+    manifest_path.parent.mkdir(parents=True)
+    manifest_path.write_bytes(manifest_raw)
+    initialize_run_identity_seal(
+        runtime_root,
+        FrozenRunManifest(
+            run_id=runtime_root.name,
+            theory_manifest_sha256=V332_THEORY_IDENTITY.manifest_digest,
+            implementation_sha256=manifest_document["implementation_sha256"],
+            contract_identity=V332_RUNTIME_CONTRACT_IDENTITY,
+            market_contract_identity=HYPE_OKX_CONTRACT_IDENTITY,
+            experiment_identity=manifest_document["experiment_identity"],
+            status="OPEN",
+            raw_sha256=hashlib.sha256(manifest_raw).hexdigest(),
+        ),
+    )
+    clock = _FixedRuntimeClock()
+    runtime = build_market_cycle_runtime(
+        runtime_root=runtime_root,
+        theory_package=_V332_PACKAGE,
+        expected_theory_identity=V332_THEORY_IDENTITY,
+        clock=clock,
+    )
+    return runtime, raw_store, clock
+
+
+def _v332_request(cycle_id: str) -> CycleRequest:
+    return CycleRequest(
+        request_id=f"{cycle_id}.request",
+        cycle_id=cycle_id,
+        requested_at="2026-08-13T12:00:00+00:00",
+        venue_id="OKX",
+        instrument_id="HYPE-USDT-SWAP",
+        contract_identity=HYPE_OKX_CONTRACT_IDENTITY,
+        analysis_profile="COLD",
+        data_profile=HYPE_OKX_DATA_PROFILE.market_data_profile,
+        outcome_horizon_seconds=900,
+        outcome_tolerance_seconds=30,
+        lawful_actions=(
+            "LONG_REFERENCE",
+            "SHORT_REFERENCE",
+            "WAIT",
+            "OTHER_INFORMATION_ACTION",
+        ),
+        theory_identity=V332_THEORY_IDENTITY,
+    )
+
+
 class V332OfflineEndToEndTests(unittest.TestCase):
+    def test_v332_outcome_review_keeps_nine_document_theory_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime_root = Path(temporary) / "v332-review-regression"
+            runtime, raw_store, clock = _build_offline_runtime(runtime_root)
+            cycle_id = "v332-nine-document-review"
+            runtime.service.create(_v332_request(cycle_id))
+            _seal_core(raw_store, cycle_id=cycle_id)
+            self.assertEqual(
+                runtime.service.run_next(cycle_id).state.stage, "INPUT_SEALED"
+            )
+            pending_decision = runtime.service.run_next(cycle_id)
+            self.assertFalse(pending_decision.changed)
+            self.assertEqual(
+                pending_decision.pending_reason, "AGENT_DELIVERY_PENDING"
+            )
+            _deliver_and_complete_decision(runtime, cycle_id)
+            self.assertEqual(
+                runtime.service.run_next(cycle_id).state.stage, "ANALYZED"
+            )
+            self.assertEqual(
+                runtime.service.run_next(cycle_id).state.stage, "PLAN_SEALED"
+            )
+
+            plan = runtime.repository.load_artifact(cycle_id, "BehaviorPlan")
+            runtime.service._service._outcome = _TypedMissingOutcome()
+            clock.current = plan["outcome_due_at"]
+            self.assertEqual(
+                runtime.service.run_next(cycle_id).state.stage, "OUTCOME_DUE"
+            )
+            outcome_sealed = runtime.service.run_next(cycle_id)
+            self.assertEqual(
+                outcome_sealed.state.stage,
+                "OUTCOME_SEALED",
+                outcome_sealed.state.failure_reason,
+            )
+            pending_review = runtime.service.run_next(cycle_id)
+            self.assertFalse(pending_review.changed)
+            self.assertEqual(
+                pending_review.pending_reason, "AGENT_REVIEW_DELIVERY_PENDING"
+            )
+            review_request = loads_json_strict(
+                (
+                    runtime_root
+                    / "cycles"
+                    / cycle_id
+                    / "transport"
+                    / "agent-review-request.json"
+                ).read_bytes()
+            )
+            fragments = review_request["packet"]["theory_fragments"]
+            self.assertEqual(frozenset(fragments), frozenset(_V332_THEORY_FILES))
+            self.assertEqual(len(fragments), 9)
+            self.assertEqual(
+                review_request["packet"]["theory_identity"],
+                V332_THEORY_IDENTITY.to_dict(),
+            )
+
+            _deliver_and_complete_review(runtime, cycle_id)
+            self.assertEqual(
+                runtime.service.run_next(cycle_id).state.stage, "REVIEWED"
+            )
+            self.assertEqual(
+                runtime.service.run_next(cycle_id).state.stage, "COMPLETE"
+            )
+            review = runtime.repository.load_artifact(cycle_id, "Review")
+            self.assertEqual(
+                review["agent_review_sha256"],
+                hashlib.sha256(_REVIEW_BYTES).hexdigest(),
+            )
+            self.assertEqual(
+                review["theory_identity"], V332_THEORY_IDENTITY.to_dict()
+            )
+
     def test_hype_data_two_agents_admission_gated_accounts_and_workbench_replay(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             runtime_root = root / "v332-offline-runtime"
-            runtime_root.mkdir()
-            raw_store = FileRawCaptureStore(runtime_root)
+            runtime, raw_store, _ = _build_offline_runtime(runtime_root)
             cycle_id = "v332-offline-hype-cycle"
             profile_service = build_hype_data_profile_service(raw_store=raw_store)
-            manifest_document = {
-                "schema_id": RUN_MANIFEST_SCHEMA_ID,
-                "schema_version": RUN_MANIFEST_SCHEMA_VERSION,
-                "run_id": runtime_root.name,
-                "theory_manifest_sha256": V332_THEORY_IDENTITY.manifest_digest,
-                "implementation_sha256": current_implementation_identity(),
-                "contract_identity": V332_RUNTIME_CONTRACT_IDENTITY,
-                "market_contract_identity": HYPE_OKX_CONTRACT_IDENTITY,
-                "experiment_identity": "V332_OFFLINE_SYSTEM_FEASIBILITY",
-                "status": "OPEN",
-            }
-            manifest_raw = canonical_bytes(manifest_document) + b"\n"
-            manifest_path = runtime_root / RUN_MANIFEST_RELATIVE_PATH
-            manifest_path.parent.mkdir(parents=True)
-            manifest_path.write_bytes(manifest_raw)
-            initialize_run_identity_seal(
-                runtime_root,
-                FrozenRunManifest(
-                    run_id=runtime_root.name,
-                    theory_manifest_sha256=V332_THEORY_IDENTITY.manifest_digest,
-                    implementation_sha256=manifest_document["implementation_sha256"],
-                    contract_identity=V332_RUNTIME_CONTRACT_IDENTITY,
-                    market_contract_identity=HYPE_OKX_CONTRACT_IDENTITY,
-                    experiment_identity=manifest_document["experiment_identity"],
-                    status="OPEN",
-                    raw_sha256=hashlib.sha256(manifest_raw).hexdigest(),
-                ),
-            )
-            runtime = build_market_cycle_runtime(
-                runtime_root=runtime_root,
-                theory_package=_V332_PACKAGE,
-                expected_theory_identity=V332_THEORY_IDENTITY,
-                clock=_FixedRuntimeClock(),
-            )
-            request = CycleRequest(
-                request_id="v332-offline-request",
-                cycle_id=cycle_id,
-                requested_at="2026-08-13T12:00:00+00:00",
-                venue_id="OKX",
-                instrument_id="HYPE-USDT-SWAP",
-                contract_identity=HYPE_OKX_CONTRACT_IDENTITY,
-                analysis_profile="COLD",
-                data_profile=HYPE_OKX_DATA_PROFILE.market_data_profile,
-                outcome_horizon_seconds=900,
-                outcome_tolerance_seconds=30,
-                lawful_actions=(
-                    "LONG_REFERENCE",
-                    "SHORT_REFERENCE",
-                    "WAIT",
-                    "OTHER_INFORMATION_ACTION",
-                ),
-                theory_identity=V332_THEORY_IDENTITY,
-            )
-            runtime.service.create(request)
+            runtime.service.create(_v332_request(cycle_id))
             _seal_core(raw_store, cycle_id=cycle_id)
             input_result = runtime.service.run_next(cycle_id)
             self.assertEqual(input_result.state.stage, "INPUT_SEALED")
@@ -437,6 +609,7 @@ class V332OfflineEndToEndTests(unittest.TestCase):
                     account_id="hype-paper",
                     logical_agent_id="HYPE_TRADER",
                     agent_generation=1,
+                    decision_cycle_id=cycle_id,
                     decision_sha256=_DECISION_SHA,
                     expected_account_version=1,
                     symbol="HYPE-USDT-SWAP",
@@ -472,6 +645,7 @@ class V332OfflineEndToEndTests(unittest.TestCase):
                         account_id="sndk-paper",
                         logical_agent_id="SNDK_TRADER",
                         agent_generation=1,
+                        decision_cycle_id="sndk-profile-not-admitted",
                         decision_sha256=_DECISION_SHA,
                         expected_account_version=1,
                         symbol="SNDK-USDT-SWAP",

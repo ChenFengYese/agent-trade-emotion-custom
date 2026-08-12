@@ -25,6 +25,7 @@ from .optional_context import (
     OkxOptionalContextMarketData,
 )
 from .raw_capture import FileRawCaptureStore
+from .okx_transport import OkxPublicTransport
 from .replay import (
     SealedOnlyOkxTransport,
     capture_refs_from_sealed_set,
@@ -46,6 +47,33 @@ HYPE_OKX_CONTRACT_IDENTITY = "OKX:HYPE-USDT-SWAP:linear"
 
 class OkxAssetProfileError(ValueError):
     """Sealed OKX bytes do not satisfy the selected asset profile."""
+
+
+class HypeOkxPublicCollector:
+    """Collect one bounded HYPE slice through the existing primary raw sink."""
+
+    def __init__(self, *, transport: OkxPublicTransport) -> None:
+        if not isinstance(transport, OkxPublicTransport):
+            raise OkxAssetProfileError("V332_HYPE_PUBLIC_TRANSPORT_INVALID")
+        self._market_data = OkxOptionalContextMarketData(
+            core=OkxBaselineMarketData(
+                transport=transport, include_candle_volume=True
+            ),
+            transport=transport,
+        )
+
+    def collect(
+        self, profile: AssetDataProfileV1, *, request: MarketCaptureRequest
+    ) -> None:
+        _require_hype_profile(profile)
+        if (
+            request.venue_id != profile.venue_id
+            or request.instrument_id != profile.instrument_id
+            or request.contract_type != profile.contract_identity
+            or request.data_profile != profile.market_data_profile
+        ):
+            raise OkxAssetProfileError("V332_HYPE_COLLECTION_IDENTITY_MISMATCH")
+        self._market_data.capture(request)
 
 
 def _moment(value: object, *, code: str) -> datetime:
@@ -465,7 +493,9 @@ class OkxAssetProfileReplay:
             route_policy_id=capture_set.route_policy_id,
         )
         parser = OkxOptionalContextMarketData(
-            core=OkxBaselineMarketData(transport=transport),
+            core=OkxBaselineMarketData(
+                transport=transport, include_candle_volume=True
+            ),
             transport=transport,
         )
         server_summary = capture_set.loaded["server-time"].summary
@@ -601,6 +631,7 @@ __all__ = [
     "HYPE_OKX_INSTRUMENT_ID",
     "HYPE_OKX_PROFILE",
     "HYPE_OKX_PROFILE_ID",
+    "HypeOkxPublicCollector",
     "OkxAssetProfileError",
     "OkxAssetProfileReplay",
     "build_hype_data_profile_service",

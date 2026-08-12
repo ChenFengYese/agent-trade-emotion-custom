@@ -10,6 +10,10 @@ from trade_system.theory_paper_v2.application.market_cycle.paper import (
     PaperTradingError,
     PaperTradingService,
 )
+from trade_system.theory_paper_v2.domain.contracts.canonical import (
+    canonical_bytes,
+    canonical_digest,
+)
 from trade_system.theory_paper_v2.domain.market_cycle.paper import (
     CarryAccrualV1,
     InstrumentSpecV1,
@@ -149,6 +153,7 @@ class V332PaperLedgerTests(unittest.TestCase):
             account_id="hype-paper",
             logical_agent_id="hype-trader",
             agent_generation=agent_generation,
+            decision_cycle_id="hype-decision-cycle-001",
             decision_sha256=ONE_SHA,
             expected_account_version=version,
             symbol="HYPE-USDT-SWAP",
@@ -220,6 +225,49 @@ class V332PaperLedgerTests(unittest.TestCase):
         self.assertIsNone(fill_payload["funding_cost"])
         self.assertEqual(fill_payload["borrow_cost_status"], "NOT_APPLICABLE")
         self.assertIsNone(fill_payload["borrow_cost"])
+
+    def test_cycle_bound_command_round_trips_and_legacy_replay_fails_closed(self) -> None:
+        command = self._command(command_id="cycle-bound-command", version=1)
+        serialized = command.to_dict()
+
+        self.assertEqual("1.1.0", serialized["schema_version"])
+        self.assertEqual("hype-decision-cycle-001", serialized["decision_cycle_id"])
+        self.assertEqual(command, PaperCommandV1.from_dict(serialized))
+
+        legacy_command = dict(serialized)
+        legacy_command["schema_version"] = "1.0.0"
+        legacy_command.pop("decision_cycle_id")
+        with self.assertRaisesRegex(PaperContractError, "paper command fields mismatch"):
+            PaperCommandV1.from_dict(legacy_command)
+
+        legacy_command["account_id"] = "legacy-paper"
+        digest_payload = {
+            "schema_id": "agent-trade-emotion.paper-ledger-record",
+            "schema_version": "1.0.0",
+            "account_id": "legacy-paper",
+            "revision": 1,
+            "previous_record_sha256": None,
+            "event_id": "legacy-command-event",
+            "event_type": "COMMAND_ACCEPTED",
+            "occurred_at": legacy_command["submitted_at"],
+            "payload": {"command": legacy_command},
+        }
+        serialized_record = {
+            **digest_payload,
+            "record_sha256": canonical_digest(digest_payload),
+        }
+        legacy_ledger = FilePaperLedger(self.root / "legacy-ledger")
+        events_path = (
+            legacy_ledger.root / "accounts" / "legacy-paper" / "events.jsonl"
+        )
+        events_path.parent.mkdir(parents=True)
+        events_path.write_bytes(canonical_bytes(serialized_record) + b"\n")
+
+        with self.assertRaisesRegex(
+            PaperLedgerError,
+            "PAPER_LEDGER_RECORD_INVALID:1",
+        ):
+            legacy_ledger.load_records("legacy-paper")
 
     def test_version_and_agent_account_isolation_fail_closed(self) -> None:
         with self.assertRaisesRegex(PaperTradingError, "PAPER_ACCOUNT_VERSION_CONFLICT"):
@@ -506,6 +554,7 @@ class V332PaperLedgerTests(unittest.TestCase):
                 account_id=account_id,
                 logical_agent_id="loss-agent",
                 agent_generation=1,
+                decision_cycle_id="hype-loss-cycle-001",
                 decision_sha256=ONE_SHA,
                 expected_account_version=version,
                 symbol="HYPE-USDT-SWAP",
@@ -1141,6 +1190,7 @@ class V332PaperLedgerTests(unittest.TestCase):
         command = PaperCommandV1(
             command_id="ten-contracts", account_id="contract-paper",
             logical_agent_id="contract-agent", agent_generation=1,
+            decision_cycle_id="hype-contract-cycle-001",
             decision_sha256=ONE_SHA, expected_account_version=1,
             symbol="HYPE-USDT-SWAP", command_type="MARKET", side="BUY",
             quantity="10", limit_price=None, trigger_price=None,
@@ -1162,6 +1212,7 @@ class V332PaperLedgerTests(unittest.TestCase):
         close = PaperCommandV1(
             command_id="close-contracts", account_id="contract-paper",
             logical_agent_id="contract-agent", agent_generation=1,
+            decision_cycle_id="hype-contract-cycle-001",
             decision_sha256=ONE_SHA, expected_account_version=state.version,
             symbol="HYPE-USDT-SWAP", command_type="REDUCE", side="SELL",
             quantity="10", limit_price=None, trigger_price=None,

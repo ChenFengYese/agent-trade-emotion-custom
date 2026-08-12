@@ -74,11 +74,15 @@ class OkxMarkOutcome:
         *,
         transport: OkxPublicTransport,
         clock: Callable[[], str],
+        allow_public_collection: bool = True,
     ) -> None:
         if not callable(clock):
             raise OkxOutcomeError("OUTCOME_CLOCK_INVALID")
+        if type(allow_public_collection) is not bool:
+            raise OkxOutcomeError("OUTCOME_PUBLIC_COLLECTION_MODE_INVALID")
         self._transport = transport
         self._clock = clock
+        self._allow_public_collection = allow_public_collection
 
     @staticmethod
     def _validate_request(request: OutcomeRequest) -> tuple[datetime, datetime]:
@@ -161,6 +165,21 @@ class OkxMarkOutcome:
                         raw_ref=None,
                         source_health=_no_request_health(
                             "MISSING", "OUTCOME_WINDOW_EXPIRED"
+                        ),
+                    )
+                if not self._allow_public_collection:
+                    return OutcomeObservation(
+                        observed_at=observed_text,
+                        effective_at=None,
+                        available_at=None,
+                        terminal_status="MISSING",
+                        value=None,
+                        unit=None,
+                        missing_reason="OUTCOME_PUBLIC_COLLECTION_NOT_AUTHORIZED",
+                        raw_ref=None,
+                        source_health=_no_request_health(
+                            "MISSING",
+                            "OUTCOME_PUBLIC_COLLECTION_NOT_AUTHORIZED",
                         ),
                     )
                 response = self._transport.get_once(**transport_request)

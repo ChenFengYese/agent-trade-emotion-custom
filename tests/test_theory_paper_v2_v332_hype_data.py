@@ -263,6 +263,10 @@ class V332HypeDataTests(unittest.TestCase):
         self.assertEqual("OKX", mark["venue"])
         self.assertIn(mark["raw_sha256"], {item.sha256 for item in data_slice.raw_refs})
         self.assertLessEqual(mark["available_at"], data_slice.cutoff_at)
+        first_bar = data_slice.core_observations["closed_15m_bars"]["value"][0]
+        self.assertEqual("100", first_bar["volume_contracts"])
+        self.assertEqual("100", first_bar["volume_base"])
+        self.assertEqual("4000", first_bar["volume_quote"])
 
         projected = project_market_data_observation(data_slice)
         self.assertIsInstance(projected, MarketDataObservation)
@@ -429,6 +433,50 @@ class V332HypeDataTests(unittest.TestCase):
         )
 
         self.assertEqual("43.125", observation.core_observations["mark_price"]["value"])
+
+    def test_public_collection_requires_explicit_adapter_and_replays_primary_raw(self) -> None:
+        cycle_id = "hype-cycle-explicit-collection"
+        calls: list[str] = []
+        store = self.store
+
+        class _Collector:
+            def collect(self, profile, *, request) -> None:  # noqa: ANN001
+                calls.append(request.cycle_id)
+                self_outer.assertEqual(HYPE_OKX_DATA_PROFILE, profile)
+                _seal_core(store, cycle_id=request.cycle_id)
+
+        self_outer = self
+        request = MarketCaptureRequest(
+            cycle_id=cycle_id,
+            venue_id="OKX",
+            instrument_id=HYPE_OKX_INSTRUMENT_ID,
+            contract_type=HYPE_OKX_CONTRACT_IDENTITY,
+            requested_at=_time(0),
+            analysis_profile="COLD",
+            data_profile=HYPE_OKX_DATA_PROFILE.market_data_profile,
+        )
+        replay_only = AssetDataProfileMarketDataAdapter(
+            service=build_hype_data_profile_service(raw_store=store),
+            profile_id=HYPE_OKX_DATA_PROFILE.profile_id,
+        )
+        with self.assertRaisesRegex(
+            Exception, "V332_MARKET_CAPTURE_RAW_INCOMPLETE"
+        ):
+            replay_only.capture(request)
+        self.assertEqual([], calls)
+
+        collecting = AssetDataProfileMarketDataAdapter(
+            service=build_hype_data_profile_service(raw_store=store),
+            profile_id=HYPE_OKX_DATA_PROFILE.profile_id,
+            collector=_Collector(),
+        )
+        observation = collecting.capture(request)
+
+        self.assertEqual([cycle_id], calls)
+        self.assertEqual("43.125", observation.core_observations["mark_price"]["value"])
+        self.assertIsNotNone(
+            store.load_response(cycle_id=cycle_id, capture_id="mark-price")
+        )
 
     def test_existing_input_snapshot_creator_accepts_v332_hype_slice(self) -> None:
         cycle_id = "hype-cycle-input-snapshot"
