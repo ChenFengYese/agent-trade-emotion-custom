@@ -20,6 +20,7 @@ from typing import Any, Mapping
 from ...domain.contracts.canonical import (
     CanonicalContractError,
     canonical_bytes,
+    canonical_digest,
     loads_json_strict,
 )
 from ...domain.market_cycle.attention import (
@@ -35,6 +36,13 @@ from ...v32_durable_json import (
     ensure_directory_tree,
     exclusive_lock_file,
     write_once_json,
+)
+from .capability_assessor_mailbox import (
+    LocalCapabilityAssessorMailbox,
+    REQUEST_NAME as _ASSESSOR_REQUEST_NAME,
+    REQUEST_SCHEMA_ID as _ASSESSOR_REQUEST_SCHEMA_ID,
+    RESULT_NAME as _ASSESSOR_RESULT_NAME,
+    RESULT_SCHEMA_ID as _ASSESSOR_RESULT_SCHEMA_ID,
 )
 
 
@@ -96,6 +104,18 @@ _WORKERS = {
         "output_schema": "agent_trade_emotion_v331_worker_result",
         "completion_field": "completed_at",
         "expiry_reason": "CONTROLLER_PAPER_ACTION_DEADLINE_EXPIRED",
+    },
+    "capability-assessor-v1": {
+        "task_kind": "CAPABILITY_ASSESSMENT",
+        "contract": "V332_CAPABILITY_ASSESSOR_READABLE_V1",
+        "stage": "PRE_OUTCOME_ASSESSMENT",
+        "request_name": _ASSESSOR_REQUEST_NAME,
+        "request_schema": _ASSESSOR_REQUEST_SCHEMA_ID,
+        "request_role": "sealed_pre_outcome_capability_assessor_request",
+        "output_name": _ASSESSOR_RESULT_NAME,
+        "output_schema": _ASSESSOR_RESULT_SCHEMA_ID,
+        "completion_field": "completed_at",
+        "expiry_reason": "CONTROLLER_CAPABILITY_ASSESSOR_DEADLINE_EXPIRED",
     },
     "review-v1": {
         "task_kind": "REVIEW",
@@ -775,6 +795,27 @@ class FileControllerState:
         self, cycle_id: str, spec: Mapping[str, str]
     ) -> tuple[Path, bytes, Mapping[str, Any], Mapping[str, Any]]:
         path = self._transport_path(cycle_id, spec["request_name"])
+        if spec["request_schema"] == _ASSESSOR_REQUEST_SCHEMA_ID:
+            try:
+                request = LocalCapabilityAssessorMailbox(self._root).load_request(
+                    cycle_id
+                )
+                raw = _read_regular(
+                    path,
+                    maximum=_MAX_REQUEST_BYTES,
+                    code="CONTROLLER_WORKER_REQUEST_INVALID",
+                )
+                packet = request["packet"]
+            except (KeyError, RuntimeError) as exc:
+                raise ControllerStateError(
+                    "CONTROLLER_WORKER_REQUEST_INVALID"
+                ) from exc
+            if (
+                packet.get("theory_identity", {}).get("manifest_digest")
+                != self._identity["theory_manifest_sha256"]
+            ):
+                raise ControllerStateError("CONTROLLER_WORKER_REQUEST_INVALID")
+            return path.resolve(strict=True), raw, request, packet
         raw = _read_regular(path, maximum=_MAX_REQUEST_BYTES, code="CONTROLLER_WORKER_REQUEST_INVALID")
         try:
             request = loads_json_strict(raw)
@@ -930,6 +971,24 @@ class FileControllerState:
             "worker_may_write_only": allowed,
         }
 
+    def _capability_assessor_write_boundary(
+        self, cycle_id: str, worker_root: Path
+    ) -> dict[str, Any]:
+        result_path = LocalCapabilityAssessorMailbox(self._root).result_path(
+            cycle_id
+        ).resolve()
+        return {
+            "worker_root": str(worker_root.resolve(strict=True)),
+            "events_path": str((worker_root / "events.jsonl").resolve()),
+            "result_path": str((worker_root / "result.json").resolve()),
+            "capability_findings_path": str(result_path),
+            "worker_may_write_only": [
+                str((worker_root / "events.jsonl").resolve()),
+                str((worker_root / "result.json").resolve()),
+                str(result_path),
+            ],
+        }
+
     def _read_run_binding(self, cycle_id: str) -> Mapping[str, Any]:
         """Read the controller-owned cycle/run binding used to author tasks."""
 
@@ -1019,6 +1078,29 @@ class FileControllerState:
                 raise ControllerStateError("CONTROLLER_WORKER_DEADLINE_EXPIRED")
             budget = int((request_deadline - now).total_seconds())
             if budget <= 0 or budget > 86_400:
+                raise ControllerStateError("CONTROLLER_WORKER_DEADLINE_EXPIRED")
+            not_before_text = not_before.isoformat()
+            created_at_text = now.isoformat()
+            deadline_text = (now + timedelta(seconds=budget)).isoformat()
+        elif worker_id == "capability-assessor-v1":
+            not_before = _timestamp(
+                packet.get("issued_at"),
+                code="CONTROLLER_WORKER_REQUEST_INVALID",
+            )
+            request_deadline = _timestamp(
+                packet.get("assessment_due_at"),
+                code="CONTROLLER_WORKER_REQUEST_INVALID",
+            )
+            if now < not_before or now >= request_deadline:
+                raise ControllerStateError("CONTROLLER_WORKER_DEADLINE_EXPIRED")
+            declared_budget = packet.get("time_budget_seconds")
+            if type(declared_budget) is not int or declared_budget <= 0:
+                raise ControllerStateError("CONTROLLER_WORKER_REQUEST_INVALID")
+            candidate_deadline = min(
+                now + timedelta(seconds=declared_budget), request_deadline
+            )
+            budget = int((candidate_deadline - now).total_seconds())
+            if budget <= 0:
                 raise ControllerStateError("CONTROLLER_WORKER_DEADLINE_EXPIRED")
             not_before_text = not_before.isoformat()
             created_at_text = now.isoformat()
@@ -1123,6 +1205,10 @@ class FileControllerState:
             "write_boundary": (
                 self._paper_action_write_boundary(cycle_id, worker_root)
                 if paper_action is not None
+                else self._capability_assessor_write_boundary(
+                    cycle_id, worker_root
+                )
+                if worker_id == "capability-assessor-v1"
                 else {
                 "worker_root": str(worker_root.resolve(strict=True)),
                 "events_path": str((worker_root / "events.jsonl").resolve()),
@@ -1262,6 +1348,25 @@ class FileControllerState:
                 raise ControllerStateError(
                     "CONTROLLER_WORKER_TASK_TIMING_INVALID"
                 )
+        elif worker_id == "capability-assessor-v1":
+            request_due = _timestamp(
+                packet.get("assessment_due_at"),
+                code="CONTROLLER_WORKER_REQUEST_INVALID",
+            )
+            if (
+                not_before
+                != _timestamp(
+                    packet.get("issued_at"),
+                    code="CONTROLLER_WORKER_REQUEST_INVALID",
+                )
+                or type(packet.get("time_budget_seconds")) is not int
+                or hard_stop > packet.get("time_budget_seconds")
+                or deadline != created + timedelta(seconds=hard_stop)
+                or deadline > request_due
+            ):
+                raise ControllerStateError(
+                    "CONTROLLER_WORKER_TASK_TIMING_INVALID"
+                )
         elif worker_id == "decision-v1":
             if (
                 deadline != created + timedelta(seconds=hard_stop)
@@ -1352,6 +1457,13 @@ class FileControllerState:
                 cycle_id, worker_root
             )
             if boundary != expected_boundary:
+                raise ControllerStateError(
+                    "CONTROLLER_WORKER_TASK_WRITE_BOUNDARY_INVALID"
+                )
+        elif worker_id == "capability-assessor-v1":
+            if boundary != self._capability_assessor_write_boundary(
+                cycle_id, worker_root
+            ):
                 raise ControllerStateError(
                     "CONTROLLER_WORKER_TASK_WRITE_BOUNDARY_INVALID"
                 )
@@ -1502,7 +1614,22 @@ class FileControllerState:
                 validated
             ):
                 raise ControllerStateError("CONTROLLER_WORKER_OUTPUT_ALREADY_PRESENT")
-            if any(record.get("status") in _ACTIVE_STATUSES for record in state["worker_dispatches"].values()):
+            active = tuple(
+                record
+                for record in state["worker_dispatches"].values()
+                if record.get("status") in _ACTIVE_STATUSES
+            )
+            # A blind general-capability task must bind a physical assessor
+            # before the subject decision is delivered.  The assessor is the
+            # sole safe exception to the ordinary single active lane, and may
+            # overlap only that one already-dispatched subject decision.
+            assessor_overlap = (
+                worker_id == "capability-assessor-v1"
+                and len(active) == 1
+                and active[0].get("worker_id") == "decision-v1"
+                and active[0].get("status") == "DISPATCHED"
+            )
+            if active and not assessor_overlap:
                 raise ControllerStateError("CONTROLLER_WORKER_DISPATCH_ALREADY_ACTIVE")
             if len(state["worker_dispatches"]) >= _MAX_DISPATCHES:
                 raise ControllerStateError("CONTROLLER_WORKER_DISPATCH_CAPACITY_EXCEEDED")
@@ -1676,6 +1803,15 @@ class FileControllerState:
                 hashlib.sha256(result_raw).hexdigest(),
                 result_completed_at,
             )
+        if record["worker_id"] == "capability-assessor-v1":
+            output_raw, output_sha256, output_at = (
+                self._validate_capability_assessor_output(record)
+            )
+            if result_completed_at != output_at:
+                raise ControllerStateError(
+                    "CONTROLLER_CAPABILITY_ASSESSOR_RESULT_MISMATCH"
+                )
+            return output_raw, output_sha256, output_at
         output = self._output(record)
         raw, _, _ = output
         try:
@@ -1690,6 +1826,75 @@ class FileControllerState:
         if result.get("body_markdown") != delivery.get(text_field):
             raise ControllerStateError("CONTROLLER_WORKER_RESULT_DELIVERY_MISMATCH")
         return output
+
+    def _validate_capability_assessor_output(
+        self, record: Mapping[str, Any]
+    ) -> tuple[bytes, str, str]:
+        cycle_id = str(record["cycle_id"])
+        mailbox = LocalCapabilityAssessorMailbox(self._root)
+        try:
+            request = mailbox.load_request(cycle_id)
+            result, raw = mailbox.load_result(cycle_id)
+        except RuntimeError as exc:
+            raise ControllerStateError(
+                "CONTROLLER_CAPABILITY_ASSESSOR_OUTPUT_INVALID"
+            ) from exc
+        packet = request["packet"]
+        task_path = Path(str(packet.get("capability_task_path"))).absolute()
+        try:
+            resolved_task = task_path.resolve(strict=True)
+            resolved_task.relative_to(self._root.resolve(strict=True))
+            entry_raw = _read_regular(
+                resolved_task,
+                maximum=_MAX_OUTPUT_BYTES,
+                code="CONTROLLER_CAPABILITY_ASSESSOR_TASK_INVALID",
+            )
+            entry = loads_json_strict(entry_raw)
+            document = entry.get("document")
+        except (OSError, ValueError, CanonicalContractError) as exc:
+            raise ControllerStateError(
+                "CONTROLLER_CAPABILITY_ASSESSOR_TASK_INVALID"
+            ) from exc
+        if (
+            canonical_bytes(entry) + b"\n" != entry_raw
+            or not isinstance(document, Mapping)
+            or entry.get("document_sha256") != canonical_digest(document)
+        ):
+            raise ControllerStateError(
+                "CONTROLLER_CAPABILITY_ASSESSOR_TASK_INVALID"
+            )
+        basis = dict(document)
+        basis.pop("assessor_id", None)
+        basis.pop("created_at", None)
+        completed_at = result.get("completed_at")
+        if (
+            result.get("capability_id") != packet.get("capability_id")
+            or result.get("task_id") != packet.get("task_id")
+            or result.get("task_sha256") != entry.get("document_sha256")
+            or document.get("task_id") != packet.get("task_id")
+            or document.get("capability_id") != packet.get("capability_id")
+            or document.get("policy_sha256") != packet.get("policy_sha256")
+            or document.get("subject_agent_id")
+            != packet.get("subject_agent_id")
+            or document.get("assessor_id")
+            != record.get("spawn_execution_ref")
+            or result.get("assessor_execution_ref")
+            != record.get("spawn_execution_ref")
+            or canonical_digest(basis) != packet.get("task_basis_sha256")
+            or basis != packet.get("task_basis")
+            or _timestamp(
+                completed_at,
+                code="CONTROLLER_CAPABILITY_ASSESSOR_OUTPUT_INVALID",
+            )
+            >= _timestamp(
+                record.get("hard_stop_at"),
+                code="CONTROLLER_WORKER_DISPATCH_INVALID",
+            )
+        ):
+            raise ControllerStateError(
+                "CONTROLLER_CAPABILITY_ASSESSOR_OUTPUT_BINDING_INVALID"
+            )
+        return raw, hashlib.sha256(raw).hexdigest(), str(completed_at)
 
     def _validate_paper_action_outputs(
         self, record: Mapping[str, Any]
@@ -1863,6 +2068,14 @@ class FileControllerState:
                     raise ControllerStateError(
                         "CONTROLLER_PAPER_ACTION_EXECUTION_REF_MISMATCH"
                     )
+            if worker_id == "capability-assessor-v1":
+                _, _, _, packet = self._read_request(
+                    cycle_id, _WORKERS[worker_id]
+                )
+                if packet.get("subject_agent_id") == execution_ref:
+                    raise ControllerStateError(
+                        "CONTROLLER_CAPABILITY_ASSESSOR_NOT_INDEPENDENT"
+                    )
             self._verify_inputs(record)
             now, now_dt = self._now()
             deadline = _timestamp(record["hard_stop_at"], code="CONTROLLER_WORKER_DISPATCH_INVALID")
@@ -1883,6 +2096,8 @@ class FileControllerState:
         if worker_id == "daily-deep-v1":
             raw, _, output_at = self._validate_result_envelope(record)
             return raw, hashlib.sha256(raw).hexdigest(), output_at
+        if worker_id == "capability-assessor-v1":
+            return self._validate_capability_assessor_output(record)
         path = self._transport_path(record["cycle_id"], spec["output_name"])
         raw = _read_regular(path, maximum=_MAX_OUTPUT_BYTES, code="CONTROLLER_WORKER_OUTPUT_INVALID")
         try:
@@ -1977,6 +2192,16 @@ class FileControllerState:
                 ),
             )
             return all(self._regular_path_present(path) for path in paths)
+        if worker_id == "capability-assessor-v1":
+            return all(
+                self._regular_path_present(path)
+                for path in (
+                    Path(record["result_path"]),
+                    LocalCapabilityAssessorMailbox(self._root).result_path(
+                        str(record["cycle_id"])
+                    ),
+                )
+            )
         path = (
             Path(record["result_path"])
             if worker_id == "daily-deep-v1"
@@ -2081,7 +2306,8 @@ class FileControllerState:
                 else:
                     output = (
                         self._validate_reconciled_output(record)
-                        if worker_id == "paper-action-v1"
+                        if worker_id
+                        in {"paper-action-v1", "capability-assessor-v1"}
                         else self._output(record)
                     )
                     _, digest, _ = output
@@ -2089,7 +2315,8 @@ class FileControllerState:
             elif status == "COMPLETED":
                 output = (
                     self._validate_reconciled_output(record)
-                    if worker_id == "paper-action-v1"
+                    if worker_id
+                    in {"paper-action-v1", "capability-assessor-v1"}
                     else self._output(record)
                 )
                 _, digest, _ = output

@@ -20,11 +20,15 @@ from trade_system.theory_paper_v2.domain.market_cycle.paper_capability_evaluatio
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.paper_capability_evaluation_store import (
     FilePaperCapabilityEvaluationStore,
-    PaperCapabilityEvaluationStoreError,
 )
+from trade_system.theory_paper_v2.infrastructure.market_cycle.controller_state import (
+    ControllerStateError,
+)
+from trade_system.theory_paper_v2.v32_durable_json import write_once_json
 
 
 _PHYSICAL_TASK = "scripted-agent:v332-offline-decision-v1"
+_ASSESSOR_TASK = "codex-task:independent-capability-assessor"
 
 
 def _singleton_policy(run_id: str, **kwargs: object):  # noqa: ANN201
@@ -41,6 +45,70 @@ def _attention_policy(run_id: str, **kwargs: object):  # noqa: ANN201
     return replace(
         _singleton_policy(run_id, **kwargs),
         capability_ids=("ATTENTION_SCHEDULING",),
+    )
+
+
+def _write_and_complete_assessor(
+    fixture: paper_fixture.V332HypePaperRuntimeTests,
+    *,
+    cycle_id: str,
+    dispatch_id: str,
+    task: object,
+    findings: tuple[PaperCapabilityFindingV1, ...],
+) -> None:
+    controller = fixture.runtime.controller_state
+    task_document = task.to_dict()
+    controller_task_path = (
+        fixture.runtime_root
+        / "agents"
+        / f"{cycle_id}--capability-assessor-v1"
+        / "task.json"
+    )
+    controller_task = loads_json_strict(controller_task_path.read_bytes())
+    completed_at = "2026-08-13T12:00:30+00:00"
+    structured = {
+        "schema_id": "agent-trade-emotion.v332-capability-assessor-findings",
+        "schema_version": "1.0.0",
+        "cycle_id": cycle_id,
+        "worker_id": "capability-assessor-v1",
+        "capability_id": task_document["capability_id"],
+        "task_id": task_document["task_id"],
+        "task_sha256": task.task_sha256,
+        "assessor_execution_ref": _ASSESSOR_TASK,
+        "completed_at": completed_at,
+        "findings": [item.to_dict() for item in findings],
+    }
+    structured_path = (
+        fixture.runtime_root
+        / "cycles"
+        / cycle_id
+        / "transport"
+        / "capability-assessor-findings.json"
+    )
+    write_once_json(structured_path, structured)
+    result = {
+        "schema_id": "agent_trade_emotion_v331_worker_result",
+        "schema_version": "1.0.0",
+        "run_id": fixture.runtime.run_manifest.run_id,
+        "cycle_id": cycle_id,
+        "worker_id": "capability-assessor-v1",
+        "status": "COMPLETED",
+        "started_at": controller_task["timing"]["created_at"],
+        "completed_at": completed_at,
+        "elapsed_seconds": 2,
+        "input_refs": [
+            {field: item[field] for field in ("role", "path", "sha256")}
+            for item in controller_task["input_refs"]
+        ],
+        "body_markdown": "Independent pre-outcome capability findings sealed.",
+    }
+    write_once_json(controller_task_path.parent / "result.json", result)
+    fixture.clock.current = "2026-08-13T12:00:30.500000+00:00"
+    controller.complete_worker(
+        cycle_id,
+        "capability-assessor-v1",
+        dispatch_id,
+        hashlib.sha256(structured_path.read_bytes()).hexdigest(),
     )
 
 
@@ -95,24 +163,40 @@ class V332PaperCapabilityStoreTests(unittest.TestCase):
             (
                 "2026-08-13T12:00:28+00:00",
                 "2026-08-13T12:00:29+00:00",
+                "2026-08-13T12:00:31+00:00",
             )
         )
+        self.fixture.clock.current = "2026-08-13T12:00:28+00:00"
         store = FilePaperCapabilityEvaluationStore(
             self.fixture.runtime, clock=lambda: next(times)
         )
-        task = store.preregister(
+        prepared = store.prepare_assessor(
             cycle_ids=(self.cycle_id,),
             task_id="trading-paper-task-001",
             capability_id="TRADING_DECISION",
-            assessor_id="independent-assessor",
             assessment_due_at="2026-08-13T12:14:00+00:00",
+        )
+        self.fixture.runtime.controller_state.acknowledge_spawn(
+            self.cycle_id,
+            "capability-assessor-v1",
+            str(prepared["dispatch_id"]),
+            _ASSESSOR_TASK,
+        )
+        task = store.preregister(
+            cycle_ids=(self.cycle_id,),
+            capability_id="TRADING_DECISION",
+        )
+        _write_and_complete_assessor(
+            self.fixture,
+            cycle_id=self.cycle_id,
+            dispatch_id=str(prepared["dispatch_id"]),
+            task=task,
+            findings=self._findings(),
         )
         assessment = store.seal_assessment(
             cycle_ids=(self.cycle_id,),
             capability_id="TRADING_DECISION",
             assessment_id="trading-paper-assessment-001",
-            assessor_id="independent-assessor",
-            findings=self._findings(),
         )
         self.assertEqual(_PHYSICAL_TASK, task.subject_agent_id)
         self.assertEqual(task.task_sha256, store.load_task("TRADING_DECISION").task_sha256)
@@ -125,9 +209,12 @@ class V332PaperCapabilityStoreTests(unittest.TestCase):
             assessment.assessment_vector["prediction"],
         )
 
-    def test_api_accepts_no_caller_heads_or_digests_and_checks_assessor(self) -> None:
-        parameters = inspect.signature(
+    def test_api_accepts_no_caller_facts_assessor_or_findings(self) -> None:
+        preregister_parameters = inspect.signature(
             FilePaperCapabilityEvaluationStore.preregister
+        ).parameters
+        seal_parameters = inspect.signature(
+            FilePaperCapabilityEvaluationStore.seal_assessment
         ).parameters
         forbidden = {
             "snapshot_sha256",
@@ -135,33 +222,33 @@ class V332PaperCapabilityStoreTests(unittest.TestCase):
             "pre_ledger_head",
             "post_ledger_head",
             "physical_task_id",
+            "assessor_id",
+            "findings",
         }
-        self.assertTrue(forbidden.isdisjoint(parameters))
-        times = iter(
-            (
-                "2026-08-13T12:00:28+00:00",
-                "2026-08-13T12:00:29+00:00",
-            )
-        )
+        self.assertTrue(forbidden.isdisjoint(preregister_parameters))
+        self.assertTrue(forbidden.isdisjoint(seal_parameters))
+
+    def test_controller_rejects_subject_agent_as_assessor(self) -> None:
+        self.fixture.clock.current = "2026-08-13T12:00:28+00:00"
         store = FilePaperCapabilityEvaluationStore(
-            self.fixture.runtime, clock=lambda: next(times)
+            self.fixture.runtime,
+            clock=lambda: "2026-08-13T12:00:28+00:00",
         )
-        store.preregister(
+        prepared = store.prepare_assessor(
             cycle_ids=(self.cycle_id,),
-            task_id="trading-paper-task-assessor",
+            task_id="trading-paper-task-independence",
             capability_id="TRADING_DECISION",
-            assessor_id="independent-assessor",
             assessment_due_at="2026-08-13T12:14:00+00:00",
         )
         with self.assertRaisesRegex(
-            PaperCapabilityEvaluationStoreError, "ASSESSOR_MISMATCH"
+            ControllerStateError,
+            "CONTROLLER_CAPABILITY_ASSESSOR_NOT_INDEPENDENT",
         ):
-            store.seal_assessment(
-                cycle_ids=(self.cycle_id,),
-                capability_id="TRADING_DECISION",
-                assessment_id="forged-assessor",
-                assessor_id="subject-or-other-assessor",
-                findings=self._findings(),
+            self.fixture.runtime.controller_state.acknowledge_spawn(
+                self.cycle_id,
+                "capability-assessor-v1",
+                str(prepared["dispatch_id"]),
+                _PHYSICAL_TASK,
             )
 
 
@@ -244,24 +331,40 @@ class V332AttentionCapabilityStoreTests(unittest.TestCase):
             (
                 "2026-08-13T12:00:28+00:00",
                 "2026-08-13T12:00:29+00:00",
+                "2026-08-13T12:00:31+00:00",
             )
         )
+        self.fixture.clock.current = "2026-08-13T12:00:28+00:00"
         store = FilePaperCapabilityEvaluationStore(
             self.fixture.runtime, clock=lambda: next(times)
         )
-        task = store.preregister(
+        prepared = store.prepare_assessor(
             cycle_ids=(self.cycle_id,),
             task_id="attention-paper-task-001",
             capability_id="ATTENTION_SCHEDULING",
-            assessor_id="independent-assessor",
             assessment_due_at="2026-08-13T12:14:00+00:00",
+        )
+        self.fixture.runtime.controller_state.acknowledge_spawn(
+            self.cycle_id,
+            "capability-assessor-v1",
+            str(prepared["dispatch_id"]),
+            _ASSESSOR_TASK,
+        )
+        task = store.preregister(
+            cycle_ids=(self.cycle_id,),
+            capability_id="ATTENTION_SCHEDULING",
+        )
+        _write_and_complete_assessor(
+            self.fixture,
+            cycle_id=self.cycle_id,
+            dispatch_id=str(prepared["dispatch_id"]),
+            task=task,
+            findings=self._findings(),
         )
         assessment = store.seal_assessment(
             cycle_ids=(self.cycle_id,),
             capability_id="ATTENTION_SCHEDULING",
             assessment_id="attention-paper-assessment-001",
-            assessor_id="independent-assessor",
-            findings=self._findings(),
         )
         point = task.decision_points[0]
         self.assertEqual(_PHYSICAL_TASK, task.subject_agent_id)

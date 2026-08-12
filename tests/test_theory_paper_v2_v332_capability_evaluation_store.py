@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 import hashlib
+import inspect
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -52,7 +53,11 @@ from trade_system.theory_paper_v2.v32_durable_json import write_once_json
 
 
 _CYCLE = "capability-store-cycle-001"
-_PACKET = {"cycle_id": _CYCLE, "sealed": True}
+_PACKET = {
+    "cycle_id": _CYCLE,
+    "sealed": True,
+    "theory_identity": V332_THEORY_IDENTITY.to_dict(),
+}
 _REQUEST_DOCUMENT = {
     "packet": _PACKET,
     "packet_sha256": canonical_digest(_PACKET),
@@ -95,6 +100,63 @@ class _ReadGate:
             "status": self.worker_status,
             "spawn_execution_ref": self.execution_ref,
         }
+
+
+class _AssessorController:
+    def __init__(self) -> None:
+        self.record: dict[str, object] | None = None
+
+    def materialize_worker_task(self, cycle_id: str, worker_id: str) -> Path:
+        if cycle_id != _CYCLE or worker_id != "capability-assessor-v1":
+            raise AssertionError("unexpected assessor worker")
+        return Path("/controller-owned/capability-assessor-task.json")
+
+    def prepare_worker(
+        self, cycle_id: str, worker_id: str, task_path: Path
+    ) -> dict[str, object]:
+        del task_path
+        if self.record is None:
+            self.record = {
+                "cycle_id": cycle_id,
+                "worker_id": worker_id,
+                "dispatch_id": "assessor-dispatch-001",
+                "status": "PREPARED",
+                "spawn_execution_ref": None,
+                "output_sha256": None,
+            }
+        return dict(self.record)
+
+    def mark_spawn_requested(
+        self, cycle_id: str, worker_id: str, dispatch_id: str
+    ) -> dict[str, object]:
+        assert self.record is not None
+        if (
+            cycle_id != self.record["cycle_id"]
+            or worker_id != self.record["worker_id"]
+            or dispatch_id != self.record["dispatch_id"]
+        ):
+            raise AssertionError("assessor dispatch mismatch")
+        if self.record["status"] == "PREPARED":
+            self.record["status"] = "SPAWN_REQUESTED"
+        return dict(self.record)
+
+    def acknowledge_spawn(self, execution_ref: str) -> None:
+        assert self.record is not None
+        self.record["status"] = "DISPATCHED"
+        self.record["spawn_execution_ref"] = execution_ref
+
+    def complete(self, output_sha256: str) -> None:
+        assert self.record is not None
+        self.record["status"] = "COMPLETED"
+        self.record["output_sha256"] = output_sha256
+
+    def recover_worker(
+        self, cycle_id: str, worker_id: str
+    ) -> dict[str, object]:
+        assert self.record is not None
+        if cycle_id != _CYCLE or worker_id != "capability-assessor-v1":
+            raise AssertionError("unexpected assessor recovery")
+        return dict(self.record)
 
 
 def _policy(capability_id: str = "MARKET_ANALYSIS") -> ExperimentPolicyV1:
@@ -252,11 +314,12 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
         )
         self.policy = _policy()
         self.gate = _ReadGate()
+        self.assessor = _AssessorController()
         self.runtime = MarketCycleRuntime(
             service=self.gate,  # type: ignore[arg-type]
             repository=self.repository,
             mailbox=self.mailbox,
-            controller_state=object(),  # type: ignore[arg-type]
+            controller_state=self.assessor,  # type: ignore[arg-type]
             identity=V332_THEORY_IDENTITY,
             run_manifest=SimpleNamespace(
                 experiment_identity=self.policy.policy_sha256,
@@ -275,12 +338,16 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
         self.temp.cleanup()
 
     def _preregister(self, capability_id: str) -> BlindCapabilityTaskV1:
-        return self.store.preregister(
+        self.store.prepare_assessor(
             cycle_id=_CYCLE,
             task_id=f"{_CYCLE}.{capability_id.lower()}",
             capability_id=capability_id,
-            assessor_id="assessor-independent-001",
             assessment_due_at="2026-08-13T12:59:00+00:00",
+        )
+        self.assessor.acknowledge_spawn("assessor-independent-001")
+        return self.store.preregister(
+            cycle_id=_CYCLE,
+            capability_id=capability_id,
         )
 
     def _use_capability_policy(self, capability_id: str) -> None:
@@ -289,7 +356,7 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
             service=self.gate,  # type: ignore[arg-type]
             repository=self.repository,
             mailbox=self.mailbox,
-            controller_state=object(),  # type: ignore[arg-type]
+            controller_state=self.assessor,  # type: ignore[arg-type]
             identity=V332_THEORY_IDENTITY,
             run_manifest=SimpleNamespace(
                 experiment_identity=self.policy.policy_sha256,
@@ -303,6 +370,24 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
             self.runtime, clock=self.clock
         )
 
+    def _complete_assessor(self, capability_id: str) -> None:
+        task = self.store.load_task(_CYCLE, capability_id)
+        result = {
+            "schema_id": "agent-trade-emotion.v332-capability-assessor-findings",
+            "schema_version": "1.0.0",
+            "cycle_id": _CYCLE,
+            "worker_id": "capability-assessor-v1",
+            "capability_id": capability_id,
+            "task_id": task.task_id,
+            "task_sha256": task.task_sha256,
+            "assessor_execution_ref": task.assessor_id,
+            "completed_at": self.clock.value,
+            "findings": [item.to_dict() for item in self._findings(capability_id)],
+        }
+        path = self.root / "cycles" / _CYCLE / "transport" / "capability-assessor-findings.json"
+        write_once_json(path, result)
+        self.assessor.complete(hashlib.sha256(path.read_bytes()).hexdigest())
+
     @staticmethod
     def _findings(capability_id: str) -> tuple[CapabilityFindingV1, ...]:
         return tuple(
@@ -315,6 +400,16 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
         )
 
     def test_preregister_is_write_once_and_requires_input_sealed_without_delivery(self) -> None:
+        self.assertNotIn(
+            "assessor_id",
+            inspect.signature(FileCapabilityEvaluationStore.preregister).parameters,
+        )
+        self.assertNotIn(
+            "findings",
+            inspect.signature(
+                FileCapabilityEvaluationStore.seal_assessment
+            ).parameters,
+        )
         task = self._preregister("MARKET_ANALYSIS")
         self.assertEqual("codex-task-subject-001", task.subject_agent_id)
         self.assertEqual(self.clock.value, task.created_at)
@@ -325,13 +420,12 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
             task.task_sha256,
         )
         with self.assertRaisesRegex(
-            CapabilityEvaluationStoreError, "TASK_WRITE_ONCE_CONFLICT"
+            CapabilityEvaluationStoreError, "ASSESSOR_REQUEST_INVALID"
         ):
-            self.store.preregister(
+            self.store.prepare_assessor(
                 cycle_id=_CYCLE,
                 task_id=f"{_CYCLE}.different-task",
                 capability_id="MARKET_ANALYSIS",
-                assessor_id="assessor-independent-001",
                 assessment_due_at="2026-08-13T12:59:00+00:00",
             )
 
@@ -353,7 +447,6 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
                 cycle_id=_CYCLE,
                 capability_id="MARKET_ANALYSIS",
                 assessment_id=f"{_CYCLE}.market.assessment",
-                findings=self._findings("MARKET_ANALYSIS"),
             )
 
         hypothesis = _hypothesis(self.snapshot, self.state.artifact_refs[0])
@@ -365,11 +458,11 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
         )
         self.gate.worker_status = "COMPLETED"
         self.clock.value = "2026-08-13T12:00:12+00:00"
+        self._complete_assessor("MARKET_ANALYSIS")
         assessment = self.store.seal_assessment(
             cycle_id=_CYCLE,
             capability_id="MARKET_ANALYSIS",
             assessment_id=f"{_CYCLE}.market.assessment",
-            findings=self._findings("MARKET_ANALYSIS"),
         )
         self.assertEqual(self.clock.value, assessment.assessed_at)
         replayed = self.store.load_assessment(_CYCLE, "MARKET_ANALYSIS")
@@ -378,7 +471,6 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
             cycle_id=_CYCLE,
             capability_id="MARKET_ANALYSIS",
             assessment_id=f"{_CYCLE}.market.assessment",
-            findings=self._findings("MARKET_ANALYSIS"),
         )
         self.assertEqual(idempotent.assessment_sha256, assessment.assessment_sha256)
         self.assertEqual(
@@ -470,7 +562,6 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
                 cycle_id=_CYCLE,
                 capability_id="HYPOTHESIS_GENERATION",
                 assessment_id=f"{_CYCLE}.hypothesis.assessment",
-                findings=self._findings("HYPOTHESIS_GENERATION"),
             )
 
     def test_assessment_rejects_a_different_completed_subject_worker(self) -> None:
@@ -493,7 +584,6 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
                 cycle_id=_CYCLE,
                 capability_id="MARKET_ANALYSIS",
                 assessment_id=f"{_CYCLE}.market.assessment",
-                findings=self._findings("MARKET_ANALYSIS"),
             )
 
 

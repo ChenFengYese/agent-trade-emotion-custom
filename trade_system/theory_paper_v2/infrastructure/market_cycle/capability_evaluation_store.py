@@ -7,9 +7,11 @@ freeze one task and one assessment per cycle/capability pair.
 
 from __future__ import annotations
 
+from datetime import datetime
+import hashlib
 from pathlib import Path
 import stat
-from typing import Any, Callable, Mapping, Sequence, TypeVar
+from typing import Any, Callable, Mapping, TypeVar
 
 from ...application.market_cycle.capability_evaluation import (
     build_blind_capability_task,
@@ -31,6 +33,10 @@ from ...domain.market_cycle.contracts import ArtifactRef, HypothesisRecord, Inpu
 from ...domain.market_cycle.experiment import ExperimentPolicyV1
 from ...v32_durable_json import write_once_json
 from .clock import SystemUTCMonotonicClock
+from .capability_assessor_mailbox import (
+    CapabilityAssessorMailboxError,
+    LocalCapabilityAssessorMailbox,
+)
 from .runtime import MarketCycleRuntime
 
 
@@ -73,6 +79,9 @@ class FileCapabilityEvaluationStore:
         self._repository = runtime.repository
         self._mailbox = runtime.mailbox
         self._clock = trusted_clock
+        self._assessor_mailbox = LocalCapabilityAssessorMailbox(
+            runtime.runtime_root
+        )
 
     def _policy(self) -> ExperimentPolicyV1:
         policy = self._runtime.experiment_policy
@@ -225,16 +234,173 @@ class FileCapabilityEvaluationStore:
             )
         return record
 
-    def preregister(
+    def _assessor_worker(
+        self, cycle_id: str, *, required_status: str
+    ) -> Mapping[str, Any]:
+        try:
+            record = self._runtime.controller_state.recover_worker(
+                cycle_id, "capability-assessor-v1"
+            )
+        except Exception as exc:
+            raise CapabilityEvaluationStoreError(
+                "CAPABILITY_ASSESSOR_WORKER_UNAVAILABLE"
+            ) from exc
+        if (
+            not isinstance(record, Mapping)
+            or record.get("cycle_id") != cycle_id
+            or record.get("worker_id") != "capability-assessor-v1"
+            or record.get("status") != required_status
+            or not isinstance(record.get("spawn_execution_ref"), str)
+            or not record["spawn_execution_ref"]
+        ):
+            raise CapabilityEvaluationStoreError(
+                f"CAPABILITY_ASSESSOR_WORKER_{required_status}_REQUIRED"
+            )
+        return record
+
+    @staticmethod
+    def _task_basis(task: BlindCapabilityTaskV1) -> dict[str, Any]:
+        document = task.to_dict()
+        document.pop("assessor_id")
+        document.pop("created_at")
+        return document
+
+    @staticmethod
+    def _seconds(start: str, end: str) -> int:
+        try:
+            started = datetime.fromisoformat(start.replace("Z", "+00:00"))
+            ended = datetime.fromisoformat(end.replace("Z", "+00:00"))
+        except (AttributeError, ValueError) as exc:
+            raise CapabilityEvaluationStoreError(
+                "CAPABILITY_ASSESSOR_WINDOW_INVALID"
+            ) from exc
+        seconds = int((ended - started).total_seconds())
+        if seconds <= 0 or seconds > 86_400:
+            raise CapabilityEvaluationStoreError(
+                "CAPABILITY_ASSESSOR_WINDOW_INVALID"
+            )
+        return seconds
+
+    def prepare_assessor(
         self,
         *,
         cycle_id: str,
         task_id: str,
         capability_id: str,
-        assessor_id: str,
         assessment_due_at: str,
+    ) -> Mapping[str, Any]:
+        """Freeze the assessor basis and request one physical Worker spawn."""
+
+        capability = self._capability_id(capability_id)
+        with self._repository.locked(cycle_id):
+            self._runtime.service.verify_cycle_read(cycle_id)
+            policy = self._policy()
+            self._require_policy_capability(policy, capability)
+            state = self._repository.load_state(cycle_id)
+            if (
+                state.stage != "INPUT_SEALED"
+                or tuple(item.artifact_type for item in state.artifact_refs)
+                != ("InputSnapshot",)
+                or self._mailbox.delivery_present(cycle_id)
+            ):
+                raise CapabilityEvaluationStoreError(
+                    "CAPABILITY_PREREGISTRATION_WINDOW_CLOSED"
+                )
+            snapshot_ref = self._snapshot_ref(state)
+            snapshot = InputSnapshot.from_dict(
+                self._repository.load_artifact(cycle_id, "InputSnapshot")
+            )
+            request_document = self._request_document(cycle_id)
+            subject = self._decision_worker(
+                cycle_id, required_status="DISPATCHED"
+            )
+            issued_at = self._clock()
+            if not isinstance(issued_at, str):
+                raise CapabilityEvaluationStoreError(
+                    "CAPABILITY_CLOCK_RESULT_INVALID"
+                )
+            provisional = build_blind_capability_task(
+                task_id=task_id,
+                capability_id=capability,
+                policy=policy,
+                snapshot=snapshot,
+                snapshot_ref=snapshot_ref,
+                request_document=request_document,
+                subject_agent_id=str(subject["spawn_execution_ref"]),
+                assessor_id="pending-capability-assessor",
+                created_at=issued_at,
+                assessment_due_at=assessment_due_at,
+            )
+            task_path = self._entry_path(cycle_id, capability, "TASK")
+            packet = request_document.get("packet")
+            theory_identity = (
+                packet.get("theory_identity")
+                if isinstance(packet, Mapping)
+                else None
+            )
+            if not isinstance(theory_identity, Mapping):
+                raise CapabilityEvaluationStoreError(
+                    "CAPABILITY_AGENT_REQUEST_NOT_SEALED"
+                )
+            basis = self._task_basis(provisional)
+            try:
+                self._assessor_mailbox.issue(
+                    cycle_id=cycle_id,
+                    packet={
+                        "cycle_id": cycle_id,
+                        "task_id": task_id,
+                        "capability_id": capability,
+                        "policy_sha256": policy.policy_sha256,
+                        "subject_agent_id": str(subject["spawn_execution_ref"]),
+                        "evidence_kind": "GENERAL",
+                        "task_basis": basis,
+                        "task_basis_sha256": canonical_digest(basis),
+                        "capability_task_path": str(task_path.absolute()),
+                        "issued_at": issued_at,
+                        "assessment_due_at": assessment_due_at,
+                        "time_budget_seconds": self._seconds(
+                            issued_at, assessment_due_at
+                        ),
+                        "theory_identity": dict(theory_identity),
+                        "output_contract": (
+                            "agent-trade-emotion.v332-capability-assessor-findings"
+                        ),
+                        "instructions": (
+                            "Wait until capability_task_path exists; assess only "
+                            "that pre-outcome task, write every fixed criterion in "
+                            "order, and write only the controller task boundary."
+                        ),
+                    },
+                )
+            except CapabilityAssessorMailboxError as exc:
+                raise CapabilityEvaluationStoreError(
+                    "CAPABILITY_ASSESSOR_REQUEST_INVALID"
+                ) from exc
+            controller = self._runtime.controller_state
+            try:
+                controller_task = controller.materialize_worker_task(
+                    cycle_id, "capability-assessor-v1"
+                )
+                prepared = controller.prepare_worker(
+                    cycle_id, "capability-assessor-v1", controller_task
+                )
+                return controller.mark_spawn_requested(
+                    cycle_id,
+                    "capability-assessor-v1",
+                    str(prepared["dispatch_id"]),
+                )
+            except Exception as exc:
+                raise CapabilityEvaluationStoreError(
+                    "CAPABILITY_ASSESSOR_PREPARE_FAILED"
+                ) from exc
+
+    def preregister(
+        self,
+        *,
+        cycle_id: str,
+        capability_id: str,
     ) -> BlindCapabilityTaskV1:
-        """Freeze one task using the store-owned receipt clock before delivery."""
+        """Bind the task to the controller-acknowledged physical assessor."""
 
         capability = self._capability_id(capability_id)
         with self._repository.locked(cycle_id):
@@ -257,23 +423,48 @@ class FileCapabilityEvaluationStore:
             )
             request_document = self._request_document(cycle_id)
             worker = self._decision_worker(cycle_id, required_status="DISPATCHED")
+            assessor = self._assessor_worker(
+                cycle_id, required_status="DISPATCHED"
+            )
+            try:
+                assessor_request = self._assessor_mailbox.load_request(cycle_id)
+            except CapabilityAssessorMailboxError as exc:
+                raise CapabilityEvaluationStoreError(
+                    "CAPABILITY_ASSESSOR_REQUEST_INVALID"
+                ) from exc
+            request_packet = assessor_request["packet"]
             created_at = self._clock()
             if not isinstance(created_at, str):
                 raise CapabilityEvaluationStoreError(
                     "CAPABILITY_CLOCK_RESULT_INVALID"
                 )
             task = build_blind_capability_task(
-                task_id=task_id,
+                task_id=str(request_packet["task_id"]),
                 capability_id=capability,
                 policy=policy,
                 snapshot=snapshot,
                 snapshot_ref=snapshot_ref,
                 request_document=request_document,
                 subject_agent_id=str(worker["spawn_execution_ref"]),
-                assessor_id=assessor_id,
+                assessor_id=str(assessor["spawn_execution_ref"]),
                 created_at=created_at,
-                assessment_due_at=assessment_due_at,
+                assessment_due_at=str(request_packet["assessment_due_at"]),
             )
+            if (
+                request_packet.get("capability_id") != capability
+                or request_packet.get("policy_sha256") != policy.policy_sha256
+                or request_packet.get("subject_agent_id")
+                != worker["spawn_execution_ref"]
+                or request_packet.get("evidence_kind") != "GENERAL"
+                or request_packet.get("capability_task_path")
+                != str(self._entry_path(cycle_id, capability, "TASK").absolute())
+                or request_packet.get("task_basis") != self._task_basis(task)
+                or request_packet.get("task_basis_sha256")
+                != canonical_digest(self._task_basis(task))
+            ):
+                raise CapabilityEvaluationStoreError(
+                    "CAPABILITY_ASSESSOR_REQUEST_BINDING_MISMATCH"
+                )
             path = self._entry_path(cycle_id, capability, "TASK")
             try:
                 write_once_json(path, self._entry(task.to_dict(), entry_type="TASK"))
@@ -315,9 +506,8 @@ class FileCapabilityEvaluationStore:
         cycle_id: str,
         capability_id: str,
         assessment_id: str,
-        findings: Sequence[CapabilityFindingV1],
     ) -> PreOutcomeCapabilityAssessmentV1:
-        """Freeze one assessment at a store-owned receipt time before Outcome."""
+        """Freeze findings from the completed, receipt-bound assessor Worker."""
 
         capability = self._capability_id(capability_id)
         with self._repository.locked(cycle_id):
@@ -354,6 +544,31 @@ class FileCapabilityEvaluationStore:
             if worker.get("spawn_execution_ref") != task.subject_agent_id:
                 raise CapabilityEvaluationStoreError(
                     "CAPABILITY_SUBJECT_WORKER_BINDING_MISMATCH"
+                )
+            assessor = self._assessor_worker(
+                cycle_id, required_status="COMPLETED"
+            )
+            try:
+                result, result_raw = self._assessor_mailbox.load_result(cycle_id)
+                findings = tuple(
+                    CapabilityFindingV1.from_dict(item)
+                    for item in result["findings"]
+                )
+            except (CapabilityAssessorMailboxError, TypeError, ValueError) as exc:
+                raise CapabilityEvaluationStoreError(
+                    "CAPABILITY_ASSESSOR_RESULT_INVALID"
+                ) from exc
+            if (
+                result.get("task_sha256") != task.task_sha256
+                or result.get("task_id") != task.task_id
+                or result.get("capability_id") != capability
+                or result.get("assessor_execution_ref") != task.assessor_id
+                or assessor.get("spawn_execution_ref") != task.assessor_id
+                or assessor.get("output_sha256")
+                != hashlib.sha256(result_raw).hexdigest()
+            ):
+                raise CapabilityEvaluationStoreError(
+                    "CAPABILITY_ASSESSOR_RECEIPT_BINDING_MISMATCH"
                 )
             assessed_at = self._clock()
             if not isinstance(assessed_at, str):

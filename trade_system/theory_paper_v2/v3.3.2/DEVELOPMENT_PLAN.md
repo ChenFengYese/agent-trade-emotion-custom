@@ -12,7 +12,7 @@
 
 V3.3.2 的最短可靠开发路线不是继续扩建本目录现有的外置采集原型，而是把其中可复用的来源合同和 adapter 接入现有四层 `market_cycle` 主路，再在同一主路增加独立资产数据、交易 Agent 注意力、纸面账户/订单/成交和只读工作台。`CycleService`、Repository、raw store、CLI 中心和事件基础设施均不得复制第二套。
 
-本文既是开发顺序，也是当前实施状态 owner。V3.3.2 已在独立 branch/worktree 接入同一 `market_cycle` 主路；用户后续独立授权 HYPE 公开数据与本地 paper，覆盖冻结理论形成时“暂不启动 paper”的早期实施范围但不修改理论正文。系统基线已实现待提交，真实 Agent transport/能力 pilots 和 24 小时批次尚未启动；testnet/live、私有账户/凭据、外部订单与资金仍不授权。
+本文既是开发顺序，也是当前实施状态 owner。V3.3.2 已在独立 branch/worktree 接入同一 `market_cycle` 主路；用户后续独立授权 HYPE 公开数据与本地 paper，覆盖冻结理论形成时“暂不启动 paper”的早期实施范围但不修改理论正文。系统基础提交为 `9137738`，正式评价证据门已实现待最终回归与提交；真实 Agent transport/能力 pilots 和 24 小时批次尚未启动；testnet/live、私有账户/凭据、外部订单与资金仍不授权。
 
 当前并发边界：V3.3.1 R4 仍由 Primary 在原 checkout 管理；原 checkout、分支、run 与冻结摘要不变。所有 V3.3.2 源码、文档和测试只写 sibling worktree，使用独立 identity 和运行根，不停止、读取或接管 R4。
 
@@ -137,7 +137,7 @@ flowchart TB
 | Application | TradingAgentSession | 给单资产 Agent 组装连续上下文并封存原文 | wake packet、data delta | decision refs | scripted Agent port |
 | Application | AttentionService | 请求登记、审批、到期派发、恢复；不判断市场 | Agent attention request | receipt/dispatch | fake clock/dispatcher |
 | Application | PaperTradingService | 处理纸面命令、订单观察、成交和对账 | paper command、market slice | ledger/account version | fake quotes/repository |
-| Application | CapabilityEvaluation | 从事实 owner 重建绑定任务并封存独立 assessor 的分项 finding；不替 Agent 评分 | sealed decision/sidecar/heads | pre-outcome assessment | fixed bound evidence |
+| Application | CapabilityEvaluation | 从事实 owner 重建绑定任务；controller 物化独立 assessor physical task，精确 findings 边界与完成回执后封存分项 finding；不替 Agent 评分 | sealed decision/sidecar/heads | pre-outcome assessment | fixed bound evidence |
 | Infrastructure + Application | E0 EvaluationService | 由 runtime gate 验证 run-binding/COMPLETE 工件，重放输入与 Outcome raw，再生成十四维无评分 facts | verified runtime、sealed artifacts/raw | content-addressed non-authoritative measures | fixed fixtures |
 | Domain | InstrumentIdentity | 产品、venue、underlying、quote/settle 和 session 身份 | provider metadata | immutable identity | pure fixture |
 | Domain | Data contracts | raw ref、source health、slice、cursor、shared context | normalized facts | immutable value objects | pure fixtures |
@@ -582,7 +582,7 @@ Mocks/fixtures：`FakeCatalog`、`FakeTransport`、`FixedClock`、`TempRawSink`�
 9. 接入精确 paper context、Agent-owned intent/attention sidecar 与 commandless intent；
 10. 建立市场/假说/交易/仓位/注意力的 outcome 前分项评价；
 11. 实现严格 funding scheduler 与被动 continuity/recovery 证据；
-12. 提交稳定基线后，才用真实 native Agent transport 运行单项 pilots。
+12. 基础提交 `9137738` 后，先提交可信 assessor 与 E0 create-once 证据门，再用真实 native Agent transport 运行单项 pilots。
 
 Mocks：`FakeClock`、`FakeDispatcher`、`ScriptedAgentPort`、`FakeQuoteSlice`、临时 Repository、固定 fee/funding model。
 

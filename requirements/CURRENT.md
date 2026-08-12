@@ -2,7 +2,7 @@
 
 更新日期：2026-08-13
 
-状态：部分完成 / V3.3.2 单项能力实验系统已实现待提交与首次真实 Agent 实证、24 小时连续批次尚未启动 / V3.3.1 R4 独立运行
+状态：部分完成 / V3.3.2 基础系统已提交，正式评价证据门待最终回归与提交，首次真实 Agent 实证和 24 小时连续批次尚未启动 / V3.3.1 R4 独立运行
 
 ## 结论
 
@@ -30,13 +30,13 @@
 
 | 状态 | 事项 |
 |---|---|
-| 已完成 | 基线提交 `421f4ad`；原 checkout 保持 `codex/s0-research-foundation`，开发 worktree 使用 `codex/v3.3.2-system-development`。 |
+| 已完成 | 基线提交 `421f4ad`，V3.3.2 capability/paper runtime 基础提交 `9137738`；原 checkout 保持 `codex/s0-research-foundation`，开发 worktree 使用 `codex/v3.3.2-system-development`。 |
 | 已完成 | V3.3.1 R4 冻结实现摘要与理论 manifest 在分支隔离前后保持不变。 |
 | 已实现待验收 | V3.3.2 identity/runtime gate、单项/24 小时 experiment policy、HYPE 离线数据准入、SNDK 产品身份图、耐久 attention、纸面账本、只读估值与工作台。 |
 | 已实现待验收 | HYPE 合约乘数由 admitted instrument raw 绑定；纸面 fill 分离 touch/mid/fee/spread/impact，资金费按有效时点仓位与 rate/mark 来源记账；未覆盖的 carry 不是零。 |
 | 已实现待验收 | V3.3.2 CLI/runtime 可显式选择 HYPE，并把同一主 raw owner 的公共 HTTP collector 作为 opt-in 输入；默认输入和 Outcome 均不联网。collector 尚未用于前向运行。 |
-| 已实现待验收 | V3.3.2 九文档完整 Outcome→Review 回归、paper command 精确 cycle 绑定，以及由 runtime 与 raw 语义重放约束的无评分 E0 operational facts。 |
-| 已实现待验收 | Agent packet 注入精确 paper/account/ledger/prior-intent context；交易 intent 与 attention 由同一真实 Agent task 写入 write-once sidecar。市场/假说/交易/仓位/注意力均有 outcome 前分项评价合同；仓位要求同账户、同 Agent、同 episode 的至少两个新 cycle。 |
+| 已实现待验收 | V3.3.2 九文档完整 Outcome→Review 回归、paper command 精确 cycle 绑定，以及由 runtime 与 raw 语义重放约束、可信时钟和 create-once package 封存的无评分 E0 operational facts。 |
+| 已实现待验收 | Agent packet 注入精确 paper/account/ledger/prior-intent context；交易 intent 与 attention 由同一真实 Agent task 写入 write-once sidecar。五类 outcome 前分项评价由独立 controller assessor task、真实 physical execution ref、精确 findings 边界与完成回执绑定；仓位要求同账户、同 Agent、同 episode 的至少两个新 cycle。 |
 | 已实现待验收 | funding scheduler 只有在官方 history 严格覆盖窗口前后边界、窗口内返回的结算点按当时有效仓位逐点入账并使用事前冻结的 closed-15m MARK proxy 时才返回 `COMPLETE`；遗漏入账点、边界不足或状态不明保持 `PARTIAL/UNKNOWN`。 |
 | 已实现待验收 | continuity/recovery 以被动、不可变 checkpoint 和故障探针记录 base/Agent attention 槽、owner heads、重复副作用与继续/重开裁决；它不是 runner，当前没有权威 run-close API，终结状态明确为 `UNKNOWN_RUN_CLOSURE_API_UNAVAILABLE`。 |
 | 已验证局部 | HYPE 公共 OKX 数据可达；V3.3.2 主路可从 sealed raw 到 `InputSnapshot`，但持续采样、动态 Agent/attention/paper 编排尚未运行。 |
@@ -60,4 +60,4 @@
 
 ## 下一步
 
-先提交可恢复系统基线，再依次用真实 Agent transport 完成 DATA/SYSTEM/recovery/E0 运行事实与市场/假说/交易/仓位/注意力分项 pilot；修复后补齐 ordered path 与 `STATIC_NO_TRANSITION` 对照。全部必要门通过后再冻结并启动 24 小时综合连续批次。SNDK 保持未准入，不参加本轮。
+先完成正式评价证据门的聚焦回归与提交，再依次用真实 Agent transport 完成 DATA/SYSTEM/recovery/E0 运行事实与市场/假说/交易/仓位/注意力分项 pilot；修复后补齐 ordered path 与 `STATIC_NO_TRANSITION` 对照。全部必要门通过后再冻结并启动 24 小时综合连续批次。SNDK 保持未准入，不参加本轮。

@@ -355,7 +355,7 @@ Ticker、1h/4h/1d、OI、funding、order book 和 recent trades 都是可选 mod
 1. `DONE`：candidate.3 理论保持冻结，V3.3.2 identity 与独立 worktree 已建立；未启动市场或前向纸面运行。
 2. `DONE/PARTIAL`：双逻辑 Agent、attention ledger、订单接口、HYPE raw-bound 隔离账户、估值/成本投影与工作台已实现；SNDK 只有身份图，未准入时不创建账户。
 3. `DONE`：deterministic fixtures 已验证恢复、去重、账务、MARK 估值与 UNKNOWN 门；公开实时纸面实验仍需单独授权。
-4. `DONE`：V3.3.2 九文档包完整走过 Outcome→Review；paper command 绑定唯一 decision cycle；无评分 E0 operational evaluation 只能从验证过的 runtime/run-binding、COMPLETE 五工件及输入/Outcome raw 语义重放生成。
+4. `DONE`：V3.3.2 九文档包完整走过 Outcome→Review；paper command 绑定唯一 decision cycle；无评分 E0 operational evaluation 只能从验证过的 runtime/run-binding、COMPLETE 五工件及输入/Outcome raw 语义重放生成，并以可信时钟 create-once 封存。
 5. `READY_PENDING_AUTHORIZATION`：单 HYPE、单 cycle、公共 HTTP、无外部订单的 operational smoke；只验证系统事实链，不评价市场或仓位效果。
 6. `BLOCKED_BY_PREREGISTRATION_AND_PATH_DATA`：正式前瞻评价仍需冻结 outcome/neutral band、Agent lead 标签、样本与缺失规则、静态仓位对照，并取得有序未来路径。
 7. 共享资本、更多资产、testnet/live 均为后续独立决定。
@@ -970,7 +970,7 @@ Goal 是持续目标容器，不等于精确定时器。当前最小探针依赖
 
 日志分别记录市场 raw/slice、Agent 原文、AttentionRequest/Receipt/Dispatch、paper command/order/fill/account、系统故障与 Review。UI 只是投影，账本和冻结原文才是事实 owner。
 
-Operational evaluation 是可删除重建的只读事实包，不是第七个工作台事实 owner。DATA/SYSTEM/recovery/E0 只陈述经 runtime、owner heads 与 raw/ledger 重放确认的运行事实，不接受语义打分。市场/假说/交易/仓位/注意力能力另由独立 assessor 在 bound Outcome 到期前，按冻结 criteria 和精确原文 span 分项记录 `DEMONSTRATED/NOT_DEMONSTRATED/UNRESOLVED`；这不是外部信息技术隔离下的盲评，也不能推导预测、泛化或盈利。没有 ordered path 与 comparator 时，动作效用和仓位政策效果继续不评价。
+Operational evaluation 是 create-once、可由事实 owner 重建校验的只读事实包，不是第七个工作台事实 owner。DATA/SYSTEM/recovery/E0 只陈述经 runtime、owner heads 与 raw/ledger 重放确认的运行事实，不接受语义打分。市场/假说/交易/仓位/注意力能力另由 controller 物化的独立 assessor physical task 在 bound Outcome 到期前，按冻结 criteria 和精确原文 span 分项记录 `DEMONSTRATED/NOT_DEMONSTRATED/UNRESOLVED`；其 findings 由精确输出边界和完成回执绑定。这不是组织独立或外部信息技术隔离下的盲评，也不能推导预测、泛化或盈利。没有 ordered path 与 comparator 时，动作效用和仓位政策效果继续不评价。
 
 ### 14.10 失败模式与责任归因
 

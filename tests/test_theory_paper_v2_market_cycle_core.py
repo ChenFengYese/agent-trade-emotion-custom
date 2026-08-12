@@ -916,8 +916,6 @@ class MarketCycleCoreTest(unittest.TestCase):
                 "3.3.2",
                 "evaluate-operational",
                 "hype-forward-pilot",
-                "--evaluated-at",
-                "2026-08-13T12:20:00+00:00",
             ]
         )
         self.assertEqual(
@@ -933,9 +931,7 @@ class MarketCycleCoreTest(unittest.TestCase):
         self.assertEqual(decision_cli.media_type, "application/json")
         self.assertEqual(review_cli.media_type, "application/json")
         self.assertEqual(evaluation_cli.command, "evaluate-operational")
-        self.assertEqual(
-            evaluation_cli.evaluated_at, "2026-08-13T12:20:00+00:00"
-        )
+        self.assertFalse(hasattr(evaluation_cli, "evaluated_at"))
         cases = (
             (
                 "markdown-long",

@@ -6,6 +6,7 @@ import hashlib
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 from tests.test_theory_paper_v2_v332_hype_data import _json, _seal_core
 from tests.test_theory_paper_v2_v332_experiment_runtime import (
@@ -44,6 +45,10 @@ from trade_system.theory_paper_v2.domain.market_cycle.theory import (
 from trade_system.theory_paper_v2.infrastructure.market_cycle.operational_evaluation import (
     evaluate_completed_cycle_operationally,
 )
+from trade_system.theory_paper_v2.infrastructure.market_cycle.operational_evaluation_store import (
+    FileOperationalEvaluationStore,
+    OperationalEvaluationStoreError,
+)
 from trade_system.theory_paper_v2.infrastructure.market_cycle.runtime import (
     build_market_cycle_runtime,
     initialize_v332_run,
@@ -57,6 +62,7 @@ from trade_system.theory_paper_v2.infrastructure.market_data.okx_transport impor
 from trade_system.theory_paper_v2.infrastructure.market_data.raw_capture import (
     FileRawCaptureStore,
 )
+from trade_system.theory_paper_v2.presentation import market_cycle as market_cycle_cli
 
 
 def _time(value: datetime) -> str:
@@ -278,6 +284,112 @@ class V332OperationalEvaluationTests(unittest.TestCase):
                 "runtime cycle provenance verification failed",
             ):
                 self._evaluate(runtime, cycle_id)
+
+    def test_create_once_package_is_idempotent_and_rejects_different_facts(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime, cycle_id = self._completed_fixture(
+                Path(temporary) / "run", outcome_mode="TYPED_MISSING"
+            )
+            store = FileOperationalEvaluationStore(runtime)
+            with mock.patch.object(
+                type(runtime.controller_state),
+                "trusted_now",
+                return_value="2026-08-13T12:16:00+00:00",
+            ) as trusted_now:
+                first = store.evaluate_and_seal(
+                    cycle_id=cycle_id,
+                    evaluation_id=f"{cycle_id}.evaluation",
+                    evidence_policy=_policy(),
+                )
+                second = store.evaluate_and_seal(
+                    cycle_id=cycle_id,
+                    evaluation_id=f"{cycle_id}.evaluation",
+                    evidence_policy=_policy(),
+                )
+            trusted_now.assert_called_once_with()
+            self.assertEqual(canonical_bytes(first), canonical_bytes(second))
+            self.assertEqual(
+                first["evaluation_document"]["payload"]["evaluated_at"],
+                "2026-08-13T12:16:00+00:00",
+            )
+            self.assertEqual(store.load(cycle_id), first)
+            self.assertEqual(
+                first["evaluation_document_sha256"],
+                hashlib.sha256(
+                    canonical_bytes(first["evaluation_document"])
+                ).hexdigest(),
+            )
+            self.assertEqual(first["binding"]["cycle_id"], cycle_id)
+            self.assertEqual(
+                first["binding"]["implementation_sha256"],
+                runtime.run_manifest.implementation_sha256,
+            )
+            self.assertTrue(store.package_path(cycle_id).is_file())
+            with self.assertRaisesRegex(
+                OperationalEvaluationStoreError, "ID_WRITE_ONCE_CONFLICT"
+            ):
+                store.evaluate_and_seal(
+                    cycle_id=cycle_id,
+                    evaluation_id=f"{cycle_id}.different-evaluation",
+                    evidence_policy=_policy(),
+                )
+
+    def test_cli_evaluate_writes_and_returns_the_saved_package(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime, cycle_id = self._completed_fixture(
+                Path(temporary) / "run", outcome_mode="TYPED_MISSING"
+            )
+            with mock.patch.object(
+                type(runtime.controller_state),
+                "trusted_now",
+                return_value="2026-08-13T12:16:00+00:00",
+            ), mock.patch.object(market_cycle_cli, "_write") as write:
+                self.assertEqual(
+                    market_cycle_cli.main(
+                        [
+                            "--runtime-root",
+                            str(runtime.runtime_root),
+                            "--theory-version",
+                            "3.3.2",
+                            "evaluate-operational",
+                            cycle_id,
+                        ]
+                    ),
+                    0,
+                )
+            emitted = write.call_args.args[0]
+            saved = FileOperationalEvaluationStore(runtime).load(cycle_id)
+            self.assertEqual(emitted, saved)
+            self.assertEqual(
+                emitted["evaluation_document"]["payload"]["evaluation_id"],
+                f"{cycle_id}.e0-operational-evaluation",
+            )
+            with mock.patch.object(market_cycle_cli, "_write") as explicit_write:
+                self.assertEqual(
+                    market_cycle_cli.main(
+                        [
+                            "--runtime-root",
+                            str(runtime.runtime_root),
+                            "--theory-version",
+                            "3.3.2",
+                            "evaluate-operational",
+                            cycle_id,
+                            "--evaluation-id",
+                            f"{cycle_id}.e0-operational-evaluation",
+                        ]
+                    ),
+                    0,
+                )
+            self.assertEqual(explicit_write.call_args.args[0], saved)
+            parsed = market_cycle_cli._parser().parse_args(
+                [
+                    "--theory-version",
+                    "3.3.2",
+                    "evaluate-operational",
+                    cycle_id,
+                ]
+            )
+            self.assertFalse(hasattr(parsed, "evaluated_at"))
 
 
 if __name__ == "__main__":

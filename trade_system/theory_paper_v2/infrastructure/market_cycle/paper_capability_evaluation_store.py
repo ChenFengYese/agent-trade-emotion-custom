@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+from datetime import datetime
+import hashlib
 from pathlib import Path
 import stat
 from typing import Any, Callable, Mapping, Sequence, TypeVar
@@ -34,6 +36,10 @@ from ...domain.market_cycle.paper_capability_evaluation import (
 from ...v32_durable_json import write_once_json
 from .attention_decision_mailbox import LocalAttentionDecisionMailbox
 from .attention_repository import FileAttentionRepository
+from .capability_assessor_mailbox import (
+    CapabilityAssessorMailboxError,
+    LocalCapabilityAssessorMailbox,
+)
 from .clock import SystemUTCMonotonicClock
 from .paper_intent_mailbox import LocalPaperExecutionIntentMailbox
 from .paper_ledger import FilePaperLedger
@@ -78,6 +84,9 @@ class FilePaperCapabilityEvaluationStore:
         )
         self._intent_mailbox = LocalPaperExecutionIntentMailbox(
             runtime.repository.root, clock=trusted
+        )
+        self._assessor_mailbox = LocalCapabilityAssessorMailbox(
+            runtime.runtime_root
         )
 
     def _policy(self, capability_id: str) -> ExperimentPolicyV1:
@@ -151,6 +160,53 @@ class FilePaperCapabilityEvaluationStore:
                 "PAPER_CAPABILITY_CONTROLLER_WORKER_NOT_COMPLETED"
             )
         return str(worker["spawn_execution_ref"])
+
+    def _assessor_worker(
+        self, cycle_id: str, *, required_status: str
+    ) -> Mapping[str, Any]:
+        try:
+            worker = self._runtime.controller_state.recover_worker(
+                cycle_id, "capability-assessor-v1"
+            )
+        except Exception as exc:
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_ASSESSOR_WORKER_UNAVAILABLE"
+            ) from exc
+        if (
+            not isinstance(worker, Mapping)
+            or worker.get("cycle_id") != cycle_id
+            or worker.get("worker_id") != "capability-assessor-v1"
+            or worker.get("status") != required_status
+            or not isinstance(worker.get("spawn_execution_ref"), str)
+            or not worker["spawn_execution_ref"]
+        ):
+            raise PaperCapabilityEvaluationStoreError(
+                f"PAPER_CAPABILITY_ASSESSOR_WORKER_{required_status}_REQUIRED"
+            )
+        return worker
+
+    @staticmethod
+    def _task_basis(task: PreOutcomePaperCapabilityTaskV1) -> dict[str, Any]:
+        document = task.to_dict()
+        document.pop("assessor_id")
+        document.pop("created_at")
+        return document
+
+    @staticmethod
+    def _seconds(start: str, end: str) -> int:
+        try:
+            started = datetime.fromisoformat(start.replace("Z", "+00:00"))
+            ended = datetime.fromisoformat(end.replace("Z", "+00:00"))
+        except (AttributeError, ValueError) as exc:
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_ASSESSOR_WINDOW_INVALID"
+            ) from exc
+        seconds = int((ended - started).total_seconds())
+        if seconds <= 0 or seconds > 86_400:
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_ASSESSOR_WINDOW_INVALID"
+            )
+        return seconds
 
     def _paper_evidence(
         self,
@@ -430,39 +486,168 @@ class FilePaperCapabilityEvaluationStore:
             for index, cycle in enumerate(cycles)
         )
 
-    def preregister(
+    def prepare_assessor(
         self,
         *,
         cycle_ids: Sequence[str],
         task_id: str,
         capability_id: str,
-        assessor_id: str,
         assessment_due_at: str,
-    ) -> PreOutcomePaperCapabilityTaskV1:
+    ) -> Mapping[str, Any]:
+        """Freeze paper evidence and request one physical assessor spawn."""
+
         policy = self._policy(capability_id)
         cycles = tuple(cycle_ids)
+        anchor = cycles[-1] if cycles else ""
         with ExitStack() as stack:
             for cycle in sorted(set(cycles)):
                 stack.enter_context(self._repository.locked(cycle))
             facts = self._facts(cycles, capability_id=capability_id, policy=policy)
             subject = self._worker_ref(cycles[0])
+            issued_at = self._clock()
+            if not isinstance(issued_at, str):
+                raise PaperCapabilityEvaluationStoreError(
+                    "PAPER_CAPABILITY_CLOCK_RESULT_INVALID"
+                )
+            provisional = build_pre_outcome_paper_capability_task(
+                task_id=task_id,
+                capability_id=capability_id,
+                policy=policy,
+                evidence_points=facts,
+                subject_agent_id=subject,
+                assessor_id="pending-capability-assessor",
+                created_at=issued_at,
+                assessment_due_at=assessment_due_at,
+            )
+            request_document = self._runtime.mailbox.request(anchor)
+            packet = (
+                request_document.get("packet")
+                if isinstance(request_document, Mapping)
+                else None
+            )
+            theory_identity = (
+                packet.get("theory_identity")
+                if isinstance(packet, Mapping)
+                else None
+            )
+            if not isinstance(theory_identity, Mapping):
+                raise PaperCapabilityEvaluationStoreError(
+                    "PAPER_CAPABILITY_AGENT_REQUEST_MISSING"
+                )
+            basis = self._task_basis(provisional)
+            try:
+                self._assessor_mailbox.issue(
+                    cycle_id=anchor,
+                    packet={
+                        "cycle_id": anchor,
+                        "task_id": task_id,
+                        "capability_id": capability_id,
+                        "policy_sha256": policy.policy_sha256,
+                        "subject_agent_id": subject,
+                        "evidence_kind": "PAPER",
+                        "task_basis": basis,
+                        "task_basis_sha256": canonical_digest(basis),
+                        "capability_task_path": str(
+                            self._path(capability_id, "TASK").absolute()
+                        ),
+                        "issued_at": issued_at,
+                        "assessment_due_at": assessment_due_at,
+                        "time_budget_seconds": self._seconds(
+                            issued_at, assessment_due_at
+                        ),
+                        "theory_identity": dict(theory_identity),
+                        "output_contract": (
+                            "agent-trade-emotion.v332-capability-assessor-findings"
+                        ),
+                        "instructions": (
+                            "Wait until capability_task_path exists; assess only "
+                            "that pre-outcome task, write every fixed criterion in "
+                            "order, and write only the controller task boundary."
+                        ),
+                    },
+                )
+            except CapabilityAssessorMailboxError as exc:
+                raise PaperCapabilityEvaluationStoreError(
+                    "PAPER_CAPABILITY_ASSESSOR_REQUEST_INVALID"
+                ) from exc
+            controller = self._runtime.controller_state
+            try:
+                controller_task = controller.materialize_worker_task(
+                    anchor, "capability-assessor-v1"
+                )
+                prepared = controller.prepare_worker(
+                    anchor, "capability-assessor-v1", controller_task
+                )
+                return controller.mark_spawn_requested(
+                    anchor,
+                    "capability-assessor-v1",
+                    str(prepared["dispatch_id"]),
+                )
+            except Exception as exc:
+                raise PaperCapabilityEvaluationStoreError(
+                    "PAPER_CAPABILITY_ASSESSOR_PREPARE_FAILED"
+                ) from exc
+
+    def preregister(
+        self,
+        *,
+        cycle_ids: Sequence[str],
+        capability_id: str,
+    ) -> PreOutcomePaperCapabilityTaskV1:
+        """Bind the task to the controller-acknowledged assessor identity."""
+
+        policy = self._policy(capability_id)
+        cycles = tuple(cycle_ids)
+        anchor = cycles[-1] if cycles else ""
+        with ExitStack() as stack:
+            for cycle in sorted(set(cycles)):
+                stack.enter_context(self._repository.locked(cycle))
+            facts = self._facts(cycles, capability_id=capability_id, policy=policy)
+            subject = self._worker_ref(cycles[0])
+            assessor = self._assessor_worker(
+                anchor, required_status="DISPATCHED"
+            )
+            try:
+                request = self._assessor_mailbox.load_request(anchor)
+            except CapabilityAssessorMailboxError as exc:
+                raise PaperCapabilityEvaluationStoreError(
+                    "PAPER_CAPABILITY_ASSESSOR_REQUEST_INVALID"
+                ) from exc
+            request_packet = request["packet"]
             created_at = self._clock()
             if not isinstance(created_at, str):
                 raise PaperCapabilityEvaluationStoreError(
                     "PAPER_CAPABILITY_CLOCK_RESULT_INVALID"
                 )
             task = build_pre_outcome_paper_capability_task(
-                task_id=task_id,
+                task_id=str(request_packet["task_id"]),
                 capability_id=capability_id,
                 policy=policy,
                 evidence_points=facts,
                 subject_agent_id=subject,
-                assessor_id=assessor_id,
+                assessor_id=str(assessor["spawn_execution_ref"]),
                 created_at=created_at,
-                assessment_due_at=assessment_due_at,
+                assessment_due_at=str(request_packet["assessment_due_at"]),
             )
+            if (
+                request_packet.get("capability_id") != capability_id
+                or request_packet.get("policy_sha256") != policy.policy_sha256
+                or request_packet.get("subject_agent_id") != subject
+                or request_packet.get("evidence_kind") != "PAPER"
+                or request_packet.get("capability_task_path")
+                != str(self._path(capability_id, "TASK").absolute())
+                or request_packet.get("task_basis") != self._task_basis(task)
+                or request_packet.get("task_basis_sha256")
+                != canonical_digest(self._task_basis(task))
+            ):
+                raise PaperCapabilityEvaluationStoreError(
+                    "PAPER_CAPABILITY_ASSESSOR_REQUEST_BINDING_MISMATCH"
+                )
             try:
-                write_once_json(self._path(capability_id, "TASK"), self._entry(task.to_dict(), "TASK"))
+                write_once_json(
+                    self._path(capability_id, "TASK"),
+                    self._entry(task.to_dict(), "TASK"),
+                )
             except (OSError, ValueError) as exc:
                 raise PaperCapabilityEvaluationStoreError(
                     "PAPER_CAPABILITY_TASK_WRITE_ONCE_CONFLICT"
@@ -484,11 +669,10 @@ class FilePaperCapabilityEvaluationStore:
         cycle_ids: Sequence[str],
         capability_id: str,
         assessment_id: str,
-        assessor_id: str,
-        findings: Sequence[PaperCapabilityFindingV1],
     ) -> PreOutcomePaperCapabilityAssessmentV1:
         policy = self._policy(capability_id)
         cycles = tuple(cycle_ids)
+        anchor = cycles[-1] if cycles else ""
         with ExitStack() as stack:
             for cycle in sorted(set(cycles)):
                 stack.enter_context(self._repository.locked(cycle))
@@ -497,9 +681,30 @@ class FilePaperCapabilityEvaluationStore:
                 kind="TASK",
                 model=PreOutcomePaperCapabilityTaskV1,
             )
-            if assessor_id != task.assessor_id:
+            assessor = self._assessor_worker(
+                anchor, required_status="COMPLETED"
+            )
+            try:
+                result, result_raw = self._assessor_mailbox.load_result(anchor)
+                findings = tuple(
+                    PaperCapabilityFindingV1.from_dict(item)
+                    for item in result["findings"]
+                )
+            except (CapabilityAssessorMailboxError, TypeError, ValueError) as exc:
                 raise PaperCapabilityEvaluationStoreError(
-                    "PAPER_CAPABILITY_ASSESSOR_MISMATCH"
+                    "PAPER_CAPABILITY_ASSESSOR_RESULT_INVALID"
+                ) from exc
+            if (
+                result.get("task_sha256") != task.task_sha256
+                or result.get("task_id") != task.task_id
+                or result.get("capability_id") != capability_id
+                or result.get("assessor_execution_ref") != task.assessor_id
+                or assessor.get("spawn_execution_ref") != task.assessor_id
+                or assessor.get("output_sha256")
+                != hashlib.sha256(result_raw).hexdigest()
+            ):
+                raise PaperCapabilityEvaluationStoreError(
+                    "PAPER_CAPABILITY_ASSESSOR_RECEIPT_BINDING_MISMATCH"
                 )
             facts = self._facts(cycles, capability_id=capability_id, policy=policy)
             assessed_at = self._clock()

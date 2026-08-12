@@ -37,8 +37,8 @@ from ..infrastructure.market_cycle.runtime import (
     build_market_cycle_runtime,
     initialize_v332_run,
 )
-from ..infrastructure.market_cycle.operational_evaluation import (
-    evaluate_completed_cycle_operationally,
+from ..infrastructure.market_cycle.operational_evaluation_store import (
+    FileOperationalEvaluationStore,
 )
 
 _DEFAULT_V332_THEORY_PACKAGE = (
@@ -129,12 +129,11 @@ def _parser() -> argparse.ArgumentParser:
     evaluate = commands.add_parser(
         "evaluate-operational",
         help=(
-            "replay one COMPLETE V3.3.2 cycle and emit no-score E0 facts; "
-            "performs no network I/O"
+            "replay one COMPLETE V3.3.2 cycle, seal its create-once no-score E0 "
+            "package, and emit the saved package; performs no network I/O"
         ),
     )
     evaluate.add_argument("cycle_id")
-    evaluate.add_argument("--evaluated-at", required=True)
     evaluate.add_argument("--evaluation-id")
 
     request = commands.add_parser("agent-request", help="read the pending Agent sidecar")
@@ -364,19 +363,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "evaluate-operational":
         if expected_identity != V332_THEORY_IDENTITY:
             raise ValueError("operational evaluation is available only for V3.3.2")
-        facts = evaluate_completed_cycle_operationally(
-            runtime=runtime,
+        package = FileOperationalEvaluationStore(runtime).evaluate_and_seal(
             cycle_id=args.cycle_id,
             evaluation_id=(
                 args.evaluation_id or f"{args.cycle_id}.e0-operational-evaluation"
             ),
-            evaluated_at=args.evaluated_at,
             evidence_policy=EvidencePolicy(
                 policy_id=V332_EVIDENCE_POLICY_ID,
                 theory_revision=V332_THEORY_REVISION,
             ),
         )
-        _write(facts.to_dict())
+        _write(package)
         return 0
     if args.command == "agent-request":
         runtime.service.verify_cycle_read(args.cycle_id)

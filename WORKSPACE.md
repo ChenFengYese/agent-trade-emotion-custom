@@ -2,7 +2,7 @@
 
 更新日期：2026-08-13
 
-当前状态：V3.3.2 candidate.3 理论保持冻结；身份隔离的系统工程基础位于 `codex/v3.3.2-system-development`，已实现单项/24 小时实验政策、HYPE 数据准入、Agent-owned attention/交易 intent、纸面账本、分项能力评价、严格 funding coverage 与被动 continuity/recovery 记录，等待提交和首次真实 Agent 实证。24 小时批次尚未启动；V3.3.1 R4 仍在原 checkout 独立运行。
+当前状态：V3.3.2 candidate.3 理论保持冻结；身份隔离的系统工程基础位于 `codex/v3.3.2-system-development`，基础提交为 `9137738`。单项/24 小时实验政策、HYPE 数据准入、Agent-owned attention/交易 intent、纸面账本、真实 assessor 任务绑定、E0 create-once 评价包、严格 funding coverage 与被动 continuity/recovery 已实现待最终回归与证据门提交。首次真实 Agent 实证和 24 小时批次尚未启动；V3.3.1 R4 仍在原 checkout 独立运行。
 
 ## 60 秒启动
 
@@ -114,7 +114,8 @@ capture PIT InputSnapshot
 - V3.3.2 HYPE 路由为同一 `FileRawCaptureStore` → 强语义 profile → `MarketDataPort/InputSnapshot`；默认只 replay sealed raw，只有显式 CLI/runtime flag 才调用公共 HTTP collector。输入与 Outcome 共用这条授权门；外置 `v3.3.2/external_data_interface` 只作来源合同迁移/诊断，不是第二主路。
 - Attention repository 与 paper ledger 分别拥有运行请求事实和模拟账户事实；同一 Agent task 通过 write-once sidecar 声明 attention 与 paper intent，命令必须绑定当前代际、唯一 `decision_cycle_id`、封存决策和准入行情。funding 只有官方 history 前后边界、逐点账本和冻结的 closed-15m MARK proxy 全部成立才完整；工作台缺口保持 `UNKNOWN`。SNDK profile 未准入，因此账户与命令失败关闭。
 - outcome 前评价分成市场/假说/交易/仓位/注意力五类语义能力；DATA/SYSTEM/recovery/E0 只使用可重放运行事实。continuity 只记录 base/Agent attention 槽与 owner heads，不驱动 Agent，也不能权威关闭 run。
-- `infrastructure/market_cycle/operational_evaluation.py` 是 E0 唯一公开评价入口：它验证 runtime/run-binding、读取 COMPLETE 五工件并离线重放 InputSnapshot 与已观察 Outcome 的 raw；`application/domain market_cycle/evaluation.py` 只承载其纯 facts 投影，不解析 Agent 原文、不接收 paper/attention 效果，也不成为新事实 owner。
+- `infrastructure/market_cycle/operational_evaluation.py` 是 E0 唯一评价计算入口；`operational_evaluation_store.py` 只以可信时钟 create-once 封存其可重建 package。它们验证 runtime/run-binding、读取 COMPLETE 五工件并离线重放 InputSnapshot 与已观察 Outcome 的 raw；`application/domain market_cycle/evaluation.py` 只承载纯 facts 投影，不解析 Agent 原文、不接收 paper/attention 效果，也不成为新事实 owner。
+- `infrastructure/market_cycle/capability_assessor_mailbox.py` 只承载 controller 物化 assessor task 的精确 request/findings 边界；general/paper capability stores 必须由权威 spawn/completion receipt 重建 assessor 身份与 findings，不接受调用方代填。
 - 旧 `COLD` 实现可读但暂停写入；其严格 proposal schema 和确定性 planner 不再是目标合同。`DELTA`、`EVENT_FAST`、`manual_intake.py` 与 checkout 外理论发现仍未实现。
 - 新路由只允许系统处理身份/PIT/未来隔离、迟到、不可读/空白、覆盖损坏和未授权副作用；格式或市场语义缺口封存为质量证据，不终止 cycle。
 - 精确测试入口除既有 market-cycle targets 外，覆盖 `v332-data-contracts`、`v332-hype-data`、`v332-sndk-identity`、`v332-attention`、`v332-paper-ledger`、`v332-paper-valuation`、`v332-capability-evaluation`、`v332-funding-scheduler`、`v332-continuity`、`v332-operational-evaluation` 与唯一离线 E2E；不得因此运行全量 Theory。
