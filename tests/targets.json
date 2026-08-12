@@ -619,6 +619,14 @@
         "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_ioc_limit_expires_on_first_eligible_slice_and_limit_cost_is_taker",
         "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_competing_reduce_orders_terminalize_after_position_is_consumed",
         "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_cost_model_without_amount_source_rejects_modeled_or_observed_status",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_linear_perp_account_requires_verified_raw_bound_instrument_spec",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_sourced_funding_is_effective_time_bound_idempotent_and_completes_carry",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_positive_funding_rate_credits_the_bound_short_position",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_same_funding_economic_event_with_new_id_is_not_deducted_twice",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_unknown_funding_stays_null_and_cannot_change_cash",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_carry_contract_rejects_inconsistent_na_and_out_of_window_effective_time",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_linear_perp_funding_cannot_be_marked_not_applicable_or_replayed",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_complete_carry_window_with_initial_gap_fails_before_ledger_append",
         "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_replay_rejects_order_identity_that_conflicts_with_account",
         "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_instrument_spec_multiplier_drives_notional_margin_and_pnl"
       ],
@@ -631,6 +639,7 @@
     "v332-paper-binding": {
       "owner": "trade_system/theory_paper_v2/infrastructure/market_cycle/paper_authority.py",
       "trigger_paths": [
+        "trade_system/theory_paper_v2/domain/market_cycle/paper.py",
         "trade_system/theory_paper_v2/application/market_cycle/agent_session.py",
         "trade_system/theory_paper_v2/application/market_cycle/attention.py",
         "trade_system/theory_paper_v2/application/market_cycle/data_profiles.py",
@@ -645,7 +654,12 @@
         "tests.test_theory_paper_v2_v332_paper_binding.V332PaperDecisionAuthorityBindingTests.test_current_generation_and_exact_sealed_decision_are_verified",
         "tests.test_theory_paper_v2_v332_paper_binding.V332PaperDecisionAuthorityBindingTests.test_constant_unbound_and_stale_generation_decisions_fail_closed",
         "tests.test_theory_paper_v2_v332_paper_binding.V332PaperMarketEvidenceBindingTests.test_exact_order_book_slice_is_derived_and_fabricated_quote_is_rejected",
-        "tests.test_theory_paper_v2_v332_paper_binding.V332PaperMarketEvidenceBindingTests.test_core_only_slice_yields_non_executable_bar_not_a_fabricated_quote"
+        "tests.test_theory_paper_v2_v332_paper_binding.V332PaperMarketEvidenceBindingTests.test_core_only_slice_yields_non_executable_bar_not_a_fabricated_quote",
+        "tests.test_theory_paper_v2_v332_paper_binding.V332PaperMarketEvidenceBindingTests.test_instrument_spec_is_raw_bound_and_forged_multiplier_is_rejected",
+        "tests.test_theory_paper_v2_v332_paper_binding.V332PaperMarketEvidenceBindingTests.test_instrument_missing_contract_value_fails_before_spec_derivation",
+        "tests.test_theory_paper_v2_v332_paper_binding.V332PaperMarketEvidenceBindingTests.test_observed_funding_requires_exact_same_cycle_rate_and_mark_evidence",
+        "tests.test_theory_paper_v2_v332_paper_binding.V332PaperMarketEvidenceBindingTests.test_funding_history_without_timestamp_matched_mark_fails_closed",
+        "tests.test_theory_paper_v2_v332_paper_binding.V332PaperMarketEvidenceBindingTests.test_one_matched_funding_row_cannot_claim_complete_multirow_window"
       ],
       "budget_seconds": 15,
       "use_when": "修改当前 Agent/封存决策到 paper command，或 admitted asset slice 到 paper market evidence 的只读绑定时运行。",
@@ -658,19 +672,51 @@
       "trigger_paths": [
         "pyproject.toml",
         "setup.py",
+        "trade_system/theory_paper_v2/application/market_cycle/paper.py",
         "trade_system/theory_paper_v2/application/market_cycle/read_models.py",
+        "trade_system/theory_paper_v2/application/market_cycle/paper_valuation.py",
         "trade_system/theory_paper_v2/infrastructure/market_cycle/projections.py",
+        "trade_system/theory_paper_v2/infrastructure/market_data/paper_evidence.py",
         "trade_system/theory_paper_v2/presentation/market_workbench.py",
         "tests/test_theory_paper_v2_v332_hype_data.py",
         "tests/test_theory_paper_v2_v332_workbench.py"
       ],
       "selectors": [
         "tests.test_theory_paper_v2_v332_workbench.V332WorkbenchTests.test_six_view_snapshot_is_rebuildable_and_does_not_append_facts",
-        "tests.test_theory_paper_v2_v332_workbench.V332WorkbenchTests.test_cli_rebuilds_data_coverage_from_primary_sealed_raw"
+        "tests.test_theory_paper_v2_v332_workbench.V332WorkbenchTests.test_cli_rebuilds_data_coverage_from_primary_sealed_raw",
+        "tests.test_theory_paper_v2_v332_workbench.V332WorkbenchTests.test_admitted_data_mark_enters_valuation_through_public_evidence_port",
+        "tests.test_theory_paper_v2_v332_workbench.V332WorkbenchTests.test_cost_effect_reports_embedded_execution_cost_without_double_deduction",
+        "tests.test_theory_paper_v2_v332_workbench.V332WorkbenchTests.test_portfolio_drawdown_is_unknown_when_account_marks_are_unsynchronized"
       ],
       "budget_seconds": 10,
       "use_when": "修改六个只读工作台视图、projection 重建或 JSON 展示时运行。",
       "forbidden_uses": ["投影不是事实 owner，不能写注意力、账户、订单或市场决定。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": [], "to": []}
+    },
+    "v332-paper-valuation": {
+      "owner": "trade_system/theory_paper_v2/application/market_cycle/paper_valuation.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/domain/market_cycle/paper.py",
+        "trade_system/theory_paper_v2/application/market_cycle/paper_valuation.py",
+        "trade_system/theory_paper_v2/application/market_cycle/read_models.py",
+        "tests/test_theory_paper_v2_v332_paper_valuation.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v332_paper_valuation.V332PaperValuationTests.test_linear_projection_replays_known_marks_and_keeps_unknown_carry_open",
+        "tests.test_theory_paper_v2_v332_paper_valuation.V332PaperValuationTests.test_complete_carry_exposes_complete_equity_without_double_deduction",
+        "tests.test_theory_paper_v2_v332_paper_valuation.V332PaperValuationTests.test_cash_spot_equity_is_cash_plus_marked_inventory",
+        "tests.test_theory_paper_v2_v332_paper_valuation.V332PaperValuationTests.test_signed_short_pnl_and_absolute_gross_exposure_are_separate",
+        "tests.test_theory_paper_v2_v332_paper_valuation.V332PaperValuationTests.test_missing_mark_returns_typed_unknown_instead_of_using_last_or_mid",
+        "tests.test_theory_paper_v2_v332_paper_valuation.V332PaperValuationTests.test_unordered_or_conflicting_path_never_creates_favorable_drawdown",
+        "tests.test_theory_paper_v2_v332_paper_valuation.V332PaperValuationTests.test_invalid_partial_liquidation_or_carry_parameters_fail_closed",
+        "tests.test_theory_paper_v2_v332_paper_valuation.V332PaperValuationTests.test_account_history_prevents_future_position_from_leaking_into_prior_drawdown",
+        "tests.test_theory_paper_v2_v332_paper_valuation.V332PaperValuationTests.test_complete_carry_label_does_not_cover_a_later_mark_without_window_evidence",
+        "tests.test_theory_paper_v2_v332_paper_valuation.V332PaperValuationTests.test_drawdown_requires_account_history_after_the_open_version"
+      ],
+      "budget_seconds": 10,
+      "use_when": "修改未实现盈亏、净值、杠杆、观测点回撤、成本覆盖或清算缓冲只读估值时运行。",
+      "forbidden_uses": ["MARK 点估值和显式风险参数不能冒充连续路径、交易所强平规则、真实成本或收益。"],
       "manual_only": false,
       "escalation": {"automatic": false, "when": [], "to": []}
     },
@@ -703,6 +749,7 @@
         "trade_system/theory_paper_v2/application/market_cycle/attention.py",
         "trade_system/theory_paper_v2/application/market_cycle/agent_session.py",
         "trade_system/theory_paper_v2/application/market_cycle/paper.py",
+        "trade_system/theory_paper_v2/application/market_cycle/paper_valuation.py",
         "trade_system/theory_paper_v2/application/market_cycle/read_models.py",
         "trade_system/theory_paper_v2/infrastructure/market_cycle/runtime.py",
         "trade_system/theory_paper_v2/infrastructure/market_cycle/theory_package.py",
@@ -717,7 +764,7 @@
         "tests/test_theory_paper_v2_v332_offline_e2e.py"
       ],
       "selectors": [
-        "tests.test_theory_paper_v2_v332_offline_e2e.V332OfflineEndToEndTests.test_hype_data_two_agents_two_accounts_and_workbench_replay"
+        "tests.test_theory_paper_v2_v332_offline_e2e.V332OfflineEndToEndTests.test_hype_data_two_agents_admission_gated_accounts_and_workbench_replay"
       ],
       "budget_seconds": 30,
       "use_when": "V3.3.2 数据、双 Agent、隔离账户或工作台跨层合同共同变化后，只运行这一条离线闭环。",

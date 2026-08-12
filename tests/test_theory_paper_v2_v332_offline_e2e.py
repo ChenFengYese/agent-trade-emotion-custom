@@ -232,7 +232,7 @@ def _seal_execution_book(store: FileRawCaptureStore, *, cycle_id: str) -> None:
 
 
 class V332OfflineEndToEndTests(unittest.TestCase):
-    def test_hype_data_two_agents_two_accounts_and_workbench_replay(self) -> None:
+    def test_hype_data_two_agents_admission_gated_accounts_and_workbench_replay(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             runtime_root = root / "v332-offline-runtime"
@@ -389,7 +389,7 @@ class V332OfflineEndToEndTests(unittest.TestCase):
                     PaperAssetEvidenceBinding(
                         symbol="HYPE-USDT-SWAP",
                         profile_id=HYPE_OKX_DATA_PROFILE.profile_id,
-                        cycle_ids=(execution_cycle_id,),
+                        cycle_ids=(cycle_id, execution_cycle_id),
                     ),
                 ),
             )
@@ -398,20 +398,37 @@ class V332OfflineEndToEndTests(unittest.TestCase):
                 cost_models=(cost_model,),
                 decision_authority=decision_authority,
                 market_evidence=market_evidence,
+                carry_evidence=market_evidence,
             )
-            for account_id, logical_agent_id, symbol in (
-                ("hype-paper", "HYPE_TRADER", "HYPE-USDT-SWAP"),
-                ("sndk-paper", "SNDK_TRADER", "SNDK-USDT-SWAP"),
+            hype_instrument_spec = market_evidence.latest_instrument_spec(
+                "HYPE-USDT-SWAP",
+                "LINEAR_PERP",
+                available_by="2026-08-13T12:00:20+00:00",
+            )
+            self.assertIsNotNone(hype_instrument_spec)
+            paper.open_account(
+                account_id="hype-paper",
+                account_mode="LINEAR_PERP",
+                owner_logical_agent_id="HYPE_TRADER",
+                base_currency="USDT",
+                permitted_symbol="HYPE-USDT-SWAP",
+                max_leverage="3",
+                initial_balance="10000",
+                opened_at="2026-08-13T12:00:20+00:00",
+                instrument_spec=hype_instrument_spec,
+            )
+            with self.assertRaisesRegex(
+                PaperTradingError, "PAPER_LINEAR_PERP_INSTRUMENT_SPEC_REQUIRED"
             ):
                 paper.open_account(
-                    account_id=account_id,
+                    account_id="sndk-paper",
                     account_mode="LINEAR_PERP",
-                    owner_logical_agent_id=logical_agent_id,
+                    owner_logical_agent_id="SNDK_TRADER",
                     base_currency="USDT",
-                    permitted_symbol=symbol,
+                    permitted_symbol="SNDK-USDT-SWAP",
                     max_leverage="3",
                     initial_balance="10000",
-                    opened_at="2026-08-13T12:00:00+00:00",
+                    opened_at="2026-08-13T12:00:20+00:00",
                 )
 
             hype = paper.submit(
@@ -447,7 +464,7 @@ class V332OfflineEndToEndTests(unittest.TestCase):
                 market=execution_quote,
             )
             with self.assertRaisesRegex(
-                PaperTradingError, "PAPER_DECISION_REFERENCE_UNVERIFIED"
+                PaperTradingError, "PAPER_ACCOUNT_NOT_FOUND"
             ):
                 paper.submit(
                     PaperCommandV1(
@@ -471,19 +488,21 @@ class V332OfflineEndToEndTests(unittest.TestCase):
                         cost_model_id=cost_model.model_id,
                     )
             )
-            sndk = paper.load_account("sndk-paper")
             self.assertEqual(hype.positions[0].symbol, "HYPE-USDT-SWAP")
-            self.assertEqual(sndk.orders, ())
-            self.assertEqual(sndk.positions, ())
+            self.assertEqual(
+                hype.instrument_spec.parameter_status, "OBSERVED_RAW_BOUND"
+            )
+            self.assertEqual(paper_ledger.load_records("sndk-paper"), ())
 
             projector = WorkbenchProjectionService(
                 attention_repository=attention_repository,
                 paper_ledger=paper_ledger,
                 cycle_repository=runtime.repository,
+                valuation_market_evidence=market_evidence,
             )
             first = projector.build(
                 logical_agent_ids=("HYPE_TRADER", "SNDK_TRADER"),
-                account_ids=("hype-paper", "sndk-paper"),
+                account_ids=("hype-paper",),
                 data_slices=(data_slice,),
                 cycle_ids=(cycle_id,),
             ).to_dict()
@@ -494,9 +513,21 @@ class V332OfflineEndToEndTests(unittest.TestCase):
                     runtime_root / "cycles",
                     raw_capture_verifier=FileRawCaptureStore(runtime_root),
                 ),
+                valuation_market_evidence=AdmittedAssetSlicePaperMarketEvidence(
+                    profiles=build_hype_data_profile_service(
+                        raw_store=FileRawCaptureStore(runtime_root)
+                    ),
+                    bindings=(
+                        PaperAssetEvidenceBinding(
+                            symbol="HYPE-USDT-SWAP",
+                            profile_id=HYPE_OKX_DATA_PROFILE.profile_id,
+                            cycle_ids=(cycle_id, execution_cycle_id),
+                        ),
+                    ),
+                ),
             ).build(
                 logical_agent_ids=("HYPE_TRADER", "SNDK_TRADER"),
-                account_ids=("hype-paper", "sndk-paper"),
+                account_ids=("hype-paper",),
                 data_slices=load_hype_data_slices(
                     runtime_root=runtime_root,
                     cycle_ids=(cycle_id,),
@@ -504,10 +535,17 @@ class V332OfflineEndToEndTests(unittest.TestCase):
                 cycle_ids=(cycle_id,),
             ).to_dict()
             self.assertEqual(first, restarted)
-            self.assertEqual(first["portfolio"]["account_count"], 2)
+            self.assertEqual(first["portfolio"]["account_count"], 1)
+            self.assertEqual(
+                first["paper_accounts"][0]["valuation"]["mark"], "43.125"
+            )
+            self.assertEqual(
+                first["paper_accounts"][0]["cost_effect"]["coverage_status"],
+                "INCOMPLETE_UNKNOWN_CARRY_COSTS",
+            )
             self.assertEqual(
                 tuple(first["portfolio"]["symbols"]),
-                ("HYPE-USDT-SWAP", "SNDK-USDT-SWAP"),
+                ("HYPE-USDT-SWAP",),
             )
             self.assertEqual(first["data_coverage"][0]["profile_id"], HYPE_OKX_DATA_PROFILE.profile_id)
             self.assertEqual(

@@ -57,6 +57,7 @@ PAPER_EVENT_TYPES = frozenset(
         "ORDER_UNRESOLVED",
         "FILL_RECORDED",
         "MARKET_OBSERVED",
+        "CARRY_ACCRUED",
     }
 )
 PAPER_ACCOUNT_MODES = frozenset({"LINEAR_PERP", "CASH_SPOT"})
@@ -64,6 +65,7 @@ PAPER_SIDES = frozenset({"BUY", "SELL"})
 PAPER_TIME_IN_FORCE = frozenset({"GTC", "IOC"})
 PAPER_COST_STATUSES = frozenset({"MODELED", "OBSERVED", "UNKNOWN", "NOT_APPLICABLE"})
 PAPER_UNSOURCED_COST_STATUSES = frozenset({"UNKNOWN", "NOT_APPLICABLE"})
+PAPER_CARRY_COVERAGE_STATUSES = frozenset({"COMPLETE", "PARTIAL", "UNKNOWN", "NOT_APPLICABLE"})
 PAPER_QUANTITY_BASES = frozenset({"BASE_UNITS", "CONTRACTS"})
 
 _IDENTIFIER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -312,6 +314,8 @@ class PaperCostModelV1:
     market_impact_bps: str
     funding_status: str = "UNKNOWN"
     borrow_status: str = "UNKNOWN"
+    effective_from: str | None = None
+    effective_to: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "model_id", _identifier(self.model_id, field="model_id"))
@@ -321,6 +325,8 @@ class PaperCostModelV1:
                 field_name,
                 _decimal_text(getattr(self, field_name), field=field_name, nonnegative=True),
             )
+        if Decimal(self.market_impact_bps) >= Decimal("10000"):
+            raise PaperContractError("market_impact_bps must be less than 10000")
         if (
             self.funding_status not in PAPER_UNSOURCED_COST_STATUSES
             or self.borrow_status not in PAPER_UNSOURCED_COST_STATUSES
@@ -328,6 +334,41 @@ class PaperCostModelV1:
             raise PaperContractError(
                 "funding/borrow without an amount source must remain UNKNOWN or NOT_APPLICABLE"
             )
+        if self.effective_from is not None:
+            object.__setattr__(
+                self,
+                "effective_from",
+                _timestamp(self.effective_from, field="cost_model.effective_from"),
+            )
+        if self.effective_to is not None:
+            object.__setattr__(
+                self,
+                "effective_to",
+                _timestamp(self.effective_to, field="cost_model.effective_to"),
+            )
+        if (
+            self.effective_from is not None
+            and self.effective_to is not None
+            and datetime.fromisoformat(self.effective_to.replace("Z", "+00:00"))
+            <= datetime.fromisoformat(self.effective_from.replace("Z", "+00:00"))
+        ):
+            raise PaperContractError("cost model effective window must be forward")
+
+    @property
+    def model_digest(self) -> str:
+        return canonical_digest(self.to_dict())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "model_id": self.model_id,
+            "maker_fee_bps": self.maker_fee_bps,
+            "taker_fee_bps": self.taker_fee_bps,
+            "market_impact_bps": self.market_impact_bps,
+            "funding_status": self.funding_status,
+            "borrow_status": self.borrow_status,
+            "effective_from": self.effective_from,
+            "effective_to": self.effective_to,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -344,6 +385,7 @@ class PaperMarketSliceV1:
     low: str | None = None
     high: str | None = None
     available_quantity: str | None = None
+    mark: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "symbol", _symbol(self.symbol))
@@ -354,11 +396,11 @@ class PaperMarketSliceV1:
         ):
             raise PaperContractError("available_at must not precede observed_at")
         object.__setattr__(self, "source_sha256", _sha256(self.source_sha256, field="source_sha256"))
-        if self.granularity not in {"QUOTE", "TRADE", "BAR"}:
+        if self.granularity not in {"QUOTE", "TRADE", "BAR", "MARK"}:
             raise PaperContractError("granularity is unsupported")
         if self.path_status not in {"ORDERED", "UNORDERED"}:
             raise PaperContractError("path_status is unsupported")
-        for field_name in ("bid", "ask", "last", "low", "high", "available_quantity"):
+        for field_name in ("bid", "ask", "last", "low", "high", "available_quantity", "mark"):
             object.__setattr__(
                 self,
                 field_name,
@@ -372,6 +414,11 @@ class PaperMarketSliceV1:
             raise PaperContractError("QUOTE slice requires bid and ask")
         if self.granularity == "BAR" and (self.low is None or self.high is None):
             raise PaperContractError("BAR slice requires low and high")
+        if self.granularity == "MARK" and self.mark is None:
+            raise PaperContractError("MARK slice requires mark")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {field: getattr(self, field) for field in self.__dataclass_fields__}
 
 
 @dataclass(frozen=True, slots=True)
@@ -396,6 +443,7 @@ class OrderTruthV1:
     created_at: str
     updated_at: str
     resolution_reason: str | None = None
+    cost_model_digest: str = "0" * 64
 
     def __post_init__(self) -> None:
         for field_name in ("order_id", "command_id", "account_id", "logical_agent_id"):
@@ -419,6 +467,11 @@ class OrderTruthV1:
         if self.expires_at is not None:
             object.__setattr__(self, "expires_at", _timestamp(self.expires_at, field="expires_at"))
         object.__setattr__(self, "cost_model_id", _identifier(self.cost_model_id, field="cost_model_id"))
+        object.__setattr__(
+            self,
+            "cost_model_digest",
+            _sha256(self.cost_model_digest, field="order.cost_model_digest"),
+        )
         if self.state not in PAPER_ORDER_STATES:
             raise PaperContractError("order state is unsupported")
         object.__setattr__(self, "created_at", _timestamp(self.created_at, field="created_at"))
@@ -450,6 +503,7 @@ class OrderTruthV1:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "resolution_reason": self.resolution_reason,
+            "cost_model_digest": self.cost_model_digest,
         }
 
 
@@ -466,9 +520,9 @@ class FillEventV1:
     fee: str
     spread_cost: str
     impact_cost: str
-    funding_cost: str
+    funding_cost: str | None
     funding_cost_status: str
-    borrow_cost: str
+    borrow_cost: str | None
     borrow_cost_status: str
     realized_pnl: str
     observed_at: str
@@ -478,6 +532,16 @@ class FillEventV1:
     quantity_basis: str
     contract_multiplier: str
     notional: str
+    execution_status: str = "PAPER_MODELED_LEGACY"
+    cost_model_digest: str = "0" * 64
+    execution_mid_price: str | None = None
+    touch_price: str | None = None
+    fee_status: str = "MODELED_LEGACY"
+    spread_cost_status: str = "MODELED_LEGACY"
+    impact_cost_status: str = "MODELED_LEGACY"
+    arrival_mid_price: str | None = None
+    timing_cost: str | None = None
+    timing_cost_status: str = "UNKNOWN"
 
     def __post_init__(self) -> None:
         for field_name in ("fill_id", "order_id", "command_id", "account_id", "cost_model_id"):
@@ -487,22 +551,22 @@ class FillEventV1:
             raise PaperContractError("fill side must be BUY or SELL")
         object.__setattr__(self, "quantity", _decimal_text(self.quantity, field="quantity", positive=True))
         object.__setattr__(self, "price", _decimal_text(self.price, field="price", positive=True))
-        for field_name in ("fee", "spread_cost", "impact_cost", "funding_cost", "borrow_cost"):
+        for field_name in ("fee", "spread_cost", "impact_cost"):
             object.__setattr__(
                 self,
                 field_name,
                 _decimal_text(getattr(self, field_name), field=field_name, nonnegative=True),
             )
-        if self.funding_cost_status not in PAPER_UNSOURCED_COST_STATUSES:
-            raise PaperContractError(
-                "funding cost without source must remain UNKNOWN or NOT_APPLICABLE"
-            )
-        if self.borrow_cost_status not in PAPER_UNSOURCED_COST_STATUSES:
-            raise PaperContractError(
-                "borrow cost without source must remain UNKNOWN or NOT_APPLICABLE"
-            )
-        if Decimal(self.funding_cost) != 0 or Decimal(self.borrow_cost) != 0:
-            raise PaperContractError("unsourced funding/borrow amount must be zero")
+        for field_name in ("funding_cost", "borrow_cost"):
+            status = getattr(self, f"{field_name}_status")
+            if status not in PAPER_UNSOURCED_COST_STATUSES:
+                raise PaperContractError(
+                    f"{field_name} without source must remain UNKNOWN or NOT_APPLICABLE"
+                )
+            if getattr(self, field_name) is not None:
+                raise PaperContractError(
+                    f"unknown or N/A {field_name} must be null, not an assumed zero"
+                )
         object.__setattr__(self, "realized_pnl", _decimal_text(self.realized_pnl, field="realized_pnl"))
         object.__setattr__(self, "observed_at", _timestamp(self.observed_at, field="observed_at"))
         object.__setattr__(self, "source_sha256", _sha256(self.source_sha256, field="source_sha256"))
@@ -531,6 +595,60 @@ class FillEventV1:
             Decimal(self.price) * Decimal(self.quantity) * Decimal(self.contract_multiplier)
         ):
             raise PaperContractError("fill notional must bind price, quantity, and multiplier")
+        if self.execution_status not in {
+            "PAPER_MODELED_ARITHMETIC",
+            "PAPER_MODELED_LEGACY",
+        }:
+            raise PaperContractError("paper fill execution_status is unsupported")
+        object.__setattr__(
+            self,
+            "cost_model_digest",
+            _sha256(self.cost_model_digest, field="fill.cost_model_digest"),
+        )
+        object.__setattr__(
+            self,
+            "execution_mid_price",
+            _optional_decimal(
+                self.execution_mid_price,
+                field="fill.execution_mid_price",
+                positive=True,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "touch_price",
+            _optional_decimal(self.touch_price, field="fill.touch_price", positive=True),
+        )
+        if self.execution_status == "PAPER_MODELED_ARITHMETIC" and self.touch_price is None:
+            raise PaperContractError("modeled paper fill requires touch_price")
+        expected_status = "MODELED" if self.execution_status == "PAPER_MODELED_ARITHMETIC" else "MODELED_LEGACY"
+        for field_name in ("fee_status", "spread_cost_status", "impact_cost_status"):
+            if getattr(self, field_name) != expected_status:
+                raise PaperContractError(f"{field_name} does not match execution status")
+        object.__setattr__(
+            self,
+            "arrival_mid_price",
+            _optional_decimal(
+                self.arrival_mid_price,
+                field="fill.arrival_mid_price",
+                positive=True,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "timing_cost",
+            _optional_decimal(self.timing_cost, field="fill.timing_cost"),
+        )
+        if self.timing_cost_status not in {"MODELED", "UNKNOWN"}:
+            raise PaperContractError("timing_cost_status is unsupported")
+        if self.timing_cost_status == "UNKNOWN" and (
+            self.arrival_mid_price is not None or self.timing_cost is not None
+        ):
+            raise PaperContractError("unknown timing cost cannot carry an amount")
+        if self.timing_cost_status == "MODELED" and (
+            self.arrival_mid_price is None or self.timing_cost is None
+        ):
+            raise PaperContractError("modeled timing cost requires arrival price and amount")
 
     def to_dict(self) -> dict[str, Any]:
         return {field: getattr(self, field) for field in self.__dataclass_fields__}
@@ -569,7 +687,7 @@ class PaperPositionV1:
             raise PaperContractError("flat position margin_allocated must be zero")
         object.__setattr__(self, "realized_pnl", _decimal_text(self.realized_pnl, field="position.realized_pnl"))
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "symbol": self.symbol,
             "quantity": self.quantity,
@@ -587,6 +705,8 @@ class InstrumentSpecV1:
     units or in venue contracts.  ``contract_multiplier`` converts either unit
     into the base exposure used for notional, PnL, fees, and margin.  A venue
     product whose multiplier is not known must therefore not open an account.
+    Liquidation-risk inputs are a separately identified modeled parameter set;
+    they never inherit the raw-bound status of the product economics.
     """
 
     instrument_spec_id: str
@@ -595,6 +715,13 @@ class InstrumentSpecV1:
     quote_currency: str
     contract_multiplier: str
     quantity_basis: str
+    maintenance_margin_rate: str | None = None
+    maintenance_margin_deduction: str | None = None
+    liquidation_fee_reserve: str | None = None
+    risk_parameter_status: str = "UNKNOWN"
+    risk_parameter_set_id: str | None = None
+    parameter_status: str = "MODELED_UNVERIFIED"
+    parameter_source_sha256: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -621,8 +748,62 @@ class InstrumentSpecV1:
             raise PaperContractError(
                 "BASE_UNITS quantity_basis requires contract_multiplier equal to one"
             )
+        for field_name in (
+            "maintenance_margin_rate",
+            "maintenance_margin_deduction",
+            "liquidation_fee_reserve",
+        ):
+            object.__setattr__(
+                self,
+                field_name,
+                _optional_decimal(getattr(self, field_name), field=field_name, positive=False),
+            )
+            if getattr(self, field_name) is not None and Decimal(getattr(self, field_name)) < 0:
+                raise PaperContractError(f"{field_name} must be nonnegative")
+        risk_values = (
+            self.maintenance_margin_rate,
+            self.maintenance_margin_deduction,
+            self.liquidation_fee_reserve,
+        )
+        if (
+            self.maintenance_margin_rate is not None
+            and Decimal(self.maintenance_margin_rate) > 1
+        ):
+            raise PaperContractError("maintenance_margin_rate must not exceed one")
+        if self.risk_parameter_status not in {"UNKNOWN", "MODELED_EXPLICIT_PARAMETERS"}:
+            raise PaperContractError("risk_parameter_status is unsupported")
+        if self.risk_parameter_status == "UNKNOWN" and any(item is not None for item in risk_values):
+            raise PaperContractError("unknown risk parameters cannot carry amounts")
+        if self.risk_parameter_status == "UNKNOWN" and self.risk_parameter_set_id is not None:
+            raise PaperContractError("unknown risk parameters cannot claim a parameter set")
+        if self.risk_parameter_status == "MODELED_EXPLICIT_PARAMETERS" and any(
+            item is None for item in risk_values
+        ):
+            raise PaperContractError("modeled risk parameters require all amounts")
+        if self.risk_parameter_status == "MODELED_EXPLICIT_PARAMETERS":
+            object.__setattr__(
+                self,
+                "risk_parameter_set_id",
+                _identifier(
+                    self.risk_parameter_set_id,
+                    field="risk_parameter_set_id",
+                ),
+            )
+        if self.parameter_status not in {"OBSERVED_RAW_BOUND", "MODELED_UNVERIFIED"}:
+            raise PaperContractError("instrument parameter_status is unsupported")
+        if self.parameter_status == "OBSERVED_RAW_BOUND":
+            object.__setattr__(
+                self,
+                "parameter_source_sha256",
+                _sha256(
+                    self.parameter_source_sha256,
+                    field="instrument.parameter_source_sha256",
+                ),
+            )
+        elif self.parameter_source_sha256 is not None:
+            raise PaperContractError("unverified instrument parameters cannot claim a raw source")
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "instrument_spec_id": self.instrument_spec_id,
             "symbol": self.symbol,
@@ -630,7 +811,134 @@ class InstrumentSpecV1:
             "quote_currency": self.quote_currency,
             "contract_multiplier": self.contract_multiplier,
             "quantity_basis": self.quantity_basis,
+            "maintenance_margin_rate": self.maintenance_margin_rate,
+            "maintenance_margin_deduction": self.maintenance_margin_deduction,
+            "liquidation_fee_reserve": self.liquidation_fee_reserve,
+            "risk_parameter_status": self.risk_parameter_status,
+            "risk_parameter_set_id": self.risk_parameter_set_id,
+            "parameter_status": self.parameter_status,
+            "parameter_source_sha256": self.parameter_source_sha256,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class CarryAccrualV1:
+    accrual_id: str
+    account_id: str
+    symbol: str
+    kind: str
+    status: str
+    amount: str | None
+    rate: str | None
+    reference_price: str | None
+    position_quantity: str
+    effective_at: str
+    available_at: str
+    rate_source_sha256: str | None
+    price_source_sha256: str | None
+    reason: str
+    coverage_status: str
+    coverage_start_at: str
+    coverage_end_at: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "accrual_id", _identifier(self.accrual_id, field="accrual_id"))
+        object.__setattr__(self, "account_id", _identifier(self.account_id, field="account_id"))
+        object.__setattr__(self, "symbol", _symbol(self.symbol))
+        if self.kind not in {"FUNDING", "BORROW"}:
+            raise PaperContractError("carry kind is unsupported")
+        if self.status not in PAPER_COST_STATUSES:
+            raise PaperContractError("carry status is unsupported")
+        object.__setattr__(self, "effective_at", _timestamp(self.effective_at, field="carry.effective_at"))
+        object.__setattr__(self, "available_at", _timestamp(self.available_at, field="carry.available_at"))
+        if datetime.fromisoformat(self.available_at.replace("Z", "+00:00")) < datetime.fromisoformat(
+            self.effective_at.replace("Z", "+00:00")
+        ):
+            raise PaperContractError("carry available_at must not precede effective_at")
+        object.__setattr__(self, "amount", _optional_decimal(self.amount, field="carry.amount"))
+        object.__setattr__(self, "rate", _optional_decimal(self.rate, field="carry.rate"))
+        object.__setattr__(
+            self,
+            "reference_price",
+            _optional_decimal(self.reference_price, field="carry.reference_price", positive=True),
+        )
+        object.__setattr__(
+            self,
+            "position_quantity",
+            _decimal_text(self.position_quantity, field="carry.position_quantity"),
+        )
+        for field_name in ("rate_source_sha256", "price_source_sha256"):
+            value = getattr(self, field_name)
+            if value is None:
+                continue
+            object.__setattr__(
+                self,
+                field_name,
+                _sha256(value, field=f"carry.{field_name}"),
+            )
+        if self.status in {"UNKNOWN", "NOT_APPLICABLE"}:
+            if any(
+                item is not None
+                for item in (
+                    self.amount,
+                    self.rate,
+                    self.reference_price,
+                    self.rate_source_sha256,
+                    self.price_source_sha256,
+                )
+            ):
+                raise PaperContractError("unknown or N/A carry cannot carry sourced amounts")
+        elif any(
+            item is None
+            for item in (
+                self.amount,
+                self.rate,
+                self.reference_price,
+                self.rate_source_sha256,
+                self.price_source_sha256,
+            )
+        ):
+            raise PaperContractError("modeled or observed carry requires amount and source")
+        if not isinstance(self.reason, str) or not self.reason.strip():
+            raise PaperContractError("carry reason must be non-empty")
+        if self.coverage_status not in PAPER_CARRY_COVERAGE_STATUSES:
+            raise PaperContractError("carry coverage_status is unsupported")
+        if (self.status == "NOT_APPLICABLE") != (
+            self.coverage_status == "NOT_APPLICABLE"
+        ):
+            raise PaperContractError(
+                "carry status and coverage_status must agree on NOT_APPLICABLE"
+            )
+        object.__setattr__(
+            self,
+            "coverage_start_at",
+            _timestamp(self.coverage_start_at, field="carry.coverage_start_at"),
+        )
+        object.__setattr__(
+            self,
+            "coverage_end_at",
+            _timestamp(self.coverage_end_at, field="carry.coverage_end_at"),
+        )
+        if datetime.fromisoformat(self.coverage_end_at.replace("Z", "+00:00")) < datetime.fromisoformat(
+            self.coverage_start_at.replace("Z", "+00:00")
+        ):
+            raise PaperContractError("carry coverage window must be forward")
+        effective_at = datetime.fromisoformat(self.effective_at.replace("Z", "+00:00"))
+        coverage_start_at = datetime.fromisoformat(
+            self.coverage_start_at.replace("Z", "+00:00")
+        )
+        coverage_end_at = datetime.fromisoformat(
+            self.coverage_end_at.replace("Z", "+00:00")
+        )
+        if not coverage_start_at <= effective_at <= coverage_end_at:
+            raise PaperContractError(
+                "carry coverage window must contain effective_at"
+            )
+        if self.coverage_status == "COMPLETE" and self.status not in {"MODELED", "OBSERVED"}:
+            raise PaperContractError("complete carry coverage requires a sourced amount")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {field: getattr(self, field) for field in self.__dataclass_fields__}
 
 
 @dataclass(frozen=True, slots=True)
@@ -649,6 +957,15 @@ class PaperAccountVersionV1:
     reserved_margin: str
     realized_pnl: str
     fees_paid: str
+    funding_paid: str
+    borrow_paid: str
+    carry_coverage_status: str
+    funding_coverage_status: str
+    borrow_coverage_status: str
+    funding_coverage_start_at: str | None
+    funding_coverage_end_at: str | None
+    borrow_coverage_start_at: str | None
+    borrow_coverage_end_at: str | None
     positions: tuple[PaperPositionV1, ...]
     orders: tuple[OrderTruthV1, ...]
     applied_command_ids: tuple[str, ...]
@@ -680,6 +997,13 @@ class PaperAccountVersionV1:
             raise PaperContractError("instrument_spec account_mode must match account_mode")
         if self.instrument_spec.quote_currency != self.base_currency:
             raise PaperContractError("instrument_spec quote_currency must match base_currency")
+        if (
+            self.account_mode == "LINEAR_PERP"
+            and self.instrument_spec.parameter_status != "OBSERVED_RAW_BOUND"
+        ):
+            raise PaperContractError(
+                "LINEAR_PERP instrument_spec must be bound to admitted raw metadata"
+            )
         if type(self.owner_agent_generation) is not int or self.owner_agent_generation < 1:
             raise PaperContractError("owner_agent_generation must be an integer >= 1")
         object.__setattr__(self, "initial_balance", _decimal_text(self.initial_balance, field="initial_balance", positive=True))
@@ -687,6 +1011,63 @@ class PaperAccountVersionV1:
         object.__setattr__(self, "reserved_margin", _decimal_text(self.reserved_margin, field="reserved_margin", nonnegative=True))
         object.__setattr__(self, "realized_pnl", _decimal_text(self.realized_pnl, field="realized_pnl"))
         object.__setattr__(self, "fees_paid", _decimal_text(self.fees_paid, field="fees_paid", nonnegative=True))
+        object.__setattr__(self, "funding_paid", _decimal_text(self.funding_paid, field="funding_paid"))
+        object.__setattr__(self, "borrow_paid", _decimal_text(self.borrow_paid, field="borrow_paid"))
+        if self.carry_coverage_status not in PAPER_CARRY_COVERAGE_STATUSES:
+            raise PaperContractError("carry_coverage_status is unsupported")
+        if self.funding_coverage_status not in PAPER_CARRY_COVERAGE_STATUSES:
+            raise PaperContractError("funding_coverage_status is unsupported")
+        if self.borrow_coverage_status not in PAPER_CARRY_COVERAGE_STATUSES:
+            raise PaperContractError("borrow_coverage_status is unsupported")
+        for prefix in ("funding", "borrow"):
+            status = getattr(self, f"{prefix}_coverage_status")
+            start = getattr(self, f"{prefix}_coverage_start_at")
+            end = getattr(self, f"{prefix}_coverage_end_at")
+            if (start is None) != (end is None):
+                raise PaperContractError(
+                    f"{prefix} coverage timestamps must share presence"
+                )
+            if status == "NOT_APPLICABLE" and start is not None:
+                raise PaperContractError(
+                    f"N/A {prefix} coverage cannot carry a time window"
+                )
+            if status in {"COMPLETE", "PARTIAL"} and start is None:
+                raise PaperContractError(
+                    f"{prefix} {status.lower()} coverage requires a time window"
+                )
+            if start is not None:
+                normalized_start = _timestamp(
+                    start, field=f"{prefix}_coverage_start_at"
+                )
+                normalized_end = _timestamp(
+                    end, field=f"{prefix}_coverage_end_at"
+                )
+                if datetime.fromisoformat(
+                    normalized_end.replace("Z", "+00:00")
+                ) < datetime.fromisoformat(
+                    normalized_start.replace("Z", "+00:00")
+                ):
+                    raise PaperContractError(
+                        f"{prefix} coverage window must be forward"
+                    )
+                object.__setattr__(
+                    self, f"{prefix}_coverage_start_at", normalized_start
+                )
+                object.__setattr__(
+                    self, f"{prefix}_coverage_end_at", normalized_end
+                )
+        expected_carry = (
+            "NOT_APPLICABLE"
+            if self.funding_coverage_status == self.borrow_coverage_status == "NOT_APPLICABLE"
+            else "COMPLETE"
+            if self.funding_coverage_status in {"COMPLETE", "NOT_APPLICABLE"}
+            and self.borrow_coverage_status in {"COMPLETE", "NOT_APPLICABLE"}
+            else "PARTIAL"
+            if "PARTIAL" in {self.funding_coverage_status, self.borrow_coverage_status}
+            else "UNKNOWN"
+        )
+        if self.carry_coverage_status != expected_carry:
+            raise PaperContractError("carry_coverage_status must summarize component coverage")
         if len({position.symbol for position in self.positions}) != len(self.positions):
             raise PaperContractError("positions must have unique symbols")
         if sum((Decimal(position.margin_allocated) for position in self.positions), Decimal("0")) != Decimal(self.reserved_margin):
@@ -750,6 +1131,15 @@ class PaperAccountVersionV1:
             "collateral_deficit": self.collateral_deficit,
             "realized_pnl": self.realized_pnl,
             "fees_paid": self.fees_paid,
+            "funding_paid": self.funding_paid,
+            "borrow_paid": self.borrow_paid,
+            "carry_coverage_status": self.carry_coverage_status,
+            "funding_coverage_status": self.funding_coverage_status,
+            "borrow_coverage_status": self.borrow_coverage_status,
+            "funding_coverage_start_at": self.funding_coverage_start_at,
+            "funding_coverage_end_at": self.funding_coverage_end_at,
+            "borrow_coverage_start_at": self.borrow_coverage_start_at,
+            "borrow_coverage_end_at": self.borrow_coverage_end_at,
             "positions": [position.to_dict() for position in self.positions],
             "orders": [order.to_dict() for order in self.orders],
             "applied_command_ids": list(self.applied_command_ids),

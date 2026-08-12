@@ -19,7 +19,7 @@ V3.3.0 未提交冻结包，不能作为新理论恢复点
 | 项目 | 定义 |
 |---|---|
 | 用户目的 | 快速形成市场判断、产生前瞻样本、观察结果、用真实表现迭代理论 |
-| 系统结果 | 单一、可替换、低耦合的数据与纸面交易主链；本轮完成离线预封存数据、注意力和账本基础 |
+| 系统结果 | 单一、可替换、低耦合的数据与纸面交易主链；本轮完成离线预封存数据、注意力、账本、估值和成本归因基础 |
 | 核心功能 | 多资产数据快照、单资产 Agent、注意力请求、纸面账户/订单/成交、五工件、outcome、review、日志展示 |
 | 增强功能 | OI、funding、盘口、成交、宏观、新闻、情绪、链上与跨资产数据 |
 | 延后功能 | 共享资本分配、testnet、真实账户、live、盈利优化 |
@@ -27,9 +27,9 @@ V3.3.0 未提交冻结包，不能作为新理论恢复点
 
 成功指标：
 
-- HYPE/SNDK 两个逻辑 Agent不串上下文、仓位或请求，初期各用隔离虚拟子账户。
+- HYPE/SNDK 两个逻辑 Agent 不串上下文或请求；只有各自 instrument profile 准入后才能建立隔离虚拟子账户。
 - 同一 attention request 只派发一次；原 Agent优先恢复，换代有连续 capsule。
-- 纸面账户、订单、成交、止盈止损和已实现 P&L 可以从不可变日志重建并对账；未实现 P&L/净值尚未建模。
+- 纸面账户、订单、成交、止盈止损、已实现/未实现 P&L、MARK 净值、有效杠杆和观测点回撤可以从不可变日志与 admitted 市场事实重建；成本覆盖或风险参数不足的结果保持 `UNKNOWN`。
 - 一个 cycle 仍只有五类市场业务工件；运行、账户和 UI 对象不成为市场决策 owner。
 - 可选数据缺失为 typed UNKNOWN，不阻断核心价格链，也不冒充已获取。
 - 市场、交易、仓位、执行、注意力和 runtime 故障分别评价。
@@ -348,11 +348,11 @@ Ticker、1h/4h/1d、OI、funding、order book 和 recent trades 都是可选 mod
 6. `DONE`：V3.3.1 最终实现摘要 `26897fca0f621e258f8a55c4d8cb05eedcf3e5e03c0a5c3597932719574a184c`；三类 Worker 耐久派发、hard-stop admission、request-only Decision expiry、CLOSED 只读身份、Worker 原文与封存正文一致性、以及 `role/path/SHA` 结果引用绑定已通过直接合同和唯一离线核心 E2E。测试不代表市场有效或真实数据覆盖。
 7. `BLOCKED_BY_APPROVAL`：旧路线删除需独立备份、逐文件哈希、外部 Python 调用方确认、Git/all-refs 恢复点和用户对精确集合的授权。
 
-### 阶段三：V3.3.2 纸面工作台与结果驱动迭代（设计完成，未实现）
+### 阶段三：V3.3.2 纸面工作台与结果驱动迭代（离线基础已实现）
 
-1. 用户先审查 candidate.3 理论与本文 §14 系统设计；本轮不启动市场或纸面运行。
-2. 批准后用新 identity 实现 HYPE/SNDK 独立 Agent、attention ledger、隔离虚拟子账户、订单接口和工作台。
-3. 先以无市场 fixtures 验证恢复、去重和账务，再单独申请公开实时纸面实验授权。
+1. `DONE`：candidate.3 理论保持冻结，V3.3.2 identity 与独立 worktree 已建立；未启动市场或前向纸面运行。
+2. `DONE/PARTIAL`：双逻辑 Agent、attention ledger、订单接口、HYPE raw-bound 隔离账户、估值/成本投影与工作台已实现；SNDK 只有身份图，未准入时不创建账户。
+3. `DONE`：deterministic fixtures 已验证恢复、去重、账务、MARK 估值与 UNKNOWN 门；公开实时纸面实验仍需单独授权。
 4. 前瞻运行分别评价市场、动作、仓位、执行、注意力和 runtime；一次只按失败 owner 修订一个维度。
 5. 共享资本、更多资产、testnet/live 均为后续独立决定。
 
@@ -734,10 +734,10 @@ CORE_4 的单个 cycle 只有同时满足 4/4 admitted、零 PIT 违规、raw �
 | HYPE 数据 | sealed raw 经产品身份、closed bar、PIT、freshness、单位、claim ceiling 与 typed UNKNOWN 后进入 `AssetDataSlice/InputSnapshot`；没有网络回退 |
 | SNDK 数据 | 正股 SNDK、Backed SNDKx、Kraken SNDKx/USD 与 OKX SNDK-USDT-SWAP 分离；未证明的映射保持 `NOT_ADMITTED` |
 | Attention | 每逻辑 Agent 独立 hash-chain/CAS 请求流，支持 supersede、expire、prepared dispatch、ACK、generation+1 与恢复 capsule；不含市场 selector |
-| Paper | 隔离子账户、七类命令、版本/幂等、保守 fill、成本状态、仓位/保证金与重放；命令必须绑定当前 Agent 代际/封存决策，行情必须由 admitted slice 派生；仅模拟事实，不接外部订单 |
-| Workbench | Agent、账户、订单/成交与组合从账本重建；HYPE 数据覆盖从同一主 raw store 重放；五工件进入同一只读时间线，不另建事实 owner |
+| Paper | 隔离子账户、七类命令、版本/幂等、保守 fill、成本状态、仓位/保证金与重放；命令必须绑定当前 Agent 代际/封存决策，行情与合约乘数必须由 admitted slice 派生；仅模拟事实，不接外部订单 |
+| Workbench | Agent、账户、订单/成交、MARK 估值、成本归因与组合从账本/主 raw 重建；五工件进入同一只读时间线，不另建事实 owner |
 
-这些是离线工程证据，不证明真实连续数据、Agent 交易判断、仓位政策效果、成本后收益或长期无人值守。
+这些是离线工程证据，不证明真实连续数据、Agent 交易判断、仓位政策效果、真实成交成本、成本后收益或长期无人值守。
 
 ### 14.2 四类 owner
 
@@ -769,7 +769,7 @@ flowchart TB
     HA --> PT["Paper Trading Port"]
     SA --> PT
     PT --> HL["HYPE 虚拟子账户"]
-    PT --> SL["SNDK 虚拟子账户"]
+    PT --> SL["SNDK 虚拟子账户<br/>仅 profile admitted 后"]
     HL --> PV["只读组合视图"]
     SL --> PV
 
@@ -780,7 +780,7 @@ flowchart TB
     PV --> UI
 ```
 
-不建设通用 Agent 平台、插件 SDK 或市场事件总线。初期采用一个监控 Goal、两个逻辑交易 Agent、两个虚拟子账户和一个只读组合视图。
+不建设通用 Agent 平台、插件 SDK 或市场事件总线。目标采用一个监控 Goal、两个逻辑交易 Agent、按准入资产建立的隔离虚拟子账户和一个只读组合视图；当前只有 HYPE 满足开户门。
 
 ### 14.4 单资产 Agent 与共享信息
 
@@ -798,7 +798,7 @@ flowchart TB
 初期资本采用“隔离实验、组合观察”：
 
 - 每个资产有独立虚拟现金、保证金、风险预算、仓位和订单；
-- 组合视图当前只汇总现金、占用、可用额、已实现损益、费用与标的；未实现损益、净值、回撤、净/总敞口和共同风险在估值合同落地前保持 `UNKNOWN`，且不干预交易；
+- 组合视图可在各账户存在同一时点 admitted MARK 时汇总未实现损益、净值、总敞口和有效杠杆；MARK 不同步、carry 覆盖不全或组合权益曲线不足时，对应净值/回撤保持 `UNKNOWN`，且不干预交易；
 - 这样可把资产分析/交易能力与组合资本分配能力分开评价；
 - 多 Agent竞争同一资本是后续独立实验，届时才设计最小组合门；不能让监控 Agent顺手成为组合经理。
 
@@ -921,11 +921,20 @@ Goal 是持续目标容器，不等于精确定时器。当前最小探针依赖
 - MARKET 使用下一可观察报价/成交与冻结成本模型；数据不足则 UNRESOLVED，不伪造 fill；
 - LIMIT 需要可证明的穿越/成交条件；仅同一粗粒度 K 线触达时标 TOUCH_ONLY 或 UNRESOLVED_PATH；
 - TP/SL 按已冻结规则机械观察；同一 bar 同时触及且无细路径时使用预注册保守规则或 UNRESOLVED；
-- spread、impact、funding、borrow 和费用分别记录模型版本与适用范围；
+- spread、impact 与 fee 使用订单冻结的模型版本与适用期；有来源的 funding 记录 rate/MARK 的 raw SHA、有效时点和覆盖窗口，borrow 当前按账户模式保持 `NOT_APPLICABLE/UNKNOWN`；
 - fill、partial fill、reject、cancel、expire 和 unresolved 都进入不可变历史；
 - Agent无需每次重算余额、平均成本、已实现/未实现损益和剩余风险。
 
-这只用于纸面行为和理论实验，不等于真实撮合、真实流动性、可成交性或成本后盈利证据。
+估值与成本采用以下可重放边界：
+
+- LINEAR_PERP 的未实现损益为 `(mark-entry) × signed_quantity × contract_multiplier`，净值为现金加未实现损益；CASH_SPOT 净值为现金加标记库存；
+- contract multiplier 由 admitted instrument raw 绑定；未执行 tick/lot/minimum 约束的 fill 只标 `PAPER_MODELED_ARITHMETIC`；
+- spread 与 impact 已体现在买 ask/卖 bid 后的纸面成交价，仅做归因，绝不再次扣现金；fee 和有来源的 funding/borrow 各扣一次；
+- funding 必须绑定有效时点仓位、已实现 rate、对应时点 MARK 与来源 SHA；当前单条历史记录只证明一个 `PARTIAL` 点，不能声称连续完整。只有逐条验证全部应结算事件后才能闭合覆盖窗口；窗口不连续或未延伸到估值时点时，完整成本后净值为 `UNKNOWN`。LINEAR_PERP funding 缺证据时只能为 `UNKNOWN`、不能伪装成 `NOT_APPLICABLE`；当前 LINEAR_PERP borrow 与全额 CASH_SPOT carry 为 `NOT_APPLICABLE`；
+- 回撤从初始净值、耐久账户版本与明确 MARK 点重放，只称“观测点最大回撤下界”；多账户只有同步权益曲线才计算组合回撤；
+- 清算缓冲只在带独立参数集 ID 的显式维护保证金率、扣减和清算费预留齐备时给出模型值；产品乘数仍必须 raw-bound，风险参数只标 `MODELED_EXPLICIT_PARAMETERS`；否则 `UNKNOWN`，不推导交易所强平价。
+
+这只用于纸面行为和理论实验，不等于真实撮合、真实流动性、venue 可成交性、真实成本或成本后盈利证据。
 
 ### 14.9 展示与日志
 
@@ -933,10 +942,10 @@ Goal 是持续目标容器，不等于精确定时器。当前最小探针依赖
 
 1. 市场数据与覆盖：当前值、时钟、来源、延迟、UNKNOWN；
 2. Agent 状态：逻辑身份、generation、最近决定、注意力 mode、下次复核；
-3. 纸面账户与仓位：余额、保证金、数量、均价、已实现 P&L；未实现 P&L、净值与清算缓冲当前明确 `UNKNOWN`；
+3. 纸面账户与仓位：余额、保证金、数量、均价、已实现/未实现 P&L、MARK 净值、有效杠杆、观测点回撤、carry 覆盖与模型清算缓冲；缺少必要事实时逐项 `UNKNOWN`；
 4. 订单与成交：open/history、触发、部分成交、取消和 unresolved；
 5. 假说/路径/动作时间线：原文引用、状态转换和 Outcome；
-6. 组合只读视图：两个子账户的现金、占用、可用额、已实现 P&L 与费用；总净值、回撤、敞口和共同风险未建模时明确 `UNKNOWN`。
+6. 组合只读视图：两个子账户的现金、占用、可用额、已实现/未实现 P&L、费用、同步净值、总敞口与有效杠杆；不同步或无组合权益曲线时总净值/回撤明确 `UNKNOWN`。
 
 日志分别记录市场 raw/slice、Agent 原文、AttentionRequest/Receipt/Dispatch、paper command/order/fill/account、系统故障与 Review。UI 只是投影，账本和冻结原文才是事实 owner。
 
@@ -974,7 +983,7 @@ Goal 是持续目标容器，不等于精确定时器。当前最小探针依赖
 用户已选择在不影响 R4 的独立 branch/worktree 中开发。当前顺序与结果为：
 
 1. candidate.3 原字节保持冻结，并建立 V3.3.2 implementation/run identity；
-2. HYPE data profile、SNDK 身份图、双逻辑 Agent、隔离虚拟子账户、请求账本、纸面订单与只读工作台已实现；
+2. HYPE data profile、SNDK 身份图、双逻辑 Agent、HYPE 隔离虚拟子账户、请求账本、纸面订单与只读工作台已实现；SNDK 账户门因 profile 未准入而失败关闭；
 3. deterministic fixtures 用于验证请求去重、恢复、账户版本、行情游标、订单状态、保守成交和账本重放；
 4. 当前停在离线验收，不自动进入公开数据前向 paper；
 5. 后续多次实战暴露不足时，一次只改一个 owner：数据真实性/账务优先，其次 runtime/attention，再是 fill/成本、动作/仓位，最后才是市场理论；
@@ -984,12 +993,12 @@ Goal 是持续目标容器，不等于精确定时器。当前最小探针依赖
 
 | 验收项 | 状态 |
 |---|---|
-| 两资产 Agent、请求与账户不串线 | 离线 fixture 已覆盖；只有已准入 HYPE 可产生绑定 paper 命令，SNDK 失败关闭 |
+| 两资产 Agent 与请求不串线、账户按准入隔离 | 离线 fixture 已覆盖；只有已准入 HYPE 可开户并产生绑定 paper 命令，SNDK 开户和命令失败关闭 |
 | 同一请求幂等、过期、supersede、prepared/ACK/recovery | 本地耐久合同已覆盖；真实外部 transport 与完全 idle 唤醒未证明 |
 | 进程重启后从日志恢复 | attention、paper 与工作台重放已覆盖；应用退出后的自动再激活仍为 `NEEDS_EXTERNAL_REACTIVATION` |
-| 余额、仓位、订单、成交和成本对账 | 离线账本覆盖；真实 fill/funding/borrow 仍为 UNKNOWN |
+| 余额、仓位、订单、成交和成本对账 | 离线账本覆盖；MARK 未实现 P&L/净值/杠杆、账户版本回撤、显式参数清算缓冲与 fee/spread/impact/carry 归因可重放；真实 fill/funding/borrow 效果仍为 UNKNOWN |
 | 数据与决定 PIT | HYPE sealed HTTP profile 覆盖；SNDK 与连续流未准入 |
-| 工作台从持久事实重建 | attention/paper 投影从账本重放；HYPE 数据覆盖从同一 sealed raw store 重放；五工件从 CycleRepository 重放；SNDK 数据页仍为空且明确未准入 |
+| 工作台从持久事实重建 | attention/paper/估值/成本投影从账本重放；HYPE 数据与合约乘数从同一 sealed raw store 重放；五工件从 CycleRepository 重放；SNDK 数据页仍为空且明确未准入 |
 | 监控层不改写 Agent 决策 | 合同拒绝 monitor 注入市场/仓位字段 |
 | 市场、仓位、注意力效果 | `NOT_EVALUATED`，必须由后续前瞻 paper 样本独立评价 |
 

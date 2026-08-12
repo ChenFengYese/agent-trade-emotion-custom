@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from typing import Any, Mapping, Sequence
 
@@ -10,6 +11,7 @@ from ...domain.contracts.canonical import canonical_decimal
 from ...domain.market_cycle.data import AssetDataSliceV1
 from ...domain.market_cycle.paper import PaperAccountVersionV1, PaperLedgerRecordV1
 from .attention import AttentionProjection
+from .paper_valuation import PaperValuationProjectionV1
 
 
 def _plain(value: Any) -> Any:
@@ -65,6 +67,15 @@ class PaperAccountViewV1:
     available_balance: str
     realized_pnl: str
     fees_paid: str
+    funding_paid: str
+    borrow_paid: str
+    funding_coverage_status: str
+    borrow_coverage_status: str
+    carry_coverage_status: str
+    funding_coverage_end_at: str | None
+    borrow_coverage_end_at: str | None
+    valuation: Mapping[str, Any]
+    cost_effect: Mapping[str, Any]
     positions: tuple[Mapping[str, Any], ...]
 
     def to_dict(self) -> dict[str, Any]:
@@ -84,6 +95,47 @@ class OrdersAndFillsViewV1:
 
 
 @dataclass(frozen=True, slots=True)
+class PaperCostEffectViewV1:
+    """Read-only explanation of how recorded cost fields affect paper cash.
+
+    Spread and impact are already embedded in each fill's execution price, so
+    they are reported for attribution and are never deducted a second time.
+    Fees and sourced carry are the only explicit cash-cost totals here.
+    """
+
+    account_id: str
+    fill_count: int
+    fee_cash_cost: str
+    funding_cash_cost: str
+    borrow_cash_cost: str
+    known_cash_cost_total: str
+    complete_cash_cost: str | None
+    known_realized_pnl_after_cash_costs: str
+    complete_realized_pnl_after_cash_costs: str | None
+    spread_embedded_in_fill_price: str
+    impact_embedded_in_fill_price: str
+    spread_cash_deduction: str
+    impact_cash_deduction: str
+    timing_cost: str | None
+    timing_cost_status: str
+    paper_execution_statuses: tuple[str, ...]
+    venue_feasibility_status: str
+    embedded_execution_cost_treatment: str
+    fee_treatment: str
+    carry_treatment: str
+    funding_coverage_status: str
+    borrow_coverage_status: str
+    carry_coverage_status: str
+    funding_coverage_end_at: str | None
+    borrow_coverage_end_at: str | None
+    coverage_status: str
+    actual_execution_effect_status: str = "UNKNOWN_NOT_EVALUATED"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {field: getattr(self, field) for field in self.__dataclass_fields__}
+
+
+@dataclass(frozen=True, slots=True)
 class FactTimelineViewV1:
     items: tuple[Mapping[str, Any], ...]
 
@@ -99,6 +151,25 @@ class PortfolioAggregateViewV1:
     total_available_balance: str
     total_realized_pnl: str
     total_fees_paid: str
+    total_funding_paid: str
+    total_borrow_paid: str
+    total_known_cash_cost: str
+    total_complete_cash_cost: str | None
+    total_complete_realized_pnl_after_cash_costs: str | None
+    total_unrealized_pnl: str | None
+    total_equity_before_unknown_costs: str | None
+    total_complete_equity: str | None
+    total_gross_exposure: str | None
+    effective_leverage: str | None
+    valuation_observed_at: str | None
+    valuation_status: str
+    peak_equity: str | None
+    current_drawdown: str | None
+    observed_max_drawdown: str | None
+    drawdown_status: str
+    drawdown_unit: str
+    cost_effect_status: str
+    actual_execution_effect_status: str
     symbols: tuple[str, ...]
     shared_risk_status: str = "UNKNOWN_NOT_MODELED"
 
@@ -171,7 +242,11 @@ def project_agent_state(projection: AttentionProjection) -> AgentStateViewV1:
     )
 
 
-def project_paper_account(account: PaperAccountVersionV1) -> PaperAccountViewV1:
+def project_paper_account(
+    account: PaperAccountVersionV1,
+    valuation: PaperValuationProjectionV1 | None = None,
+    cost_effect: PaperCostEffectViewV1 | None = None,
+) -> PaperAccountViewV1:
     return PaperAccountViewV1(
         account_id=account.account_id,
         symbol=account.permitted_symbol,
@@ -181,7 +256,128 @@ def project_paper_account(account: PaperAccountVersionV1) -> PaperAccountViewV1:
         available_balance=account.available_balance,
         realized_pnl=account.realized_pnl,
         fees_paid=account.fees_paid,
+        funding_paid=account.funding_paid,
+        borrow_paid=account.borrow_paid,
+        funding_coverage_status=account.funding_coverage_status,
+        borrow_coverage_status=account.borrow_coverage_status,
+        carry_coverage_status=account.carry_coverage_status,
+        funding_coverage_end_at=account.funding_coverage_end_at,
+        borrow_coverage_end_at=account.borrow_coverage_end_at,
+        valuation=(
+            {
+                "status": "UNKNOWN_NO_MARK",
+                "actual_cost_effect_status": "UNKNOWN_NOT_EVALUATED",
+            }
+            if valuation is None
+            else valuation.to_dict()
+        ),
+        cost_effect=(
+            {
+                "coverage_status": "UNKNOWN_NO_LEDGER_PROJECTION",
+                "actual_execution_effect_status": "UNKNOWN_NOT_EVALUATED",
+            }
+            if cost_effect is None
+            else cost_effect.to_dict()
+        ),
         positions=tuple(position.to_dict() for position in account.positions),
+    )
+
+
+def project_paper_cost_effect(
+    account: PaperAccountVersionV1,
+    records: Sequence[PaperLedgerRecordV1],
+) -> PaperCostEffectViewV1:
+    fills = tuple(
+        record.payload["fill"]
+        for record in records
+        if record.event_type == "FILL_RECORDED"
+    )
+
+    def fill_total(field: str) -> Decimal:
+        values: list[Decimal] = []
+        for fill in fills:
+            if not isinstance(fill, Mapping) or not isinstance(fill.get(field), str):
+                raise ValueError(f"paper fill {field} is unavailable")
+            values.append(Decimal(fill[field]))
+        return sum(values, Decimal("0"))
+
+    fee = fill_total("fee")
+    if fee != Decimal(account.fees_paid):
+        raise ValueError("paper fee facts do not reconcile with account")
+    funding = Decimal(account.funding_paid)
+    borrow = Decimal(account.borrow_paid)
+    known_cash_cost = fee + funding + borrow
+    known_result = Decimal(account.realized_pnl) - known_cash_cost
+    def component_complete(prefix: str) -> bool:
+        status = getattr(account, f"{prefix}_coverage_status")
+        if status == "NOT_APPLICABLE":
+            return True
+        end_at = getattr(account, f"{prefix}_coverage_end_at")
+        return (
+            status == "COMPLETE"
+            and end_at is not None
+            and datetime.fromisoformat(end_at.replace("Z", "+00:00"))
+            >= datetime.fromisoformat(account.last_fact_at.replace("Z", "+00:00"))
+        )
+
+    carry_complete = all(
+        component_complete(prefix) for prefix in ("funding", "borrow")
+    )
+    timing_statuses = {
+        str(fill.get("timing_cost_status"))
+        for fill in fills
+        if isinstance(fill, Mapping)
+    }
+    if not fills:
+        timing_cost = "0"
+        timing_status = "NOT_APPLICABLE_NO_FILLS"
+    elif timing_statuses == {"MODELED"}:
+        timing_cost = canonical_decimal(
+            sum((Decimal(fill["timing_cost"]) for fill in fills), Decimal("0"))
+        )
+        timing_status = "MODELED"
+    else:
+        timing_cost = None
+        timing_status = "UNKNOWN_INCOMPLETE_ARRIVAL_BENCHMARK"
+    return PaperCostEffectViewV1(
+        account_id=account.account_id,
+        fill_count=len(fills),
+        fee_cash_cost=canonical_decimal(fee),
+        funding_cash_cost=canonical_decimal(funding),
+        borrow_cash_cost=canonical_decimal(borrow),
+        known_cash_cost_total=canonical_decimal(known_cash_cost),
+        complete_cash_cost=(
+            canonical_decimal(known_cash_cost) if carry_complete else None
+        ),
+        known_realized_pnl_after_cash_costs=canonical_decimal(known_result),
+        complete_realized_pnl_after_cash_costs=(
+            canonical_decimal(known_result) if carry_complete else None
+        ),
+        spread_embedded_in_fill_price=canonical_decimal(fill_total("spread_cost")),
+        impact_embedded_in_fill_price=canonical_decimal(fill_total("impact_cost")),
+        spread_cash_deduction="0",
+        impact_cash_deduction="0",
+        timing_cost=timing_cost,
+        timing_cost_status=timing_status,
+        paper_execution_statuses=tuple(
+            sorted({str(fill.get("execution_status")) for fill in fills})
+        ),
+        venue_feasibility_status="UNKNOWN_TICK_LOT_MINIMUM_NOT_ENFORCED",
+        embedded_execution_cost_treatment=(
+            "INFORMATIONAL_ALREADY_IN_EXECUTION_PRICE_NO_SECOND_DEDUCTION"
+        ),
+        fee_treatment="DEDUCTED_FROM_CASH_ON_FILL",
+        carry_treatment="DEDUCTED_FROM_CASH_ONLY_WHEN_SOURCED",
+        funding_coverage_status=account.funding_coverage_status,
+        borrow_coverage_status=account.borrow_coverage_status,
+        carry_coverage_status=account.carry_coverage_status,
+        funding_coverage_end_at=account.funding_coverage_end_at,
+        borrow_coverage_end_at=account.borrow_coverage_end_at,
+        coverage_status=(
+            "COMPLETE_RECORDED_CASH_COSTS"
+            if carry_complete
+            else "INCOMPLETE_UNKNOWN_CARRY_COSTS"
+        ),
     )
 
 
@@ -272,12 +468,112 @@ def project_fact_timeline(
 
 def project_portfolio(
     accounts: Sequence[PaperAccountVersionV1],
+    valuations: Sequence[PaperValuationProjectionV1 | None] = (),
+    cost_effects: Sequence[PaperCostEffectViewV1] = (),
 ) -> PortfolioAggregateViewV1:
     def total(field: str) -> str:
         return canonical_decimal(
             sum((Decimal(getattr(account, field)) for account in accounts), Decimal("0"))
         )
 
+    supplied = tuple(valuations) if valuations else tuple(None for _ in accounts)
+    if len(supplied) != len(accounts):
+        raise ValueError("portfolio valuations must align with accounts")
+    supplied_costs = tuple(cost_effects)
+    if supplied_costs and len(supplied_costs) != len(accounts):
+        raise ValueError("portfolio cost effects must align with accounts")
+    all_valued = bool(accounts) and all(
+        item is not None
+        and item.unrealized_pnl is not None
+        and item.equity_before_unknown_costs is not None
+        and item.gross_exposure is not None
+        and item.observed_at is not None
+        for item in supplied
+    )
+    known = tuple(item for item in supplied if item is not None)
+    observed_times = {
+        item.observed_at for item in known if item.observed_at is not None
+    }
+    synchronized = all_valued and len(observed_times) == 1
+    all_costs = synchronized and all(
+        item.complete_equity is not None for item in known
+    )
+    costs_complete = bool(accounts) and len(supplied_costs) == len(accounts) and all(
+        item.complete_cash_cost is not None for item in supplied_costs
+    )
+    total_unrealized = (
+        canonical_decimal(sum((Decimal(item.unrealized_pnl) for item in known), Decimal("0")))
+        if synchronized
+        else None
+    )
+    total_equity_before = (
+        canonical_decimal(
+            sum((Decimal(item.equity_before_unknown_costs) for item in known), Decimal("0"))
+        )
+        if synchronized
+        else None
+    )
+    total_complete_equity = (
+        canonical_decimal(sum((Decimal(item.complete_equity) for item in known), Decimal("0")))
+        if all_costs
+        else None
+    )
+    total_gross = (
+        canonical_decimal(sum((Decimal(item.gross_exposure) for item in known), Decimal("0")))
+        if synchronized
+        else None
+    )
+    portfolio_leverage = (
+        canonical_decimal(Decimal(total_gross) / Decimal(total_equity_before))
+        if synchronized and Decimal(total_equity_before) > 0
+        else None
+    )
+    total_known_cash_cost = canonical_decimal(
+        sum(
+            (Decimal(item.known_cash_cost_total) for item in supplied_costs),
+            Decimal("0"),
+        )
+    )
+    total_complete_cash_cost = (
+        total_known_cash_cost if costs_complete else None
+    )
+    total_complete_realized_after_costs = (
+        canonical_decimal(
+            sum(
+                (
+                    Decimal(item.complete_realized_pnl_after_cash_costs)
+                    for item in supplied_costs
+                ),
+                Decimal("0"),
+            )
+        )
+        if costs_complete
+        else None
+    )
+    if not accounts:
+        valuation_status = "UNKNOWN_NO_ACCOUNTS"
+    elif not all_valued:
+        valuation_status = "UNKNOWN_INCOMPLETE_MARKS"
+    elif not synchronized:
+        valuation_status = "UNKNOWN_UNSYNCHRONIZED_MARKS"
+    else:
+        valuation_status = "VALUED_SYNCHRONIZED"
+
+    if len(accounts) == 1 and synchronized:
+        valuation = known[0]
+        portfolio_peak = valuation.peak_equity
+        portfolio_current_drawdown = valuation.current_drawdown
+        portfolio_max_drawdown = valuation.observed_max_drawdown
+        portfolio_drawdown_status = valuation.drawdown_status
+    elif len(accounts) > 1 and not synchronized:
+        portfolio_peak = portfolio_current_drawdown = portfolio_max_drawdown = None
+        portfolio_drawdown_status = "UNKNOWN_UNSYNCHRONIZED_MARKS"
+    elif len(accounts) > 1:
+        portfolio_peak = portfolio_current_drawdown = portfolio_max_drawdown = None
+        portfolio_drawdown_status = "UNKNOWN_SYNCHRONIZED_EQUITY_CURVE_REQUIRED"
+    else:
+        portfolio_peak = portfolio_current_drawdown = portfolio_max_drawdown = None
+        portfolio_drawdown_status = "UNKNOWN_NO_KNOWN_VALUATION_POINT"
     return PortfolioAggregateViewV1(
         account_count=len(accounts),
         total_cash_balance=total("cash_balance"),
@@ -287,5 +583,30 @@ def project_portfolio(
         ),
         total_realized_pnl=total("realized_pnl"),
         total_fees_paid=total("fees_paid"),
+        total_funding_paid=total("funding_paid"),
+        total_borrow_paid=total("borrow_paid"),
+        total_known_cash_cost=total_known_cash_cost,
+        total_complete_cash_cost=total_complete_cash_cost,
+        total_complete_realized_pnl_after_cash_costs=(
+            total_complete_realized_after_costs
+        ),
+        total_unrealized_pnl=total_unrealized,
+        total_equity_before_unknown_costs=total_equity_before,
+        total_complete_equity=total_complete_equity,
+        total_gross_exposure=total_gross,
+        effective_leverage=portfolio_leverage,
+        valuation_observed_at=(next(iter(observed_times)) if synchronized else None),
+        valuation_status=valuation_status,
+        peak_equity=portfolio_peak,
+        current_drawdown=portfolio_current_drawdown,
+        observed_max_drawdown=portfolio_max_drawdown,
+        drawdown_status=portfolio_drawdown_status,
+        drawdown_unit="FRACTION",
+        cost_effect_status=(
+            "COMPLETE_RECORDED_CASH_COSTS"
+            if costs_complete
+            else "INCOMPLETE_UNKNOWN_COST"
+        ),
+        actual_execution_effect_status="UNKNOWN_NOT_EVALUATED",
         symbols=tuple(sorted(account.permitted_symbol for account in accounts)),
     )

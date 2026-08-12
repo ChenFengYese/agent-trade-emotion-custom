@@ -118,7 +118,7 @@ def _instrument_body(
                     "ctType": "linear",
                     "ctValCcy": "HYPE",
                     "settleCcy": settle_currency,
-                    "ctVal": "1",
+                    "ctVal": "0.1",
                     "ctMult": "1",
                     "lotSz": "1",
                     "minSz": "1",

@@ -11,6 +11,7 @@ from trade_system.theory_paper_v2.application.market_cycle.paper import (
     PaperTradingService,
 )
 from trade_system.theory_paper_v2.domain.market_cycle.paper import (
+    CarryAccrualV1,
     InstrumentSpecV1,
     OrderTruthV1,
     PaperCommandV1,
@@ -47,6 +48,47 @@ class _MarketEvidence:
     def verifies_market_slice(self, market: PaperMarketSliceV1) -> bool:
         return market.source_sha256 in self.sources
 
+    def verifies_instrument_spec(
+        self,
+        spec: InstrumentSpecV1,
+        *,
+        available_by: str,
+    ) -> bool:
+        del available_by
+        return (
+            spec.parameter_status == "OBSERVED_RAW_BOUND"
+            and spec.parameter_source_sha256 in self.sources
+        )
+
+
+class _CarryEvidence:
+    def __init__(self) -> None:
+        self.allowed = {ONE_SHA}
+
+    def verifies_carry_accrual(self, accrual: CarryAccrualV1) -> bool:
+        return (
+            accrual.rate_source_sha256 in self.allowed
+            and accrual.price_source_sha256 in self.allowed
+        )
+
+
+def _instrument_spec(
+    *,
+    instrument_spec_id: str = "hype-test-contract-v1",
+    multiplier: str = "1",
+    source_sha256: str = ZERO_SHA,
+) -> InstrumentSpecV1:
+    return InstrumentSpecV1(
+        instrument_spec_id=instrument_spec_id,
+        symbol="HYPE-USDT-SWAP",
+        account_mode="LINEAR_PERP",
+        quote_currency="USDT",
+        contract_multiplier=multiplier,
+        quantity_basis="CONTRACTS",
+        parameter_status="OBSERVED_RAW_BOUND",
+        parameter_source_sha256=source_sha256,
+    )
+
 
 class V332PaperLedgerTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -69,6 +111,7 @@ class V332PaperLedgerTests(unittest.TestCase):
             cost_models=(self.model,),
             decision_authority=self.authority,
             market_evidence=self.market_evidence,
+            carry_evidence=_CarryEvidence(),
         )
         self.service.open_account(
             account_id="hype-paper",
@@ -79,6 +122,7 @@ class V332PaperLedgerTests(unittest.TestCase):
             max_leverage="5",
             initial_balance="10000",
             opened_at="2026-08-12T12:00:00+00:00",
+            instrument_spec=_instrument_spec(),
         )
 
     def tearDown(self) -> None:
@@ -173,7 +217,9 @@ class V332PaperLedgerTests(unittest.TestCase):
         self.assertEqual(restarted.to_dict(), filled.to_dict())
         fill_payload = self.ledger.load_records("hype-paper")[-1].payload["fill"]
         self.assertEqual(fill_payload["funding_cost_status"], "UNKNOWN")
-        self.assertEqual(fill_payload["borrow_cost_status"], "UNKNOWN")
+        self.assertIsNone(fill_payload["funding_cost"])
+        self.assertEqual(fill_payload["borrow_cost_status"], "NOT_APPLICABLE")
+        self.assertIsNone(fill_payload["borrow_cost"])
 
     def test_version_and_agent_account_isolation_fail_closed(self) -> None:
         with self.assertRaisesRegex(PaperTradingError, "PAPER_ACCOUNT_VERSION_CONFLICT"):
@@ -450,6 +496,9 @@ class V332PaperLedgerTests(unittest.TestCase):
             max_leverage="5",
             initial_balance="1.1",
             opened_at="2026-08-12T12:00:00+00:00",
+            instrument_spec=_instrument_spec(
+                instrument_spec_id="hype-loss-contract-v1"
+            ),
         )
         def command(command_id: str, version: int, kind: str, side: str, when: str) -> PaperCommandV1:
             return PaperCommandV1(
@@ -633,6 +682,404 @@ class V332PaperLedgerTests(unittest.TestCase):
                     funding_status=status,
                     borrow_status="UNKNOWN",
                 )
+        with self.assertRaises(PaperContractError):
+            PaperCostModelV1(
+                model_id="impossible-impact",
+                maker_fee_bps="1",
+                taker_fee_bps="2",
+                market_impact_bps="10000",
+            )
+
+    def test_linear_perp_account_requires_verified_raw_bound_instrument_spec(self) -> None:
+        records_before = self.ledger.load_records("missing-spec-paper")
+        with self.assertRaisesRegex(
+            PaperTradingError, "PAPER_LINEAR_PERP_INSTRUMENT_SPEC_REQUIRED"
+        ):
+            self.service.open_account(
+                account_id="missing-spec-paper",
+                account_mode="LINEAR_PERP",
+                owner_logical_agent_id="hype-trader",
+                base_currency="USDT",
+                permitted_symbol="HYPE-USDT-SWAP",
+                max_leverage="5",
+                initial_balance="1000",
+                opened_at="2026-08-12T12:00:00+00:00",
+            )
+        with self.assertRaisesRegex(
+            PaperTradingError,
+            "PAPER_LINEAR_PERP_INSTRUMENT_SPEC_RAW_BOUND_REQUIRED",
+        ):
+            self.service.open_account(
+                account_id="modeled-spec-paper",
+                account_mode="LINEAR_PERP",
+                owner_logical_agent_id="hype-trader",
+                base_currency="USDT",
+                permitted_symbol="HYPE-USDT-SWAP",
+                max_leverage="5",
+                initial_balance="1000",
+                opened_at="2026-08-12T12:00:00+00:00",
+                instrument_spec=InstrumentSpecV1(
+                    instrument_spec_id="unverified-contract-v1",
+                    symbol="HYPE-USDT-SWAP",
+                    account_mode="LINEAR_PERP",
+                    quote_currency="USDT",
+                    contract_multiplier="1",
+                    quantity_basis="CONTRACTS",
+                ),
+            )
+        self.assertEqual(records_before, ())
+        self.assertEqual(self.ledger.load_records("missing-spec-paper"), ())
+        self.assertEqual(self.ledger.load_records("modeled-spec-paper"), ())
+
+    def test_sourced_funding_is_effective_time_bound_idempotent_and_completes_carry(self) -> None:
+        state = self.service.submit(self._command(command_id="funding-position", version=1))
+        state = self.service.observe(
+            account_id="hype-paper",
+            expected_account_version=state.version,
+            market=self._quote(
+                observed_at="2026-08-12T12:01:01+00:00", bid="99.9", ask="100"
+            ),
+        )
+        cash_before = Decimal(state.cash_balance)
+        accrual = CarryAccrualV1(
+            accrual_id="funding-20260812-1202",
+            account_id="hype-paper",
+            symbol="HYPE-USDT-SWAP",
+            kind="FUNDING",
+            status="OBSERVED",
+            amount="0.2",
+            rate="0.001",
+            reference_price="100",
+            position_quantity="2",
+            effective_at="2026-08-12T12:02:00+00:00",
+            available_at="2026-08-12T12:02:01+00:00",
+            rate_source_sha256=ONE_SHA,
+            price_source_sha256=ONE_SHA,
+            reason="settled funding bound to explicit rate and reference mark",
+            coverage_status="COMPLETE",
+            coverage_start_at="2026-08-12T04:00:00+00:00",
+            coverage_end_at="2026-08-12T12:02:00+00:00",
+        )
+        funded = self.service.accrue_carry(
+            account_id="hype-paper",
+            expected_account_version=state.version,
+            accrual=accrual,
+        )
+        self.assertEqual(Decimal(funded.cash_balance), cash_before - Decimal("0.2"))
+        self.assertEqual(funded.funding_paid, "0.2")
+        self.assertEqual(funded.funding_coverage_status, "COMPLETE")
+        self.assertEqual(funded.borrow_coverage_status, "NOT_APPLICABLE")
+        self.assertEqual(funded.carry_coverage_status, "COMPLETE")
+        duplicate = self.service.accrue_carry(
+            account_id="hype-paper",
+            expected_account_version=state.version,
+            accrual=accrual,
+        )
+        self.assertEqual(duplicate.to_dict(), funded.to_dict())
+
+    def test_positive_funding_rate_credits_the_bound_short_position(self) -> None:
+        state = self.service.submit(
+            self._command(
+                command_id="funding-short-position",
+                version=1,
+                side="SELL",
+            )
+        )
+        state = self.service.observe(
+            account_id="hype-paper",
+            expected_account_version=state.version,
+            market=self._quote(
+                observed_at="2026-08-12T12:01:01+00:00",
+                bid="100",
+                ask="100.1",
+            ),
+        )
+        self.assertEqual(state.positions[0].quantity, "-2")
+        cash_before = Decimal(state.cash_balance)
+        funded = self.service.accrue_carry(
+            account_id="hype-paper",
+            expected_account_version=state.version,
+            accrual=CarryAccrualV1(
+                accrual_id="funding-short-20260812-1202",
+                account_id="hype-paper",
+                symbol="HYPE-USDT-SWAP",
+                kind="FUNDING",
+                status="OBSERVED",
+                amount="-0.2",
+                rate="0.001",
+                reference_price="100",
+                position_quantity="-2",
+                effective_at="2026-08-12T12:02:00+00:00",
+                available_at="2026-08-12T12:02:01+00:00",
+                rate_source_sha256=ONE_SHA,
+                price_source_sha256=ONE_SHA,
+                reason="positive funding credits the exact short position snapshot",
+                coverage_status="COMPLETE",
+                coverage_start_at="2026-08-12T04:00:00+00:00",
+                coverage_end_at="2026-08-12T12:02:00+00:00",
+            ),
+        )
+
+        self.assertEqual(Decimal(funded.cash_balance), cash_before + Decimal("0.2"))
+        self.assertEqual(funded.funding_paid, "-0.2")
+        self.assertEqual(funded.carry_coverage_status, "COMPLETE")
+
+    def test_same_funding_economic_event_with_new_id_is_not_deducted_twice(self) -> None:
+        state = self.service.submit(
+            self._command(command_id="funding-idempotent-position", version=1)
+        )
+        state = self.service.observe(
+            account_id="hype-paper",
+            expected_account_version=state.version,
+            market=self._quote(
+                observed_at="2026-08-12T12:01:01+00:00", bid="99.9", ask="100"
+            ),
+        )
+        accrual = CarryAccrualV1(
+            accrual_id="funding-economic-event-a",
+            account_id="hype-paper",
+            symbol="HYPE-USDT-SWAP",
+            kind="FUNDING",
+            status="OBSERVED",
+            amount="0.2",
+            rate="0.001",
+            reference_price="100",
+            position_quantity="2",
+            effective_at="2026-08-12T12:02:00+00:00",
+            available_at="2026-08-12T12:02:01+00:00",
+            rate_source_sha256=ONE_SHA,
+            price_source_sha256=ONE_SHA,
+            reason="first delivery of one economic settlement",
+            coverage_status="COMPLETE",
+            coverage_start_at="2026-08-12T04:00:00+00:00",
+            coverage_end_at="2026-08-12T12:02:00+00:00",
+        )
+        first = self.service.accrue_carry(
+            account_id="hype-paper",
+            expected_account_version=state.version,
+            accrual=accrual,
+        )
+        duplicate = self.service.accrue_carry(
+            account_id="hype-paper",
+            expected_account_version=first.version,
+            accrual=CarryAccrualV1(
+                **{
+                    **accrual.to_dict(),
+                    "accrual_id": "funding-economic-event-b",
+                    "reason": "same settlement delivered under another request id",
+                }
+            ),
+        )
+
+        self.assertEqual(duplicate.to_dict(), first.to_dict())
+        self.assertEqual(duplicate.funding_paid, "0.2")
+        self.assertEqual(
+            len(
+                [
+                    item
+                    for item in self.ledger.load_records("hype-paper")
+                    if item.event_type == "CARRY_ACCRUED"
+                ]
+            ),
+            1,
+        )
+        with self.assertRaisesRegex(
+            PaperTradingError, "PAPER_CARRY_ECONOMIC_EVENT_CONFLICT"
+        ):
+            self.service.accrue_carry(
+                account_id="hype-paper",
+                expected_account_version=first.version,
+                accrual=CarryAccrualV1(
+                    **{
+                        **accrual.to_dict(),
+                        "accrual_id": "funding-economic-event-conflict",
+                        "amount": "0.4",
+                    }
+                ),
+            )
+        replay_duplicate = CarryAccrualV1(
+            **{
+                **accrual.to_dict(),
+                "accrual_id": "funding-economic-event-ledger-tamper",
+            }
+        )
+        self.ledger.append_many(
+            account_id="hype-paper",
+            expected_revision=first.version,
+            events=(
+                {
+                    "event_id": replay_duplicate.accrual_id,
+                    "event_type": "CARRY_ACCRUED",
+                    "occurred_at": replay_duplicate.available_at,
+                    "payload": {
+                        "accrual": replay_duplicate.to_dict(),
+                        "cash_balance": str(
+                            Decimal(first.cash_balance) - Decimal("0.2")
+                        ),
+                        "funding_paid": "0.4",
+                        "borrow_paid": first.borrow_paid,
+                    },
+                },
+            ),
+        )
+        with self.assertRaisesRegex(
+            PaperTradingError,
+            "PAPER_CARRY_ECONOMIC_EVENT_DUPLICATE_IN_LEDGER",
+        ):
+            self.service.load_account("hype-paper")
+
+    def test_unknown_funding_stays_null_and_cannot_change_cash(self) -> None:
+        state = self.service.load_account("hype-paper")
+        accrual = CarryAccrualV1(
+            accrual_id="funding-unknown-window",
+            account_id="hype-paper",
+            symbol="HYPE-USDT-SWAP",
+            kind="FUNDING",
+            status="UNKNOWN",
+            amount=None,
+            rate=None,
+            reference_price=None,
+            position_quantity="0",
+            effective_at="2026-08-12T12:01:00+00:00",
+            available_at="2026-08-12T12:01:01+00:00",
+            rate_source_sha256=None,
+            price_source_sha256=None,
+            reason="funding interval has no complete source binding",
+            coverage_status="UNKNOWN",
+            coverage_start_at="2026-08-12T04:00:00+00:00",
+            coverage_end_at="2026-08-12T12:01:00+00:00",
+        )
+        updated = self.service.accrue_carry(
+            account_id="hype-paper",
+            expected_account_version=state.version,
+            accrual=accrual,
+        )
+        self.assertEqual(updated.cash_balance, state.cash_balance)
+        self.assertEqual(updated.funding_paid, "0")
+        event = self.ledger.load_records("hype-paper")[-1]
+        self.assertIsNone(event.payload["accrual"]["amount"])
+
+    def test_carry_contract_rejects_inconsistent_na_and_out_of_window_effective_time(self) -> None:
+        common = {
+            "accrual_id": "funding-invalid-contract",
+            "account_id": "hype-paper",
+            "symbol": "HYPE-USDT-SWAP",
+            "kind": "FUNDING",
+            "status": "OBSERVED",
+            "amount": "0.2",
+            "rate": "0.001",
+            "reference_price": "100",
+            "position_quantity": "2",
+            "effective_at": "2026-08-12T12:02:00+00:00",
+            "available_at": "2026-08-12T12:02:01+00:00",
+            "rate_source_sha256": ONE_SHA,
+            "price_source_sha256": ONE_SHA,
+            "reason": "invalid carry contract fixture",
+            "coverage_start_at": "2026-08-12T12:02:00+00:00",
+            "coverage_end_at": "2026-08-12T12:02:00+00:00",
+        }
+        with self.assertRaisesRegex(
+            PaperContractError,
+            "status and coverage_status must agree on NOT_APPLICABLE",
+        ):
+            CarryAccrualV1(**common, coverage_status="NOT_APPLICABLE")
+
+        with self.assertRaisesRegex(
+            PaperContractError,
+            "coverage window must contain effective_at",
+        ):
+            CarryAccrualV1(
+                **{
+                    **common,
+                    "coverage_status": "COMPLETE",
+                    "coverage_start_at": "2026-08-12T12:02:01+00:00",
+                    "coverage_end_at": "2026-08-12T12:03:00+00:00",
+                }
+            )
+
+    def test_linear_perp_funding_cannot_be_marked_not_applicable_or_replayed(self) -> None:
+        state = self.service.load_account("hype-paper")
+        accrual = CarryAccrualV1(
+            accrual_id="funding-invalid-not-applicable",
+            account_id="hype-paper",
+            symbol="HYPE-USDT-SWAP",
+            kind="FUNDING",
+            status="NOT_APPLICABLE",
+            amount=None,
+            rate=None,
+            reference_price=None,
+            position_quantity="0",
+            effective_at="2026-08-12T12:01:00+00:00",
+            available_at="2026-08-12T12:01:01+00:00",
+            rate_source_sha256=None,
+            price_source_sha256=None,
+            reason="perpetual funding may be unknown but is not inapplicable",
+            coverage_status="NOT_APPLICABLE",
+            coverage_start_at="2026-08-12T12:01:00+00:00",
+            coverage_end_at="2026-08-12T12:01:00+00:00",
+        )
+        with self.assertRaisesRegex(
+            PaperTradingError,
+            "PAPER_PERP_FUNDING_CANNOT_BE_NOT_APPLICABLE",
+        ):
+            self.service.accrue_carry(
+                account_id="hype-paper",
+                expected_account_version=state.version,
+                accrual=accrual,
+            )
+        self.assertEqual(self.service.load_account("hype-paper").version, state.version)
+
+        self.ledger.append_many(
+            account_id="hype-paper",
+            expected_revision=state.version,
+            events=(
+                {
+                    "event_id": accrual.accrual_id,
+                    "event_type": "CARRY_ACCRUED",
+                    "occurred_at": accrual.available_at,
+                    "payload": {"accrual": accrual.to_dict()},
+                },
+            ),
+        )
+        with self.assertRaisesRegex(
+            PaperTradingError,
+            "PAPER_PERP_FUNDING_CANNOT_BE_NOT_APPLICABLE",
+        ):
+            self.service.load_account("hype-paper")
+
+    def test_complete_carry_window_with_initial_gap_fails_before_ledger_append(self) -> None:
+        state = self.service.load_account("hype-paper")
+        gap = CarryAccrualV1(
+            accrual_id="funding-gap-window",
+            account_id="hype-paper",
+            symbol="HYPE-USDT-SWAP",
+            kind="FUNDING",
+            status="OBSERVED",
+            amount="0",
+            rate="0.001",
+            reference_price="100",
+            position_quantity="0",
+            effective_at="2026-08-12T12:01:00+00:00",
+            available_at="2026-08-12T12:01:01+00:00",
+            rate_source_sha256=ONE_SHA,
+            price_source_sha256=ONE_SHA,
+            reason="source window starts after the paper account",
+            coverage_status="COMPLETE",
+            coverage_start_at="2026-08-12T12:00:30+00:00",
+            coverage_end_at="2026-08-12T12:01:01+00:00",
+        )
+
+        with self.assertRaisesRegex(
+            PaperTradingError, "PAPER_CARRY_COVERAGE_INITIAL_GAP"
+        ):
+            self.service.accrue_carry(
+                account_id="hype-paper",
+                expected_account_version=state.version,
+                accrual=gap,
+            )
+        self.assertEqual(
+            self.service.load_account("hype-paper").version, state.version
+        )
 
     def test_replay_rejects_order_identity_that_conflicts_with_account(self) -> None:
         wrong = OrderTruthV1(
@@ -677,6 +1124,8 @@ class V332PaperLedgerTests(unittest.TestCase):
             quote_currency="USDT",
             contract_multiplier="0.1",
             quantity_basis="CONTRACTS",
+            parameter_status="OBSERVED_RAW_BOUND",
+            parameter_source_sha256=ONE_SHA,
         )
         self.service.open_account(
             account_id="contract-paper",

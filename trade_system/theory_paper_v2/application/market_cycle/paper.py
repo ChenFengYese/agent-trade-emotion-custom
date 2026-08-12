@@ -9,6 +9,7 @@ from typing import Any, Mapping, Protocol, Sequence
 
 from ...domain.contracts.canonical import canonical_decimal, canonical_digest
 from ...domain.market_cycle.paper import (
+    CarryAccrualV1,
     FillEventV1,
     InstrumentSpecV1,
     OrderTruthV1,
@@ -51,6 +52,19 @@ class PaperMarketEvidencePort(Protocol):
 
     def verifies_market_slice(self, market: PaperMarketSliceV1) -> bool: ...
 
+    def verifies_instrument_spec(
+        self,
+        instrument_spec: InstrumentSpecV1,
+        *,
+        available_by: str,
+    ) -> bool: ...
+
+
+class PaperCarryEvidencePort(Protocol):
+    """Read-only proof for a sourced funding or borrow accrual."""
+
+    def verifies_carry_accrual(self, accrual: CarryAccrualV1) -> bool: ...
+
 
 def _d(value: Decimal) -> str:
     return canonical_decimal(value)
@@ -62,6 +76,65 @@ def _dt(value: str) -> datetime:
 
 def _event_id(prefix: str, value: Mapping[str, Any]) -> str:
     return f"{prefix}-{canonical_digest(value)[:32]}"
+
+
+def _initial_carry_coverage(account_mode: str) -> tuple[str, str, str]:
+    if account_mode == "LINEAR_PERP":
+        return "UNKNOWN", "NOT_APPLICABLE", "UNKNOWN"
+    if account_mode == "CASH_SPOT":
+        return "NOT_APPLICABLE", "NOT_APPLICABLE", "NOT_APPLICABLE"
+    raise PaperTradingError("PAPER_ACCOUNT_MODE_INVALID")
+
+
+def _aggregate_carry_coverage(funding: str, borrow: str) -> str:
+    if funding == borrow == "NOT_APPLICABLE":
+        return "NOT_APPLICABLE"
+    if funding in {"COMPLETE", "NOT_APPLICABLE"} and borrow in {
+        "COMPLETE",
+        "NOT_APPLICABLE",
+    }:
+        return "COMPLETE"
+    if "PARTIAL" in {funding, borrow}:
+        return "PARTIAL"
+    return "UNKNOWN"
+
+
+def _advance_component_coverage(
+    *,
+    current_status: str,
+    current_start_at: str | None,
+    current_end_at: str | None,
+    accrual: CarryAccrualV1,
+    account_opened_at: str,
+) -> tuple[str, str | None, str | None]:
+    """Merge one explicitly bounded source window without hiding a gap."""
+
+    if accrual.coverage_status == "NOT_APPLICABLE":
+        return "NOT_APPLICABLE", None, None
+    start = accrual.coverage_start_at
+    end = accrual.coverage_end_at
+    if _dt(end) < _dt(accrual.effective_at):
+        raise PaperTradingError("PAPER_CARRY_COVERAGE_DOES_NOT_REACH_EFFECTIVE_TIME")
+    if accrual.coverage_status == "UNKNOWN":
+        return "UNKNOWN", start, end
+    if current_end_at is None:
+        if accrual.coverage_status == "COMPLETE" and _dt(start) > _dt(
+            account_opened_at
+        ):
+            raise PaperTradingError("PAPER_CARRY_COVERAGE_INITIAL_GAP")
+        return accrual.coverage_status, start, end
+    if _dt(end) < _dt(current_end_at):
+        raise PaperTradingError("PAPER_CARRY_COVERAGE_REGRESSION")
+    if accrual.coverage_status == "COMPLETE" and _dt(start) > _dt(current_end_at):
+        raise PaperTradingError("PAPER_CARRY_COVERAGE_GAP")
+    merged_start = min(_dt(current_start_at), _dt(start)).isoformat()
+    merged_end = max(_dt(current_end_at), _dt(end)).isoformat()
+    next_status = (
+        "COMPLETE"
+        if current_status == "COMPLETE" and accrual.coverage_status == "COMPLETE"
+        else "PARTIAL"
+    )
+    return next_status, merged_start, merged_end
 
 
 def _position_by_symbol(
@@ -108,6 +181,13 @@ def replay_paper_account(
     cash_balance = initial_balance
     realized_pnl = "0"
     fees_paid = "0"
+    funding_paid = "0"
+    borrow_paid = "0"
+    funding_coverage_status, borrow_coverage_status, carry_coverage_status = (
+        _initial_carry_coverage(account_mode)
+    )
+    funding_coverage_start_at = funding_coverage_end_at = None
+    borrow_coverage_start_at = borrow_coverage_end_at = None
     reserved_margin = "0"
     positions: dict[str, PaperPositionV1] = {}
     orders: dict[str, OrderTruthV1] = {}
@@ -116,6 +196,7 @@ def replay_paper_account(
     last_market_observed_at: str | None = None
     last_market_available_at: str | None = None
     last_market_source_sha256: str | None = None
+    sourced_carry_economic_keys: set[tuple[str, str, str, str]] = set()
 
     for record in records[1:]:
         if record.account_id != account_id:
@@ -143,9 +224,20 @@ def replay_paper_account(
             if command["command_id"] not in applied_commands:
                 applied_commands.append(command["command_id"])
         if record.event_type == "MARKET_OBSERVED":
-            observed_at = payload.get("observed_at")
-            available_at = payload.get("available_at")
-            source_sha256 = payload.get("source_sha256")
+            market_payload = payload.get("market")
+            if market_payload is not None:
+                if not isinstance(market_payload, Mapping):
+                    raise PaperTradingError("PAPER_MARKET_PAYLOAD_INVALID")
+                market_fact = PaperMarketSliceV1(**dict(market_payload))
+                observed_at = market_fact.observed_at
+                available_at = market_fact.available_at
+                source_sha256 = market_fact.source_sha256
+                if market_fact.symbol != permitted_symbol:
+                    raise PaperTradingError("PAPER_MARKET_SYMBOL_MISMATCH")
+            else:
+                observed_at = payload.get("observed_at")
+                available_at = payload.get("available_at")
+                source_sha256 = payload.get("source_sha256")
             if not all(isinstance(value, str) for value in (observed_at, available_at, source_sha256)):
                 raise PaperTradingError("PAPER_MARKET_CURSOR_INVALID")
             if payload.get("symbol") != permitted_symbol:
@@ -225,6 +317,90 @@ def replay_paper_account(
             realized_pnl = payload.get("account_realized_pnl")
             fees_paid = payload.get("fees_paid")
             reserved_margin = payload.get("reserved_margin")
+        if record.event_type == "CARRY_ACCRUED":
+            accrual_payload = payload.get("accrual")
+            if not isinstance(accrual_payload, Mapping):
+                raise PaperTradingError("PAPER_CARRY_EVENT_INVALID")
+            accrual = CarryAccrualV1(**dict(accrual_payload))
+            if accrual.account_id != account_id or accrual.symbol != permitted_symbol:
+                raise PaperTradingError("PAPER_CARRY_ACCOUNT_MISMATCH")
+            if record.occurred_at != accrual.available_at:
+                raise PaperTradingError("PAPER_CARRY_TIME_MISMATCH")
+            if accrual.status in {"MODELED", "OBSERVED"}:
+                economic_key = (
+                    accrual.account_id,
+                    accrual.symbol,
+                    accrual.kind,
+                    accrual.effective_at,
+                )
+                if economic_key in sourced_carry_economic_keys:
+                    raise PaperTradingError(
+                        "PAPER_CARRY_ECONOMIC_EVENT_DUPLICATE_IN_LEDGER"
+                    )
+                sourced_carry_economic_keys.add(economic_key)
+            if _dt(accrual.effective_at) < _dt(records[0].occurred_at):
+                raise PaperTradingError("PAPER_CARRY_PRECEDES_ACCOUNT")
+            if (
+                account_mode == "LINEAR_PERP"
+                and accrual.kind == "BORROW"
+                and accrual.status != "NOT_APPLICABLE"
+            ):
+                raise PaperTradingError("PAPER_PERP_BORROW_MUST_BE_NOT_APPLICABLE")
+            if (
+                account_mode == "LINEAR_PERP"
+                and accrual.kind == "FUNDING"
+                and accrual.status == "NOT_APPLICABLE"
+            ):
+                raise PaperTradingError("PAPER_PERP_FUNDING_CANNOT_BE_NOT_APPLICABLE")
+            if account_mode == "CASH_SPOT" and accrual.status != "NOT_APPLICABLE":
+                raise PaperTradingError("PAPER_CASH_SPOT_CARRY_MUST_BE_NOT_APPLICABLE")
+            amount = Decimal(accrual.amount) if accrual.amount is not None else Decimal("0")
+            if accrual.status in {"MODELED", "OBSERVED"}:
+                expected_cash = _d(Decimal(cash_balance) - amount)
+                if accrual.kind == "FUNDING":
+                    expected_funding = _d(Decimal(funding_paid) + amount)
+                    expected_borrow = borrow_paid
+                else:
+                    expected_funding = funding_paid
+                    expected_borrow = _d(Decimal(borrow_paid) + amount)
+                if (
+                    payload.get("cash_balance") != expected_cash
+                    or payload.get("funding_paid") != expected_funding
+                    or payload.get("borrow_paid") != expected_borrow
+                ):
+                    raise PaperTradingError("PAPER_CARRY_BALANCE_RECONCILIATION_FAILED")
+                cash_balance = expected_cash
+                funding_paid = expected_funding
+                borrow_paid = expected_borrow
+            elif any(key in payload for key in ("cash_balance", "funding_paid", "borrow_paid")):
+                raise PaperTradingError("PAPER_UNSOURCED_CARRY_CANNOT_CHANGE_BALANCE")
+            if accrual.kind == "FUNDING":
+                (
+                    funding_coverage_status,
+                    funding_coverage_start_at,
+                    funding_coverage_end_at,
+                ) = _advance_component_coverage(
+                    current_status=funding_coverage_status,
+                    current_start_at=funding_coverage_start_at,
+                    current_end_at=funding_coverage_end_at,
+                    accrual=accrual,
+                    account_opened_at=records[0].occurred_at,
+                )
+            else:
+                (
+                    borrow_coverage_status,
+                    borrow_coverage_start_at,
+                    borrow_coverage_end_at,
+                ) = _advance_component_coverage(
+                    current_status=borrow_coverage_status,
+                    current_start_at=borrow_coverage_start_at,
+                    current_end_at=borrow_coverage_end_at,
+                    accrual=accrual,
+                    account_opened_at=records[0].occurred_at,
+                )
+            carry_coverage_status = _aggregate_carry_coverage(
+                funding_coverage_status, borrow_coverage_status
+            )
 
     return PaperAccountVersionV1(
         account_id=account_id,
@@ -241,6 +417,15 @@ def replay_paper_account(
         reserved_margin=reserved_margin,
         realized_pnl=realized_pnl,
         fees_paid=fees_paid,
+        funding_paid=funding_paid,
+        borrow_paid=borrow_paid,
+        carry_coverage_status=carry_coverage_status,
+        funding_coverage_status=funding_coverage_status,
+        borrow_coverage_status=borrow_coverage_status,
+        funding_coverage_start_at=funding_coverage_start_at,
+        funding_coverage_end_at=funding_coverage_end_at,
+        borrow_coverage_start_at=borrow_coverage_start_at,
+        borrow_coverage_end_at=borrow_coverage_end_at,
         positions=tuple(sorted(positions.values(), key=lambda item: item.symbol)),
         orders=tuple(sorted(orders.values(), key=lambda item: item.order_id)),
         applied_command_ids=tuple(applied_commands),
@@ -262,10 +447,12 @@ class PaperTradingService:
         cost_models: Sequence[PaperCostModelV1],
         decision_authority: PaperDecisionAuthorityPort | None = None,
         market_evidence: PaperMarketEvidencePort | None = None,
+        carry_evidence: PaperCarryEvidencePort | None = None,
     ) -> None:
         self._ledger = ledger
         self._decision_authority = decision_authority
         self._market_evidence = market_evidence
+        self._carry_evidence = carry_evidence
         self._cost_models = {model.model_id: model for model in cost_models}
         if not self._cost_models:
             raise PaperTradingError("PAPER_COST_MODEL_REQUIRED")
@@ -288,6 +475,10 @@ class PaperTradingService:
     ) -> PaperAccountVersionV1:
         existing = self._ledger.load_records(account_id)
         if instrument_spec is None:
+            if account_mode == "LINEAR_PERP":
+                raise PaperTradingError(
+                    "PAPER_LINEAR_PERP_INSTRUMENT_SPEC_REQUIRED"
+                )
             instrument_spec = InstrumentSpecV1(
                 instrument_spec_id=f"{permitted_symbol.lower()}-base-unit-v1",
                 symbol=permitted_symbol,
@@ -296,6 +487,20 @@ class PaperTradingService:
                 contract_multiplier="1",
                 quantity_basis="BASE_UNITS",
             )
+        if (
+            account_mode == "LINEAR_PERP"
+            and instrument_spec.parameter_status != "OBSERVED_RAW_BOUND"
+        ):
+            raise PaperTradingError(
+                "PAPER_LINEAR_PERP_INSTRUMENT_SPEC_RAW_BOUND_REQUIRED"
+            )
+        if instrument_spec.parameter_status == "OBSERVED_RAW_BOUND":
+            verifier = getattr(self._market_evidence, "verifies_instrument_spec", None)
+            if verifier is None or not verifier(
+                instrument_spec,
+                available_by=opened_at,
+            ):
+                raise PaperTradingError("PAPER_INSTRUMENT_SPEC_EVIDENCE_UNVERIFIED")
         payload = {
             "account_mode": account_mode,
             "owner_logical_agent_id": owner_logical_agent_id,
@@ -308,6 +513,9 @@ class PaperTradingService:
         }
         # Validate the complete initial projection before any append.  This keeps
         # an invalid account request from leaving a durable partial fact.
+        funding_coverage, borrow_coverage, carry_coverage = _initial_carry_coverage(
+            account_mode
+        )
         PaperAccountVersionV1(
             account_id=account_id,
             version=1,
@@ -323,6 +531,15 @@ class PaperTradingService:
             reserved_margin="0",
             realized_pnl="0",
             fees_paid="0",
+            funding_paid="0",
+            borrow_paid="0",
+            carry_coverage_status=carry_coverage,
+            funding_coverage_status=funding_coverage,
+            borrow_coverage_status=borrow_coverage,
+            funding_coverage_start_at=None,
+            funding_coverage_end_at=None,
+            borrow_coverage_start_at=None,
+            borrow_coverage_end_at=None,
             positions=(),
             orders=(),
             applied_command_ids=(),
@@ -389,6 +606,11 @@ class PaperTradingService:
             raise PaperTradingError("PAPER_ACCOUNT_SYMBOL_MISMATCH")
         if command.cost_model_id not in self._cost_models:
             raise PaperTradingError("PAPER_COST_MODEL_UNKNOWN")
+        model = self._cost_models[command.cost_model_id]
+        if model.effective_from is not None and _dt(command.submitted_at) < _dt(model.effective_from):
+            raise PaperTradingError("PAPER_COST_MODEL_NOT_YET_EFFECTIVE")
+        if model.effective_to is not None and _dt(command.submitted_at) >= _dt(model.effective_to):
+            raise PaperTradingError("PAPER_COST_MODEL_EXPIRED")
 
         accepted = {
             "event_id": _event_id("command-accepted", command.to_dict()),
@@ -434,6 +656,7 @@ class PaperTradingService:
                 time_in_force=command.time_in_force,
                 expires_at=command.expires_at,
                 cost_model_id=command.cost_model_id,
+                cost_model_digest=model.model_digest,
                 state="REJECTED" if rejection_reason else "OPEN",
                 created_at=command.submitted_at,
                 updated_at=command.submitted_at,
@@ -453,6 +676,140 @@ class PaperTradingService:
         )
         return self.load_account(command.account_id)
 
+    def accrue_carry(
+        self,
+        *,
+        account_id: str,
+        expected_account_version: int,
+        accrual: CarryAccrualV1,
+    ) -> PaperAccountVersionV1:
+        """Append one explicit carry fact; never infer a missing funding interval."""
+
+        records = self._ledger.load_records(account_id)
+        state = replay_paper_account(records)
+        prior = next(
+            (record for record in records if record.event_id == accrual.accrual_id),
+            None,
+        )
+        if prior is not None:
+            prior_accrual = prior.payload.get("accrual")
+            if (
+                prior.event_type != "CARRY_ACCRUED"
+                or prior_accrual != accrual.to_dict()
+            ):
+                raise PaperTradingError("PAPER_CARRY_ID_CONFLICT")
+            return state
+        if accrual.status in {"MODELED", "OBSERVED"}:
+            economic_fields = (
+                "account_id",
+                "symbol",
+                "kind",
+                "effective_at",
+            )
+            current_document = accrual.to_dict()
+            current_economic_key = tuple(
+                current_document[field] for field in economic_fields
+            )
+            current_content = {
+                key: value
+                for key, value in current_document.items()
+                if key not in {"accrual_id", "reason"}
+            }
+            for record in records:
+                if record.event_type != "CARRY_ACCRUED":
+                    continue
+                prior_document = record.payload.get("accrual")
+                if not isinstance(prior_document, Mapping) or prior_document.get(
+                    "status"
+                ) not in {"MODELED", "OBSERVED"}:
+                    continue
+                prior_economic_key = tuple(
+                    prior_document.get(field) for field in economic_fields
+                )
+                if prior_economic_key != current_economic_key:
+                    continue
+                prior_content = {
+                    key: value
+                    for key, value in prior_document.items()
+                    if key not in {"accrual_id", "reason"}
+                }
+                if prior_content == current_content:
+                    return state
+                raise PaperTradingError("PAPER_CARRY_ECONOMIC_EVENT_CONFLICT")
+        if state.version != expected_account_version:
+            raise PaperTradingError("PAPER_ACCOUNT_VERSION_CONFLICT")
+        if accrual.account_id != account_id or accrual.symbol != state.permitted_symbol:
+            raise PaperTradingError("PAPER_CARRY_ACCOUNT_MISMATCH")
+        if _dt(accrual.available_at) < _dt(state.last_fact_at):
+            raise PaperTradingError("PAPER_CARRY_TIME_REGRESSION")
+        if state.account_mode == "LINEAR_PERP" and accrual.kind == "BORROW" and accrual.status != "NOT_APPLICABLE":
+            raise PaperTradingError("PAPER_PERP_BORROW_MUST_BE_NOT_APPLICABLE")
+        if (
+            state.account_mode == "LINEAR_PERP"
+            and accrual.kind == "FUNDING"
+            and accrual.status == "NOT_APPLICABLE"
+        ):
+            raise PaperTradingError("PAPER_PERP_FUNDING_CANNOT_BE_NOT_APPLICABLE")
+        if state.account_mode == "CASH_SPOT" and accrual.status != "NOT_APPLICABLE":
+            raise PaperTradingError("PAPER_CASH_SPOT_CARRY_MUST_BE_NOT_APPLICABLE")
+        prefix = accrual.kind.lower()
+        _advance_component_coverage(
+            current_status=getattr(state, f"{prefix}_coverage_status"),
+            current_start_at=getattr(state, f"{prefix}_coverage_start_at"),
+            current_end_at=getattr(state, f"{prefix}_coverage_end_at"),
+            accrual=accrual,
+            account_opened_at=records[0].occurred_at,
+        )
+        if accrual.status in {"MODELED", "OBSERVED"}:
+            if self._carry_evidence is None:
+                raise PaperTradingError("PAPER_CARRY_EVIDENCE_UNCONFIGURED")
+            if not self._carry_evidence.verifies_carry_accrual(accrual):
+                raise PaperTradingError("PAPER_CARRY_EVIDENCE_UNVERIFIED")
+        if accrual.status in {"MODELED", "OBSERVED"} and state.account_mode == "LINEAR_PERP":
+            effective_records = tuple(
+                record
+                for record in records
+                if _dt(record.occurred_at) <= _dt(accrual.effective_at)
+            )
+            if not effective_records:
+                raise PaperTradingError("PAPER_CARRY_EFFECTIVE_STATE_UNKNOWN")
+            effective_state = replay_paper_account(effective_records)
+            position = _position_by_symbol(
+                effective_state.positions, effective_state.permitted_symbol
+            )
+            if accrual.kind != "FUNDING" or Decimal(accrual.position_quantity) != Decimal(position.quantity):
+                raise PaperTradingError("PAPER_FUNDING_POSITION_SNAPSHOT_MISMATCH")
+            expected_amount = (
+                Decimal(accrual.position_quantity)
+                * Decimal(effective_state.instrument_spec.contract_multiplier)
+                * Decimal(accrual.reference_price)
+                * Decimal(accrual.rate)
+            )
+            if Decimal(accrual.amount) != expected_amount:
+                raise PaperTradingError("PAPER_FUNDING_AMOUNT_MISMATCH")
+        amount = Decimal(accrual.amount) if accrual.amount is not None else Decimal("0")
+        carry_payload: dict[str, Any] = {"accrual": accrual.to_dict()}
+        if accrual.status in {"MODELED", "OBSERVED"}:
+            carry_payload["cash_balance"] = _d(Decimal(state.cash_balance) - amount)
+            carry_payload["funding_paid"] = _d(
+                Decimal(state.funding_paid) + (amount if accrual.kind == "FUNDING" else Decimal("0"))
+            )
+            carry_payload["borrow_paid"] = _d(
+                Decimal(state.borrow_paid) + (amount if accrual.kind == "BORROW" else Decimal("0"))
+            )
+        event = {
+            "event_id": accrual.accrual_id,
+            "event_type": "CARRY_ACCRUED",
+            "occurred_at": accrual.available_at,
+            "payload": carry_payload,
+        }
+        self._ledger.append_many(
+            account_id=account_id,
+            expected_revision=state.version,
+            events=(event,),
+        )
+        return self.load_account(account_id)
+
     @staticmethod
     def _pretrade_rejection(
         state: PaperAccountVersionV1, command: PaperCommandV1
@@ -469,6 +826,13 @@ class PaperTradingService:
         if requested > abs(held):
             return "REDUCE_ONLY_QUANTITY_EXCEEDS_POSITION"
         return None
+
+    def _cost_model_effective_at(self, order: OrderTruthV1, when: str) -> bool:
+        model = self._cost_models[order.cost_model_id]
+        return not (
+            (model.effective_from is not None and _dt(when) < _dt(model.effective_from))
+            or (model.effective_to is not None and _dt(when) >= _dt(model.effective_to))
+        )
 
     def observe(
         self,
@@ -503,6 +867,7 @@ class PaperTradingService:
             "observed_at": market.observed_at,
             "available_at": market.available_at,
             "source_sha256": market.source_sha256,
+            "market": market.to_dict(),
         }
         events: list[Mapping[str, Any]] = [
             {
@@ -555,6 +920,16 @@ class PaperTradingService:
                     state="UNRESOLVED",
                     updated_at=market.available_at,
                     resolution_reason=runtime_reduce_reason,
+                )
+                events.append(self._order_fact("ORDER_UNRESOLVED", unresolved, market))
+                working = self._with_order(working, unresolved)
+                continue
+            if not self._cost_model_effective_at(order, market.observed_at):
+                unresolved = replace(
+                    order,
+                    state="UNRESOLVED",
+                    updated_at=market.available_at,
+                    resolution_reason="COST_MODEL_NOT_EFFECTIVE_AT_FILL",
                 )
                 events.append(self._order_fact("ORDER_UNRESOLVED", unresolved, market))
                 working = self._with_order(working, unresolved)
@@ -805,6 +1180,8 @@ class PaperTradingService:
         if available_quantity <= 0:
             raise PaperTradingError("PAPER_OBSERVED_LIQUIDITY_NONPOSITIVE")
         model = self._cost_models[order.cost_model_id]
+        if order.cost_model_digest != model.model_digest:
+            raise PaperTradingError("PAPER_COST_MODEL_DIGEST_MISMATCH")
         quantity = min(Decimal(order.remaining_quantity), available_quantity)
         if order.reduce_only:
             held = Decimal(_position_by_symbol(state.positions, order.symbol).quantity)
@@ -829,7 +1206,9 @@ class PaperTradingService:
         notional = execution_price * quantity * multiplier
         fee = notional * fee_rate
         spread_cost = Decimal("0")
+        execution_mid: Decimal | None = None
         if market.bid is not None and market.ask is not None and not maker:
+            execution_mid = (Decimal(market.ask) + Decimal(market.bid)) / Decimal("2")
             spread_cost = (
                 (Decimal(market.ask) - Decimal(market.bid))
                 * quantity
@@ -911,10 +1290,12 @@ class PaperTradingService:
             fee=_d(fee),
             spread_cost=_d(spread_cost),
             impact_cost=_d(impact_cost),
-            funding_cost="0",
-            funding_cost_status=model.funding_status,
-            borrow_cost="0",
-            borrow_cost_status=model.borrow_status,
+            funding_cost=None,
+            funding_cost_status=(
+                "UNKNOWN" if state.account_mode == "LINEAR_PERP" else "NOT_APPLICABLE"
+            ),
+            borrow_cost=None,
+            borrow_cost_status="NOT_APPLICABLE",
             realized_pnl=_d(fill_realized),
             observed_at=market.observed_at,
             source_sha256=market.source_sha256,
@@ -923,6 +1304,13 @@ class PaperTradingService:
             quantity_basis=state.instrument_spec.quantity_basis,
             contract_multiplier=state.instrument_spec.contract_multiplier,
             notional=_d(notional),
+            execution_status="PAPER_MODELED_ARITHMETIC",
+            cost_model_digest=model.model_digest,
+            execution_mid_price=None if execution_mid is None else _d(execution_mid),
+            touch_price=_d(base_price),
+            fee_status="MODELED",
+            spread_cost_status="MODELED",
+            impact_cost_status="MODELED",
         )
         positions = {item.symbol: item for item in state.positions}
         positions[position.symbol] = position
@@ -933,6 +1321,9 @@ class PaperTradingService:
             cash_balance=_d(cash),
             realized_pnl=_d(account_realized),
             fees_paid=_d(fees_paid),
+            funding_paid=state.funding_paid,
+            borrow_paid=state.borrow_paid,
+            carry_coverage_status=state.carry_coverage_status,
             reserved_margin=_d(reserved_margin),
             positions=tuple(sorted(positions.values(), key=lambda item: item.symbol)),
             orders=tuple(sorted(orders.values(), key=lambda item: item.order_id)),

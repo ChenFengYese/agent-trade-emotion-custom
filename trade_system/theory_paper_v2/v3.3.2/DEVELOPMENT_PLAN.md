@@ -30,7 +30,7 @@ V3.3.2 的最短可靠开发路线不是继续扩建本目录现有的外置采�
 1. HYPE 与 SNDK/SNDKx 使用经过来源发现、产品身份校验和 PIT 准入的数据 profile；
 2. 每个资产由独立逻辑交易 Agent 负责，市场解释、动作、仓位和注意力均不串线；
 3. 一个监控 Goal 只登记、批准、派发、恢复和汇总，不判断市场；
-4. 两个隔离纸面子账户拥有可对账的现金、保证金、仓位、订单、成交、费用和 P&L；
+4. 每个已准入资产可建立隔离纸面子账户并对账现金、保证金、仓位、订单、成交、费用和 P&L；未准入资产不得先造账户；
 5. 支持 `MARKET`、`LIMIT`、`STOP_LOSS`、`TAKE_PROFIT`、`REDUCE`、`LIMIT_REDUCE`、`CANCEL`；
 6. raw、数据切片、Agent 原文、注意力请求、纸面命令、订单、成交、账户版本、Outcome 和 Review 可沿时间线重建；
 7. 只读工作台清楚展示当前值、时钟、来源、覆盖、`UNKNOWN`、Agent 状态、仓位和交易历史；
@@ -55,7 +55,7 @@ V3.3.2 的最短可靠开发路线不是继续扩建本目录现有的外置采�
 | V3.3.2 外置数据原型 | 来源合同和诊断 CLI；WS provider-code、raw-only completeness 与过度 sequence claim 已纠正 | 仍非 primary runtime；持续 L2 sequence/checksum/gap 未实现 |
 | 数据覆盖 | HYPE sealed raw 已通过强身份、closed-bar、PIT、freshness、单位与 typed UNKNOWN 准入共享 `InputSnapshot` | 连续流和历史完整性未证明；SNDK 只有严格分离的产品图，没有 admitted 行情 profile |
 | Agent/runtime | 耐久 Agent registry/attention/request/dispatch/ACK/generation+1 与双资产隔离已实现 | 完全 idle 后外部再激活和长期 Goal 稳定性未证明 |
-| 交易/账户 | 七类 paper command、当前代际/封存决策与 admitted slice 的实际只读绑定、保守 fill、行情游标、账户版本、成本状态、仓位/保证金、重放和六类只读视图已实现 | 仅 HYPE 离线闭合，SNDK fail closed；未运行前向 paper；真实 fill/funding/borrow/清算、未实现 P&L/净值与效果均未评价 |
+| 交易/账户 | 七类 paper command、当前代际/封存决策与 admitted slice 的实际只读绑定、保守 fill、行情游标、账户版本、仓位/保证金、MARK 估值、成本归因、重放和六类只读视图已实现 | 仅 HYPE 离线闭合，SNDK fail closed；未运行前向 paper；真实 fill、impact、funding/borrow 成本、交易所清算与政策效果仍未评价 |
 
 已确认问题及当前处理：
 
@@ -260,18 +260,29 @@ trigger_state / created_at / updated_at / market_refs
 fill_id / paper_order_id / event_at / observed_at
 side / quantity / price
 fee / spread_component / impact_component
-funding_or_borrow_component / model_version
+cost_model_id / cost_model_digest / execution_status
 market_ref / confidence_state
+```
+
+`CarryAccrualV1` 独立于 fill：
+
+```text
+kind / status / amount / rate / reference_price / position_quantity
+effective_at / available_at / rate_source_sha256 / price_source_sha256
+coverage_status / coverage_start_at / coverage_end_at
 ```
 
 `PaperAccountVersionV1`：
 
 ```text
 subaccount_id / revision / cash / reserved_cash / margin
-positions / open_orders / realized_pnl / unrealized_pnl
-fees_and_funding / equity / drawdown
-last_ledger_event / reconciled_at
+positions / open_orders / realized_pnl / fee/funding/borrow totals
+funding/borrow coverage status and windows / instrument_spec
+last_ledger_event / last_fact_at / last_market_cursor
 ```
+
+`PaperValuationProjectionV1` 是只读派生视图，拥有显式 MARK 下的
+`unrealized_pnl / equity / gross_exposure / effective_leverage / observed_drawdown / liquidation_buffer`；它不写回账户账本。
 
 所有命令按 `command_id + expected_account_version` 幂等处理。余额、仓位、订单和成交只有 paper ledger 拥有；Agent 拥有目标敞口，二者必须通过 reconcile 明确比较，不能互相冒充。
 
@@ -316,7 +327,7 @@ HYPE 使用强产品身份，不接受裸 `HYPEUSDT` 作为权威 ID：
 
 实施时先从 provider instrument/meta endpoint 动态发现当前状态、tick、lot、quote/settle、funding interval 和可交易状态，再允许行情进入 profile。上市公告只证明历史，不替代当前发现。
 
-本轮已实际发现 OKX `HYPE-USDT` Spot 与 `HYPE-USDT-SWAP` 均为 live；持久 raw 竖切覆盖 SWAP 的 9 个代表性 HTTP 数据族。当前 catalog 只接受 `*-USDT-SWAP`，不能构造 Spot，且没有 ticker/current-funding source；这三项应按消费者需要补充，不因端点存在而全部默认进入 Agent 输入。
+本轮已实际发现 OKX `HYPE-USDT` Spot 与 `HYPE-USDT-SWAP` 均为 live；SWAP 元数据显示 `ctVal=0.1 HYPE`、`ctMult=1`、最小/步长 `1 contract`、价格步长 `0.001 USDT`，持久 raw 竖切覆盖 9 个代表性 HTTP 数据族。纸面合约乘数只能由 admitted instrument raw 推导，不能由调用方手填。当前 catalog 只接受 `*-USDT-SWAP`，不能构造 Spot，且没有 ticker/current-funding source；这三项应按消费者需要补充，不因端点存在而全部默认进入 Agent 输入。
 
 两份目标资产 15m raw 的最新一行均为 `confirm=0`。因此“请求 history-candles 成功”不等于“已取得闭合 K 线”，准入必须先按 cutoff 过滤 `confirm=1`，再独立标记未闭合 bar。OI 的 contract、coin 与 USD 字段也必须保留单位，不能直接相加或混称仓位人数。
 
@@ -426,12 +437,18 @@ roll/corporate-action adjustment
 unfilled opportunity cost
 ```
 
-- fee schedule、impact proxy 和 funding 规则带 `model_version` 与有效期；
-- 未校准 impact 不得称为真实 impact；
-- HYPE 永续按实际公开 funding 时间产生 paper funding；
+- fee schedule 与 impact proxy 带 `model_version`、digest 与有效期；订单冻结所用版本，重放不得换模。raw-observed funding 以 rate/MARK 来源 SHA、有效时点和覆盖窗口绑定，不虚构额外模型版本；
+- MARKET 买单以 admitted ask、卖单以 admitted bid 为 touch，再叠加方向不利的 impact proxy；spread 与 impact 已进入成交价，只做相对 mid 的归因，绝不再次扣现金；
+- fee 按纸面成交名义金额独立扣一次；tick/lot/minimum 约束尚未执行的成交只标 `PAPER_MODELED_ARITHMETIC`，不能称 venue 可成交；
+- HYPE 永续的 paper funding 必须绑定有效时点仓位、已实现 rate、同一时点 MARK 与来源 SHA；当前单条历史记录只准入一个 `PARTIAL` 点，不能证明连续覆盖。未来只有逐条验证并记账窗口内全部应结算事件后才可标 `COMPLETE`；缺任何一项时金额或完整成本后净值保持 `UNKNOWN`，不得写零或 `NOT_APPLICABLE`；
+- LINEAR_PERP 的 borrow 与全额 CASH_SPOT 的 funding/borrow 当前为 `NOT_APPLICABLE`；若以后支持保证金现货，必须先新增独立资产负债合同；
+- 未校准 impact、模型 fee 和 paper fill 均不得称为真实 impact、真实费率或真实成交；
 - SNDKx spot 的 funding 为 N/A，borrow/short availability 无账户时为 `UNKNOWN`；
 - reference touch、paper fill 和 actual fill 始终三分；
-- 账户每次转换后重算现金、占用、平均成本、已实现/未实现 P&L、费用、风险和净值，并从 append-only ledger 独立重放对账。
+- 账户每次转换后从 append-only ledger 重放现金、占用、平均成本、已实现 P&L 与 fee/funding/borrow；估值投影再以显式 MARK 计算未实现 P&L、净值、总敞口和有效杠杆；
+- 回撤只由初始净值、耐久账户版本和已观测 MARK 点计算，标为“观测点最大回撤下界”；缺同步权益曲线时组合回撤为 `UNKNOWN`；
+- 清算缓冲只有带独立参数集 ID 的显式维护保证金率、档位扣减和清算费预留齐备时才输出模型值；产品乘数仍必须 raw-bound，风险参数只标 `MODELED_EXPLICIT_PARAMETERS`；否则 `UNKNOWN`，且绝不冒充交易所强平价；
+- 工作台同时输出 `equity_before_unknown_costs` 与覆盖完整时的 `complete_equity`；真实执行成本效果继续为 `NOT_EVALUATED`。
 
 ## 8. Agent 连续运行与注意力 runtime
 
@@ -533,13 +550,13 @@ Mocks/fixtures：`FakeCatalog`、`FakeTransport`、`FixedClock`、`TempRawSink`�
 
 ### Phase 2：离线双 Agent、attention 与纸面账本（已实现待审查）
 
-当前结果：使用 deterministic fixtures 完成两个逻辑 Agent、隔离子账户、七类命令、注意力恢复、保守成交、行情游标和账本重放；paper service 的实际只读 adapter 从 Attention/AgentSession、CycleRepository 与 admitted AssetDataSlice 验证当前代际、封存决策和行情，缺失时失败关闭。HYPE 命令与成交已闭合，SNDK 因 profile 未准入而拒绝命令；系统仍不访问市场或外部订单。
+当前结果：使用 deterministic fixtures 完成两个逻辑 Agent、按已准入资产隔离的子账户、七类命令、注意力恢复、保守成交、行情游标和账本重放；paper service 的实际只读 adapter 从 Attention/AgentSession、CycleRepository 与 admitted AssetDataSlice 验证当前代际、封存决策、行情和合约乘数，缺失时失败关闭。HYPE 命令与成交已闭合，并可重放 MARK 未实现 P&L、净值、有效杠杆、观测点回撤、显式参数清算缓冲以及 fee/spread/impact/funding/borrow 归因；缺成本覆盖时完整净值保持 `UNKNOWN`。SNDK 因 profile 未准入而拒绝开户及命令；系统仍不访问市场或外部订单。
 
 实施顺序：
 
 1. 冻结 `AgentRegistryV1`、Attention 三合同、`PaperCommandV1`、`OrderTruthV1`、`FillEventV1`、`PaperAccountVersionV1`；
 2. 实现 append-only attention repository 与 dispatch CAS；
-3. 实现两个隔离 paper subaccount 与 ledger；
+3. 实现按 admitted instrument 建立的隔离 paper subaccount 与 ledger；
 4. 实现七种命令、机械 TP/SL、版本冲突和重放；
 5. 将同一 bar、无报价、流动性不足等情况映射为明确 unresolved；
 6. 用 scripted Agent 验证 monitor 不修改原文、仓位或时间；
@@ -551,16 +568,17 @@ Mocks：`FakeClock`、`FakeDispatcher`、`ScriptedAgentPort`、`FakeQuoteSlice`�
 最小测试：
 
 - request exactly-once、supersede、expire、ACK 和 generation+1 恢复；
-- HYPE/SNDK 上下文、账户、订单和 cursor 不串线；
+- HYPE/SNDK 上下文不串线；HYPE 账户/订单/cursor 可重放，SNDK 未准入时开户失败关闭；
 - command 幂等、account version conflict 和余额不足；
 - order 全状态、cancel/fill 竞争、reduce-only；
 - same-bar conflict、stale/no quote、partial/unresolved；
-- funding/fee/spread 记账、平均成本和 P&L；
+- funding/fee/spread/impact 记账、平均成本、MARK 估值、观测点回撤和清算缓冲 UNKNOWN 门；
+- 成交价已经包含 spread/impact，现金不得二次扣除；funding 覆盖断点、缺 MARK 或缺来源时不得伪造完整成本后净值；
 - 崩溃点重启重放后 ledger/account 一致；
 - monitor 改写 Agent 字段必须失败；
 - UI projection 不能写任何 owner 数据。
 
-验收：一个离线脚本可并发驱动两个逻辑 Agent，跨重启从日志完整重建请求、订单、成交、账户和 Agent 原文；所有外部订单通道不存在或失败关闭。
+验收：一个离线脚本可并发驱动两个逻辑 Agent，跨重启从日志完整重建请求、HYPE 订单/成交/账户和 Agent 原文；未准入 SNDK 不产生账户事实；所有外部订单通道不存在或失败关闭。
 
 回滚：关闭 attention/paper composition；保留 append-only 工件用于诊断；五工件与 raw core 不回滚。
 
@@ -660,7 +678,10 @@ V3.3.1 兼容策略：新合同使用 V3.3.2 identity 和 composition flag；旧
 | SNDK venue 产品 | `MULTIPLE_PRODUCTS_DISCOVERED` | OKX SNDK swap 与 Kraken SNDKx/USD 分离建模；Bybit SNDKUSDT Spot 当前未发现 |
 | SNDK 正股免费实时 BBO/逐笔/L2 | `UNAVAILABLE_UNDER_CURRENT_SCOPE` | 保持 UNKNOWN，不以网页/昨收替代 |
 | SNDKx 实时 tracking basis | `UNKNOWN` | Kraken行情、正股实时 reference、quote换算、multiplier 与时间未闭合不计算 |
-| 真实 spread/impact/fill/borrow/account fee | `UNKNOWN/NOT_AUTHORIZED` | paper 模型版本化，不冒充真实 |
+| 纸面 spread/impact/fee/carry 归因 | `IMPLEMENTED_REPLAYABLE` | spread/impact 已进入纸面成交价；fee/carry 各扣一次；覆盖不足保持 UNKNOWN |
+| 真实 spread/impact/fill/funding/borrow/account fee 效果 | `UNKNOWN/NOT_EVALUATED` | 尚无前向或账户成交样本；paper 模型不冒充真实 |
+| 未实现 P&L、净值、有效杠杆与回撤 | `IMPLEMENTED_FOR_EXPLICIT_MARK` | 缺 MARK、成本覆盖或同步权益曲线时相应结果为 UNKNOWN |
+| 清算缓冲 | `MODELED_WHEN_PARAMETERS_EXPLICIT` | 缺维护保证金率/扣减/清算费预留时 UNKNOWN；不输出交易所强平价 |
 | 主 `MarketDataPort/InputSnapshot` 接线 | `IMPLEMENTED_FOR_PRESEALED_HYPE` | runtime 不会自行采集下一轮 raw；外置原型不作为主路 |
 | 完全 idle 后自动唤醒 | `NOT_PROVEN` | 耐久记录并显示 external reactivation |
 | Agent 能否稳定找到最优路径 | `NOT_EVALUATED` | 只能由后续前瞻多维样本检验 |
