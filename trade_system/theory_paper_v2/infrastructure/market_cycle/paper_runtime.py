@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
+import hashlib
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -18,7 +19,10 @@ from ...application.market_cycle.paper import (
     PaperTradingService,
     replay_paper_account,
 )
-from ...domain.contracts.canonical import loads_json_strict
+from ...domain.contracts.canonical import (
+    CanonicalContractError,
+    loads_json_strict,
+)
 from ...domain.market_cycle.attention import AgentRegistry, AttentionRequest
 from ...domain.market_cycle.paper import (
     FundingSettlementModelV1,
@@ -27,6 +31,7 @@ from ...domain.market_cycle.paper import (
     PaperExecutionIntentV1,
 )
 from ...domain.market_cycle.theory import V332_THEORY_IDENTITY
+from ...v32_durable_json import write_once_json
 from ..market_data.okx_profiles import (
     HYPE_OKX_CONTRACT_IDENTITY,
     HYPE_OKX_DATA_PROFILE,
@@ -166,6 +171,7 @@ class V332HypePaperRuntime:
         self._setup_cycle_id = setup_cycle_id
         self._setup_slice = setup_slice
         self._ledger = FilePaperLedger(runtime.runtime_root / "paper")
+        self._attention_repository = attention_repository
         self._sessions = AgentSessionService(attention_repository)
         self._attention = AttentionService(attention_repository)
 
@@ -426,6 +432,14 @@ class V332HypePaperRuntime:
     ) -> AttentionRequest:
         """Persist the Agent's exact attention reference to one sealed decision."""
 
+        self._validate_decision_attention(decision_cycle_id, request)
+        return self._attention.submit_request(request, received_at=received_at)
+
+    def _validate_decision_attention(
+        self, decision_cycle_id: str, request: AttentionRequest
+    ) -> None:
+        """Validate one prospective attention fact without persisting it."""
+
         account = self._require_account()
         if not isinstance(request, AttentionRequest):
             raise V332PaperRuntimeError("V332_PAPER_ATTENTION_REQUEST_INVALID")
@@ -473,11 +487,8 @@ class V332HypePaperRuntime:
             or request.data_cursor != replay.data_slice.data_cursor
         ):
             raise V332PaperRuntimeError("V332_PAPER_DECISION_DATA_NOT_ADMITTED")
-        return self._attention.submit_request(
-            request, received_at=received_at
-        )
 
-    def issue_attention_decision_request(
+    def _issue_attention_decision_request(
         self,
         mailbox: LocalAttentionDecisionMailbox,
         *,
@@ -523,7 +534,7 @@ class V332HypePaperRuntime:
             valid_until=valid_until,
         )
 
-    def receive_and_bind_attention(
+    def _receive_and_bind_attention(
         self,
         mailbox: LocalAttentionDecisionMailbox,
         *,
@@ -570,7 +581,7 @@ class V332HypePaperRuntime:
             },
         )
 
-    def receive_and_submit_intent(
+    def _receive_and_submit_intent(
         self,
         mailbox: LocalPaperExecutionIntentMailbox,
         *,
@@ -614,7 +625,7 @@ class V332HypePaperRuntime:
             received_at=received.received_at,
         )
 
-    def issue_execution_intent_request(
+    def _issue_execution_intent_request(
         self,
         mailbox: LocalPaperExecutionIntentMailbox,
         *,
@@ -685,16 +696,45 @@ class V332HypePaperRuntime:
     ) -> Mapping[str, Any]:
         """Create and prepare the sole controller-authored post-plan task.
 
-        Both sidecar requests must already be create-once.  No caller can
-        supply a task path, identity, deadline, or write boundary.
+        The controller derives the common request ceiling from the sealed
+        plan and experiment policy, then creates both Agent-facing requests.
+        No supervisor caller can choose a deadline, action, account, path,
+        identity, or write boundary.
         """
 
         self._require_decision_worker_identity(decision_cycle_id)
         self._require_action_window(decision_cycle_id)
+        valid_until = self._paper_action_hard_stop(decision_cycle_id)
+        attention_mailbox = self._attention_mailbox()
+        intent_mailbox = self._intent_mailbox()
+        self._issue_attention_decision_request(
+            attention_mailbox,
+            decision_cycle_id=decision_cycle_id,
+            valid_until=valid_until,
+        )
+        self._issue_execution_intent_request(
+            intent_mailbox,
+            decision_cycle_id=decision_cycle_id,
+            valid_until=valid_until,
+        )
         prepared = self._runtime.service.controller_prepare_worker(
             decision_cycle_id, "paper-action-v1"
         )
         return prepared
+
+    def _attention_mailbox(self) -> LocalAttentionDecisionMailbox:
+        return LocalAttentionDecisionMailbox(
+            self._runtime.runtime_root / "cycles",
+            cycle_repository=self._runtime.repository,
+            attention=self._attention,
+            clock=self._runtime.controller_state.trusted_now,
+        )
+
+    def _intent_mailbox(self) -> LocalPaperExecutionIntentMailbox:
+        return LocalPaperExecutionIntentMailbox(
+            self._runtime.runtime_root / "cycles",
+            clock=self._runtime.controller_state.trusted_now,
+        )
 
     def _submit_received_intent(
         self,
@@ -791,6 +831,96 @@ class V332HypePaperRuntime:
             execution_intent,
             received_at=received_at,
         )
+
+    def _validate_received_intent(
+        self,
+        execution_intent: PaperExecutionIntentV1,
+        *,
+        received_at: str,
+    ) -> None:
+        """Prove policy, risk and authority before either owner is mutated."""
+
+        account = self._require_account()
+        if not isinstance(execution_intent, PaperExecutionIntentV1):
+            raise V332PaperRuntimeError("V332_PAPER_EXECUTION_INTENT_INVALID")
+        records = self._ledger.load_records(self.account_id)
+        command = execution_intent.command
+        commands = (
+            ()
+            if command is None
+            else (
+                execution_intent.bracket.commands
+                if execution_intent.bracket is not None
+                else (command,)
+            )
+        )
+        if (
+            execution_intent.account_id != self.account_id
+            or execution_intent.logical_agent_id != self.logical_agent_id
+            or execution_intent.agent_generation != self.agent_generation
+            or execution_intent.expected_account_version != account.version
+            or execution_intent.symbol != HYPE_OKX_INSTRUMENT_ID
+            or any(
+                item.cost_model_id != self._cost_model.model_id
+                for item in commands
+            )
+            or not records
+            or records[-1].record_sha256
+            != execution_intent.ledger_head_record_sha256
+        ):
+            raise V332PaperRuntimeError("V332_PAPER_EXECUTION_POLICY_MISMATCH")
+        if not (
+            _moment(
+                execution_intent.authored_at,
+                code="V332_PAPER_INTENT_TIME_INVALID",
+            )
+            <= _moment(received_at, code="V332_PAPER_RECEIPT_TIME_INVALID")
+            <= _moment(
+                execution_intent.valid_until,
+                code="V332_PAPER_INTENT_TIME_INVALID",
+            )
+        ):
+            raise V332PaperRuntimeError("V332_PAPER_EXECUTION_INTENT_EXPIRED")
+        risk = execution_intent.risk_budget
+        if (
+            _decimal(risk.get("maximum_loss"), code="V332_PAPER_RISK_INVALID")
+            > _decimal(
+                self._account_policy["max_decision_loss"],
+                code="V332_PAPER_POLICY_RISK_INVALID",
+            )
+            or _decimal(
+                risk.get("notional_cap"), code="V332_PAPER_RISK_INVALID"
+            )
+            > _decimal(
+                self._account_policy["max_position_notional"],
+                code="V332_PAPER_POLICY_RISK_INVALID",
+            )
+            or _decimal(
+                risk.get("max_observed_drawdown"),
+                code="V332_PAPER_RISK_INVALID",
+            )
+            > _decimal(
+                self._account_policy["max_observed_drawdown"],
+                code="V332_PAPER_POLICY_RISK_INVALID",
+            )
+        ):
+            raise V332PaperRuntimeError("V332_PAPER_RISK_POLICY_EXCEEDED")
+        self._require_recomputed_target_risk(account, execution_intent)
+
+        authority = self._authority(execution_intent.decision_cycle_id)
+        # Attention has not been persisted yet. Validate authority against the
+        # exact prospective request through a temporary read-only service is
+        # impossible because authority intentionally reads the fact owner.
+        # Every authority-independent invariant is therefore proven here; the
+        # exact attention/decision binding is separately validated above and
+        # the final append remains the only stateful authority check.
+        if (
+            authority.current_generation(execution_intent.logical_agent_id)
+            != execution_intent.agent_generation
+        ):
+            raise V332PaperRuntimeError(
+                "V332_PAPER_EXECUTION_AUTHORITY_INVALID"
+            )
 
     def _require_recomputed_target_risk(
         self,
@@ -944,7 +1074,7 @@ class V332HypePaperRuntime:
                     "V332_PAPER_FULL_NOTIONAL_STRESS_CAP_EXCEEDED"
                 )
 
-    def advance_funding(
+    def _advance_funding(
         self, *, cycle_id: str, coverage_end_at: str
     ) -> FundingScheduleResultV1:
         """Advance funding only from one already-admitted immutable slice."""
@@ -989,7 +1119,7 @@ class V332HypePaperRuntime:
             settlement_model=model,
         )
 
-    def observe_latest(
+    def _observe_latest(
         self, *, cycle_id: str, granularity: str
     ) -> PaperAccountVersionV1:
         """Advance the ledger with the latest admitted QUOTE or MARK slice."""
@@ -1051,4 +1181,413 @@ class V332HypePaperRuntime:
         }
 
 
-__all__ = ["V332HypePaperRuntime", "V332PaperRuntimeError"]
+class V332AgentPaperActionPort:
+    """Agent-only transaction port for one dispatched local-paper action.
+
+    The caller supplies only the sealed decision-cycle identity.  Dispatch,
+    physical Agent identity, account, action, prices, quantity, timestamps,
+    mailbox paths and the execution capability are recovered from immutable
+    controller and Agent-authored facts.  This port has no external-order
+    transport and cannot elevate the experiment policy.
+    """
+
+    def __init__(self, paper_runtime: V332HypePaperRuntime) -> None:
+        if not isinstance(paper_runtime, V332HypePaperRuntime):
+            raise V332PaperRuntimeError("V332_PAPER_AGENT_PORT_INVALID")
+        self._paper = paper_runtime
+
+    @staticmethod
+    def _validate_committed_ledger_suffix(
+        *,
+        before_records: tuple[Any, ...],
+        suffix: tuple[Any, ...],
+        intent: PaperExecutionIntentV1,
+        received_at: str,
+    ) -> None:
+        """Prove the current head is exactly the prior intent transaction."""
+
+        if (
+            not suffix
+            or suffix[0].revision != len(before_records) + 1
+            or any(record.occurred_at != received_at for record in suffix)
+            or suffix[0].payload.get("execution_intent") != intent.to_dict()
+        ):
+            raise V332PaperRuntimeError(
+                "V332_PAPER_ACTION_RECOVERY_LEDGER_DRIFT"
+            )
+        command = intent.command
+        if command is None:
+            expected_types = ("INTENT_RECORDED",)
+            valid = tuple(record.event_type for record in suffix) == expected_types
+        elif intent.bracket is not None:
+            commands = intent.bracket.commands
+            expected_types = (
+                "COMMAND_ACCEPTED",
+                "ORDER_OPENED",
+                *("ORDER_HELD" for _ in commands[1:]),
+            )
+            order_ids = tuple(
+                record.payload.get("order", {}).get("order_id")
+                for record in suffix[1:]
+            )
+            valid = (
+                tuple(record.event_type for record in suffix) == expected_types
+                and order_ids == tuple(item.command_id for item in commands)
+            )
+        elif command.command_type == "CANCEL":
+            prior_account = replay_paper_account(before_records)
+            prior_order_ids = {item.order_id for item in prior_account.orders}
+            cancelled_ids = tuple(
+                record.payload.get("order", {}).get("order_id")
+                for record in suffix[1:]
+            )
+            valid = (
+                len(suffix) >= 2
+                and suffix[0].event_type == "COMMAND_ACCEPTED"
+                and all(
+                    record.event_type == "ORDER_CANCELLED"
+                    for record in suffix[1:]
+                )
+                and cancelled_ids[0] == command.target_order_id
+                and len(cancelled_ids) == len(set(cancelled_ids))
+                and set(cancelled_ids).issubset(prior_order_ids)
+            )
+        else:
+            order = (
+                suffix[1].payload.get("order")
+                if len(suffix) == 2
+                else None
+            )
+            valid = (
+                len(suffix) == 2
+                and suffix[0].event_type == "COMMAND_ACCEPTED"
+                and suffix[1].event_type
+                in {"ORDER_OPENED", "ORDER_REJECTED"}
+                and isinstance(order, Mapping)
+                and order.get("order_id") == command.command_id
+            )
+        if not valid:
+            raise V332PaperRuntimeError(
+                "V332_PAPER_ACTION_RECOVERY_LEDGER_DRIFT"
+            )
+
+    def commit_paper_action(
+        self, *, decision_cycle_id: str
+    ) -> Mapping[str, Any]:
+        """Commit one exact Agent-authored action and complete its dispatch."""
+
+        if not isinstance(decision_cycle_id, str) or not decision_cycle_id:
+            raise V332PaperRuntimeError("V332_PAPER_DECISION_CYCLE_INVALID")
+        runtime = self._paper._runtime
+        try:
+            dispatch = runtime.controller_state.recover_worker(
+                decision_cycle_id, "paper-action-v1"
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise V332PaperRuntimeError(
+                "V332_PAPER_ACTION_DISPATCH_NOT_PROVEN"
+            ) from exc
+        dispatch_id = dispatch.get("dispatch_id")
+        execution_ref = dispatch.get("spawn_execution_ref")
+        if (
+            dispatch.get("status") not in {"DISPATCHED", "COMPLETED"}
+            or not isinstance(dispatch_id, str)
+            or not dispatch_id
+            or not isinstance(execution_ref, str)
+            or not execution_ref
+            or execution_ref
+            != self._paper._require_decision_worker_identity(
+                decision_cycle_id
+            )
+        ):
+            raise V332PaperRuntimeError(
+                "V332_PAPER_ACTION_DISPATCH_IDENTITY_MISMATCH"
+            )
+        if dispatch.get("status") == "COMPLETED":
+            try:
+                completed = runtime.controller_state.complete_direct_paper_action(
+                    decision_cycle_id, dispatch_id
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise V332PaperRuntimeError(
+                    "V332_PAPER_ACTION_COMPLETION_FAILED"
+                ) from exc
+            return completed
+        existing_execution_receipt = (
+            runtime.runtime_root
+            / "cycles"
+            / decision_cycle_id
+            / "transport"
+            / "paper-action-execution-receipt.json"
+        )
+        if existing_execution_receipt.exists():
+            try:
+                return runtime.controller_state.complete_direct_paper_action(
+                    decision_cycle_id, dispatch_id
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise V332PaperRuntimeError(
+                    "V332_PAPER_ACTION_COMPLETION_FAILED"
+                ) from exc
+
+        # Validate the immutable Worker result and capability before any
+        # receipt, attention-owner or paper-ledger mutation.
+        try:
+            admission = dict(
+                runtime.controller_state.validate_direct_paper_action_submission(
+                    decision_cycle_id, dispatch_id
+                )
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise V332PaperRuntimeError(
+                "V332_PAPER_ACTION_SUBMISSION_NOT_ADMITTED"
+            ) from exc
+        trusted_now = runtime.controller_state.trusted_now()
+        if _moment(
+            trusted_now, code="V332_PAPER_TRUSTED_CLOCK_INVALID"
+        ) < _moment(
+            str(admission.get("result_completed_at")),
+            code="V332_PAPER_ACTION_RESULT_TIME_INVALID",
+        ):
+            raise V332PaperRuntimeError(
+                "V332_PAPER_ACTION_RESULT_COMPLETED_IN_FUTURE"
+            )
+
+        attention_mailbox = self._paper._attention_mailbox()
+        intent_mailbox = self._paper._intent_mailbox()
+        records_current = self._paper._ledger.load_records(
+            self._paper.account_id
+        )
+        if not records_current:
+            raise V332PaperRuntimeError("V332_PAPER_LEDGER_HEAD_INVALID")
+
+        try:
+            received_attention = attention_mailbox.receive(
+                decision_cycle_id
+            )
+            received_intent = intent_mailbox.receive(decision_cycle_id)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise V332PaperRuntimeError(
+                "V332_PAPER_AGENT_OUTPUT_NOT_RECEIVABLE"
+            ) from exc
+        intent = received_intent.intent
+        before_revision = intent.expected_account_version
+        if (
+            before_revision < 1
+            or before_revision > len(records_current)
+            or records_current[before_revision - 1].record_sha256
+            != intent.ledger_head_record_sha256
+        ):
+            raise V332PaperRuntimeError("V332_PAPER_LEDGER_HEAD_INVALID")
+        matching_intent_facts = tuple(
+            record
+            for record in records_current[before_revision:]
+            if record.event_type in {"INTENT_RECORDED", "COMMAND_ACCEPTED"}
+            and record.payload.get("execution_intent") == intent.to_dict()
+        )
+        if len(matching_intent_facts) > 1:
+            raise V332PaperRuntimeError(
+                "V332_PAPER_EXECUTION_INTENT_CONFLICT"
+            )
+        owner_facts_committed = bool(matching_intent_facts)
+        if not owner_facts_committed and len(records_current) != before_revision:
+            raise V332PaperRuntimeError(
+                "V332_PAPER_EXECUTION_LEDGER_HEAD_STALE"
+            )
+
+        if owner_facts_committed:
+            # Recovery is historical verification, not prospective admission.
+            # The account's current last_fact_at is expected to be later than
+            # the decision request after an already-committed transaction.
+            attention_events = self._paper._attention_repository.replay(
+                self._paper.logical_agent_id
+            )
+            matching_attention_events = tuple(
+                event
+                for event in attention_events
+                if event.event_type == "ATTENTION_REQUEST_SUBMITTED"
+                and event.payload.get("request")
+                == received_attention.request.to_dict()
+                and event.occurred_at == received_attention.received_at
+            )
+            if len(matching_attention_events) != 1:
+                raise V332PaperRuntimeError(
+                    "V332_PAPER_ACTION_RECOVERY_ATTENTION_DRIFT"
+                )
+            before_records = records_current[:before_revision]
+            suffix = records_current[before_revision:]
+            self._validate_committed_ledger_suffix(
+                before_records=before_records,
+                suffix=suffix,
+                intent=intent,
+                received_at=received_intent.received_at,
+            )
+            account_after = replay_paper_account(records_current)
+            records_after = records_current
+            attention_event = matching_attention_events[0]
+            if attention_event.revision != len(attention_events):
+                raise V332PaperRuntimeError(
+                    "V332_PAPER_ACTION_RECOVERY_ATTENTION_DRIFT"
+                )
+        else:
+            self._paper._require_action_window(
+                decision_cycle_id,
+                received_at=received_attention.received_at,
+            )
+            self._paper._require_action_window(
+                decision_cycle_id,
+                received_at=received_intent.received_at,
+            )
+            # All rejection-capable policy/risk checks happen before either
+            # owner is mutated. Mailbox receipts are transport facts, not
+            # permissions.
+            self._paper._validate_decision_attention(
+                decision_cycle_id, received_attention.request
+            )
+            self._paper._validate_received_intent(
+                intent,
+                received_at=received_intent.received_at,
+            )
+            persisted_attention = self._paper._persist_decision_attention(
+                decision_cycle_id,
+                received_attention.request,
+                received_at=received_attention.received_at,
+            )
+            if intent.decision_cycle_id != decision_cycle_id:
+                raise V332PaperRuntimeError("V332_PAPER_INTENT_RECEIPT_INVALID")
+            account_after = self._paper._submit_received_intent(
+                intent,
+                received_at=received_intent.received_at,
+            )
+            attention_events = self._paper._attention_repository.replay(
+                self._paper.logical_agent_id
+            )
+            matching_attention_events = tuple(
+                event
+                for event in attention_events
+                if event.event_type == "ATTENTION_REQUEST_SUBMITTED"
+                and event.payload.get("request") == persisted_attention.to_dict()
+                and event.occurred_at == received_attention.received_at
+            )
+            records_after = self._paper._ledger.load_records(
+                self._paper.account_id
+            )
+            if (
+                len(matching_attention_events) != 1
+                or len(records_after) != account_after.version
+                or account_after.version <= before_revision
+            ):
+                raise V332PaperRuntimeError(
+                    "V332_PAPER_ACTION_FACT_OWNER_MISMATCH"
+                )
+            attention_event = matching_attention_events[0]
+
+        transport = (
+            runtime.runtime_root
+            / "cycles"
+            / decision_cycle_id
+            / "transport"
+        )
+        task_path = Path(str(dispatch.get("task_path")))
+        result_path = Path(str(dispatch.get("result_path")))
+        receipt_path = transport / "paper-action-execution-receipt.json"
+        if owner_facts_committed:
+            completed_at = max(
+                (
+                    str(admission["result_completed_at"]),
+                    received_attention.received_at,
+                    received_intent.received_at,
+                ),
+                key=lambda value: _moment(
+                    value,
+                    code="V332_PAPER_ACTION_RECOVERY_TIME_INVALID",
+                ),
+            )
+        else:
+            completed_at = self._paper._require_action_window(
+                decision_cycle_id
+            )
+        try:
+            receipt = {
+                "schema_id": (
+                    "agent-trade-emotion.paper-action-execution-receipt"
+                ),
+                "schema_version": "1.0.0",
+                "run_id": runtime.run_manifest.run_id,
+                "cycle_id": decision_cycle_id,
+                "worker_id": "paper-action-v1",
+                "worker_contract_identity": admission[
+                    "worker_contract_identity"
+                ],
+                "dispatch_id": dispatch_id,
+                "spawn_execution_ref": execution_ref,
+                "task_sha256": admission["task_sha256"],
+                "result_sha256": admission["result_sha256"],
+                "execution_capability_sha256": admission[
+                    "execution_capability_sha256"
+                ],
+                "attention_document_sha256": hashlib.sha256(
+                    attention_mailbox.decision_path(
+                        decision_cycle_id
+                    ).read_bytes()
+                ).hexdigest(),
+                "intent_document_sha256": hashlib.sha256(
+                    intent_mailbox.intent_path(decision_cycle_id).read_bytes()
+                ).hexdigest(),
+                "attention_receipt_sha256": received_attention.receipt_sha256,
+                "intent_receipt_sha256": received_intent.receipt_sha256,
+                "logical_agent_id": self._paper.logical_agent_id,
+                "attention_owner_revision": attention_event.revision,
+                "attention_owner_event_sha256": attention_event.event_sha256,
+                "account_id": self._paper.account_id,
+                "ledger_before_revision": before_revision,
+                "ledger_before_head_record_sha256": records_after[
+                    before_revision - 1
+                ].record_sha256,
+                "ledger_after_revision": account_after.version,
+                "ledger_after_head_record_sha256": records_after[
+                    -1
+                ].record_sha256,
+                "completed_at": completed_at,
+            }
+            # The digest-bearing task/result facts were validated above; read
+            # them again only to ensure the paths did not disappear before the
+            # create-once receipt is published.
+            if (
+                hashlib.sha256(task_path.read_bytes()).hexdigest()
+                != receipt["task_sha256"]
+                or hashlib.sha256(result_path.read_bytes()).hexdigest()
+                != receipt["result_sha256"]
+            ):
+                raise V332PaperRuntimeError(
+                    "V332_PAPER_ACTION_INPUT_DRIFT"
+                )
+            write_once_json(receipt_path, receipt)
+        except (CanonicalContractError, OSError, KeyError) as exc:
+            raise V332PaperRuntimeError(
+                "V332_PAPER_ACTION_EXECUTION_RECEIPT_FAILED"
+            ) from exc
+
+        try:
+            completed = runtime.controller_state.complete_direct_paper_action(
+                decision_cycle_id, dispatch_id
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise V332PaperRuntimeError(
+                "V332_PAPER_ACTION_COMPLETION_FAILED"
+            ) from exc
+        if (
+            completed.get("status") != "COMPLETED"
+            or completed.get("spawn_execution_ref") != execution_ref
+        ):
+            raise V332PaperRuntimeError(
+                "V332_PAPER_ACTION_COMPLETION_INVALID"
+            )
+        return completed
+
+
+__all__ = [
+    "V332AgentPaperActionPort",
+    "V332HypePaperRuntime",
+    "V332PaperRuntimeError",
+]

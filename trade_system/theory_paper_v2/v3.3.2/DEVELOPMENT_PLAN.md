@@ -29,7 +29,7 @@ V3.3.2 的最短可靠开发路线不是继续扩建本目录现有的外置采�
 
 1. HYPE 与 SNDK/SNDKx 使用经过来源发现、产品身份校验和 PIT 准入的数据 profile；
 2. 每个资产由独立逻辑交易 Agent 负责，市场解释、动作、仓位和注意力均不串线；
-3. 一个监控 Goal 只登记、批准、派发、恢复和汇总，不判断市场；
+3. 一个监控 Goal 只登记、派发、观察状态、恢复和汇总，不判断市场，也不批准、延迟或提交交易；
 4. 每个已准入资产可建立隔离纸面子账户并对账现金、保证金、仓位、订单、成交、费用和 P&L；未准入资产不得先造账户；
 5. 支持 `MARKET`、`LIMIT`、`STOP_LOSS`、`TAKE_PROFIT`、`REDUCE`、`LIMIT_REDUCE`、`CANCEL`；
 6. raw、数据切片、Agent 原文、注意力请求、纸面命令、订单、成交、账户版本、Outcome 和 Review 可沿时间线重建；
@@ -155,8 +155,8 @@ flowchart TB
 
 ### 4.2 不可侵犯的 owner 规则
 
-- 交易 Agent：市场认知、竞争假说、动作、目标仓位、执行意图、注意力时间和 Review；
-- 监控 Agent：运行准入、登记、并发资源、到期派发、恢复和汇总；
+- 交易 Agent：市场认知、竞争假说、动作、目标仓位、执行意图、注意力时间、local-paper 直提和 Review；
+- 监控 Agent：登记、并发资源、到期派发、状态观察、恢复和汇总；不拥有交易 approve/submit；
 - 确定性系统：数据、PIT、时钟、耐久状态、纸面订单机械观察、账务、对账和展示；
 - UI：只读投影；
 - 任何索引、解析或系统评分都不能改写 Agent 原文或替 Agent 选方向、仓位、时间。
@@ -482,18 +482,17 @@ unfilled opportunity cost
 
 ```text
 PREPARED
-→ APPROVED
 → WAITING
 → DISPATCHED
 → ACKNOWLEDGED
 → COMPLETED
 
-or DEFERRED / REJECTED / EXPIRED / NEEDS_EXTERNAL_REACTIVATION
+or DEFERRED / EXPIRED / NEEDS_EXTERNAL_REACTIVATION
 ```
 
 Goal 是持续目标容器，不是已证明的精确定时器。continuity checkpoint 只在外部 runner 到达 base slot 或 Agent attention window 时记录 scheduled/observed、terminal attempt、owner heads 与继续/重开裁决；recovery probe 只比较故障前后 heads 和禁止重复副作用。二者都不是 runner，不能自行等待、派发或唤醒。若 Goal/应用不再 active，只保留耐久请求并报告 `NEEDS_EXTERNAL_REACTIVATION`；当前没有权威 run-close API，finalization 明示 `UNKNOWN_RUN_CLOSURE_API_UNAVAILABLE`。
 
-运行评价必须区分：Agent 选时错误、监控审批延迟、系统派发延迟、物理 Agent 恢复失败和数据延迟。
+运行评价必须区分：Agent 选时/提交错误、系统硬门拒绝、系统派发延迟、物理 Agent 恢复失败和数据延迟；不再存在“监控审批交易”这一合法阶段。
 
 ## 9. 结果驱动的调整政策
 

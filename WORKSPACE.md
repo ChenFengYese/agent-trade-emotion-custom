@@ -2,7 +2,7 @@
 
 更新日期：2026-08-13
 
-当前状态：V3.3.2 candidate.3 理论保持冻结；身份隔离的系统工程基础位于 `codex/v3.3.2-system-development`，基础提交为 `9137738`。单项/24 小时实验政策、HYPE 数据准入、Agent-owned attention/交易 intent、纸面账本、真实 assessor 任务绑定、E0 create-once 评价包、严格 funding coverage 与被动 continuity/recovery 已实现待最终回归与证据门提交。首次真实 Agent 实证和 24 小时批次尚未启动；V3.3.1 R4 仍在原 checkout 独立运行。
+当前状态：V3.3.2 candidate.3 理论保持冻结；身份隔离的系统工程位于 `codex/v3.3.2-system-development`。公开 HYPE 数据、Agent-owned attention/交易 intent、纸面账本、独立 assessor、E0 package、funding 与 continuity 已有分项实现和窄实证；local-paper 已改为交易 Agent 专用直提入口，监控公开表面不含交易 mutation。正式 POSITION 与 24 小时批次尚未完成；V3.3.1 R4 仍在原 checkout 独立运行。
 
 ## 60 秒启动
 
@@ -24,6 +24,7 @@
 | 当前理论 | `theory/CURRENT.md` | 市场知识、假说、交易/仓位/注意力语义的短入口 |
 | 当前方案 | `design/CURRENT_BLUEPRINT.md` | 系统架构、Goal/唤醒、多资产、数据、纸面账户/订单、日志、UI、测试和迁移 |
 | COLD 运行入口 | `trade_system/theory_paper_v2/presentation/market_cycle.py` | `market-cycle` 的 create/next/status/agent-request/deliver；公开数据、reference-only |
+| V3.3.2 交易 Agent paper 入口 | `trade_system/theory_paper_v2/presentation/paper_agent.py` | 只由绑定的 trading Agent 提交已封存 sidecar；只接 cycle，不接方向、数量、价格、账户、时间或批准参数；无外部订单 |
 | V3.3.2 系统计划 | `trade_system/theory_paper_v2/v3.3.2/DEVELOPMENT_PLAN.md` | 已实现阶段、数据准入、paper/capability/continuity 门、迁移、回滚与后续实验顺序 |
 | V3.3.2 只读工作台 | `trade_system/theory_paper_v2/presentation/market_workbench.py` | 从 attention/paper 账本及同一主 raw store 重建六类 JSON 视图、MARK 估值与纸面成本归因；无写权限 |
 | 错误复盘 | `reviews/ERRORS.md` | 已知问题、根因、纠正和状态 |
@@ -112,7 +113,7 @@ capture PIT InputSnapshot
 - 默认新运行根为 `~/.local/state/agent-trade-emotion/market-cycle`；每个 cycle 的 `request.json`、state head/history/intents、五工件、raw attempts/bundles 和 Agent sidecar 共同构成恢复边界。
 - `CycleService` 拥有逻辑 `RunState` 与合法转换；`Repository` 是唯一物理 writer。旧 store 不双写、不迁移进新 run。
 - V3.3.2 HYPE 路由为同一 `FileRawCaptureStore` → 强语义 profile → `MarketDataPort/InputSnapshot`；默认只 replay sealed raw，只有显式 CLI/runtime flag 才调用公共 HTTP collector。输入与 Outcome 共用这条授权门；外置 `v3.3.2/external_data_interface` 只作来源合同迁移/诊断，不是第二主路。
-- Attention repository 与 paper ledger 分别拥有运行请求事实和模拟账户事实；同一 Agent task 通过 write-once sidecar 声明 attention 与 paper intent，命令必须绑定当前代际、唯一 `decision_cycle_id`、封存决策和准入行情。funding 只有官方 history 前后边界、逐点账本和冻结的 closed-15m MARK proxy 全部成立才完整；工作台缺口保持 `UNKNOWN`。SNDK profile 未准入，因此账户与命令失败关闭。
+- Attention repository 与 paper ledger 分别拥有运行请求事实和模拟账户事实；同一 Agent task 通过 write-once sidecar 声明 attention 与 paper intent，并由 Agent 专用 paper port 直接提交。该端口只从 controller task、冻结 policy、trusted clock 和账本头派生权限，监控端没有方向/数量/价格/账户/截止时间或 approve/submit 参数。系统只执行身份、PIT、时限、风险和 CAS 硬门，并以 create-once execution receipt 重放两位 owner。funding 只有官方 history 前后边界、逐点账本和冻结的 closed-15m MARK proxy 全部成立才完整；SNDK 未准入时账户与命令失败关闭。
 - outcome 前评价分成市场/假说/交易/仓位/注意力五类语义能力；DATA/SYSTEM/recovery/E0 只使用可重放运行事实。continuity 只记录 base/Agent attention 槽与 owner heads，不驱动 Agent，也不能权威关闭 run。
 - `infrastructure/market_cycle/operational_evaluation.py` 是 E0 唯一评价计算入口；`operational_evaluation_store.py` 只以可信时钟 create-once 封存其可重建 package。它们验证 runtime/run-binding、读取 COMPLETE 五工件并离线重放 InputSnapshot 与已观察 Outcome 的 raw；`application/domain market_cycle/evaluation.py` 只承载纯 facts 投影，不解析 Agent 原文、不接收 paper/attention 效果，也不成为新事实 owner。
 - `infrastructure/market_cycle/capability_assessor_mailbox.py` 只承载 controller 物化 assessor task 的精确 request/findings 边界；general/paper capability stores 必须由权威 spawn/completion receipt 重建 assessor 身份与 findings，不接受调用方代填。

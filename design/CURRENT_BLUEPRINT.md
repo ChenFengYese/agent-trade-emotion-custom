@@ -762,12 +762,12 @@ CORE_4 的单个 cycle 只有同时满足 4/4 admitted、零 PIT 违规、raw �
 
 | Owner | 负责 | 明确不负责 |
 |---|---|---|
-| 单资产交易 Agent | 本资产市场认知、假说、动作、仓位、止盈止损、注意力节奏和 Review | 其他资产决策、共享账本写入、监控许可 |
-| 监控 Agent / Goal | Agent registry、请求登记、运行准入、到期派发、恢复、跨 Agent 事件汇总 | 判断市场、改写入场/止损/仓位、统一市场观点 |
+| 单资产交易 Agent | 本资产市场认知、假说、动作、仓位、止盈止损、注意力节奏、local-paper 直提和 Review | 其他资产决策、绕过系统硬门、外部订单 |
+| 监控 Agent / Goal | Agent registry、任务登记、到期派发、状态观察、恢复、跨 Agent 事件汇总 | 判断市场、批准/拒绝/延迟/提交交易、改写入场/止损/仓位 |
 | 确定性系统 | 公共数据、PIT、时间等待、持久化、纸面账户/订单/成交、机械止盈止损、日志和展示 | 识别“行情即将变化”、选择交易或唤醒时间 |
 | 用户 / integrator | 批准理论、系统、实验范围和后续权限；裁决实质性设计取舍 | 被系统默认推导 paper/testnet/live 权限 |
 
-监控 Agent正常情况下快速批准完整且未冲突的请求。它只能因身份无效、重复、请求过期、Agent 已在运行、并发资源不足、实验暂停或权限不允许而批准、延后或拒绝；不能因为不认同市场判断而修改时间。
+监控 Agent不在交易提交链上，也没有 approve/reject/submit 参数。绑定的交易 Agent完成两份 create-once sidecar 后，直接调用只接受 `decision_cycle_id` 的 local-paper 端口；账户、身份、截止、风险和 owner heads 全部从封存事实派生。确定性系统可以因身份/PIT/超时/风险/CAS 失败而拒绝写入，但不能替 Agent 改量、改价、改方向或等待监督许可。
 
 ### 14.3 最小目标架构
 
@@ -782,10 +782,10 @@ flowchart TB
     HD --> HA
     SD --> SA
 
-    HA <--> MG["Monitoring Goal<br/>request · approve · wake · resume"]
+    HA <--> MG["Monitoring Goal<br/>schedule · status · wake · recover"]
     SA <--> MG
 
-    HA --> PT["Paper Trading Port"]
+    HA --> PT["Agent Direct Paper Port<br/>hard gates only"]
     SA --> PT
     PT --> HL["HYPE 虚拟子账户"]
     PT --> SL["SNDK 虚拟子账户<br/>仅 profile admitted 后"]
@@ -798,6 +798,8 @@ flowchart TB
     EL --> UI
     PV --> UI
 ```
+
+交易 Agent从 sealed task 取得固定的 direct-paper capability，完成 sidecar 后直达 paper use case；监控 Goal 的正式 facade 与 paper mutation 没有调用边。系统在写入后以 attention journal、paper ledger 和 execution receipt 交叉重放，监控端只能读取结果或恢复未完成生命周期。该边界是协作式角色/API 隔离；同一 OS 用户下的 Python 私有方法和文件权限不被冒充为密码学隔离。
 
 不建设通用 Agent 平台、插件 SDK 或市场事件总线。目标采用一个监控 Goal、两个逻辑交易 Agent、按准入资产建立的隔离虚拟子账户和一个只读组合视图；当前只有 HYPE 满足开户门。
 
@@ -979,12 +981,12 @@ Operational evaluation 是 create-once、可由事实 owner 重建校验的只�
 | Agent 估计 10 分钟后复核，市场 2 分钟后突变 | attention/market uncertainty | 保留原请求，记录错过；系统不事后改写 |
 | Agent 长期 CONTINUE_NOW | attention efficiency | 达到自定 continue-until 后强制重新声明，不替其选市场 |
 | Agent频繁无效请求 | attention/churn | 原样记录成本与无效率，后续 Review |
-| 完整请求批准太慢 | monitor/runtime | 超过 latest_useful_at 后 EXPIRED |
+| Agent 输出后提交过慢 | Agent port/runtime | 交易 Agent直接提交；超过冻结截止则 EXPIRED，不由监控补提 |
 | 旧请求重复派发 | system idempotency | 唯一有效请求、revision、supersedes、dispatch CAS |
 | 恢复后使用旧行情 | data/runtime | 必须补齐 data_cursor 后增量，否则 UNKNOWN/blocked |
 | 等待期间纸面止损未记账 | paper ledger | 机械订单观察与不可变事件 |
 | 原 physical Agent 丢失 | lifecycle | generation+1 + ResumeCapsule |
-| 监控 Agent修改市场时间或仓位 | authority violation | 失败关闭并保留原 Agent决定 |
+| 监控 Agent尝试批准、延迟或提交交易 | authority violation | 监督 facade 无交易 mutation；失败关闭并保留 Agent 原文 |
 | 两资产同时占用同一虚拟资金 | account isolation | 初期独立子账户；共享资本另做实验 |
 | 粗粒度路径同时触及 entry/stop | execution evidence | UNRESOLVED_PATH，不选择有利顺序 |
 
@@ -994,8 +996,8 @@ Operational evaluation 是 create-once、可由事实 owner 重建校验的只�
 
 当前实现保持在现有四层：
 
-- Presentation：工作台与明确命令；
-- Application：监控 Goal、Agent lifecycle、AttentionRequest、paper use cases 与能力评价装配；
+- Presentation：只读工作台、监控生命周期命令与独立的交易 Agent direct-paper 命令；
+- Application：监控 Goal、Agent lifecycle、AttentionRequest、paper 硬门 use cases 与能力评价装配；
 - Domain：experiment、纸面账户/订单/intent、能力评价、continuity/recovery 纯合同与不侵权边界；市场决定仍是 Agent 原文；
 - Infrastructure：公共数据、时间、Repository、Agent sidecar、纸面账本、funding scheduler、被动 continuity checkpoint 和日志。
 

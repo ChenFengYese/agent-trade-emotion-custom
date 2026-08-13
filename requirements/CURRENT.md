@@ -2,13 +2,13 @@
 
 更新日期：2026-08-13
 
-状态：部分完成 / V3.3.2 基础系统已提交，正式评价证据门待最终回归与提交，首次真实 Agent 实证和 24 小时连续批次尚未启动 / V3.3.1 R4 独立运行
+状态：部分完成 / V3.3.2 基础系统与交易 Agent 直提权限边界已实现，正式 POSITION 和 24 小时连续批次尚未完成 / V3.3.1 R4 独立运行
 
 ## 结论
 
 用户已批准：先提交现有基线，再在独立分支与 sibling worktree 中全面开发和验证 V3.3.2，不能切换或修改 R4 所在原 checkout。V3.3.2 candidate.3 理论保持冻结；系统实现只能落在现有四层、系统蓝图和本目录系统计划中。
 
-用户后续独立授权对 `HYPE-USDT-SWAP` 使用合法公开市场数据、创建本地隔离纸面账户并进行前向实验；该授权覆盖冻结理论形成时“暂不启动 paper”的早期实施范围，但不修改冻结理论。先分别验证系统可执行性、市场分析、竞争假说、交易行为、动态仓位、注意力与恢复；单项门修复并可复现后，才允许启动新的 24 小时综合连续批次。仍不授权 testnet/live、私有账户、凭据、外部订单或资金。
+用户后续独立授权对 `HYPE-USDT-SWAP` 使用合法公开市场数据、创建本地隔离纸面账户并进行前向实验；该授权覆盖冻结理论形成时“暂不启动 paper”的早期实施范围，但不修改冻结理论。交易 Agent 是本地 paper 动作的唯一 owner，可经 Agent 专用端口自主提交，不需要监控 Agent 批准；监控端只调度、查看状态和恢复，不能选择、改写、延迟或提交交易。确定性系统仍执行身份、PIT、时限、风险上限和账本一致性硬门，这不是市场判断或监督许可。仍不授权 testnet/live、私有账户、凭据、外部订单或资金。
 
 ## 当前验收标准
 
@@ -16,7 +16,7 @@
 2. V3.3.2 使用独立 branch/worktree、theory identity、runtime contract identity 和运行根。
 3. HYPE sealed raw 经强身份、闭合 K 线、PIT、freshness、单位和 typed UNKNOWN 准入同一 `MarketDataPort/InputSnapshot` 主路，无 BTC 回退或第二 raw store。
 4. SNDK、SNDKx、Kraken spot 与 OKX derivative 保持分离；未证明的产品关系明确 `NOT_ADMITTED/UNKNOWN`。
-5. HYPE/SNDK 逻辑 Agent 的请求、代际、恢复和日志隔离；监控层不能改写市场、动作、仓位或注意力判断。
+5. HYPE/SNDK 逻辑 Agent 的请求、代际、恢复和日志隔离；本地 paper 只接受绑定 physical Agent 的直接提交，监控层没有交易提交/批准入口，不能改写市场、动作、仓位或注意力判断。
 6. 纸面账户支持 MARKET、LIMIT、SL、TP、REDUCE、LIMIT_REDUCE、CANCEL；命令、行情游标、成本、成交、仓位、保证金和对账可重放，歧义不得选择有利路径。
 7. 六类只读视图分别从 attention/paper 账本与同一主 raw store 重建，不能成为第二写入 owner；显式 MARK 可计算未实现 P&L、净值、有效杠杆和观测点回撤，成本覆盖或风险参数不足时完整净值/清算缓冲保持 `UNKNOWN`。
 8. 唯一双资产离线 E2E 贯通 V3.3.2 runtime 数据封存、当前 Agent 代际/决策绑定、HYPE paper、隔离账户和工作台；SNDK 因未准入而拒绝开户及命令；所有外部订单通道不存在。
@@ -41,7 +41,8 @@
 | 已实现待验收 | continuity/recovery 以被动、不可变 checkpoint 和故障探针记录 base/Agent attention 槽、owner heads、重复副作用与继续/重开裁决；它不是 runner，当前没有权威 run-close API，终结状态明确为 `UNKNOWN_RUN_CLOSURE_API_UNAVAILABLE`。 |
 | 已验证局部 | HYPE 公共 OKX 数据可达；V3.3.2 主路可从 sealed raw 到 `InputSnapshot`，但持续采样、动态 Agent/attention/paper 编排尚未运行。 |
 | 未准入 | SNDKUSDT 不是统一产品身份；当前只分离记录 SNDK 正股、Backed SNDKx、Kraken SNDKx/USD 和 OKX SNDK-USDT-SWAP。 |
-| 已授权待启动 | 单 HYPE 公共 HTTP 与本地 paper；系统尚未取得首次真实 native Agent transport/data/system/recovery/E0 实证，24 小时批次未启动。 |
+| 已授权进行中 | 单 HYPE 公共 HTTP 与本地 paper；DATA、SYSTEM、recovery、E0、市场、假说、交易和注意力已有窄单项实证，正式 POSITION 与 24 小时批次尚未完成。 |
+| 已实现已验证 | 交易 Agent 通过只接 `decision_cycle_id` 的专用端口直提 local-paper；监控公开表面没有 request/receive/submit/observe/funding mutation。系统重放双 owner 与 create-once execution receipt；owner facts 后崩溃可恢复且不双写。旧 run 不回填。 |
 | 未就绪/未评价 | 正式方向/路径命中、动态仓位政策效果、真实 spread/impact/funding/borrow/fill、真实成本后收益/回撤和路径利用率；尚缺有序未来路径与 `STATIC_NO_TRANSITION` 对照。 |
 
 ## 证据与权限边界
@@ -49,6 +50,7 @@
 - 离线 fixture、mock dispatch、paper fill、API 可达与一次公开预检只证明各自局部事实。
 - 完全 idle 后自动唤醒、真实 native Agent transport、长期 Goal 稳定性、WebSocket 连续 L2 与真实成交成本仍未证明；本轮只实现可重放的纸面模型、被动 continuity 证据和 `UNKNOWN` 边界。
 - 当前 E0 evaluation 只保存经 runtime 与 raw 重放确认的 cycle 客观事实；终点上涨/下跌不是 Agent 方向命中。paper/attention 的 outcome 前语义只做分项能力证据，其效果仍须 ordered path、事前对照与后续前向样本。
+- 当前权限结论是正式角色/API 隔离：监控 facade 没有交易 mutation；同一 OS 用户下的 Python 私有方法和文件权限不是密码学隔离，不能据此声称能抵御恶意本机进程。
 - SNDK 若未完成 venue/product/basis 准入，不得用股票日线或同名 derivative 冒充目标资产。
 - V3.3.1 R4 工件不解释为 V3.3.2 结果；V3.3.2 代码不回填原 checkout。
 
@@ -60,4 +62,4 @@
 
 ## 下一步
 
-先完成正式评价证据门的聚焦回归与提交，再依次用真实 Agent transport 完成 DATA/SYSTEM/recovery/E0 运行事实与市场/假说/交易/仓位/注意力分项 pilot；修复后补齐 ordered path 与 `STATIC_NO_TRANSITION` 对照。全部必要门通过后再冻结并启动 24 小时综合连续批次。SNDK 保持未准入，不参加本轮。
+以当前交易 Agent 直提 implementation identity 开 fresh POSITION run，完成 D0→D1 与独立 outcome 前评价。随后补齐 ordered path、`STATIC_NO_TRANSITION`、连续推进与权威 run-close；全部必要门通过后再冻结并启动 24 小时综合连续批次。SNDK 保持未准入，不参加本轮。

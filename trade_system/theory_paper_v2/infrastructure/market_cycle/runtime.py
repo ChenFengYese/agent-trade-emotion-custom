@@ -131,6 +131,7 @@ _IMPLEMENTATION_DIRECTORIES = (
 )
 _IMPLEMENTATION_SINGLE_FILES = (
     "trade_system/theory_paper_v2/presentation/market_cycle.py",
+    "trade_system/theory_paper_v2/presentation/paper_agent.py",
     "trade_system/theory_paper_v2/domain/contracts/canonical.py",
     "trade_system/theory_paper_v2/v32_durable_json.py",
 )

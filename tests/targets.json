@@ -862,7 +862,12 @@
         "tests.test_theory_paper_v2_v332_worker_materialization.WorkerMaterializationTests.test_task_is_derived_and_repeated_materialization_is_byte_identical",
         "tests.test_theory_paper_v2_v332_worker_materialization.WorkerMaterializationTests.test_existing_task_without_controller_receipt_is_rejected",
         "tests.test_theory_paper_v2_v332_worker_materialization.WorkerMaterializationTests.test_daily_deep_deadline_is_truncated_to_request_hard_stop",
-        "tests.test_theory_paper_v2_v332_worker_materialization.WorkerMaterializationTests.test_caller_has_no_identity_deadline_or_write_boundary_parameters"
+        "tests.test_theory_paper_v2_v332_worker_materialization.WorkerMaterializationTests.test_named_legacy_experiment_identity_gets_deterministic_task_digest",
+        "tests.test_theory_paper_v2_v332_worker_materialization.WorkerMaterializationTests.test_caller_has_no_identity_deadline_or_write_boundary_parameters",
+        "tests.test_theory_paper_v2_v332_worker_materialization.WorkerMaterializationTests.test_direct_paper_action_requires_execution_receipt_to_complete",
+        "tests.test_theory_paper_v2_v332_worker_materialization.WorkerMaterializationTests.test_direct_paper_action_rejects_attention_owner_head_mismatch",
+        "tests.test_theory_paper_v2_v332_worker_materialization.WorkerMaterializationTests.test_direct_paper_action_rejects_tampered_execution_receipt",
+        "tests.test_theory_paper_v2_v332_worker_materialization.WorkerMaterializationTests.test_direct_paper_action_replays_owner_facts_and_completes"
       ],
       "budget_seconds": 10,
       "use_when": "修改 Worker task 生产物化、可信时钟或写入边界时运行。",
@@ -962,7 +967,9 @@
         "trade_system/theory_paper_v2/infrastructure/market_data/okx_profiles.py",
         "trade_system/theory_paper_v2/infrastructure/market_data/paper_evidence.py",
         "trade_system/theory_paper_v2/infrastructure/market_data/raw_capture.py",
-        "tests/test_theory_paper_v2_v332_paper_runtime.py"
+        "trade_system/theory_paper_v2/presentation/paper_agent.py",
+        "tests/test_theory_paper_v2_v332_paper_runtime.py",
+        "tests/test_theory_paper_v2_v332_paper_agent.py"
       ],
       "selectors": [
         "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_setup_is_after_admitted_slice_and_has_no_external_order_surface",
@@ -979,7 +986,14 @@
         "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_short_bracket_modeled_loss_over_policy_is_zero_write",
         "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_sidecar_issuance_owns_time_and_retry_reuses_sealed_time",
         "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_extra_worker_result_field_is_rejected_before_delivery",
-        "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_valid_worker_result_is_admitted_then_delivered_and_completed"
+        "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_valid_worker_result_is_admitted_then_delivered_and_completed",
+        "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_direct_risk_rejection_does_not_mutate_fact_owners",
+        "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_direct_recovers_owner_facts_without_receipt_after_deadline",
+        "tests.test_theory_paper_v2_v332_paper_agent.V332PaperAgentCliTests.test_parser_exposes_only_run_identity_and_decision_cycle",
+        "tests.test_theory_paper_v2_v332_paper_agent.V332PaperAgentCliTests.test_public_entrypoint_has_only_identity_inputs",
+        "tests.test_theory_paper_v2_v332_paper_agent.V332PaperAgentCliTests.test_public_entrypoint_uses_replay_policy_and_only_action_port",
+        "tests.test_theory_paper_v2_v332_paper_agent.V332PaperAgentCliTests.test_main_delegates_to_public_entrypoint_and_writes_canonical_json",
+        "tests.test_theory_paper_v2_v332_paper_agent.V332PaperAgentCliTests.test_commit_rejects_missing_frozen_paper_account"
       ],
       "budget_seconds": 20,
       "use_when": "修改 HYPE local-paper composition、账户 setup、attention/intent 或行情观察闭环时运行。",

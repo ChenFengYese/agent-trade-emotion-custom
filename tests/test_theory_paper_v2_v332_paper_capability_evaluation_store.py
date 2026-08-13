@@ -23,10 +23,14 @@ from trade_system.theory_paper_v2.domain.market_cycle.paper_capability_evaluatio
 )
 from trade_system.theory_paper_v2.domain.market_cycle.paper import (
     PaperBracketV1,
+    PaperExecutionIntentV1,
     PaperLedgerRecordV1,
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.paper_capability_evaluation_store import (
     FilePaperCapabilityEvaluationStore,
+)
+from trade_system.theory_paper_v2.infrastructure.market_cycle.paper_runtime import (
+    V332AgentPaperActionPort,
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.capability_assessor_mailbox import (
     LocalCapabilityAssessorMailbox,
@@ -216,15 +220,33 @@ class V332PaperCapabilityStoreTests(unittest.TestCase):
             registered_at="2026-08-13T12:00:11Z",
             opened_at="2026-08-13T12:00:11.500000Z",
         )
-        self.cycle_id = self.fixture._seal_decision()
-        mailbox, issued = self.fixture._issue_intent_request(self.cycle_id)
-        self.intent = self.fixture._short_bracket_intent(
-            self.cycle_id, intent_request_sha256=issued.request_sha256
+        def bracket_intent(base: PaperExecutionIntentV1) -> PaperExecutionIntentV1:
+            return self.fixture._short_bracket_intent(
+                base.decision_cycle_id,
+                intent_request_sha256=(
+                    base.execution_intent_request_sha256
+                ),
+            )
+
+        (
+            self.cycle_id,
+            _,
+            _,
+            mailbox,
+            _,
+        ) = self.fixture._prepare_direct_paper_action(
+            intent_transform=bracket_intent
         )
-        self.fixture._write_intent(mailbox, self.intent)
-        self.fixture.paper.receive_and_submit_intent(
-            mailbox, decision_cycle_id=self.cycle_id
+        self.intent = PaperExecutionIntentV1.from_dict(
+            loads_json_strict(mailbox.intent_path(self.cycle_id).read_bytes())
         )
+        self.fixture.clock.current = "2026-08-13T12:00:28.500000+00:00"
+        completed = V332AgentPaperActionPort(
+            self.fixture.paper
+        ).commit_paper_action(
+            decision_cycle_id=self.cycle_id
+        )
+        self.assertEqual("COMPLETED", completed["status"])
 
     def _findings(self) -> tuple[PaperCapabilityFindingV1, ...]:
         raw = canonical_bytes(self.intent.to_dict())
@@ -251,12 +273,12 @@ class V332PaperCapabilityStoreTests(unittest.TestCase):
     def test_store_rebuilds_facts_and_write_once_round_trips_same_digests(self) -> None:
         times = iter(
             (
-                "2026-08-13T12:00:28+00:00",
                 "2026-08-13T12:00:29+00:00",
+                "2026-08-13T12:00:29.500000+00:00",
                 "2026-08-13T12:00:31+00:00",
             )
         )
-        self.fixture.clock.current = "2026-08-13T12:00:28+00:00"
+        self.fixture.clock.current = "2026-08-13T12:00:29+00:00"
         store = FilePaperCapabilityEvaluationStore(
             self.fixture.runtime, clock=lambda: next(times)
         )
@@ -414,10 +436,10 @@ class V332PaperCapabilityStoreTests(unittest.TestCase):
         )
 
     def test_controller_rejects_subject_agent_as_assessor(self) -> None:
-        self.fixture.clock.current = "2026-08-13T12:00:28+00:00"
+        self.fixture.clock.current = "2026-08-13T12:00:29+00:00"
         store = FilePaperCapabilityEvaluationStore(
             self.fixture.runtime,
-            clock=lambda: "2026-08-13T12:00:28+00:00",
+            clock=lambda: "2026-08-13T12:00:29+00:00",
         )
         prepared = store.prepare_assessor(
             cycle_ids=(self.cycle_id,),

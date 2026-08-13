@@ -32,6 +32,7 @@ from tests.test_theory_paper_v2_v332_offline_e2e import (
     _v332_request,
 )
 from trade_system.theory_paper_v2.domain.contracts.canonical import (
+    CanonicalContractError,
     canonical_bytes,
     loads_json_strict,
 )
@@ -47,6 +48,7 @@ from trade_system.theory_paper_v2.domain.market_cycle.theory import (
     V332_THEORY_IDENTITY,
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.paper_runtime import (
+    V332AgentPaperActionPort,
     V332HypePaperRuntime,
     V332PaperRuntimeError,
 )
@@ -341,7 +343,7 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
                 ),
                 clock=lambda: "2026-08-13T12:00:25.250000+00:00",
             )
-            issued_attention = self.paper.issue_attention_decision_request(
+            issued_attention = self.paper._issue_attention_decision_request(
                 attention_mailbox,
                 decision_cycle_id=cycle_id,
                 valid_until="2026-08-13T12:01:01+00:00",
@@ -369,7 +371,7 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
                 supersedes=issued_attention.document["required_supersedes"],
                 ).to_dict(),
             )
-            self.paper.receive_and_bind_attention(
+            self.paper._receive_and_bind_attention(
                 attention_mailbox, decision_cycle_id=cycle_id
             )
         return cycle_id
@@ -536,7 +538,7 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
     def _issue_intent_request(self, cycle_id: str):
         self.clock.current = "2026-08-13T12:00:25.500000+00:00"
         mailbox = self._mailbox()
-        issued = self.paper.issue_execution_intent_request(
+        issued = self.paper._issue_execution_intent_request(
             mailbox,
             decision_cycle_id=cycle_id,
             valid_until="2026-08-13T12:01:01+00:00",
@@ -551,6 +553,94 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
         write_once_json(
             mailbox.intent_path(intent.decision_cycle_id), intent.to_dict()
         )
+
+    def _prepare_direct_paper_action(
+        self,
+        *,
+        intent_transform=lambda value: value,
+    ):
+        self._setup_account()
+        cycle_id = self._seal_decision(seal_plan=False)
+        self.assertEqual(
+            "PLAN_SEALED",
+            self.runtime.service.run_next(cycle_id).state.stage,
+        )
+        prepared = self.paper.materialize_paper_action_worker(
+            decision_cycle_id=cycle_id
+        )
+        dispatch_id = prepared["dispatch_id"]
+        self.runtime.service.controller_mark_worker_spawn_requested(
+            cycle_id, "paper-action-v1", dispatch_id
+        )
+        execution_ref = "scripted-agent:v332-offline-decision-v1"
+        self.runtime.service.controller_acknowledge_worker_spawn(
+            cycle_id, "paper-action-v1", dispatch_id, execution_ref
+        )
+        task_path = Path(prepared["task_path"])
+        task = loads_json_strict(task_path.read_bytes())
+
+        data_slice = build_hype_data_profile_service(
+            raw_store=self.raw_store
+        ).replay(HYPE_OKX_PROFILE_ID, cycle_id=cycle_id).data_slice
+        assert data_slice is not None
+        attention_mailbox = LocalAttentionDecisionMailbox(
+            self.runtime_root / "cycles",
+            cycle_repository=self.runtime.repository,
+            attention=AttentionService(
+                FileAttentionRepository(self.runtime_root / "attention")
+            ),
+            clock=lambda: "2026-08-13T12:00:27+00:00",
+        )
+        write_once_json(
+            attention_mailbox.decision_path(cycle_id),
+            AttentionRequest(
+                request_id="hype-attention-worker-001",
+                logical_agent_id=self.paper.logical_agent_id,
+                agent_generation=1,
+                continuity_nonce="hype-paper-agent-continuity-g1",
+                symbol=HYPE_OKX_INSTRUMENT_ID,
+                mode="WAKE_AFTER",
+                issued_at="2026-08-13T12:00:26+00:00",
+                continue_until=None,
+                earliest_wake_at="2026-08-13T12:00:30+00:00",
+                latest_useful_at="2026-08-13T12:01:00+00:00",
+                reason_summary="Re-check paper action after this bounded probe.",
+                requested_focus="Position, costs, and invalidation.",
+                hypothesis_or_episode_ref=cycle_id,
+                position_and_open_order_ref=self.paper.account_id,
+                data_cursor=data_slice.data_cursor,
+            ).to_dict(),
+        )
+        intent_mailbox = self._mailbox()
+        issued = loads_json_strict(
+            intent_mailbox.intent_request_path(cycle_id).read_bytes()
+        )
+        intent = self._intent(
+            cycle_id,
+            intent_request_sha256=hashlib.sha256(
+                canonical_bytes(issued) + b"\n"
+            ).hexdigest(),
+        )
+        self._write_intent(intent_mailbox, intent_transform(intent))
+        result = {
+            "schema_id": "agent_trade_emotion_v331_worker_result",
+            "schema_version": "1.0.0",
+            "run_id": self.runtime.run_manifest.run_id,
+            "cycle_id": cycle_id,
+            "worker_id": "paper-action-v1",
+            "status": "COMPLETED",
+            "started_at": task["timing"]["created_at"],
+            "completed_at": "2026-08-13T12:00:28+00:00",
+            "elapsed_seconds": 2,
+            "input_refs": [
+                {field: item[field] for field in ("role", "path", "sha256")}
+                for item in task["input_refs"]
+            ],
+            "body_markdown": "Agent authored both sealed paper sidecars.",
+        }
+        result_raw = canonical_bytes(result) + b"\n"
+        (task_path.parent / "result.json").write_bytes(result_raw)
+        return cycle_id, prepared, task, intent_mailbox, execution_ref
 
     def test_setup_is_after_admitted_slice_and_has_no_external_order_surface(self) -> None:
         before = self.paper.status()
@@ -576,6 +666,43 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
             status["agent_registry"]["logical_agent_id"],
             "HYPE_CAPABILITY_TRADER",
         )
+        self.assertEqual(
+            {"decision_cycle_id"},
+            set(
+                inspect.signature(
+                    V332AgentPaperActionPort(self.paper).commit_paper_action
+                ).parameters
+            ),
+        )
+        for removed in (
+            "issue_attention_decision_request",
+            "receive_and_bind_attention",
+            "issue_execution_intent_request",
+            "receive_and_submit_intent",
+            "observe_latest",
+            "advance_funding",
+        ):
+            self.assertFalse(hasattr(self.paper, removed), removed)
+        forbidden = {
+            "approve",
+            "action",
+            "side",
+            "quantity",
+            "price",
+            "account_id",
+            "valid_until",
+            "mailbox",
+            "path",
+            "execution_ref",
+            "override",
+        }
+        self.assertTrue(
+            forbidden.isdisjoint(
+                inspect.signature(
+                    V332AgentPaperActionPort(self.paper).commit_paper_action
+                ).parameters
+            )
+        )
 
     def test_exact_attention_intent_and_admitted_quote_close_the_local_loop(self) -> None:
         self._setup_account()
@@ -586,7 +713,7 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
         )
         self._write_intent(mailbox, intent)
 
-        submitted = self.paper.receive_and_submit_intent(
+        submitted = self.paper._receive_and_submit_intent(
             mailbox,
             decision_cycle_id=cycle_id,
         )
@@ -595,7 +722,7 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
 
         execution_cycle = "hype-execution-quote-001"
         _seal_execution_book(self.raw_store, cycle_id=execution_cycle)
-        observed = self.paper.observe_latest(
+        observed = self.paper._observe_latest(
             cycle_id=execution_cycle,
             granularity="QUOTE",
         )
@@ -703,7 +830,7 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
         )
         self._write_intent(mailbox, wait)
 
-        recorded = self.paper.receive_and_submit_intent(
+        recorded = self.paper._receive_and_submit_intent(
             mailbox, decision_cycle_id=cycle_id
         )
 
@@ -714,7 +841,7 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
         self.assertEqual(2, self.paper.status()["ledger_revision"])
         self.assertEqual(
             recorded,
-            self.paper.receive_and_submit_intent(
+            self.paper._receive_and_submit_intent(
                 mailbox, decision_cycle_id=cycle_id
             ),
         )
@@ -748,7 +875,7 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(
             V332PaperRuntimeError, "RISK_POLICY_EXCEEDED"
         ):
-            self.paper.receive_and_submit_intent(
+            self.paper._receive_and_submit_intent(
                 mailbox,
                 decision_cycle_id=cycle_id,
             )
@@ -770,7 +897,7 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(
             V332PaperRuntimeError, "RECOMPUTED_NOTIONAL_CAP_EXCEEDED"
         ):
-            self.paper.receive_and_submit_intent(
+            self.paper._receive_and_submit_intent(
                 mailbox, decision_cycle_id=cycle_id
             )
         self.assertEqual(1, self.paper.status()["ledger_revision"])
@@ -802,7 +929,7 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(
             V332PaperRuntimeError, "UNBOUNDED_SHORT_RISK_FORBIDDEN"
         ):
-            self.paper.receive_and_submit_intent(
+            self.paper._receive_and_submit_intent(
                 short_mailbox, decision_cycle_id=short_cycle
             )
         self.assertEqual(1, self.paper.status()["ledger_revision"])
@@ -816,7 +943,7 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
         )
         self._write_intent(mailbox, intent)
 
-        accepted = self.paper.receive_and_submit_intent(
+        accepted = self.paper._receive_and_submit_intent(
             mailbox, decision_cycle_id=cycle_id
         )
         self.assertEqual(
@@ -830,7 +957,7 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
 
         entry_cycle = "hype-short-bracket-entry-quote"
         _seal_execution_book(self.raw_store, cycle_id=entry_cycle)
-        entry_filled = self.paper.observe_latest(
+        entry_filled = self.paper._observe_latest(
             cycle_id=entry_cycle, granularity="QUOTE"
         )
         self.assertEqual("-2", entry_filled.positions[0].quantity)
@@ -865,7 +992,7 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
             ),
             start_offset=70,
         )
-        stopped = self.paper.observe_latest(
+        stopped = self.paper._observe_latest(
             cycle_id=forward_cycle, granularity="QUOTE"
         )
         self.assertEqual("0", stopped.positions[0].quantity)
@@ -890,7 +1017,7 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
             V332PaperRuntimeError,
             "BRACKET_MODELED_LOSS_CAP_EXCEEDED",
         ):
-            self.paper.receive_and_submit_intent(
+            self.paper._receive_and_submit_intent(
                 mailbox, decision_cycle_id=cycle_id
             )
         self.assertEqual(1, self.paper.status()["ledger_revision"])
@@ -903,7 +1030,7 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(
             V332PaperRuntimeError, "ACTION_WINDOW_EXCEEDS_HARD_STOP"
         ):
-            self.paper.issue_execution_intent_request(
+            self.paper._issue_execution_intent_request(
                 mailbox,
                 decision_cycle_id=cycle_id,
                 valid_until=(
@@ -924,7 +1051,7 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(
             V332PaperRuntimeError, "ACTION_WINDOW_EXPIRED"
         ):
-            self.paper.receive_and_submit_intent(
+            self.paper._receive_and_submit_intent(
                 mailbox, decision_cycle_id=cycle_id
             )
         self.assertFalse(mailbox.receipt_path(cycle_id).exists())
@@ -934,13 +1061,13 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
         self.assertNotIn(
             "issued_at",
             inspect.signature(
-                self.paper.issue_attention_decision_request
+                self.paper._issue_attention_decision_request
             ).parameters,
         )
         self.assertNotIn(
             "issued_at",
             inspect.signature(
-                self.paper.issue_execution_intent_request
+                self.paper._issue_execution_intent_request
             ).parameters,
         )
         self._setup_account()
@@ -965,7 +1092,7 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
             "trusted_now",
             side_effect=trusted_now,
         ) as attention_clock:
-            first_attention = self.paper.issue_attention_decision_request(
+            first_attention = self.paper._issue_attention_decision_request(
                 attention_mailbox,
                 decision_cycle_id=cycle_id,
                 valid_until="2026-08-13T12:01:01+00:00",
@@ -983,7 +1110,7 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
             "trusted_now",
             side_effect=trusted_now,
         ) as attention_retry_clock:
-            retried_attention = self.paper.issue_attention_decision_request(
+            retried_attention = self.paper._issue_attention_decision_request(
                 attention_mailbox,
                 decision_cycle_id=cycle_id,
                 valid_until="2026-08-13T12:01:01+00:00",
@@ -999,7 +1126,7 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
             "trusted_now",
             side_effect=trusted_now,
         ) as intent_clock:
-            first_intent = self.paper.issue_execution_intent_request(
+            first_intent = self.paper._issue_execution_intent_request(
                 intent_mailbox,
                 decision_cycle_id=cycle_id,
                 valid_until="2026-08-13T12:01:01+00:00",
@@ -1017,7 +1144,7 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
             "trusted_now",
             side_effect=trusted_now,
         ) as retry_clock:
-            retried_intent = self.paper.issue_execution_intent_request(
+            retried_intent = self.paper._issue_execution_intent_request(
                 intent_mailbox,
                 decision_cycle_id=cycle_id,
                 valid_until="2026-08-13T12:01:01+00:00",
@@ -1026,22 +1153,11 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
         self.assertEqual(first_intent, retried_intent)
 
     def test_paper_action_worker_has_exact_sidecar_boundary_and_same_agent(self) -> None:
-        self._setup_account()
-        cycle_id = self._seal_decision(bind_attention=False)
-        intent_mailbox, issued = self._issue_intent_request(cycle_id)
-        prepared = self.paper.materialize_paper_action_worker(
-            decision_cycle_id=cycle_id
+        cycle_id, prepared, task, intent_mailbox, execution_ref = (
+            self._prepare_direct_paper_action()
         )
         dispatch_id = prepared["dispatch_id"]
-        self.runtime.service.controller_mark_worker_spawn_requested(
-            cycle_id, "paper-action-v1", dispatch_id
-        )
-        execution_ref = "scripted-agent:v332-offline-decision-v1"
-        self.runtime.service.controller_acknowledge_worker_spawn(
-            cycle_id, "paper-action-v1", dispatch_id, execution_ref
-        )
         task_path = Path(prepared["task_path"])
-        task = loads_json_strict(task_path.read_bytes())
         expected_allowed = {
             str((task_path.parent / "events.jsonl").resolve()),
             str((task_path.parent / "result.json").resolve()),
@@ -1055,80 +1171,139 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
                 ).resolve()
             ),
             str(intent_mailbox.intent_path(cycle_id).resolve()),
+            str(
+                (
+                    self.runtime_root
+                    / "cycles"
+                    / cycle_id
+                    / "transport"
+                    / "paper-action-execution-receipt.json"
+                ).resolve()
+            ),
         }
         self.assertEqual(
             expected_allowed,
             set(task["write_boundary"]["worker_may_write_only"]),
         )
-
-        data_slice = build_hype_data_profile_service(
-            raw_store=self.raw_store
-        ).replay(HYPE_OKX_PROFILE_ID, cycle_id=cycle_id).data_slice
-        assert data_slice is not None
-        attention_mailbox = LocalAttentionDecisionMailbox(
-            self.runtime_root / "cycles",
-            cycle_repository=self.runtime.repository,
-            attention=AttentionService(
-                FileAttentionRepository(self.runtime_root / "attention")
-            ),
-            clock=lambda: "2026-08-13T12:00:27+00:00",
-        )
-        write_once_json(
-            attention_mailbox.decision_path(cycle_id),
-            AttentionRequest(
-                request_id="hype-attention-worker-001",
-                logical_agent_id=self.paper.logical_agent_id,
-                agent_generation=1,
-                continuity_nonce="hype-paper-agent-continuity-g1",
-                symbol=HYPE_OKX_INSTRUMENT_ID,
-                mode="WAKE_AFTER",
-                issued_at="2026-08-13T12:00:26+00:00",
-                continue_until=None,
-                earliest_wake_at="2026-08-13T12:00:30+00:00",
-                latest_useful_at="2026-08-13T12:01:00+00:00",
-                reason_summary="Re-check paper action after this bounded probe.",
-                requested_focus="Position, costs, and invalidation.",
-                hypothesis_or_episode_ref=cycle_id,
-                position_and_open_order_ref=self.paper.account_id,
-                data_cursor=data_slice.data_cursor,
-            ).to_dict(),
-        )
-        intent = self._intent(
-            cycle_id, intent_request_sha256=issued.request_sha256
-        )
-        self._write_intent(intent_mailbox, intent)
-        self.paper.receive_and_bind_attention(
-            attention_mailbox, decision_cycle_id=cycle_id
-        )
-        self.paper.receive_and_submit_intent(
-            intent_mailbox, decision_cycle_id=cycle_id
-        )
-        result = {
-            "schema_id": "agent_trade_emotion_v331_worker_result",
-            "schema_version": "1.0.0",
-            "run_id": self.runtime.run_manifest.run_id,
-            "cycle_id": cycle_id,
-            "worker_id": "paper-action-v1",
-            "status": "COMPLETED",
-            "started_at": task["timing"]["created_at"],
-            "completed_at": "2026-08-13T12:00:28+00:00",
-            "elapsed_seconds": 2,
-            "input_refs": [
-                {field: item[field] for field in ("role", "path", "sha256")}
-                for item in task["input_refs"]
-            ],
-            "body_markdown": "Agent authored both sealed paper sidecars.",
-        }
-        result_raw = canonical_bytes(result) + b"\n"
-        (task_path.parent / "result.json").write_bytes(result_raw)
-        completed = self.runtime.service.controller_complete_worker(
-            cycle_id,
-            "paper-action-v1",
-            dispatch_id,
-            hashlib.sha256(result_raw).hexdigest(),
+        self.clock.current = "2026-08-13T12:00:28.500000+00:00"
+        with patch.object(
+            self.runtime.controller_state,
+            "complete_direct_paper_action",
+            side_effect=RuntimeError("simulated post-receipt crash"),
+        ):
+            with self.assertRaisesRegex(
+                V332PaperRuntimeError, "ACTION_COMPLETION_FAILED"
+            ):
+                V332AgentPaperActionPort(self.paper).commit_paper_action(
+                    decision_cycle_id=cycle_id
+                )
+        completed = V332AgentPaperActionPort(
+            self.paper
+        ).commit_paper_action(
+            decision_cycle_id=cycle_id,
         )
         self.assertEqual("COMPLETED", completed["status"])
         self.assertEqual(execution_ref, completed["spawn_execution_ref"])
+        execution_receipt = loads_json_strict(
+            (
+                self.runtime_root
+                / "cycles"
+                / cycle_id
+                / "transport"
+                / "paper-action-execution-receipt.json"
+            ).read_bytes()
+        )
+        self.assertEqual(dispatch_id, execution_receipt["dispatch_id"])
+        self.assertEqual(
+            self.paper.status()["ledger_head_record_sha256"],
+            execution_receipt["ledger_after_head_record_sha256"],
+        )
+        self.assertEqual(
+            completed,
+            V332AgentPaperActionPort(self.paper).commit_paper_action(
+                decision_cycle_id=cycle_id
+            ),
+        )
+
+    def test_direct_risk_rejection_does_not_mutate_fact_owners(self) -> None:
+        def excessive_risk(intent):
+            return replace(
+                intent,
+                risk_budget={
+                    **intent.risk_budget,
+                    "maximum_loss": "101",
+                },
+            )
+
+        cycle_id, _, _, _, _ = self._prepare_direct_paper_action(
+            intent_transform=excessive_risk
+        )
+        self.clock.current = "2026-08-13T12:00:28.500000+00:00"
+        with self.assertRaisesRegex(
+            V332PaperRuntimeError, "RISK_POLICY_EXCEEDED"
+        ):
+            V332AgentPaperActionPort(self.paper).commit_paper_action(
+                decision_cycle_id=cycle_id
+            )
+        status = self.paper.status()
+        self.assertEqual(1, status["ledger_revision"])
+        self.assertEqual([], status["attention_request_ids"])
+
+    def test_direct_recovers_owner_facts_without_receipt_after_deadline(self) -> None:
+        cycle_id, _, _, _, _ = self._prepare_direct_paper_action()
+        execution_receipt = (
+            self.runtime_root
+            / "cycles"
+            / cycle_id
+            / "transport"
+            / "paper-action-execution-receipt.json"
+        )
+        self.clock.current = "2026-08-13T12:00:28.500000+00:00"
+        with patch(
+            (
+                "trade_system.theory_paper_v2.infrastructure.market_cycle."
+                "paper_runtime.write_once_json"
+            ),
+            side_effect=CanonicalContractError("simulated receipt crash"),
+        ):
+            with self.assertRaisesRegex(
+                V332PaperRuntimeError,
+                "ACTION_EXECUTION_RECEIPT_FAILED",
+            ):
+                V332AgentPaperActionPort(self.paper).commit_paper_action(
+                    decision_cycle_id=cycle_id
+                )
+        self.assertFalse(execution_receipt.exists())
+        committed_status = self.paper.status()
+        self.assertGreater(committed_status["ledger_revision"], 1)
+        self.assertEqual(
+            ["hype-attention-worker-001"],
+            committed_status["attention_request_ids"],
+        )
+
+        plan = self.runtime.repository.load_artifact(
+            cycle_id, "BehaviorPlan"
+        )
+        self.clock.current = (
+            datetime.fromisoformat(plan["outcome_due_at"])
+            + timedelta(seconds=1)
+        ).isoformat()
+        completed = V332AgentPaperActionPort(
+            self.paper
+        ).commit_paper_action(decision_cycle_id=cycle_id)
+        self.assertEqual("COMPLETED", completed["status"])
+        self.assertEqual(committed_status, self.paper.status())
+        receipt = loads_json_strict(execution_receipt.read_bytes())
+        self.assertLess(
+            datetime.fromisoformat(receipt["completed_at"]),
+            datetime.fromisoformat(plan["outcome_due_at"]),
+        )
+        self.assertEqual(
+            completed,
+            V332AgentPaperActionPort(self.paper).commit_paper_action(
+                decision_cycle_id=cycle_id
+            ),
+        )
 
     def test_runtime_funding_uses_admitted_slice_and_is_idempotent(self) -> None:
         account = self._setup_account()
@@ -1162,11 +1337,11 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
         coverage_end_at = (
             datetime.fromisoformat(account.last_fact_at) + timedelta(seconds=1)
         ).isoformat()
-        first = self.paper.advance_funding(
+        first = self.paper._advance_funding(
             cycle_id=cycle_id, coverage_end_at=coverage_end_at
         )
         self.assertEqual("COMPLETE", first.status)
-        replay = self.paper.advance_funding(
+        replay = self.paper._advance_funding(
             cycle_id=cycle_id, coverage_end_at=coverage_end_at
         )
         self.assertEqual("COMPLETE", replay.status)
