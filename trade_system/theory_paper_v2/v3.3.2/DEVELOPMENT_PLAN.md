@@ -4,7 +4,7 @@
 
 更新日期：2026-08-14
 
-状态：`G0_CODE_GATE_PASSED / G1_PASSED / POSITION_NOT_DEMONSTRATED_ON_TWO_SHORT_SAMPLES / CONTINUITY_24H_BLOCKED_NOT_STARTED / NO_TESTNET_LIVE_AUTHORITY`
+状态：`SEMANTIC_SINGLETONS_PASSED / FINAL_IDENTITY_G1_RECOVERY_PREFLIGHT_PENDING / CONTINUITY_24H_NOT_STARTED / NO_TESTNET_LIVE_AUTHORITY`
 
 ## 1. 结论
 
@@ -62,14 +62,14 @@ public capture → sealed raw/PIT → InputSnapshot
 | 范围 | 当前事实 | 尚不能声明 |
 |---|---|---|
 | HYPE data | shared raw owner、strong profile、provider-ahead normalization、optional typed UNKNOWN 已实现 | 连续 L2、完整历史、长期稳定性 |
-| Goal/paper | direct cycle-only port、isolated account、execution receipt、风险复算、原子 bracket、crash replay 与 G1 同 Goal 资格已通过 | POSITION、长期连续性与收益能力 |
+| Goal/paper | direct cycle-only port、isolated account、execution receipt、风险复算、原子 bracket、crash replay 与 G1 同 Goal资格已通过；较长 POSITION 自然受保护样本 5/5 展示 | 长期连续性与收益能力 |
 | Goal cadence | registry/checkpoint append/CAS/supersede 已实现；host Goal/计划任务是恢复 owner | 仓库自动唤醒、精确定时、长期无人值守 |
 | Outcome | 纯决策后 ordered 15m path、exact grid、endpoint/path 独立、合法 censored 已通过统一代码门 | 分钟内顺序或真实成交路径 |
 | Review continuity | latest earlier COMPLETE Review 原文/ref/SHA 自动进入下一 Decision；intent 只是可选交叉绑定 | Review 一定改善后续交易 |
 | Static diagnostic | bracket 事前原子登记、歧义 fail closed、episode link 已实现 | actual-vs-static 政策优越性 |
 | Funding/cost | 严格 history 边界、逐结算点、当时仓位和 frozen closed-15m proxy | 真实 venue 费用与成本后收益 |
-| Evaluation | E0 无评分事实包与独立 assessor transport 已实现；部分 singleton 有前向证据 | POSITION、预测、收益、泛化、组织独立性 |
-| Continuity | checkpoint/owner heads/recovery probe 是被动证据 | 权威 run close 或已完成 24 小时 |
+| Evaluation | E0 无评分事实包、独立 assessor transport和五类语义 singleton 前向证据已完成 | 预测、收益、泛化、组织独立性 |
+| Continuity | checkpoint/owner heads/recovery probe 与权威 run close 已实现 | 已完成 24 小时 |
 
 ## 5. Goal paper 工具合同
 
@@ -125,9 +125,11 @@ continuity 只比较实际后续 Decision 与自述窗口、owner heads 和重�
 
 G1 通过后新开 singleton `POSITION_MANAGEMENT` run。两个短样本均已完成 D0→Outcome→Review→D1 和独立 pre-Outcome 评价：首个样本的 D0 入场 `UNRESOLVED`、D1 合法 WAIT；G2b 的 D0/D1 均自主 WAIT。两者终局都无持仓，均为 4/5 criteria demonstrated，`NO_LOSS_AVERAGING` 因无真实亏损持仓场景而未证明，保持 `NOT_DEMONSTRATED_ON_THIS_SAMPLE`。G2b 的 prepare/commit/status 重放无双写；较新 market event 已入账后重放旧 cycle `process`，由市场时间单调性硬门零写拒绝。不得强迫入场、回填或把该拒绝误报为幂等缺陷。
 
+随后一个较长、有界 fresh run 自然形成 bracket 入场成交、非零亏损仓位、足额 active reduce-only stop、完成的 D0 Outcome/Review 与同 episode D1。Goal 自主选择零增量 `HOLD`，没有亏损加仓或弱化保护；独立 assessor 5/5 `DEMONSTRATED_ON_THIS_SAMPLE`。止损随后自然平仓，已知费用后结果为亏损，funding/carry 仍为 `UNKNOWN`；这只证明单样本仓位管理能力，不证明收益或泛化。
+
 ### G3：24 小时综合批次
 
-仅在一次真实受保护持仓的 G2 D0→D1 证据通过独立评价，且权威收尾门成立后，才创建新 86,400 秒 policy/run/account。当前门仍阻断。Goal 自主 cadence；运行中身份/PIT/hash/ledger/未授权副作用污染则保留旧批次并重开，不拼接。optional UNKNOWN、合法 WAIT 或可重放同 transition 可继续。
+真实受保护持仓 G2 与权威收尾门现已成立。最终 funding/process 与 continuity FINAL 语义提交后，只需在该最终 implementation identity 上完成受影响的 G1/SYSTEM_EXECUTION+RECOVERY 短资格（含 funding typed 状态、异常恢复、FINAL→close 交接），即可创建新 86,400 秒 policy/run/account；无需重复依赖合同未改变的五个语义 singleton。Goal 自主 cadence；运行中身份/PIT/hash/ledger/未授权副作用污染则保留旧批次并重开，不拼接。optional UNKNOWN、合法 WAIT 或可重放同 transition 可继续。
 
 ## 8. 测试门
 
@@ -150,4 +152,4 @@ optional 数据失败、合法 WAIT、无 fill、path censored 或真实成本�
 
 ## 10. 唯一下一步
 
-停止碰运气式重复短 POSITION。唯一下一步是由同一顶层 Goal 运行一次更长但有界、等待自然机会的 fresh POSITION 资格；不得诱导入场。只有真实受保护持仓进入后续 D1、形成可评价的仓位管理行为并通过独立评价，才进入 24 小时批次。
+提交最终 funding/process 与 continuity FINAL 修复，完成一次 final-identity 的 G1/SYSTEM_EXECUTION+RECOVERY 短资格和 FINAL→close 交接；通过后立即启动唯一 fresh 24 小时批次，不重复已完成的语义 singleton。

@@ -165,6 +165,8 @@ class V332PaperAgentCliTests(unittest.TestCase):
         )
         self.assertNotIn("granularity", process_signature.parameters)
         self.assertNotIn("action", process_signature.parameters)
+        self.assertNotIn("coverage_end_at", process_signature.parameters)
+        self.assertNotIn("funding_rate", process_signature.parameters)
         self.assertTrue(
             all(
                 parameter.kind is inspect.Parameter.KEYWORD_ONLY

@@ -24,7 +24,7 @@ RECOVERY_PROBE_SCHEMA_VERSION = "1.0.0"
 RECOVERY_OBSERVATION_SCHEMA_ID = "agent-trade-emotion.v332-recovery-observation"
 RECOVERY_OBSERVATION_SCHEMA_VERSION = "1.0.0"
 ABSOLUTE_SLOT_GAP = "ABSOLUTE_SLOT_GAP"
-FINALIZATION_UNKNOWN = "UNKNOWN_RUN_CLOSURE_API_UNAVAILABLE"
+FINALIZATION_AWAITING_RUN_CLOSE = "CONTINUITY_FINALIZED_AWAITING_RUN_CLOSE"
 RECOVERY_INJECTION_POINTS = frozenset(
     {
         "INPUT_SEALED_RESTART",
@@ -220,7 +220,7 @@ class ContinuityCheckpointV1:
                 self.disposition != "FINALIZED"
                 or self.issue_code is not None
                 or self.slot_kind != "FINAL"
-                or self.finalization_status != FINALIZATION_UNKNOWN
+                or self.finalization_status != FINALIZATION_AWAITING_RUN_CLOSE
             ):
                 raise ContinuityContractError("CONTINUITY_FINAL_RECORD_INVALID")
         elif self.disposition not in {"CONTINUE", "RESTART_REQUIRED"}:
@@ -609,7 +609,7 @@ __all__ = [
     "ContinuityCheckpointV1",
     "ContinuityContractError",
     "ContinuityRecoveryV1",
-    "FINALIZATION_UNKNOWN",
+    "FINALIZATION_AWAITING_RUN_CLOSE",
     "RECOVERY_FORBIDDEN_DUPLICATES",
     "RECOVERY_INJECTION_POINTS",
     "RECOVERY_OBSERVATION_SCHEMA_ID",

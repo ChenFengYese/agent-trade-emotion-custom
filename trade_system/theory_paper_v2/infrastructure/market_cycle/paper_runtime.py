@@ -59,6 +59,7 @@ from .paper_ledger import FilePaperLedger
 from .funding_scheduler import (
     AdmittedSliceFundingScheduler,
     FundingScheduleResultV1,
+    FundingSchedulerError,
 )
 from .goal_identity import (
     CodexGoalIdentityError,
@@ -1211,10 +1212,17 @@ class V332HypePaperRuntime:
                     "V332_PAPER_FULL_NOTIONAL_STRESS_CAP_EXCEEDED"
                 )
 
-    def _advance_funding(
-        self, *, cycle_id: str, coverage_end_at: str
-    ) -> FundingScheduleResultV1:
-        """Advance funding only from one already-admitted immutable slice."""
+    def _advance_funding(self, *, cycle_id: str) -> FundingScheduleResultV1:
+        """Advance the latest strictly bracketed funding window in one slice.
+
+        The caller supplies only the admitted cycle identity.  The newest
+        official settlement in that immutable slice is the after-boundary;
+        one microsecond before it is therefore the latest time the scheduler
+        may try to cover without predicting a rate or accepting a caller
+        chosen window.  The scheduler still proves the before-boundary,
+        enumerates every in-window event and preserves UNKNOWN/PARTIAL when
+        the admitted evidence is insufficient.
+        """
 
         account = self._require_account()
         replay = self._profiles.replay(HYPE_OKX_PROFILE_ID, cycle_id=cycle_id)
@@ -1225,6 +1233,116 @@ class V332HypePaperRuntime:
             or self._cost_model.effective_to is None
         ):
             raise V332PaperRuntimeError("V332_PAPER_FUNDING_MODEL_WINDOW_UNKNOWN")
+        funding = replay.data_slice.optional_observations.get(
+            "okx_funding_rate_history"
+        )
+        if funding is None:
+            return FundingScheduleResultV1(
+                status="UNKNOWN",
+                reason="OFFICIAL_FUNDING_HISTORY_UNAVAILABLE",
+                observed_event_count=None,
+                advance_id=None,
+                account_version=account.version,
+            )
+        raw_rows = funding.get("value")
+        if not isinstance(raw_rows, (tuple, list)) or not raw_rows:
+            return FundingScheduleResultV1(
+                status="UNKNOWN",
+                reason="OFFICIAL_FUNDING_HISTORY_INVALID",
+                observed_event_count=None,
+                advance_id=None,
+                account_version=account.version,
+            )
+        boundaries: list[datetime] = []
+        seen: set[str] = set()
+        for item in raw_rows:
+            if not isinstance(item, Mapping):
+                return FundingScheduleResultV1(
+                    "UNKNOWN",
+                    "OFFICIAL_FUNDING_HISTORY_INVALID",
+                    None,
+                    None,
+                    account.version,
+                )
+            effective_at = item.get("provider_as_of")
+            if (
+                item.get("instrument_id") != account.permitted_symbol
+                or not isinstance(effective_at, str)
+                or effective_at in seen
+            ):
+                return FundingScheduleResultV1(
+                    "UNKNOWN",
+                    "OFFICIAL_FUNDING_HISTORY_DUPLICATE_OR_MISMATCHED",
+                    None,
+                    None,
+                    account.version,
+                )
+            try:
+                boundary = _moment(
+                    effective_at,
+                    code="V332_PAPER_FUNDING_EVENT_TIME_INVALID",
+                )
+            except V332PaperRuntimeError:
+                return FundingScheduleResultV1(
+                    "UNKNOWN",
+                    "OFFICIAL_FUNDING_HISTORY_INVALID",
+                    None,
+                    None,
+                    account.version,
+                )
+            seen.add(effective_at)
+            boundaries.append(boundary)
+
+        coverage_end = max(boundaries) - timedelta(microseconds=1)
+        records = self._ledger.load_records(account.account_id)
+        opened_at = _moment(
+            records[0].occurred_at,
+            code="V332_PAPER_FUNDING_ACCOUNT_START_INVALID",
+        )
+        if coverage_end <= opened_at:
+            return FundingScheduleResultV1(
+                status="PARTIAL",
+                reason="LATEST_OFFICIAL_SETTLEMENT_NOT_FORWARD_OF_ACCOUNT",
+                observed_event_count=None,
+                advance_id=None,
+                account_version=account.version,
+            )
+        if (
+            account.funding_coverage_status == "COMPLETE"
+            and account.funding_coverage_end_at is not None
+            and coverage_end
+            <= _moment(
+                account.funding_coverage_end_at,
+                code="V332_PAPER_FUNDING_COVERAGE_TIME_INVALID",
+            )
+        ):
+            prior_advance = next(
+                (
+                    record
+                    for record in reversed(records)
+                    if record.event_type == "FUNDING_COVERAGE_ADVANCED"
+                    and isinstance(record.payload.get("advance"), Mapping)
+                ),
+                None,
+            )
+            return FundingScheduleResultV1(
+                status="COMPLETE",
+                reason="LEDGER_ALREADY_COVERS_DERIVED_WINDOW",
+                observed_event_count=(
+                    None
+                    if prior_advance is None
+                    else len(
+                        prior_advance.payload["advance"].get(
+                            "event_effective_ats", ()
+                        )
+                    )
+                ),
+                advance_id=(
+                    None if prior_advance is None else prior_advance.event_id
+                ),
+                account_version=account.version,
+            )
+        coverage_end_at = coverage_end.isoformat()
         evidence = self._evidence(cycle_id)
         service = PaperTradingService(
             self._ledger,
@@ -1259,7 +1377,7 @@ class V332HypePaperRuntime:
     def _observe_latest(
         self, *, cycle_id: str, granularity: str
     ) -> PaperAccountVersionV1:
-        """Advance the ledger with the latest admitted QUOTE or MARK slice."""
+        """Advance, or replay, one exact admitted QUOTE or MARK slice."""
 
         account = self._require_account()
         if granularity not in {"QUOTE", "MARK"}:
@@ -1272,6 +1390,29 @@ class V332HypePaperRuntime:
         )
         if market is None:
             raise V332PaperRuntimeError("V332_PAPER_OBSERVATION_NOT_ADMITTED")
+        market_fact = {
+            "symbol": market.symbol,
+            "observed_at": market.observed_at,
+            "available_at": market.available_at,
+            "source_sha256": market.source_sha256,
+            "market": market.to_dict(),
+        }
+        latest_market = next(
+            (
+                record
+                for record in reversed(
+                    self._ledger.load_records(account.account_id)
+                )
+                if record.event_type == "MARKET_OBSERVED"
+            ),
+            None,
+        )
+        if latest_market is not None and latest_market.payload == market_fact:
+            # A prior public process may have committed this exact market fact
+            # before an unknown funding failure.  Exact immutable equality is
+            # recovery only while it remains the latest observed market; it
+            # never permits replay behind a later distinct market fact.
+            return account
         paper = PaperTradingService(
             self._ledger,
             cost_models=(self._cost_model,),
@@ -1418,13 +1559,35 @@ class V332AgentPaperActionPort:
             is not None
             else "MARK"
         )
-        account = self._paper._observe_latest(
+        self._paper._observe_latest(
             cycle_id=safe_cycle,
             granularity=granularity,
         )
+        try:
+            funding = self._paper._advance_funding(cycle_id=safe_cycle)
+        except FundingSchedulerError as exc:
+            reason = str(exc)
+            if reason not in {
+                "PAPER_FUNDING_WINDOW_NOT_FORWARD",
+                "PAPER_FUNDING_MODEL_WINDOW_MISMATCH",
+            }:
+                # Identity, PIT, model-integrity and ledger errors remain hard
+                # failures.  Exact market replay above makes their retry safe
+                # after the underlying problem is corrected.
+                raise
+            partial_account = self._paper._require_account()
+            funding = FundingScheduleResultV1(
+                status="PARTIAL",
+                reason=f"FUNDING_WINDOW_NOT_PROCESSABLE:{reason}",
+                observed_event_count=None,
+                advance_id=None,
+                account_version=partial_account.version,
+            )
+        account = self._paper._require_account()
+        runtime_status = self._paper.status()
         return {
             "schema_id": "agent-trade-emotion.paper-market-cycle-processing",
-            "schema_version": "1.0.0",
+            "schema_version": "1.1.0",
             "status": "PROCESSED",
             "run_id": self._paper._runtime.run_manifest.run_id,
             "cycle_id": safe_cycle,
@@ -1432,9 +1595,17 @@ class V332AgentPaperActionPort:
             "observation_kind": granularity,
             "account_id": account.account_id,
             "ledger_after_revision": account.version,
-            "ledger_after_head_record_sha256": self._paper.status()[
+            "ledger_after_head_record_sha256": runtime_status[
                 "ledger_head_record_sha256"
             ],
+            "funding": {
+                "status": funding.status,
+                "reason": funding.reason,
+                "observed_event_count": funding.observed_event_count,
+                "advance_id": funding.advance_id,
+                "account_coverage_status": account.funding_coverage_status,
+                "account_coverage_end_at": account.funding_coverage_end_at,
+            },
         }
 
     @staticmethod

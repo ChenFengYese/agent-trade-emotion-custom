@@ -23,7 +23,7 @@ from ...domain.contracts.canonical import (
 )
 from ...domain.market_cycle.continuity import (
     ABSOLUTE_SLOT_GAP,
-    FINALIZATION_UNKNOWN,
+    FINALIZATION_AWAITING_RUN_CLOSE,
     ContinuityCheckpointV1,
     ContinuityContractError,
     ContinuityRecoveryV1,
@@ -1069,7 +1069,7 @@ class FileContinuityCheckpointStore:
             )
 
     def finalize(self) -> ContinuityCheckpointV1:
-        """Finalize checkpoint coverage; run closure remains explicitly UNKNOWN."""
+        """Finalize continuity coverage while leaving run closure to close-run."""
 
         with self._mutation_guard(), exclusive_lock_file(self._lock_path):
             records = self._replay_locked()
@@ -1124,7 +1124,7 @@ class FileContinuityCheckpointStore:
                     issue_code=None,
                     disposition="FINALIZED",
                     owner_heads=heads,
-                    finalization_status=FINALIZATION_UNKNOWN,
+                    finalization_status=FINALIZATION_AWAITING_RUN_CLOSE,
                 )
             )
 

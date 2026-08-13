@@ -269,6 +269,105 @@ class V332FundingSchedulerTests(unittest.TestCase):
         self.assertEqual(version, replay.account_version)
         self.assertEqual(version, service.load_account("hype-paper").version)
 
+    def test_three_incremental_windows_use_durable_cursor_and_new_sources(
+        self,
+    ) -> None:
+        opened_at = (_BASE - timedelta(hours=5)).isoformat()
+        cases = (
+            (
+                "funding-incremental-1",
+                (-6, -4, -3),
+                (_BASE - timedelta(hours=3, minutes=30)).isoformat(),
+            ),
+            (
+                "funding-incremental-2",
+                (-6, -4, -3, -2),
+                (_BASE - timedelta(hours=2, minutes=30)).isoformat(),
+            ),
+            (
+                "funding-incremental-3",
+                (-6, -4, -3, -2, -1),
+                (_BASE - timedelta(hours=1, minutes=30)).isoformat(),
+            ),
+        )
+        slices = tuple(
+            self._slice(cycle_id, offsets=offsets)
+            for cycle_id, offsets, _end in cases
+        )
+        service, _evidence, model = self._runtime(
+            cases[0][0], opened_at=opened_at
+        )
+        results = []
+        for index, ((cycle_id, _offsets, end_at), data_slice) in enumerate(
+            zip(cases, slices, strict=True)
+        ):
+            if index:
+                profiles = build_hype_data_profile_service(raw_store=self.raw)
+                evidence = AdmittedAssetSlicePaperMarketEvidence(
+                    profiles=profiles,
+                    bindings=(
+                        PaperAssetEvidenceBinding(
+                            symbol=HYPE_OKX_INSTRUMENT_ID,
+                            profile_id=HYPE_OKX_DATA_PROFILE.profile_id,
+                            cycle_ids=(cycle_id,),
+                        ),
+                    ),
+                )
+                service = PaperTradingService(
+                    self.ledger,
+                    cost_models=(self.model,),
+                    market_evidence=_RawInstrumentEvidence(),
+                    carry_evidence=evidence,
+                )
+            results.append(
+                AdmittedSliceFundingScheduler(
+                    ledger=self.ledger, service=service
+                ).run(
+                    account_id="hype-paper",
+                    coverage_end_at=end_at,
+                    data_slice=data_slice,
+                    settlement_model=model,
+                )
+            )
+
+        self.assertEqual(["COMPLETE"] * 3, [item.status for item in results])
+        records = self.ledger.load_records("hype-paper")
+        advances = [
+            FundingCoverageAdvanceV1(**dict(record.payload["advance"]))
+            for record in records
+            if record.event_type == "FUNDING_COVERAGE_ADVANCED"
+        ]
+        accruals = [
+            CarryAccrualV1(**dict(record.payload["accrual"]))
+            for record in records
+            if record.event_type == "CARRY_ACCRUED"
+        ]
+        self.assertEqual(3, len(advances))
+        self.assertEqual(3, len(accruals))
+        self.assertEqual(
+            [opened_at, cases[0][2], cases[1][2]],
+            [item.coverage_start_at for item in advances],
+        )
+        self.assertEqual(
+            [cases[0][2], cases[1][2], cases[2][2]],
+            [item.coverage_end_at for item in advances],
+        )
+        self.assertEqual(
+            3, len({item.funding_history_source_sha256 for item in advances})
+        )
+        self.assertEqual(
+            [
+                (_BASE - timedelta(hours=4)).isoformat().replace("+00:00", "Z"),
+                (_BASE - timedelta(hours=3)).isoformat().replace("+00:00", "Z"),
+                (_BASE - timedelta(hours=2)).isoformat().replace("+00:00", "Z"),
+            ],
+            [item.effective_at for item in accruals],
+        )
+        state = service.load_account("hype-paper")
+        self.assertEqual("COMPLETE", state.funding_coverage_status)
+        self.assertEqual(opened_at, state.funding_coverage_start_at)
+        self.assertEqual(cases[2][2], state.funding_coverage_end_at)
+
     def test_history_truncation_or_missing_after_boundary_stays_partial(self) -> None:
         cycle_id = "funding-truncated"
         data_slice = self._slice(cycle_id, offsets=(-4, -2))

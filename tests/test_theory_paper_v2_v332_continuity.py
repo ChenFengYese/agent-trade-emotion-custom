@@ -13,7 +13,7 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import (
 )
 from trade_system.theory_paper_v2.domain.market_cycle.continuity import (
     ABSOLUTE_SLOT_GAP,
-    FINALIZATION_UNKNOWN,
+    FINALIZATION_AWAITING_RUN_CLOSE,
 )
 from trade_system.theory_paper_v2.domain.market_cycle.attention import (
     AgentRegistry,
@@ -306,7 +306,7 @@ class ContinuityCheckpointTests(unittest.TestCase):
         ):
             self.store.recover()
 
-    def test_finalize_is_explicit_about_unavailable_run_closure(self) -> None:
+    def test_finalize_awaits_authoritative_run_close(self) -> None:
         self.store.open()
         for slot in range(1, 24):
             self.clock.value = self._at_slot(slot)
@@ -315,7 +315,10 @@ class ContinuityCheckpointTests(unittest.TestCase):
         final = self.store.finalize()
         self.assertEqual(final.record_kind, "FINAL")
         self.assertEqual(final.absolute_slot, 24)
-        self.assertEqual(final.finalization_status, FINALIZATION_UNKNOWN)
+        self.assertEqual(
+            final.finalization_status, FINALIZATION_AWAITING_RUN_CLOSE
+        )
+        self.assertEqual(self.runtime.run_manifest.status, "OPEN")
         self.assertEqual(self.store.recover().action, "FINALIZED")
 
     def _paper_store(self, suffix: str):

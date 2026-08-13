@@ -2,7 +2,7 @@
 
 更新日期：2026-08-14
 
-状态：部分完成 / V3.3.2 单项评价与权威关闭代码门已通过；等待冻结提交后并行启动 fresh 单项实验，24 小时实验未启动
+状态：部分完成 / 必要单项能力已完成；正在冻结最终实现身份并做受影响的系统/恢复短资格，24 小时实验未启动
 
 ## 结论
 
@@ -36,11 +36,13 @@
 | 已完成 | HYPE public profile、provider clock 归一化、paper ledger/valuation/workbench、E0 与独立 capability assessor transport；发布门的 283 个去重检查通过。 |
 | 已完成 | G1 使用同一 physical Goal 完成两种自选 cadence、direct WAIT commit、fresh process 与 Outcome/Review/COMPLETE；重复或倒序 process 保持零写，无实际 wake/approval/交易 Worker 或外部副作用。 |
 | 已完成 | 两个 fresh POSITION 短样本均完成 D0→Outcome→Review→D1 与独立 pre-Outcome 评价；G2b 的 D0/D1 均为 Agent 自主 `WAIT`，两次都因零持仓使 `NO_LOSS_AVERAGING` 未展示，总体保持 `NOT_DEMONSTRATED_ON_THIS_SAMPLE`。 |
+| 已完成 | 较长 POSITION 样本由同一 Goal 自主形成自然 bracket 成交、非零亏损仓位、足额 active stop 和 D1 零增量 `HOLD`；独立 assessor 5/5 展示，随后原止损自然平仓。该样本费用后为亏损，funding/carry 保持 `UNKNOWN`，不证明盈利或泛化。 |
+| 已完成 | MARKET_ANALYSIS、HYPOTHESIS_GENERATION、TRADING_DECISION、POSITION_MANAGEMENT 与 ATTENTION_SCHEDULING 均已有独立 fresh pre-Outcome 单项证据；这些证据保留各自冻结 implementation identity，不改称最终实现身份样本。 |
 | 已完成 | G2 暴露的过期 exact prepare 重放顺序和历史订单误计 open orders 两个系统缺陷已修复；冻结 G2 工件不回填、不改判。 |
 | 已完成 | G2b 的 prepare/commit/status 重放无双写；较新 market event 已入账后重放旧 cycle `process`，按市场时间单调性以 `PAPER_MARKET_TIME_REGRESSION` 零写拒绝，不是新缺陷。 |
 | 已完成 | general/paper capability rubric、physical Goal subject 与独立 assessor 门；POSITION 必须有实际 fill、非零持仓、足额 active stop，亏损加仓标准只在新鲜负浮盈时可判展示。 |
 | 已完成 | 权威 `close-run`、可重入生命周期锁、崩溃恢复和关闭后零写门；在途 Worker/事件/有效 paper intent 会阻止关闭，过期未完成 intent 可诚实关闭且不补写、不交易。 |
-| 未完成 | 新实现身份下的并行 fresh 单项样本、能覆盖真实持仓管理的 POSITION 证据、matched actual/static 效果比较、24 小时综合批次与最终复盘。 |
+| 未完成 | 最终 funding/process 与 continuity FINAL 语义提交后的受影响系统/恢复短资格、matched actual/static 效果比较、24 小时综合批次与最终复盘。 |
 
 ## 权限与声明边界
 
@@ -57,4 +59,4 @@
 
 ## 下一步
 
-冻结并提交当前实现后，以独立 run/account 并行启动市场分析、假说、交易、Goal 自管节奏与较长 POSITION 单项实验；不得强迫入场或改判。全部必要单项和权威关闭实证通过后，再启动 24 小时综合批次。
+冻结并提交最终实现后，只重跑受 funding/process、恢复和 FINAL→close 交接影响的短资格；不重复已由独立 fresh run 证明、且依赖合同未改变的五项语义评估。短资格通过后立即启动唯一 fresh 24 小时综合批次。

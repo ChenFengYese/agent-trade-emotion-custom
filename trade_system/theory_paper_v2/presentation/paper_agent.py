@@ -72,7 +72,10 @@ def _parser() -> argparse.ArgumentParser:
     process = commands.add_parser(
         "process",
         allow_abbrev=False,
-        help="apply one admitted market cycle to the local-paper ledger",
+        help=(
+            "apply one admitted market cycle and its strictly bracketed "
+            "funding facts to the local-paper ledger"
+        ),
     )
     process.add_argument("cycle_id")
     checkpoint = commands.add_parser(
@@ -213,7 +216,7 @@ def process_market_cycle(
     theory_package: Path,
     cycle_id: str,
 ) -> Mapping[str, Any]:
-    """Process one admitted market cycle with no caller fill controls."""
+    """Process admitted market/funding facts with no caller controls."""
 
     result = _action_port(
         runtime_root=runtime_root,

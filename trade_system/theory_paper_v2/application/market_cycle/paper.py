@@ -273,6 +273,7 @@ def replay_paper_account(
         _initial_carry_coverage(account_mode)
     )
     funding_coverage_start_at = funding_coverage_end_at = None
+    funding_complete_start_at = funding_complete_end_at = None
     borrow_coverage_start_at = borrow_coverage_end_at = None
     reserved_margin = "0"
     positions: dict[str, PaperPositionV1] = {}
@@ -649,11 +650,16 @@ def replay_paper_account(
             ):
                 raise PaperTradingError("PAPER_FUNDING_COVERAGE_EVENT_INVALID")
             advance = FundingCoverageAdvanceV1(**dict(payload["advance"]))
+            expected_segment_start = (
+                records[0].occurred_at
+                if funding_complete_end_at is None
+                else funding_complete_end_at
+            )
             if (
                 account_mode != "LINEAR_PERP"
                 or advance.account_id != account_id
                 or advance.symbol != permitted_symbol
-                or advance.coverage_start_at != records[0].occurred_at
+                or advance.coverage_start_at != expected_segment_start
                 or record.occurred_at != advance.available_at
             ):
                 raise PaperTradingError("PAPER_FUNDING_COVERAGE_ACCOUNT_MISMATCH")
@@ -679,14 +685,19 @@ def replay_paper_account(
                 raise PaperTradingError(
                     "PAPER_FUNDING_COVERAGE_LEDGER_BINDING_MISMATCH"
                 )
-            if (
-                funding_coverage_end_at is not None
-                and _dt(advance.coverage_end_at) < _dt(funding_coverage_end_at)
-            ):
+            if funding_complete_end_at is not None and _dt(
+                advance.coverage_end_at
+            ) <= _dt(funding_complete_end_at):
                 raise PaperTradingError("PAPER_FUNDING_COVERAGE_REGRESSION")
+            funding_complete_start_at = (
+                advance.coverage_start_at
+                if funding_complete_start_at is None
+                else funding_complete_start_at
+            )
+            funding_complete_end_at = advance.coverage_end_at
             funding_coverage_status = "COMPLETE"
-            funding_coverage_start_at = advance.coverage_start_at
-            funding_coverage_end_at = advance.coverage_end_at
+            funding_coverage_start_at = funding_complete_start_at
+            funding_coverage_end_at = funding_complete_end_at
             carry_coverage_status = _aggregate_carry_coverage(
                 funding_coverage_status, borrow_coverage_status
             )
@@ -1614,12 +1625,28 @@ class PaperTradingService:
             ):
                 raise PaperTradingError("PAPER_FUNDING_COVERAGE_ID_CONFLICT")
             return None
+        prior_advance_record = next(
+            (
+                record
+                for record in reversed(records)
+                if record.event_type == "FUNDING_COVERAGE_ADVANCED"
+                and isinstance(record.payload.get("advance"), Mapping)
+            ),
+            None,
+        )
+        expected_segment_start = (
+            records[0].occurred_at
+            if prior_advance_record is None
+            else FundingCoverageAdvanceV1(
+                **dict(prior_advance_record.payload["advance"])
+            ).coverage_end_at
+        )
         if (
             state.account_mode != "LINEAR_PERP"
             or state.borrow_coverage_status != "NOT_APPLICABLE"
             or advance.account_id != state.account_id
             or advance.symbol != state.permitted_symbol
-            or advance.coverage_start_at != records[0].occurred_at
+            or advance.coverage_start_at != expected_segment_start
         ):
             raise PaperTradingError("PAPER_FUNDING_COVERAGE_ACCOUNT_MISMATCH")
         if _dt(advance.available_at) < _dt(state.last_fact_at):

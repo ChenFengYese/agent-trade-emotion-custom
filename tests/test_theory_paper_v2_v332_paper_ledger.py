@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 import tempfile
@@ -16,6 +17,8 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import (
 )
 from trade_system.theory_paper_v2.domain.market_cycle.paper import (
     CarryAccrualV1,
+    FundingCoverageAdvanceV1,
+    FundingSettlementModelV1,
     InstrumentSpecV1,
     OrderTruthV1,
     PaperCommandV1,
@@ -74,6 +77,11 @@ class _CarryEvidence:
             accrual.rate_source_sha256 in self.allowed
             and accrual.price_source_sha256 in self.allowed
         )
+
+    def verifies_funding_coverage(
+        self, advance: FundingCoverageAdvanceV1
+    ) -> bool:
+        return isinstance(advance, FundingCoverageAdvanceV1)
 
 
 def _instrument_spec(
@@ -973,6 +981,88 @@ class V332PaperLedgerTests(unittest.TestCase):
             accrual=accrual,
         )
         self.assertEqual(duplicate.to_dict(), funded.to_dict())
+
+    def test_funding_coverage_segments_must_touch_and_preserve_open_start(
+        self,
+    ) -> None:
+        model = FundingSettlementModelV1(
+            model_id="incremental-funding-v1",
+            model_version="v1",
+            price_proxy_method="LAST_CONFIRMED_15M_CLOSE_NOT_AFTER_EFFECTIVE_AT",
+            cost_model_id=self.model.model_id,
+            cost_model_digest=self.model.model_digest,
+            effective_from="2026-08-12T11:00:00+00:00",
+            effective_to="2026-08-12T14:00:00+00:00",
+        )
+
+        def advance(
+            *, identity: str, start: str, end: str, available: str
+        ) -> FundingCoverageAdvanceV1:
+            return FundingCoverageAdvanceV1(
+                advance_id=identity,
+                account_id="hype-paper",
+                symbol="HYPE-USDT-SWAP",
+                coverage_start_at=start,
+                coverage_end_at=end,
+                available_at=available,
+                settlement_model=model,
+                funding_history_source_sha256=ONE_SHA,
+                price_proxy_source_sha256=ONE_SHA,
+                history_boundary_before_at="2026-08-12T11:59:00+00:00",
+                history_boundary_after_at=(
+                    datetime.fromisoformat(end) + timedelta(minutes=1)
+                ).isoformat(),
+                event_effective_ats=(),
+                event_accrual_sha256s=(),
+            )
+
+        state = self.service.load_account("hype-paper")
+        first = advance(
+            identity="funding-segment-1",
+            start="2026-08-12T12:00:00+00:00",
+            end="2026-08-12T12:01:00+00:00",
+            available="2026-08-12T12:03:00+00:00",
+        )
+        state = self.service.settle_funding_window(
+            account_id="hype-paper",
+            expected_account_version=state.version,
+            accruals=(),
+            advance=first,
+        )
+        second = advance(
+            identity="funding-segment-2",
+            start=first.coverage_end_at,
+            end="2026-08-12T12:02:00+00:00",
+            available="2026-08-12T12:04:00+00:00",
+        )
+        state = self.service.settle_funding_window(
+            account_id="hype-paper",
+            expected_account_version=state.version,
+            accruals=(),
+            advance=second,
+        )
+        self.assertEqual("2026-08-12T12:00:00+00:00", state.funding_coverage_start_at)
+        self.assertEqual(second.coverage_end_at, state.funding_coverage_end_at)
+
+        records_before = self.ledger.load_records("hype-paper")
+        gap = advance(
+            identity="funding-segment-gap",
+            start="2026-08-12T12:02:00.000001+00:00",
+            end="2026-08-12T12:03:00+00:00",
+            available="2026-08-12T12:05:00+00:00",
+        )
+        with self.assertRaisesRegex(
+            PaperTradingError, "PAPER_FUNDING_COVERAGE_ACCOUNT_MISMATCH"
+        ):
+            self.service.settle_funding_window(
+                account_id="hype-paper",
+                expected_account_version=state.version,
+                accruals=(),
+                advance=gap,
+            )
+        self.assertEqual(
+            records_before, self.ledger.load_records("hype-paper")
+        )
 
     def test_positive_funding_rate_credits_the_bound_short_position(self) -> None:
         state = self.service.submit(

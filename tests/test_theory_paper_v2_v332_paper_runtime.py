@@ -61,10 +61,15 @@ from trade_system.theory_paper_v2.infrastructure.market_cycle import (
     paper_runtime as paper_runtime_module,
 )
 from trade_system.theory_paper_v2.application.market_cycle.paper import (
+    PaperTradingError,
     PaperTradingService,
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.paper_intent_mailbox import (
     LocalPaperExecutionIntentMailbox,
+)
+from trade_system.theory_paper_v2.infrastructure.market_cycle.funding_scheduler import (
+    AdmittedSliceFundingScheduler,
+    FundingSchedulerError,
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.runtime import (
     RUN_CLOSURE_RELATIVE_PATH,
@@ -368,6 +373,33 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
             },
             body=_candles_body(),
             start_offset=candles_offset,
+        )
+
+    def _seal_post_account_with_funding(
+        self, cycle_id: str, *, moments: tuple[datetime, ...]
+    ) -> None:
+        """Seal one complete core plus caller-independent official history."""
+
+        self._seal_post_account_core(cycle_id)
+        rows = [
+            {
+                "instType": "SWAP",
+                "instId": HYPE_OKX_INSTRUMENT_ID,
+                "fundingRate": "0.0001",
+                "fundingTime": _ms(moment),
+                "realizedRate": "0.0001",
+            }
+            for moment in moments
+        ]
+        _seal(
+            self.raw_store,
+            cycle_id=cycle_id,
+            capture_id="funding-rate-history",
+            component_id="FUNDING_RATE_HISTORY",
+            path=FUNDING_RATE_HISTORY_PATH,
+            query={"instId": HYPE_OKX_INSTRUMENT_ID, "limit": "10"},
+            body=_json({"code": "0", "msg": "", "data": rows}),
+            start_offset=30,
         )
 
     def _seal_decision(
@@ -820,6 +852,11 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
             self.paper
         ).process_market_cycle(cycle_id=execution_cycle)
         self.assertEqual("QUOTE", processed["observation_kind"])
+        self.assertEqual("UNKNOWN", processed["funding"]["status"])
+        self.assertEqual(
+            "OFFICIAL_FUNDING_HISTORY_UNAVAILABLE",
+            processed["funding"]["reason"],
+        )
         observed = self.paper._require_account()
         self.assertEqual(observed.orders[0].state, "FILLED")
         self.assertEqual(observed.positions[0].quantity, "2")
@@ -1536,44 +1573,269 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
     def test_runtime_funding_uses_admitted_slice_and_is_idempotent(self) -> None:
         account = self._setup_account()
         cycle_id = "hype-funding-runtime-001"
-        self._seal_post_account_core(cycle_id)
-        rows = [
-            {
-                "instType": "SWAP",
-                "instId": HYPE_OKX_INSTRUMENT_ID,
-                "fundingRate": "0.0001",
-                "fundingTime": _ms(moment),
-                "realizedRate": "0.0001",
-            }
-            for moment in (
+        self._seal_post_account_with_funding(
+            cycle_id,
+            moments=(
                 datetime.fromisoformat(account.last_fact_at)
                 - timedelta(seconds=1),
                 datetime.fromisoformat(account.last_fact_at)
                 + timedelta(seconds=2),
-            )
-        ]
-        _seal(
-            self.raw_store,
-            cycle_id=cycle_id,
-            capture_id="funding-rate-history",
-            component_id="FUNDING_RATE_HISTORY",
-            path=FUNDING_RATE_HISTORY_PATH,
-            query={"instId": HYPE_OKX_INSTRUMENT_ID, "limit": "10"},
-            body=_json({"code": "0", "msg": "", "data": rows}),
-            start_offset=30,
+            ),
         )
-        coverage_end_at = (
-            datetime.fromisoformat(account.last_fact_at) + timedelta(seconds=1)
-        ).isoformat()
-        first = self.paper._advance_funding(
-            cycle_id=cycle_id, coverage_end_at=coverage_end_at
+        first = V332AgentPaperActionPort(
+            self.paper
+        ).process_market_cycle(
+            cycle_id=cycle_id
         )
-        self.assertEqual("COMPLETE", first.status)
-        replay = self.paper._advance_funding(
-            cycle_id=cycle_id, coverage_end_at=coverage_end_at
+        self.assertEqual("MARK", first["observation_kind"])
+        self.assertEqual("COMPLETE", first["funding"]["status"])
+        self.assertEqual(
+            (
+                datetime.fromisoformat(account.last_fact_at)
+                + timedelta(seconds=2, microseconds=-1)
+            ).isoformat(),
+            first["funding"]["account_coverage_end_at"],
         )
+        replay = self.paper._advance_funding(cycle_id=cycle_id)
         self.assertEqual("COMPLETE", replay.status)
-        self.assertEqual(first.account_version, replay.account_version)
+        self.assertEqual(
+            first["ledger_after_revision"], replay.account_version
+        )
+
+    def test_process_preserves_partial_before_forward_funding_boundary(self) -> None:
+        account = self._setup_account()
+        cycle_id = "hype-funding-runtime-not-forward"
+        self._seal_post_account_with_funding(
+            cycle_id,
+            moments=(
+                datetime.fromisoformat(account.last_fact_at)
+                - timedelta(seconds=2),
+                datetime.fromisoformat(account.last_fact_at)
+                - timedelta(seconds=1),
+            ),
+        )
+
+        processed = V332AgentPaperActionPort(
+            self.paper
+        ).process_market_cycle(cycle_id=cycle_id)
+
+        self.assertEqual("PARTIAL", processed["funding"]["status"])
+        self.assertEqual(
+            "LATEST_OFFICIAL_SETTLEMENT_NOT_FORWARD_OF_ACCOUNT",
+            processed["funding"]["reason"],
+        )
+        self.assertEqual(
+            "UNKNOWN", processed["funding"]["account_coverage_status"]
+        )
+        self.assertIsNone(processed["funding"]["account_coverage_end_at"])
+
+    def test_process_maps_only_bounded_scheduler_window_error_to_partial(
+        self,
+    ) -> None:
+        account = self._setup_account()
+        cycle_id = "hype-funding-runtime-bounded-scheduler-error"
+        self._seal_post_account_with_funding(
+            cycle_id,
+            moments=(
+                datetime.fromisoformat(account.last_fact_at)
+                - timedelta(seconds=1),
+                datetime.fromisoformat(account.last_fact_at)
+                + timedelta(seconds=2),
+            ),
+        )
+        port = V332AgentPaperActionPort(self.paper)
+        with patch.object(
+            AdmittedSliceFundingScheduler,
+            "run",
+            side_effect=FundingSchedulerError(
+                "PAPER_FUNDING_MODEL_WINDOW_MISMATCH"
+            ),
+        ):
+            processed = port.process_market_cycle(cycle_id=cycle_id)
+
+        self.assertEqual("PARTIAL", processed["funding"]["status"])
+        self.assertEqual(
+            (
+                "FUNDING_WINDOW_NOT_PROCESSABLE:"
+                "PAPER_FUNDING_MODEL_WINDOW_MISMATCH"
+            ),
+            processed["funding"]["reason"],
+        )
+        replay = port.process_market_cycle(cycle_id=cycle_id)
+        self.assertEqual("COMPLETE", replay["funding"]["status"])
+        records = self.paper._ledger.load_records(self.paper.account_id)
+        self.assertEqual(
+            1,
+            sum(record.event_type == "MARKET_OBSERVED" for record in records),
+        )
+
+    def test_process_exactly_replays_market_after_hard_funding_failures(
+        self,
+    ) -> None:
+        account = self._setup_account()
+        cycle_id = "hype-funding-runtime-hard-failure-retry"
+        self._seal_post_account_with_funding(
+            cycle_id,
+            moments=(
+                datetime.fromisoformat(account.last_fact_at)
+                - timedelta(seconds=1),
+                datetime.fromisoformat(account.last_fact_at)
+                + timedelta(seconds=2),
+            ),
+        )
+        port = V332AgentPaperActionPort(self.paper)
+        with patch.object(
+            AdmittedSliceFundingScheduler,
+            "run",
+            side_effect=FundingSchedulerError("PAPER_FUNDING_SCOPE_MISMATCH"),
+        ):
+            with self.assertRaisesRegex(
+                FundingSchedulerError, "PAPER_FUNDING_SCOPE_MISMATCH"
+            ):
+                port.process_market_cycle(cycle_id=cycle_id)
+        with patch.object(
+            AdmittedSliceFundingScheduler,
+            "run",
+            side_effect=RuntimeError("injected unknown funding crash"),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "injected unknown funding crash"
+            ):
+                port.process_market_cycle(cycle_id=cycle_id)
+
+        recovered = port.process_market_cycle(cycle_id=cycle_id)
+        self.assertEqual("COMPLETE", recovered["funding"]["status"])
+        records = self.paper._ledger.load_records(self.paper.account_id)
+        self.assertEqual(
+            1,
+            sum(record.event_type == "MARKET_OBSERVED" for record in records),
+        )
+        self.assertEqual(
+            1,
+            sum(
+                record.event_type == "FUNDING_COVERAGE_ADVANCED"
+                for record in records
+            ),
+        )
+
+    def test_process_does_not_replay_exact_fact_behind_newer_market(self) -> None:
+        self._setup_account()
+        cycle_a = "hype-process-replay-market-a"
+        cycle_b = "hype-process-replay-market-b"
+        self._seal_post_account_core(cycle_a)
+        _seal_execution_book(self.raw_store, cycle_id=cycle_b)
+        port = V332AgentPaperActionPort(self.paper)
+
+        first = port.process_market_cycle(cycle_id=cycle_a)
+        second = port.process_market_cycle(cycle_id=cycle_b)
+        self.assertEqual("MARK", first["observation_kind"])
+        self.assertEqual("QUOTE", second["observation_kind"])
+        records_before = tuple(
+            self.paper._ledger.load_records(self.paper.account_id)
+        )
+
+        with self.assertRaisesRegex(
+            PaperTradingError, "PAPER_MARKET_TIME_REGRESSION"
+        ):
+            port.process_market_cycle(cycle_id=cycle_a)
+
+        self.assertEqual(
+            records_before,
+            tuple(self.paper._ledger.load_records(self.paper.account_id)),
+        )
+
+    def test_public_process_rebuilds_runtime_across_three_funding_windows(
+        self,
+    ) -> None:
+        account = self._setup_account()
+        opened = datetime.fromisoformat(account.last_fact_at)
+        cases = (
+            (
+                "hype-public-funding-window-1",
+                (opened - timedelta(seconds=1), opened + timedelta(seconds=2)),
+                opened + timedelta(seconds=2, microseconds=-1),
+            ),
+            (
+                "hype-public-funding-window-2",
+                (
+                    opened - timedelta(seconds=1),
+                    opened + timedelta(seconds=2),
+                    opened + timedelta(seconds=10),
+                ),
+                opened + timedelta(seconds=10, microseconds=-1),
+            ),
+            (
+                "hype-public-funding-window-3",
+                (
+                    opened - timedelta(seconds=1),
+                    opened + timedelta(seconds=2),
+                    opened + timedelta(seconds=10),
+                    opened + timedelta(seconds=18),
+                ),
+                opened + timedelta(seconds=18, microseconds=-1),
+            ),
+        )
+        results = []
+        for cycle_id, moments, expected_end in cases:
+            self._seal_post_account_with_funding(
+                cycle_id, moments=moments
+            )
+            rebuilt = V332HypePaperRuntime(
+                self.runtime,
+                setup_cycle_id=self.setup_cycle_id,
+            )
+            processed = V332AgentPaperActionPort(
+                rebuilt
+            ).process_market_cycle(cycle_id=cycle_id)
+            self.assertEqual("COMPLETE", processed["funding"]["status"])
+            self.assertEqual(
+                expected_end.isoformat(),
+                processed["funding"]["account_coverage_end_at"],
+            )
+            results.append(processed)
+
+        records = self.paper._ledger.load_records(self.paper.account_id)
+        advances = [
+            record.payload["advance"]
+            for record in records
+            if record.event_type == "FUNDING_COVERAGE_ADVANCED"
+        ]
+        accruals = [
+            record.payload["accrual"]
+            for record in records
+            if record.event_type == "CARRY_ACCRUED"
+        ]
+        self.assertEqual(3, len(advances))
+        self.assertEqual(2, len(accruals))
+        self.assertEqual(
+            [
+                account.last_fact_at,
+                cases[0][2].isoformat(),
+                cases[1][2].isoformat(),
+            ],
+            [item["coverage_start_at"] for item in advances],
+        )
+        self.assertEqual(
+            3,
+            len(
+                {
+                    item["funding_history_source_sha256"]
+                    for item in advances
+                }
+            ),
+        )
+        self.assertEqual(
+            2,
+            len({item["effective_at"] for item in accruals}),
+        )
+        self.assertEqual(
+            1,
+            sum(record.event_type == "MARKET_OBSERVED" for record in records),
+        )
+        self.assertEqual(
+            cases[-1][2].isoformat(),
+            results[-1]["funding"]["account_coverage_end_at"],
+        )
 
 
 if __name__ == "__main__":

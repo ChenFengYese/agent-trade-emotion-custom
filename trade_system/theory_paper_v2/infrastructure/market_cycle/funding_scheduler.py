@@ -151,7 +151,26 @@ class AdmittedSliceFundingScheduler:
             != state.permitted_symbol
         ):
             raise FundingSchedulerError("PAPER_FUNDING_SCOPE_MISMATCH")
-        start_at = records[0].occurred_at
+        account_opened_at = records[0].occurred_at
+        if state.funding_coverage_status == "COMPLETE":
+            if state.funding_coverage_end_at is None:
+                raise FundingSchedulerError(
+                    "PAPER_FUNDING_DURABLE_CURSOR_MISSING"
+                )
+            start_at = state.funding_coverage_end_at
+        elif (
+            state.funding_coverage_status == "UNKNOWN"
+            and state.funding_coverage_end_at is None
+        ):
+            start_at = account_opened_at
+        else:
+            return FundingScheduleResultV1(
+                status="PARTIAL",
+                reason="DURABLE_FUNDING_CURSOR_INCOMPLETE",
+                observed_event_count=None,
+                advance_id=None,
+                account_version=state.version,
+            )
         start = _moment(start_at, code="PAPER_FUNDING_WINDOW_START_INVALID")
         end = _moment(coverage_end_at, code="PAPER_FUNDING_WINDOW_END_INVALID")
         if not start < end:
