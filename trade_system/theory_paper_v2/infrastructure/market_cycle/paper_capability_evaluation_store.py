@@ -14,6 +14,7 @@ from ...application.market_cycle.paper_capability_evaluation import (
     AttentionSchedulingEvidenceInputV1,
     PaperCapabilityEvidenceInputV1,
     PaperDecisionEvidenceInputV1,
+    build_paper_position_and_open_order_ref,
     build_pre_outcome_paper_capability_assessment,
     build_pre_outcome_paper_capability_task,
 )
@@ -401,6 +402,15 @@ class FilePaperCapabilityEvaluationStore:
         if not isinstance(head, Mapping) or head.get("record_sha256") != pre.record_sha256:
             raise PaperCapabilityEvaluationStoreError(
                 "PAPER_CAPABILITY_LEDGER_HEAD_MISMATCH"
+            )
+        expected_position_ref = build_paper_position_and_open_order_ref(
+            account_id=policy.paper_account["account_id"],
+            ledger_revision=pre.revision,
+            ledger_head_sha256=pre.record_sha256,
+        )
+        if request.position_and_open_order_ref != expected_position_ref:
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_ATTENTION_PAPER_STATE_REF_MISMATCH"
             )
         return AttentionSchedulingEvidenceInputV1(
             snapshot=snapshot,

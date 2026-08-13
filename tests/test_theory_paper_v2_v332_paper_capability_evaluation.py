@@ -11,6 +11,7 @@ from trade_system.theory_paper_v2.application.market_cycle.paper_capability_eval
     AttentionSchedulingEvidenceInputV1,
     PaperDecisionEvidenceInputV1,
     bind_paper_capability_span,
+    build_paper_position_and_open_order_ref,
     build_pre_outcome_paper_capability_assessment,
     build_pre_outcome_paper_capability_task,
 )
@@ -1065,8 +1066,20 @@ def _protected_position_evidence_points(
 
 
 def _attention_evidence(
-    *, policy: ExperimentPolicyV1
+    *,
+    policy: ExperimentPolicyV1,
+    position_and_open_order_ref: str | None = None,
 ) -> AttentionSchedulingEvidenceInputV1:
+    pre_head = _opening_head()
+    paper_state_ref = (
+        build_paper_position_and_open_order_ref(
+            account_id=_ACCOUNT,
+            ledger_revision=pre_head.revision,
+            ledger_head_sha256=pre_head.record_sha256,
+        )
+        if position_and_open_order_ref is None
+        else position_and_open_order_ref
+    )
     attention = AttentionRequest(
         request_id="attention-0",
         logical_agent_id=_AGENT,
@@ -1088,13 +1101,13 @@ def _attention_evidence(
             "useful time review opportunity cost and choose the next review."
         ),
         hypothesis_or_episode_ref="hype-decision-0",
-        position_and_open_order_ref=_ACCOUNT,
+        position_and_open_order_ref=paper_state_ref,
         data_cursor="hype-decision-0-cursor",
     )
     base = _evidence(
         policy=policy,
         minute=1,
-        pre_head=_opening_head(),
+        pre_head=pre_head,
         prior_intents=(),
         prior_attention_request=attention,
     )
@@ -1184,6 +1197,14 @@ class V332PaperCapabilityEvaluationTests(unittest.TestCase):
     def test_attention_scheduling_binds_goal_checkpoint_and_real_followup(self) -> None:
         policy = _policy("ATTENTION_SCHEDULING")
         evidence = _attention_evidence(policy=policy)
+        self.assertEqual(
+            build_paper_position_and_open_order_ref(
+                account_id=_ACCOUNT,
+                ledger_revision=evidence.pre_ledger_head.revision,
+                ledger_head_sha256=evidence.pre_ledger_head.record_sha256,
+            ),
+            evidence.attention_request.position_and_open_order_ref,
+        )
         task = build_pre_outcome_paper_capability_task(
             task_id="attention-task-001",
             capability_id="ATTENTION_SCHEDULING",
@@ -1279,6 +1300,50 @@ class V332PaperCapabilityEvaluationTests(unittest.TestCase):
                 created_at=_iso(1, 8),
                 assessment_due_at=_iso(9, 0),
             )
+
+    def test_attention_scheduling_requires_exact_frozen_paper_state_ref(self) -> None:
+        policy = _policy("ATTENTION_SCHEDULING")
+        head = _opening_head()
+        invalid_refs = (
+            build_paper_position_and_open_order_ref(
+                account_id="wrong-paper-account",
+                ledger_revision=head.revision,
+                ledger_head_sha256=head.record_sha256,
+            ),
+            build_paper_position_and_open_order_ref(
+                account_id=_ACCOUNT,
+                ledger_revision=head.revision + 1,
+                ledger_head_sha256=head.record_sha256,
+            ),
+            build_paper_position_and_open_order_ref(
+                account_id=_ACCOUNT,
+                ledger_revision=head.revision,
+                ledger_head_sha256="f" * 64,
+            ),
+        )
+        for index, invalid_ref in enumerate(invalid_refs):
+            with (
+                self.subTest(index=index),
+                self.assertRaisesRegex(
+                    PaperCapabilityEvaluationError,
+                    "exact frozen paper state ref",
+                ),
+            ):
+                build_pre_outcome_paper_capability_task(
+                    task_id=f"attention-paper-state-tamper-{index}",
+                    capability_id="ATTENTION_SCHEDULING",
+                    policy=policy,
+                    evidence_points=(
+                        _attention_evidence(
+                            policy=policy,
+                            position_and_open_order_ref=invalid_ref,
+                        ),
+                    ),
+                    subject_agent_id=_PHYSICAL_TASK,
+                    assessor_id=_ASSESSOR_TASK,
+                    created_at=_iso(1, 8),
+                    assessment_due_at=_iso(9, 0),
+                )
 
     def test_attention_scheduling_rejects_checkpoint_or_physical_agent_tamper(self) -> None:
         policy = _policy("ATTENTION_SCHEDULING")

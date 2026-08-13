@@ -1132,6 +1132,7 @@
       ],
       "selectors": [
         "tests.test_theory_paper_v2_v332_paper_capability_evaluation.V332PaperCapabilityEvaluationTests.test_attention_scheduling_binds_goal_checkpoint_and_real_followup",
+        "tests.test_theory_paper_v2_v332_paper_capability_evaluation.V332PaperCapabilityEvaluationTests.test_attention_scheduling_requires_exact_frozen_paper_state_ref",
         "tests.test_theory_paper_v2_v332_paper_capability_evaluation.V332PaperCapabilityEvaluationTests.test_attention_scheduling_rejects_checkpoint_or_physical_agent_tamper",
         "tests.test_theory_paper_v2_v332_paper_capability_evaluation.V332PaperCapabilityEvaluationTests.test_attention_scheduling_records_late_followup_without_rejecting_facts",
         "tests.test_theory_paper_v2_v332_paper_capability_evaluation.V332PaperCapabilityEvaluationTests.test_trading_decision_binds_one_point_without_outcome_or_total_score",

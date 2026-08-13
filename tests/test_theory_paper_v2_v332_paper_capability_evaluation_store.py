@@ -17,6 +17,9 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import (
     loads_json_strict,
 )
 from trade_system.theory_paper_v2.domain.market_cycle.attention import AttentionRequest
+from trade_system.theory_paper_v2.application.market_cycle.paper_capability_evaluation import (
+    build_paper_position_and_open_order_ref,
+)
 from trade_system.theory_paper_v2.domain.market_cycle.paper_capability_evaluation import (
     PAPER_CAPABILITY_CRITERIA,
     PaperCapabilityFindingV1,
@@ -539,7 +542,8 @@ class V332AttentionCapabilityStoreTests(unittest.TestCase):
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
         self.fixture.paper.setup()
-        registry = self.fixture.paper.status()["agent_registry"]
+        paper_status = self.fixture.paper.status()
+        registry = paper_status["agent_registry"]
         self.goal_id = str(registry["physical_task_id"])
         self.continuity_nonce = str(registry["continuity_nonce"])
         self.prior_cycle_id = self.fixture._seal_decision()
@@ -571,7 +575,15 @@ class V332AttentionCapabilityStoreTests(unittest.TestCase):
                 reason_summary="Re-check the exact sealed HYPE decision.",
                 requested_focus="Paper transition and bounded risk.",
                 hypothesis_or_episode_ref=self.prior_cycle_id,
-                position_and_open_order_ref=self.fixture.paper.account_id,
+                position_and_open_order_ref=(
+                    build_paper_position_and_open_order_ref(
+                        account_id=self.fixture.paper.account_id,
+                        ledger_revision=int(paper_status["ledger_revision"]),
+                        ledger_head_sha256=str(
+                            paper_status["ledger_head_record_sha256"]
+                        ),
+                    )
+                ),
                 data_cursor=prior_cursor,
             )
         )

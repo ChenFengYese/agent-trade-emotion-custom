@@ -118,6 +118,39 @@ _ATTENTION_STREAM_HEAD_FIELDS = frozenset(
 )
 
 
+def build_paper_position_and_open_order_ref(
+    *,
+    account_id: str,
+    ledger_revision: int,
+    ledger_head_sha256: str,
+) -> str:
+    """Build the exact frozen paper state reference an Agent checkpoint binds."""
+
+    if type(account_id) is not str or not account_id:
+        raise PaperCapabilityEvaluationError(
+            "paper position/open-order account identity is invalid"
+        )
+    if type(ledger_revision) is not int or ledger_revision < 1:
+        raise PaperCapabilityEvaluationError(
+            "paper position/open-order ledger revision is invalid"
+        )
+    if (
+        type(ledger_head_sha256) is not str
+        or len(ledger_head_sha256) != 64
+        or any(
+            character not in "0123456789abcdef"
+            for character in ledger_head_sha256
+        )
+    ):
+        raise PaperCapabilityEvaluationError(
+            "paper position/open-order ledger head is invalid"
+        )
+    return (
+        f"paper/{account_id}@version={ledger_revision}"
+        f"#sha256={ledger_head_sha256}"
+    )
+
+
 def _time(value: object, *, field: str) -> datetime:
     if type(value) is not str:
         raise PaperCapabilityEvaluationError(
@@ -994,12 +1027,20 @@ def _verify_attention_checkpoint(
         else None
     )
     latest_sources = latest.get("source_refs") if isinstance(latest, Mapping) else None
+    expected_position_ref = build_paper_position_and_open_order_ref(
+        account_id=paper_policy["account_id"],
+        ledger_revision=evidence.pre_ledger_head.revision,
+        ledger_head_sha256=evidence.pre_ledger_head.record_sha256,
+    )
+    if attention.position_and_open_order_ref != expected_position_ref:
+        raise PaperCapabilityEvaluationError(
+            "attention request does not bind the exact frozen paper state ref"
+        )
     if (
         attention.logical_agent_id != paper_policy["logical_agent_id"]
         or attention.agent_generation != paper_policy["agent_generation"]
         or attention.symbol != policy.instrument_id
         or attention.hypothesis_or_episode_ref is None
-        or attention.position_and_open_order_ref != paper_policy["account_id"]
         or not isinstance(latest, Mapping)
         or latest.get("status") != "EXACT_AGENT_ATTENTION_REQUEST"
         or latest.get("active_request_id") != attention.request_id
@@ -2061,6 +2102,7 @@ __all__ = [
     "AttentionSchedulingEvidenceInputV1",
     "PaperDecisionEvidenceInputV1",
     "bind_paper_capability_span",
+    "build_paper_position_and_open_order_ref",
     "build_pre_outcome_paper_capability_assessment",
     "build_pre_outcome_paper_capability_task",
 ]
