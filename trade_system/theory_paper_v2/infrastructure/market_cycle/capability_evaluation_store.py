@@ -16,6 +16,7 @@ from typing import Any, Callable, Mapping, TypeVar
 from ...application.market_cycle.capability_evaluation import (
     build_blind_capability_task,
     build_pre_outcome_capability_assessment,
+    sealed_decision_author_reference,
 )
 from ...domain.contracts.canonical import (
     CanonicalContractError,
@@ -54,6 +55,7 @@ _ENTRY_FIELDS = frozenset(
     }
 )
 _MAX_ENTRY_BYTES = 256 * 1024
+_MAX_DELIVERY_BYTES = 512 * 1024
 _T = TypeVar("_T", BlindCapabilityTaskV1, PreOutcomeCapabilityAssessmentV1)
 
 
@@ -205,47 +207,66 @@ class FileCapabilityEvaluationStore:
             )
         return request
 
-    def _decision_worker(
-        self, cycle_id: str, *, required_status: str
-    ) -> Mapping[str, Any]:
-        recover = getattr(self._runtime.controller_state, "recover_worker", None)
-        if not callable(recover):
+    def _sealed_hypothesis(
+        self, cycle_id: str, state: object
+    ) -> HypothesisRecord:
+        artifact_types = tuple(
+            item.artifact_type
+            for item in getattr(state, "artifact_refs", ())
+            if isinstance(item, ArtifactRef)
+        )
+        if "HypothesisRecord" not in artifact_types:
             raise CapabilityEvaluationStoreError(
-                "CAPABILITY_DECISION_WORKER_UNAVAILABLE"
+                "CAPABILITY_HYPOTHESIS_NOT_SEALED"
+            )
+        if "Outcome" in artifact_types:
+            raise CapabilityEvaluationStoreError(
+                "CAPABILITY_OUTCOME_ALREADY_SEALED"
             )
         try:
-            record = recover(cycle_id, "decision-v1")
-        except Exception as exc:
+            hypothesis = HypothesisRecord.from_dict(
+                self._repository.load_artifact(cycle_id, "HypothesisRecord")
+            )
+            cycle_root = (self._repository.root / cycle_id).resolve(strict=True)
+            delivery_path = cycle_root / hypothesis.agent_delivery_path
+            resolved_delivery = delivery_path.resolve(strict=True)
+            resolved_delivery.relative_to(cycle_root)
+            metadata = delivery_path.lstat()
+            delivery_raw = delivery_path.read_bytes()
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
             raise CapabilityEvaluationStoreError(
-                "CAPABILITY_DECISION_WORKER_UNAVAILABLE"
+                "CAPABILITY_AGENT_DELIVERY_INVALID"
             ) from exc
         if (
-            not isinstance(record, Mapping)
-            or record.get("cycle_id") != cycle_id
-            or record.get("worker_id") != "decision-v1"
-            or record.get("status") != required_status
-            or not isinstance(record.get("spawn_execution_ref"), str)
-            or not record["spawn_execution_ref"]
-            or (
-                required_status == "DISPATCHED"
-                and record.get("output_sha256") is not None
-            )
-            or (
-                required_status == "COMPLETED"
-                and (
-                    not isinstance(record.get("output_sha256"), str)
-                    or len(record["output_sha256"]) != 64
-                    or any(
-                        character not in "0123456789abcdef"
-                        for character in record["output_sha256"]
-                    )
-                )
-            )
+            stat.S_ISLNK(metadata.st_mode)
+            or not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_size < 2
+            or metadata.st_size > _MAX_DELIVERY_BYTES
+            or hashlib.sha256(delivery_raw).hexdigest()
+            != hypothesis.agent_delivery_sha256
         ):
             raise CapabilityEvaluationStoreError(
-                f"CAPABILITY_DECISION_WORKER_{required_status}_REQUIRED"
+                "CAPABILITY_AGENT_DELIVERY_INVALID"
             )
-        return record
+        return hypothesis
+
+    @staticmethod
+    def _require_task_time_after_hypothesis(
+        created_at: str, hypothesis: HypothesisRecord
+    ) -> None:
+        try:
+            created = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+            sealed = datetime.fromisoformat(
+                hypothesis.sealed_at.replace("Z", "+00:00")
+            )
+        except (AttributeError, ValueError) as exc:
+            raise CapabilityEvaluationStoreError(
+                "CAPABILITY_TASK_TIME_INVALID"
+            ) from exc
+        if created < sealed:
+            raise CapabilityEvaluationStoreError(
+                "CAPABILITY_TASK_PRECEDES_SEALED_DECISION"
+            )
 
     def _assessor_worker(
         self, cycle_id: str, *, required_status: str
@@ -302,7 +323,7 @@ class FileCapabilityEvaluationStore:
         capability_id: str,
         assessment_due_at: str,
     ) -> Mapping[str, Any]:
-        """Freeze the assessor basis and request one physical Worker spawn."""
+        """Freeze the sealed-decision basis and request one assessor spawn."""
 
         capability = self._capability_id(capability_id)
         with self._repository.locked(cycle_id):
@@ -310,28 +331,19 @@ class FileCapabilityEvaluationStore:
             policy = self._policy()
             self._require_policy_capability(policy, capability)
             state = self._repository.load_state(cycle_id)
-            if (
-                state.stage != "INPUT_SEALED"
-                or tuple(item.artifact_type for item in state.artifact_refs)
-                != ("InputSnapshot",)
-                or self._mailbox.delivery_present(cycle_id)
-            ):
-                raise CapabilityEvaluationStoreError(
-                    "CAPABILITY_PREREGISTRATION_WINDOW_CLOSED"
-                )
+            hypothesis = self._sealed_hypothesis(cycle_id, state)
             snapshot_ref = self._snapshot_ref(state)
             snapshot = InputSnapshot.from_dict(
                 self._repository.load_artifact(cycle_id, "InputSnapshot")
             )
             request_document = self._request_document(cycle_id)
-            subject = self._decision_worker(
-                cycle_id, required_status="DISPATCHED"
-            )
+            subject_agent_id = sealed_decision_author_reference(hypothesis)
             issued_at = self._clock()
             if not isinstance(issued_at, str):
                 raise CapabilityEvaluationStoreError(
                     "CAPABILITY_CLOCK_RESULT_INVALID"
                 )
+            self._require_task_time_after_hypothesis(issued_at, hypothesis)
             provisional = build_blind_capability_task(
                 task_id=task_id,
                 capability_id=capability,
@@ -339,7 +351,7 @@ class FileCapabilityEvaluationStore:
                 snapshot=snapshot,
                 snapshot_ref=snapshot_ref,
                 request_document=request_document,
-                subject_agent_id=str(subject["spawn_execution_ref"]),
+                subject_agent_id=subject_agent_id,
                 assessor_id="pending-capability-assessor",
                 created_at=issued_at,
                 assessment_due_at=assessment_due_at,
@@ -364,7 +376,7 @@ class FileCapabilityEvaluationStore:
                         "task_id": task_id,
                         "capability_id": capability,
                         "policy_sha256": policy.policy_sha256,
-                        "subject_agent_id": str(subject["spawn_execution_ref"]),
+                        "subject_agent_id": subject_agent_id,
                         "evidence_kind": "GENERAL",
                         "task_basis": basis,
                         "task_basis_sha256": canonical_digest(basis),
@@ -420,7 +432,7 @@ class FileCapabilityEvaluationStore:
         cycle_id: str,
         capability_id: str,
     ) -> BlindCapabilityTaskV1:
-        """Bind the task to the controller-acknowledged physical assessor."""
+        """Bind the sealed decision author to the acknowledged assessor."""
 
         capability = self._capability_id(capability_id)
         with self._repository.locked(cycle_id):
@@ -428,21 +440,13 @@ class FileCapabilityEvaluationStore:
             policy = self._policy()
             self._require_policy_capability(policy, capability)
             state = self._repository.load_state(cycle_id)
-            if (
-                state.stage != "INPUT_SEALED"
-                or tuple(item.artifact_type for item in state.artifact_refs)
-                != ("InputSnapshot",)
-                or self._mailbox.delivery_present(cycle_id)
-            ):
-                raise CapabilityEvaluationStoreError(
-                    "CAPABILITY_PREREGISTRATION_WINDOW_CLOSED"
-                )
+            hypothesis = self._sealed_hypothesis(cycle_id, state)
             snapshot_ref = self._snapshot_ref(state)
             snapshot = InputSnapshot.from_dict(
                 self._repository.load_artifact(cycle_id, "InputSnapshot")
             )
             request_document = self._request_document(cycle_id)
-            worker = self._decision_worker(cycle_id, required_status="DISPATCHED")
+            subject_agent_id = sealed_decision_author_reference(hypothesis)
             assessor = self._assessor_worker(
                 cycle_id, required_status="DISPATCHED"
             )
@@ -458,6 +462,7 @@ class FileCapabilityEvaluationStore:
                 raise CapabilityEvaluationStoreError(
                     "CAPABILITY_CLOCK_RESULT_INVALID"
                 )
+            self._require_task_time_after_hypothesis(created_at, hypothesis)
             task = build_blind_capability_task(
                 task_id=str(request_packet["task_id"]),
                 capability_id=capability,
@@ -465,7 +470,7 @@ class FileCapabilityEvaluationStore:
                 snapshot=snapshot,
                 snapshot_ref=snapshot_ref,
                 request_document=request_document,
-                subject_agent_id=str(worker["spawn_execution_ref"]),
+                subject_agent_id=subject_agent_id,
                 assessor_id=str(assessor["spawn_execution_ref"]),
                 created_at=created_at,
                 assessment_due_at=str(request_packet["assessment_due_at"]),
@@ -474,7 +479,7 @@ class FileCapabilityEvaluationStore:
                 request_packet.get("capability_id") != capability
                 or request_packet.get("policy_sha256") != policy.policy_sha256
                 or request_packet.get("subject_agent_id")
-                != worker["spawn_execution_ref"]
+                != subject_agent_id
                 or request_packet.get("evidence_kind") != "GENERAL"
                 or request_packet.get("capability_task_path")
                 != str(self._entry_path(cycle_id, capability, "TASK").absolute())
@@ -544,30 +549,14 @@ class FileCapabilityEvaluationStore:
                     "CAPABILITY_TASK_PATH_BINDING_MISMATCH"
                 )
             state = self._repository.load_state(cycle_id)
-            artifact_types = tuple(item.artifact_type for item in state.artifact_refs)
-            if "HypothesisRecord" not in artifact_types:
-                raise CapabilityEvaluationStoreError(
-                    "CAPABILITY_HYPOTHESIS_NOT_SEALED"
-                )
-            if "Outcome" in artifact_types:
-                raise CapabilityEvaluationStoreError(
-                    "CAPABILITY_OUTCOME_ALREADY_SEALED"
-                )
+            hypothesis = self._sealed_hypothesis(cycle_id, state)
             snapshot_ref = self._snapshot_ref(state)
             snapshot = InputSnapshot.from_dict(
                 self._repository.load_artifact(cycle_id, "InputSnapshot")
             )
-            hypothesis = HypothesisRecord.from_dict(
-                self._repository.load_artifact(cycle_id, "HypothesisRecord")
-            )
-            worker = self._decision_worker(cycle_id, required_status="COMPLETED")
-            if (
-                worker.get("spawn_execution_ref") != task.subject_agent_id
-                or worker.get("output_sha256")
-                != hypothesis.agent_delivery_sha256
-            ):
+            if task.subject_agent_id != sealed_decision_author_reference(hypothesis):
                 raise CapabilityEvaluationStoreError(
-                    "CAPABILITY_SUBJECT_WORKER_BINDING_MISMATCH"
+                    "CAPABILITY_SEALED_DECISION_AUTHOR_BINDING_MISMATCH"
                 )
             assessor = self._assessor_worker(
                 cycle_id, required_status="COMPLETED"

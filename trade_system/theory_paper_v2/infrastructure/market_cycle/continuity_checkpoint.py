@@ -1,9 +1,10 @@
 """Create-only continuity checkpoints over existing V3.3.2 fact owners.
 
 This adapter is not a runner or scheduler.  It samples the run, controller,
-cycle, paper and attention owners at a trusted clock instant and publishes an
-immutable hash chain.  Recovery only recommends CONTINUE or RESTART_REQUIRED;
-it never spawns an Agent or advances a cycle.
+cycle, paper and Agent-authored next-check owners at a trusted clock instant
+and publishes an immutable hash chain.  A check window is classified only
+when a later cycle contains an actually delivered Agent decision.  Recovery
+never waits for, wakes, approves, spawns, or advances the trading Agent.
 """
 
 from __future__ import annotations
@@ -44,7 +45,6 @@ from .paper_ledger import FilePaperLedger
 
 
 OWNER_HEAD_DIVERGENCE = "OWNER_HEAD_DIVERGENCE"
-ATTENTION_WINDOW_MISSED = "ATTENTION_WINDOW_MISSED"
 _MAX_RECORDS = 100_000
 _MAX_RECORD_BYTES = 2 * 1024 * 1024
 _MAX_PROBE_BYTES = 4 * 1024 * 1024
@@ -171,13 +171,6 @@ class FileContinuityCheckpointStore:
             raise ContinuityCheckpointError(
                 "CONTINUITY_DURATION_NOT_ALIGNED_TO_BASE_SLOT"
             )
-        if (
-            policy.paper_account is not None
-            and ATTENTION_WINDOW_MISSED not in policy.restart_if
-        ):
-            raise ContinuityCheckpointError(
-                "CONTINUITY_ATTENTION_MISS_RESTART_POLICY_REQUIRED"
-            )
         self._runtime = runtime
         self._policy = policy
         self._clock = clock
@@ -301,33 +294,67 @@ class FileContinuityCheckpointStore:
             return []
         if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
             raise ContinuityCheckpointError("CONTINUITY_CYCLE_OWNER_UNSAFE")
+        list_cycle_ids = getattr(repository, "list_cycle_ids", None)
+        if callable(list_cycle_ids):
+            try:
+                cycle_ids = tuple(list_cycle_ids())
+            except Exception as exc:
+                raise ContinuityCheckpointError(
+                    "CONTINUITY_CYCLE_OWNER_UNSAFE"
+                ) from exc
+        else:
+            cycle_ids = tuple(
+                path.name
+                for path in sorted(root.iterdir(), key=lambda item: item.name)
+                if path.name != ".locks"
+            )
+        if len(cycle_ids) != len(set(cycle_ids)):
+            raise ContinuityCheckpointError("CONTINUITY_CYCLE_OWNER_UNSAFE")
         result: list[dict[str, Any]] = []
-        for path in sorted(root.iterdir(), key=lambda item: item.name):
-            if path.name == ".locks":
-                if path.is_symlink() or not path.is_dir():
-                    raise ContinuityCheckpointError(
-                        "CONTINUITY_CYCLE_LOCK_DIRECTORY_UNSAFE"
-                    )
-                continue
+        for cycle_id in cycle_ids:
+            path = root / cycle_id
             if path.is_symlink() or not path.is_dir():
                 raise ContinuityCheckpointError("CONTINUITY_CYCLE_ENTRY_UNSAFE")
-            cycle_id = path.name
             try:
                 service.verify_cycle_read(cycle_id)
                 state = repository.load_state(cycle_id)
+                request = repository.load_request(cycle_id)
             except Exception as exc:
                 raise ContinuityCheckpointError(
                     f"CONTINUITY_CYCLE_HEAD_INVALID:{cycle_id}"
                 ) from exc
+            agent_decision_delivered_at: str | None = None
+            if any(
+                reference.artifact_type == "HypothesisRecord"
+                for reference in state.artifact_refs
+            ):
+                try:
+                    hypothesis = repository.load_artifact(
+                        cycle_id, "HypothesisRecord"
+                    )
+                except Exception as exc:
+                    raise ContinuityCheckpointError(
+                        f"CONTINUITY_CYCLE_HEAD_INVALID:{cycle_id}"
+                    ) from exc
+                delivered_at = hypothesis.get("agent_delivered_at")
+                _moment(
+                    delivered_at,
+                    code="CONTINUITY_CYCLE_AGENT_DELIVERY_TIME_INVALID",
+                )
+                agent_decision_delivered_at = delivered_at
             result.append(
                 {
                     "cycle_id": cycle_id,
+                    "requested_at": request.requested_at,
+                    "venue_id": request.venue_id,
+                    "instrument_id": request.instrument_id,
                     "stage": state.stage,
                     "revision": state.revision,
                     "state_sha256": canonical_digest(state.to_dict()),
                     "artifact_refs": [
                         reference.to_dict() for reference in state.artifact_refs
                     ],
+                    "agent_decision_delivered_at": agent_decision_delivered_at,
                 }
             )
         return result
@@ -441,43 +468,45 @@ class FileContinuityCheckpointStore:
             "attention": attention,
         }
 
-    def _unrecorded_attention_miss(
-        self,
-        records: tuple[ContinuityCheckpointV1, ...],
-        observed_at: str,
-    ) -> str | None:
-        """Return one overdue, nonterminal Agent request not yet evidenced."""
+    def _followup_decision(
+        self, request: object, heads: Mapping[str, Any]
+    ) -> Mapping[str, Any] | None:
+        """Return the first actual Agent decision in or after the check window.
 
-        account_policy = self._policy.paper_account
-        if account_policy is None:
-            return None
-        logical_agent_id = str(account_policy["logical_agent_id"])
-        projection = AttentionService(
-            FileAttentionRepository(self._runtime.runtime_root / "attention")
-        ).status(logical_agent_id)
-        used = {
-            record.source_event_id
-            for record in records
-            if record.slot_kind == "AGENT_ATTENTION"
-        }
-        observed = _moment(observed_at, code="CONTINUITY_CLOCK_INVALID")
-        for request_id, request in sorted(projection.requests.items()):
-            if request_id in used or observed <= _moment(
-                request.latest_useful_at,
-                code="CONTINUITY_ATTENTION_LATEST_INVALID",
+        A requested or input-only cycle is not evidence that the trading Agent
+        looked at the market.  The immutable HypothesisRecord delivery is.
+        """
+
+        earliest = _moment(
+            getattr(request, "earliest"),
+            code="CONTINUITY_ATTENTION_SCHEDULE_INVALID",
+        )
+        candidates: list[tuple[datetime, Mapping[str, Any]]] = []
+        for cycle in heads.get("cycles", ()):  # type: ignore[union-attr]
+            if not isinstance(cycle, Mapping):
+                raise ContinuityCheckpointError("CONTINUITY_CYCLE_HEAD_INVALID")
+            delivered_text = cycle.get("agent_decision_delivered_at")
+            if delivered_text is None:
+                continue
+            delivered = _moment(
+                delivered_text,
+                code="CONTINUITY_CYCLE_AGENT_DELIVERY_TIME_INVALID",
+            )
+            # The run policy already fixes venue and instrument.  Recheck the
+            # exact instrument here so an unrelated cycle cannot satisfy the
+            # Agent's checkpoint.  ``venue_id`` is retained in owner heads for
+            # audit, while symbol identity is exact at the instrument level.
+            if (
+                cycle.get("instrument_id") != getattr(request, "symbol")
+                or cycle.get("venue_id") != self._policy.venue_id
+                or delivered < earliest
             ):
                 continue
-            receipt = projection.receipts.get(request_id)
-            dispatch = projection.dispatches.get(request_id)
-            if dispatch is not None and dispatch.status in {
-                "ACKNOWLEDGED",
-                "COMPLETED",
-            }:
-                continue
-            if receipt is not None and receipt.runtime_reason == "CAPACITY_UNAVAILABLE":
-                continue
-            return request_id
-        return None
+            candidates.append((delivered, cycle))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: (item[0], str(item[1].get("cycle_id"))))
+        return candidates[0][1]
 
     @staticmethod
     def _compare_owner_heads(
@@ -564,7 +593,7 @@ class FileContinuityCheckpointStore:
 
     @staticmethod
     def _last_base_slot(records: tuple[ContinuityCheckpointV1, ...]) -> int:
-        """Attention evidence is supplementary and cannot satisfy a BASE slot."""
+        """Agent checkpoint evidence is supplementary, never a BASE heartbeat."""
 
         return max(
             record.absolute_slot
@@ -821,13 +850,6 @@ class FileContinuityCheckpointStore:
                         "CONTINUITY_MULTIPLE_ISSUES_UNSUPPORTED"
                     )
                 issue_code = ABSOLUTE_SLOT_GAP
-            attention_miss = self._unrecorded_attention_miss(records, observed_at)
-            if attention_miss is not None:
-                if issue_code is not None and issue_code != ATTENTION_WINDOW_MISSED:
-                    raise ContinuityCheckpointError(
-                        "CONTINUITY_MULTIPLE_ISSUES_UNSUPPORTED"
-                    )
-                issue_code = ATTENTION_WINDOW_MISSED
             disposition = (
                 "CONTINUE" if issue_code is None else self._classify_issue(issue_code)
             )
@@ -871,11 +893,12 @@ class FileContinuityCheckpointStore:
     def record_agent_attention(
         self, *, request_id: str | None = None
     ) -> ContinuityCheckpointV1:
-        """Record one Agent-authored attention window exactly once.
+        """Record one Agent-authored next-check window exactly once.
 
-        The request window and terminal attempt state are replayed from the
-        attention owner.  The caller may identify a request but cannot supply
-        its schedule, deadline, outcome or status.
+        The request window is replayed from its owner, while its result is
+        derived from the first later HypothesisRecord delivered inside or
+        after that window.  A caller cannot claim a wake, approval, dispatch,
+        capacity result, or synthetic attempt.
         """
 
         account_policy = self._policy.paper_account
@@ -908,13 +931,7 @@ class FileContinuityCheckpointStore:
                 raise ContinuityCheckpointError(
                     "CONTINUITY_ATTENTION_REQUEST_NOT_FOUND"
                 ) from exc
-            receipt = projection.receipts.get(selected_id)
-            dispatch = projection.dispatches.get(selected_id)
-            scheduled_text = (
-                receipt.scheduled_wake_at
-                if receipt is not None and receipt.scheduled_wake_at is not None
-                else request.earliest
-            )
+            scheduled_text = request.earliest
             scheduled = _moment(
                 scheduled_text, code="CONTINUITY_ATTENTION_SCHEDULE_INVALID"
             )
@@ -924,21 +941,29 @@ class FileContinuityCheckpointStore:
             )
             observed_at = self._now()
             observed = _moment(observed_at, code="CONTINUITY_CLOCK_INVALID")
-            issue_code: str | None = None
-            if dispatch is not None and dispatch.status in {
-                "ACKNOWLEDGED",
-                "COMPLETED",
-            }:
-                attempt_status = "ATTEMPTED_TERMINAL"
-            elif receipt is not None and receipt.runtime_reason == "CAPACITY_UNAVAILABLE":
-                attempt_status = "CAPACITY_SKIPPED"
-            elif observed > latest:
-                attempt_status = "NOT_ATTEMPTED"
-                issue_code = ATTENTION_WINDOW_MISSED
-            else:
+            heads = self._owner_heads()
+            followup = self._followup_decision(request, heads)
+            if followup is None:
                 raise ContinuityCheckpointError(
-                    "CONTINUITY_ATTENTION_ATTEMPT_NOT_TERMINAL"
+                    "CONTINUITY_ATTENTION_FOLLOWUP_DECISION_NOT_OBSERVED"
                 )
+            delivered = _moment(
+                followup.get("agent_decision_delivered_at"),
+                code="CONTINUITY_CYCLE_AGENT_DELIVERY_TIME_INVALID",
+            )
+            if delivered > observed:
+                raise ContinuityCheckpointError(
+                    "CONTINUITY_ATTENTION_FOLLOWUP_DECISION_FROM_FUTURE"
+                )
+            issue_code: str | None = None
+            if delivered <= latest:
+                attempt_status = "ATTEMPTED_TERMINAL"
+            else:
+                # This is an observed cadence fact, not a supervisor verdict.
+                # Risk, identity, PIT and ledger gates remain elsewhere; a late
+                # self-selected check never grants continuity code authority to
+                # stop, restart, wake, or approve the trading Goal.
+                attempt_status = "NOT_ATTEMPTED"
             slot = absolute_slot(
                 self._policy.starts_at,
                 self._policy.base_sampling_seconds,
@@ -953,7 +978,6 @@ class FileContinuityCheckpointStore:
             disposition = (
                 "CONTINUE" if issue_code is None else self._classify_issue(issue_code)
             )
-            heads = self._owner_heads()
             try:
                 self._compare_owner_heads(last.owner_heads, heads)
             except ContinuityCheckpointError as exc:
@@ -1012,9 +1036,6 @@ class FileContinuityCheckpointStore:
                 divergence = OWNER_HEAD_DIVERGENCE
 
             issue_code: str | None = None
-            attention_miss = self._unrecorded_attention_miss(
-                records, recovered_at
-            )
             if last.disposition == "RESTART_REQUIRED":
                 action = "RESTART_REQUIRED"
                 issue_code = last.issue_code
@@ -1023,13 +1044,6 @@ class FileContinuityCheckpointStore:
             elif divergence is not None:
                 action = self._classify_issue(divergence)
                 issue_code = divergence if action == "RESTART_REQUIRED" else None
-            elif attention_miss is not None:
-                action = self._classify_issue(ATTENTION_WINDOW_MISSED)
-                issue_code = (
-                    ATTENTION_WINDOW_MISSED
-                    if action == "RESTART_REQUIRED"
-                    else None
-                )
             elif slot > self._last_base_slot(records) + 1:
                 action = self._classify_issue(ABSOLUTE_SLOT_GAP)
                 issue_code = ABSOLUTE_SLOT_GAP if action == "RESTART_REQUIRED" else None
@@ -1067,10 +1081,6 @@ class FileContinuityCheckpointStore:
             end = start + timedelta(seconds=self._policy.duration_seconds)
             if now < end:
                 raise ContinuityCheckpointError("CONTINUITY_FINALIZATION_EARLY")
-            if self._unrecorded_attention_miss(records, observed_at) is not None:
-                raise ContinuityCheckpointError(
-                    "CONTINUITY_FINALIZATION_ATTENTION_MISS_RESTART_REQUIRED"
-                )
             final_slot = self._policy.duration_seconds // self._policy.base_sampling_seconds
             observed_slot = absolute_slot(
                 self._policy.starts_at,
@@ -1115,6 +1125,5 @@ class FileContinuityCheckpointStore:
 __all__ = [
     "ContinuityCheckpointError",
     "FileContinuityCheckpointStore",
-    "ATTENTION_WINDOW_MISSED",
     "OWNER_HEAD_DIVERGENCE",
 ]

@@ -224,6 +224,24 @@ class V332PaperExecutionIntentTests(unittest.TestCase):
             accepted = service.submit_intent(
                 intent, received_at="2026-08-13T08:02:00Z"
             )
+            preregistrations = [
+                record
+                for record in ledger.load_records("hype-paper")
+                if record.event_type == "STATIC_NO_TRANSITION_PREREGISTERED"
+            ]
+            self.assertEqual(1, len(preregistrations))
+            comparator = preregistrations[0].payload["comparator"]
+            self.assertEqual(intent.intent_sha256, comparator["intent_sha256"])
+            self.assertEqual(
+                intent.ledger_head_record_sha256,
+                comparator["account_pre_head_record_sha256"],
+            )
+            self.assertEqual("56.18", comparator["reference"]["entry_price"])
+            self.assertEqual("1", comparator["reference"]["initial_quantity"])
+            self.assertEqual("56.1", comparator["reference"]["protective_stop"]["price"])
+            self.assertEqual(
+                "paper-cost-v1", comparator["reference"]["cost_model_id"]
+            )
             self.assertEqual(
                 ["OPEN", "HELD", "HELD", "HELD"],
                 [item.state for item in accepted.orders],
@@ -247,6 +265,14 @@ class V332PaperExecutionIntentTests(unittest.TestCase):
             self.assertEqual(
                 ["FILLED", "OPEN", "OPEN", "OPEN"],
                 [item.state for item in entry_filled.orders],
+            )
+            self.assertEqual(
+                1,
+                sum(
+                    record.event_type
+                    == "STATIC_NO_TRANSITION_PREREGISTERED"
+                    for record in ledger.load_records("hype-paper")
+                ),
             )
             partially_stopped = service.observe(
                 account_id="hype-paper",
@@ -358,6 +384,99 @@ class V332PaperExecutionIntentTests(unittest.TestCase):
                 [item.state for item in expired.orders],
             )
             self.assertEqual((), expired.positions)
+
+    def test_later_same_episode_intent_links_root_without_new_sample(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            ledger = FilePaperLedger(Path(temporary) / "paper")
+            model = PaperCostModelV1(
+                model_id="paper-cost-v1",
+                maker_fee_bps="2",
+                taker_fee_bps="5",
+                market_impact_bps="0",
+                funding_status="NOT_APPLICABLE",
+                borrow_status="NOT_APPLICABLE",
+            )
+            service = PaperTradingService(
+                ledger,
+                cost_models=(model,),
+                decision_authority=_DecisionAuthority(),
+                require_execution_intent=True,
+            )
+            service.open_account(
+                account_id="hype-paper",
+                account_mode="CASH_SPOT",
+                owner_logical_agent_id="HYPE_TRADER",
+                base_currency="USDT",
+                permitted_symbol="HYPE-USDT-SWAP",
+                max_leverage="1",
+                initial_balance="10000",
+                opened_at="2026-08-13T08:00:00Z",
+            )
+            root_intent = self._bracket_intent(
+                ledger_head=ledger.load_records("hype-paper")[-1].record_sha256
+            )
+            root_state = service.submit_intent(
+                root_intent, received_at="2026-08-13T08:02:00Z"
+            )
+            root_record = next(
+                record
+                for record in ledger.load_records("hype-paper")
+                if record.event_type == "STATIC_NO_TRANSITION_PREREGISTERED"
+            )
+
+            continuation_document = _intent().to_dict()
+            continuation_document.update(
+                {
+                    "intent_id": "hype-wait-2",
+                    "expected_account_version": root_state.version,
+                    "ledger_head_record_sha256": ledger.load_records(
+                        "hype-paper"
+                    )[-1].record_sha256,
+                    "authored_at": "2026-08-13T08:02:01Z",
+                    "valid_until": "2026-08-13T08:06:00Z",
+                    "action": "WAIT",
+                    "transition_id": "hype-wait-transition-2",
+                    "tranche_id": None,
+                    "role": "CASH_FLAT",
+                    "pre_state": {"status": "FLAT", "signed_quantity": "0"},
+                    "target_state": {"status": "FLAT", "signed_quantity": "0"},
+                    "position_delta": {
+                        "action": "WAIT",
+                        "signed_quantity_change": "0",
+                    },
+                    "command": None,
+                }
+            )
+            continuation = PaperExecutionIntentV1.from_dict(
+                continuation_document
+            )
+            service.submit_intent(
+                continuation, received_at=continuation.authored_at
+            )
+
+            records = ledger.load_records("hype-paper")
+            self.assertEqual(
+                1,
+                sum(
+                    record.event_type
+                    == "STATIC_NO_TRANSITION_PREREGISTERED"
+                    for record in records
+                ),
+            )
+            linkage = records[-1].payload["static_comparator_linkage"]
+            root = root_record.payload["comparator"]
+            self.assertEqual("ONGOING_NOT_INDEPENDENT", linkage["status"])
+            self.assertEqual(root["comparator_id"], linkage["root_comparator_id"])
+            self.assertEqual(root_intent.intent_sha256, linkage["root_intent_sha256"])
+            self.assertEqual(continuation.intent_sha256, linkage["current_intent_sha256"])
+            self.assertEqual("NOT_COMPARABLE", linkage["comparison_status"])
+            self.assertEqual(1, linkage["continuation_index"])
+            self.assertEqual(
+                service.load_account("hype-paper"),
+                service.submit_intent(
+                    continuation, received_at=continuation.authored_at
+                ),
+            )
 
     def test_write_once_agent_intent_gets_one_trusted_receipt_time(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -554,6 +673,12 @@ class V332PaperExecutionIntentTests(unittest.TestCase):
             self.assertEqual((), state.applied_command_ids)
             self.assertEqual(
                 "INTENT_RECORDED", ledger.load_records("hype-paper")[-1].event_type
+            )
+            self.assertFalse(
+                any(
+                    record.event_type == "STATIC_NO_TRANSITION_PREREGISTERED"
+                    for record in ledger.load_records("hype-paper")
+                )
             )
             self.assertEqual(
                 state,

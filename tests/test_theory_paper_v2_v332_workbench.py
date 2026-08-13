@@ -11,10 +11,16 @@ from tests.test_theory_paper_v2_v332_hype_data import _seal_core
 from trade_system.theory_paper_v2.application.market_cycle.agent_session import (
     AgentSessionService,
 )
+from trade_system.theory_paper_v2.application.market_cycle.attention import (
+    AttentionService,
+)
 from trade_system.theory_paper_v2.application.market_cycle.paper import (
     PaperTradingService,
 )
-from trade_system.theory_paper_v2.domain.market_cycle.attention import AgentRegistry
+from trade_system.theory_paper_v2.domain.market_cycle.attention import (
+    AgentRegistry,
+    AttentionRequest,
+)
 from trade_system.theory_paper_v2.domain.market_cycle.paper import (
     InstrumentSpecV1,
     PaperCommandV1,
@@ -100,6 +106,25 @@ class V332WorkbenchTests(unittest.TestCase):
                     registered_at="2026-08-12T12:00:00+00:00",
                 )
             )
+            AttentionService(attention).submit_request(
+                AttentionRequest(
+                    request_id="hype-next-check-1",
+                    logical_agent_id="hype-trader",
+                    agent_generation=1,
+                    continuity_nonce="hype-context-1",
+                    symbol="HYPE-USDT-SWAP",
+                    mode="WAKE_AFTER",
+                    issued_at="2026-08-12T12:01:00+00:00",
+                    continue_until=None,
+                    earliest_wake_at="2026-08-12T12:05:00+00:00",
+                    latest_useful_at="2026-08-12T12:10:00+00:00",
+                    reason_summary="Agent selected a short rest window.",
+                    requested_focus="Re-evaluate the current hypothesis.",
+                    hypothesis_or_episode_ref="hype-episode-1",
+                    position_and_open_order_ref="hype-paper",
+                    data_cursor="hype-workbench-cursor-1",
+                )
+            )
             PaperTradingService(
                 paper,
                 cost_models=(
@@ -153,6 +178,11 @@ class V332WorkbenchTests(unittest.TestCase):
                 },
             )
             self.assertEqual(first["agent_states"][0]["generation"], 1)
+            self.assertEqual(
+                first["agent_states"][0]["active_request_id"],
+                "hype-next-check-1",
+            )
+            self.assertEqual(first["agent_states"][0]["request_status"], "PENDING")
             self.assertEqual(first["paper_accounts"][0]["available_balance"], "10000")
             self.assertEqual(
                 first["paper_accounts"][0]["valuation"]["status"],

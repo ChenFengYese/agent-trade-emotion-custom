@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 import hashlib
 import inspect
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -16,6 +17,9 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import (
     loads_json_strict,
 )
 from trade_system.theory_paper_v2.domain.market_cycle.attention import AttentionRequest
+from trade_system.theory_paper_v2.application.market_cycle.attention import (
+    AttentionService,
+)
 from trade_system.theory_paper_v2.domain.market_cycle.paper_capability_evaluation import (
     PAPER_CAPABILITY_CRITERIA,
     PaperCapabilityFindingV1,
@@ -29,9 +33,6 @@ from trade_system.theory_paper_v2.domain.market_cycle.paper import (
 from trade_system.theory_paper_v2.infrastructure.market_cycle.paper_capability_evaluation_store import (
     FilePaperCapabilityEvaluationStore,
 )
-from trade_system.theory_paper_v2.infrastructure.market_cycle.paper_runtime import (
-    V332AgentPaperActionPort,
-)
 from trade_system.theory_paper_v2.infrastructure.market_cycle.capability_assessor_mailbox import (
     LocalCapabilityAssessorMailbox,
     OUTPUT_CONTRACT_SCHEMA_ID,
@@ -39,10 +40,12 @@ from trade_system.theory_paper_v2.infrastructure.market_cycle.capability_assesso
 from trade_system.theory_paper_v2.infrastructure.market_cycle.controller_state import (
     ControllerStateError,
 )
+from trade_system.theory_paper_v2.infrastructure.market_cycle.attention_repository import (
+    FileAttentionRepository,
+)
 from trade_system.theory_paper_v2.v32_durable_json import write_once_json
 
 
-_PHYSICAL_TASK = "scripted-agent:v332-offline-decision-v1"
 _ASSESSOR_TASK = "codex-task:independent-capability-assessor"
 
 
@@ -137,7 +140,7 @@ def _position_evidence_points():  # noqa: ANN201
         minute=1,
         pre_head=post,
         prior_intents=(intent,),
-        prior_hypothesis_sha256=canonical_digest(d0.hypothesis.to_dict()),
+        prior_hypothesis=d0.hypothesis,
     )
     return policy, (d0, d1), intent
 
@@ -149,6 +152,7 @@ def _write_and_complete_assessor(
     dispatch_id: str,
     task: object,
     findings: tuple[PaperCapabilityFindingV1, ...],
+    completed_at: str = "2026-08-13T12:00:30+00:00",
 ) -> None:
     controller = fixture.runtime.controller_state
     task_document = task.to_dict()
@@ -159,7 +163,6 @@ def _write_and_complete_assessor(
         / "task.json"
     )
     controller_task = loads_json_strict(controller_task_path.read_bytes())
-    completed_at = "2026-08-13T12:00:30+00:00"
     structured = {
         "schema_id": "agent-trade-emotion.v332-capability-assessor-findings",
         "schema_version": "1.0.0",
@@ -197,7 +200,7 @@ def _write_and_complete_assessor(
         "body_markdown": "Independent pre-outcome capability findings sealed.",
     }
     write_once_json(controller_task_path.parent / "result.json", result)
-    fixture.clock.current = "2026-08-13T12:00:30.500000+00:00"
+    fixture.clock.current = completed_at
     controller.complete_worker(
         cycle_id,
         "capability-assessor-v1",
@@ -214,39 +217,30 @@ class V332PaperCapabilityStoreTests(unittest.TestCase):
         self.fixture = paper_fixture.V332HypePaperRuntimeTests(methodName="runTest")
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
-        self.fixture.paper.setup(
-            physical_task_id=_PHYSICAL_TASK,
-            continuity_nonce="hype-paper-agent-continuity-g1",
-            registered_at="2026-08-13T12:00:11Z",
-            opened_at="2026-08-13T12:00:11.500000Z",
+        self.fixture._setup_account()
+        self.cycle_id = self.fixture._seal_decision(seal_plan=False)
+        self.assertEqual(
+            "PLAN_SEALED",
+            self.fixture.runtime.service.run_next(self.cycle_id).state.stage,
         )
-        def bracket_intent(base: PaperExecutionIntentV1) -> PaperExecutionIntentV1:
-            return self.fixture._short_bracket_intent(
-                base.decision_cycle_id,
-                intent_request_sha256=(
-                    base.execution_intent_request_sha256
-                ),
-            )
-
-        (
+        prepared = paper_fixture.V332AgentPaperActionPort(
+            self.fixture.paper
+        ).prepare_paper_action(decision_cycle_id=self.cycle_id)
+        mailbox = self.fixture._mailbox()
+        self.intent = self.fixture._short_bracket_intent(
             self.cycle_id,
-            _,
-            _,
-            mailbox,
-            _,
-        ) = self.fixture._prepare_direct_paper_action(
-            intent_transform=bracket_intent
+            intent_request_sha256=str(prepared["intent_request_sha256"]),
         )
-        self.intent = PaperExecutionIntentV1.from_dict(
-            loads_json_strict(mailbox.intent_path(self.cycle_id).read_bytes())
-        )
+        self.fixture._write_intent(mailbox, self.intent)
         self.fixture.clock.current = "2026-08-13T12:00:28.500000+00:00"
-        completed = V332AgentPaperActionPort(
+        committed = paper_fixture.V332AgentPaperActionPort(
             self.fixture.paper
         ).commit_paper_action(
             decision_cycle_id=self.cycle_id
         )
-        self.assertEqual("COMPLETED", completed["status"])
+        self.assertEqual("COMMITTED", committed["status"])
+        submitted = self.fixture.paper._require_account()
+        self.assertEqual("OPEN", submitted.orders[0].state)
 
     def _findings(self) -> tuple[PaperCapabilityFindingV1, ...]:
         raw = canonical_bytes(self.intent.to_dict())
@@ -300,6 +294,7 @@ class V332PaperCapabilityStoreTests(unittest.TestCase):
         ).load_request(self.cycle_id)
         output = request["packet"]["output_contract"]
         self.assertEqual(OUTPUT_CONTRACT_SCHEMA_ID, output["schema_id"])
+        self.assertEqual("1.2.0", output["schema_version"])
         self.assertEqual(
             list(PAPER_CAPABILITY_CRITERIA["TRADING_DECISION"]),
             output["findings"]["criterion_ids"],
@@ -308,6 +303,19 @@ class V332PaperCapabilityStoreTests(unittest.TestCase):
             "RFC8259_CANONICAL_COMPACT_UTF8_SORTED_KEYS_PLUS_ONE_NEWLINE",
             output["canonical_encoding"],
         )
+        execution_sources = [
+            item
+            for item in output["evidence_sources"]
+            if item["source_kind"] == "EXECUTION_INTENT"
+        ]
+        self.assertEqual(1, len(execution_sources))
+        self.assertTrue(
+            execution_sources[0]["path"].endswith(
+                "/transport/paper-execution-intent.json"
+            )
+        )
+        self.assertEqual("", execution_sources[0]["json_pointer"])
+        self.assertNotIn("checkpoint_revision", execution_sources[0])
         self.assertEqual(
             str(
                 (
@@ -342,7 +350,7 @@ class V332PaperCapabilityStoreTests(unittest.TestCase):
             capability_id="TRADING_DECISION",
             assessment_id="trading-paper-assessment-001",
         )
-        self.assertEqual(_PHYSICAL_TASK, task.subject_agent_id)
+        self.assertEqual(self.fixture._GOAL_ID, task.subject_agent_id)
         self.assertEqual(task.task_sha256, store.load_task("TRADING_DECISION").task_sha256)
         self.assertEqual(
             assessment.assessment_sha256,
@@ -401,11 +409,6 @@ class V332PaperCapabilityStoreTests(unittest.TestCase):
         with (
             patch.object(store, "_policy", return_value=policy),
             patch.object(store, "_facts", return_value=facts),
-            patch.object(
-                store,
-                "_worker_ref",
-                return_value=capability_fixture._PHYSICAL_TASK,
-            ),
         ):
             prepared = store.prepare_assessor(
                 cycle_ids=(facts[0].snapshot.cycle_id, self.cycle_id),
@@ -455,7 +458,7 @@ class V332PaperCapabilityStoreTests(unittest.TestCase):
                 self.cycle_id,
                 "capability-assessor-v1",
                 str(prepared["dispatch_id"]),
-                _PHYSICAL_TASK,
+                self.fixture._GOAL_ID,
             )
 
 
@@ -492,23 +495,96 @@ class V332AttentionCapabilityStoreTests(unittest.TestCase):
         self.fixture = paper_fixture.V332HypePaperRuntimeTests(methodName="runTest")
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
-        self.fixture.paper.setup(
-            physical_task_id=_PHYSICAL_TASK,
-            continuity_nonce="hype-paper-agent-continuity-g1",
-            registered_at="2026-08-13T12:00:11Z",
-            opened_at="2026-08-13T12:00:11.500000Z",
+        self.fixture.paper.setup()
+        registry = self.fixture.paper.status()["agent_registry"]
+        self.goal_id = str(registry["physical_task_id"])
+        self.continuity_nonce = str(registry["continuity_nonce"])
+        self.prior_cycle_id = self.fixture._seal_decision()
+        prior_agent_request = loads_json_strict(
+            (
+                self.fixture.runtime_root
+                / "cycles"
+                / self.prior_cycle_id
+                / "transport"
+                / "agent-request.json"
+            ).read_bytes()
         )
-        self.cycle_id = self.fixture._seal_decision()
+        prior_cursor = prior_agent_request["packet"]["paper_context"][
+            "data_evidence"
+        ]["data_cursor"]
+        AttentionService(
+            FileAttentionRepository(self.fixture.runtime_root / "attention")
+        ).submit_request(
+            AttentionRequest(
+                request_id=f"{self.prior_cycle_id}-attention",
+                logical_agent_id=self.fixture.paper.logical_agent_id,
+                agent_generation=1,
+                continuity_nonce=self.continuity_nonce,
+                symbol="HYPE-USDT-SWAP",
+                mode="WAKE_AFTER",
+                issued_at="2026-08-13T12:00:25+00:00",
+                continue_until=None,
+                earliest_wake_at="2026-08-13T12:00:30+00:00",
+                latest_useful_at="2026-08-13T12:01:00+00:00",
+                reason_summary="Re-check the exact sealed HYPE decision.",
+                requested_focus="Paper transition and bounded risk.",
+                hypothesis_or_episode_ref=self.prior_cycle_id,
+                position_and_open_order_ref=self.fixture.paper.account_id,
+                data_cursor=prior_cursor,
+            ),
+            received_at="2026-08-13T12:00:25.250000+00:00",
+        )
+        self.cycle_id = self._seal_followup_decision(
+            "hype-decision-followup-001"
+        )
+
+    def _seal_followup_decision(self, cycle_id: str) -> str:
+        request = replace(
+            paper_fixture._v332_request(cycle_id),
+            requested_at="2026-08-13T12:00:11.750000+00:00",
+        )
+        self.fixture.runtime.service.create(request)
+        self.fixture._seal_post_account_core(cycle_id)
+        self.fixture.clock.current = "2026-08-13T12:00:34+00:00"
+        self.assertEqual(
+            "INPUT_SEALED",
+            self.fixture.runtime.service.run_next(cycle_id).state.stage,
+        )
+        self.assertEqual(
+            "AGENT_DELIVERY_PENDING",
+            self.fixture.runtime.service.run_next(cycle_id).pending_reason,
+        )
+        self.fixture.clock.current = "2026-08-13T12:00:40.200000+00:00"
+        self.assertEqual(
+            "CREATED",
+            self.fixture.runtime.service.deliver_agent_decision(
+                cycle_id, paper_fixture._DECISION_BYTES
+            ),
+        )
+        self.assertEqual(
+            "ANALYZED",
+            self.fixture.runtime.service.run_next(cycle_id).state.stage,
+        )
+        self.assertEqual(
+            "PLAN_SEALED",
+            self.fixture.runtime.service.run_next(cycle_id).state.stage,
+        )
+        return cycle_id
 
     def _findings(self) -> tuple[PaperCapabilityFindingV1, ...]:
-        path = (
+        request_document = loads_json_strict(
+            (
             self.fixture.runtime_root
             / "cycles"
             / self.cycle_id
             / "transport"
-            / "attention-decision.json"
+                / "agent-request.json"
+            ).read_bytes()
         )
-        request = AttentionRequest.from_dict(loads_json_strict(path.read_bytes()))
+        request = AttentionRequest.from_dict(
+            request_document["packet"]["paper_context"]
+            ["continuity_projection"]["latest_attention_request"]["request"]
+        )
         raw = canonical_bytes(request.to_dict())
         excerpt = request.requested_focus.encode("utf-8")
         start = raw.index(excerpt)
@@ -533,15 +609,15 @@ class V332AttentionCapabilityStoreTests(unittest.TestCase):
             for criterion in PAPER_CAPABILITY_CRITERIA["ATTENTION_SCHEDULING"]
         )
 
-    def test_store_seals_fresh_attention_cycle_without_paper_intent(self) -> None:
+    def test_store_seals_self_managed_checkpoint_followed_by_real_decision(self) -> None:
         times = iter(
             (
-                "2026-08-13T12:00:28+00:00",
-                "2026-08-13T12:00:29+00:00",
-                "2026-08-13T12:00:31+00:00",
+                "2026-08-13T12:00:42+00:00",
+                "2026-08-13T12:00:43+00:00",
+                "2026-08-13T12:00:45+00:00",
             )
         )
-        self.fixture.clock.current = "2026-08-13T12:00:28+00:00"
+        self.fixture.clock.current = "2026-08-13T12:00:42+00:00"
         store = FilePaperCapabilityEvaluationStore(
             self.fixture.runtime, clock=lambda: next(times)
         )
@@ -560,6 +636,34 @@ class V332AttentionCapabilityStoreTests(unittest.TestCase):
                 "allowed_source_kinds"
             ],
         )
+        attention_sources = [
+            item
+            for item in request["packet"]["output_contract"]["evidence_sources"]
+            if item["source_kind"] == "ATTENTION_REQUEST"
+        ]
+        self.assertEqual(1, len(attention_sources))
+        attention_source = attention_sources[0]
+        self.assertEqual("/payload/request", attention_source["json_pointer"])
+        self.assertEqual(
+            "CANONICAL_JSON_VALUE_BYTES", attention_source["bytes"]
+        )
+        self.assertNotIn("attention-decision.json", attention_source["path"])
+        self.assertTrue(Path(attention_source["path"]).is_file())
+        checkpoint_document = loads_json_strict(
+            Path(attention_source["path"]).read_bytes()
+        )
+        self.assertEqual(
+            attention_source["source_sha256"],
+            canonical_digest(checkpoint_document["payload"]["request"]),
+        )
+        self.assertEqual(
+            attention_source["checkpoint_document_sha256"],
+            canonical_digest(checkpoint_document),
+        )
+        self.assertEqual(
+            attention_source["checkpoint_event_sha256"],
+            checkpoint_document["event_sha256"],
+        )
         self.fixture.runtime.controller_state.acknowledge_spawn(
             self.cycle_id,
             "capability-assessor-v1",
@@ -576,6 +680,7 @@ class V332AttentionCapabilityStoreTests(unittest.TestCase):
             dispatch_id=str(prepared["dispatch_id"]),
             task=task,
             findings=self._findings(),
+            completed_at="2026-08-13T12:00:44+00:00",
         )
         assessment = store.seal_assessment(
             cycle_ids=(self.cycle_id,),
@@ -583,9 +688,37 @@ class V332AttentionCapabilityStoreTests(unittest.TestCase):
             assessment_id="attention-paper-assessment-001",
         )
         point = task.decision_points[0]
-        self.assertEqual(_PHYSICAL_TASK, task.subject_agent_id)
+        self.assertEqual(
+            point.attention_sha256, attention_source["source_sha256"]
+        )
+        self.assertEqual(
+            point.attention_checkpoint_document_sha256,
+            attention_source["checkpoint_document_sha256"],
+        )
+        self.assertEqual(
+            point.attention_checkpoint_event_sha256,
+            attention_source["checkpoint_event_sha256"],
+        )
+        self.assertEqual(
+            point.attention_checkpoint_revision,
+            attention_source["checkpoint_revision"],
+        )
+        self.assertEqual(
+            point.attention_stream_head_document_sha256,
+            attention_source["stream_head_document_sha256"],
+        )
+        self.assertEqual(self.goal_id, task.subject_agent_id)
         self.assertEqual("WAKE_AFTER", point.attention_mode)
+        self.assertEqual(
+            "WITHIN_SELF_SELECTED_WINDOW", point.followup_window_status
+        )
+        self.assertEqual(2, point.attention_checkpoint_revision)
+        self.assertEqual(
+            point.attention_checkpoint_event_sha256,
+            point.attention_stream_head_event_sha256,
+        )
         self.assertNotIn("intent_id", point.to_dict())
+        self.assertNotIn("attention_receipt_sha256", point.to_dict())
         self.assertEqual(
             "UNRESOLVED_ON_THIS_SAMPLE",
             assessment.assessment_vector["capability"],

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import inspect
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -17,6 +18,9 @@ from trade_system.theory_paper_v2.presentation import paper_agent
 
 
 class V332PaperAgentCliTests(unittest.TestCase):
+    _THREAD_ID = "019ffb95-4195-7292-8a44-9870151a97f5"
+    _GOAL_ID = f"codex-thread:{_THREAD_ID}"
+
     def test_parser_exposes_only_run_identity_and_decision_cycle(self) -> None:
         parsed = paper_agent._parser().parse_args(
             [
@@ -37,6 +41,32 @@ class V332PaperAgentCliTests(unittest.TestCase):
             },
             vars(parsed),
         )
+        prepared = paper_agent._parser().parse_args(
+            [
+                "--runtime-root",
+                "/tmp/v332-run",
+                "prepare",
+                "decision-1",
+            ]
+        )
+        self.assertEqual("prepare", prepared.command)
+        self.assertEqual("decision-1", prepared.decision_cycle_id)
+        processed = paper_agent._parser().parse_args(
+            [
+                "--runtime-root",
+                "/tmp/v332-run",
+                "process",
+                "market-cycle-1",
+            ]
+        )
+        self.assertEqual("process", processed.command)
+        self.assertEqual("market-cycle-1", processed.cycle_id)
+        setup = paper_agent._parser().parse_args(
+            ["--runtime-root", "/tmp/v332-run", "setup"]
+        )
+        self.assertEqual("setup", setup.command)
+        self.assertNotIn("physical_task_id", vars(setup))
+        self.assertNotIn("continuity_nonce", vars(setup))
         forbidden = (
             "action",
             "side",
@@ -47,6 +77,11 @@ class V332PaperAgentCliTests(unittest.TestCase):
             "execution-ref",
             "approve",
             "override",
+            "physical-task-id",
+            "continuity-nonce",
+            "registered-at",
+            "opened-at",
+            "account-id",
         )
         for option in forbidden:
             with self.subTest(option=option):
@@ -68,15 +103,43 @@ class V332PaperAgentCliTests(unittest.TestCase):
                     )
 
     def test_public_entrypoint_has_only_identity_inputs(self) -> None:
-        signature = inspect.signature(paper_agent.commit_paper_action)
+        setup_signature = inspect.signature(paper_agent.setup_paper_account)
         self.assertEqual(
-            ["runtime_root", "theory_package", "decision_cycle_id"],
-            list(signature.parameters),
+            ["runtime_root", "theory_package"],
+            list(setup_signature.parameters),
         )
         self.assertTrue(
             all(
                 parameter.kind is inspect.Parameter.KEYWORD_ONLY
-                for parameter in signature.parameters.values()
+                for parameter in setup_signature.parameters.values()
+            )
+        )
+        for entrypoint in (
+            paper_agent.prepare_paper_action,
+            paper_agent.commit_paper_action,
+        ):
+            signature = inspect.signature(entrypoint)
+            self.assertEqual(
+                ["runtime_root", "theory_package", "decision_cycle_id"],
+                list(signature.parameters),
+            )
+            self.assertTrue(
+                all(
+                    parameter.kind is inspect.Parameter.KEYWORD_ONLY
+                    for parameter in signature.parameters.values()
+                )
+            )
+        process_signature = inspect.signature(paper_agent.process_market_cycle)
+        self.assertEqual(
+            ["runtime_root", "theory_package", "cycle_id"],
+            list(process_signature.parameters),
+        )
+        self.assertNotIn("granularity", process_signature.parameters)
+        self.assertNotIn("action", process_signature.parameters)
+        self.assertTrue(
+            all(
+                parameter.kind is inspect.Parameter.KEYWORD_ONLY
+                for parameter in process_signature.parameters.values()
             )
         )
         with self.assertRaises(TypeError):
@@ -95,11 +158,11 @@ class V332PaperAgentCliTests(unittest.TestCase):
                 paper_account={"setup_cycle_id": "sealed-paper-setup"}
             )
         )
-        paper_runtime = object()
+        paper_runtime = mock.Mock()
+        paper_runtime._registered_goal_identity.return_value = self._GOAL_ID
         result = {
-            "status": "COMPLETED",
-            "dispatch_id": "dispatch-paper-action-1",
-            "spawn_execution_ref": "codex:/root/hype-paper-agent",
+            "status": "COMMITTED",
+            "physical_goal_id": "codex:/root/hype-paper-agent",
         }
         port = mock.Mock()
         port.commit_paper_action.return_value = result
@@ -120,6 +183,11 @@ class V332PaperAgentCliTests(unittest.TestCase):
                 "V332AgentPaperActionPort",
                 return_value=port,
             ) as port_type,
+            mock.patch.dict(
+                os.environ,
+                {"CODEX_THREAD_ID": self._THREAD_ID},
+                clear=True,
+            ),
         ):
             returned = paper_agent.commit_paper_action(
                 runtime_root=Path("/tmp/v332-run"),
@@ -143,12 +211,81 @@ class V332PaperAgentCliTests(unittest.TestCase):
             decision_cycle_id="decision-1"
         )
 
+    def test_setup_derives_goal_and_continuity_without_caller_controls(
+        self,
+    ) -> None:
+        paper = mock.Mock()
+        paper._runtime.run_manifest.run_id = "v332-run"
+        paper._policy.policy_sha256 = "a" * 64
+        paper.logical_agent_id = "hype-paper-agent"
+        paper.agent_generation = 1
+        account = SimpleNamespace(account_id="paper-hype", version=1)
+        paper.setup.return_value = account
+        paper._registered_goal_identity.return_value = self._GOAL_ID
+        paper.status.return_value = {"ledger_head_record_sha256": "b" * 64}
+
+        with (
+            mock.patch.object(
+                paper_agent, "_paper_runtime", return_value=paper
+            ),
+            mock.patch.dict(
+                os.environ,
+                {"CODEX_THREAD_ID": self._THREAD_ID},
+                clear=True,
+            ),
+        ):
+            result = paper_agent.setup_paper_account(
+                runtime_root=Path("/tmp/v332-run"),
+                theory_package=Path("/tmp/v332-theory"),
+            )
+
+        paper.setup.assert_called_once_with()
+        self.assertEqual("SETUP", result["status"])
+        self.assertEqual(self._GOAL_ID, result["physical_goal_id"])
+        self.assertFalse(result["external_orders_supported"])
+
+    def test_goal_mismatch_rejects_before_direct_port_or_write(self) -> None:
+        paper = mock.Mock()
+        paper._registered_goal_identity.return_value = (
+            "codex-thread:11111111-1111-1111-1111-111111111111"
+        )
+        with (
+            mock.patch.object(
+                paper_agent, "_paper_runtime", return_value=paper
+            ),
+            mock.patch.object(
+                paper_agent, "V332AgentPaperActionPort"
+            ) as port_type,
+            mock.patch.dict(
+                os.environ,
+                {"CODEX_THREAD_ID": self._THREAD_ID},
+                clear=True,
+            ),
+            self.assertRaisesRegex(
+                ValueError, "V332_PAPER_AGENT_CALLER_GOAL_MISMATCH"
+            ),
+        ):
+            paper_agent.prepare_paper_action(
+                runtime_root=Path("/tmp/v332-run"),
+                theory_package=Path("/tmp/v332-theory"),
+                decision_cycle_id="decision-1",
+            )
+        port_type.assert_not_called()
+        paper.setup.assert_not_called()
+
+    def test_missing_host_goal_identity_fails_closed(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(
+                ValueError, "V332_PAPER_AGENT_CODEX_THREAD_ID_REQUIRED"
+            ):
+                paper_agent._current_codex_goal_identity()
+
     def test_main_delegates_to_public_entrypoint_and_writes_canonical_json(
         self,
     ) -> None:
         result = {
-            "status": "COMPLETED",
-            "dispatch_id": "dispatch-paper-action-1",
+            "status": "COMMITTED",
+            "physical_goal_id": "codex:/root/hype-paper-agent",
         }
         output = SimpleNamespace(buffer=io.BytesIO())
         with (
@@ -175,6 +312,97 @@ class V332PaperAgentCliTests(unittest.TestCase):
             runtime_root=Path("/tmp/v332-run"),
             theory_package=Path("/tmp/v332-theory"),
             decision_cycle_id="decision-1",
+        )
+        self.assertEqual(
+            canonical_bytes(result) + b"\n", output.buffer.getvalue()
+        )
+
+    def test_main_prepare_delegates_without_trade_fields(self) -> None:
+        result = {
+            "status": "PREPARED",
+            "physical_goal_id": "codex:/root/hype-paper-agent",
+        }
+        output = SimpleNamespace(buffer=io.BytesIO())
+        with (
+            mock.patch.object(
+                paper_agent,
+                "prepare_paper_action",
+                return_value=result,
+            ) as prepare,
+            mock.patch.object(paper_agent.sys, "stdout", output),
+        ):
+            returned = paper_agent.main(
+                [
+                    "--runtime-root",
+                    "/tmp/v332-run",
+                    "prepare",
+                    "decision-1",
+                ]
+            )
+        self.assertEqual(0, returned)
+        prepare.assert_called_once_with(
+            runtime_root=Path("/tmp/v332-run"),
+            theory_package=paper_agent._DEFAULT_V332_THEORY_PACKAGE,
+            decision_cycle_id="decision-1",
+        )
+        self.assertEqual(
+            canonical_bytes(result) + b"\n", output.buffer.getvalue()
+        )
+
+    def test_main_setup_has_no_identity_or_account_arguments(self) -> None:
+        result = {
+            "status": "SETUP",
+            "physical_goal_id": self._GOAL_ID,
+            "account_id": "paper-hype",
+        }
+        output = SimpleNamespace(buffer=io.BytesIO())
+        with (
+            mock.patch.object(
+                paper_agent,
+                "setup_paper_account",
+                return_value=result,
+            ) as setup,
+            mock.patch.object(paper_agent.sys, "stdout", output),
+        ):
+            returned = paper_agent.main(
+                ["--runtime-root", "/tmp/v332-run", "setup"]
+            )
+        self.assertEqual(0, returned)
+        setup.assert_called_once_with(
+            runtime_root=Path("/tmp/v332-run"),
+            theory_package=paper_agent._DEFAULT_V332_THEORY_PACKAGE,
+        )
+        self.assertEqual(
+            canonical_bytes(result) + b"\n", output.buffer.getvalue()
+        )
+
+    def test_main_process_delegates_without_fill_controls(self) -> None:
+        result = {
+            "status": "PROCESSED",
+            "observation_kind": "QUOTE",
+        }
+        output = SimpleNamespace(buffer=io.BytesIO())
+        with (
+            mock.patch.object(
+                paper_agent,
+                "process_market_cycle",
+                return_value=result,
+            ) as process,
+            mock.patch.object(paper_agent.sys, "stdout", output),
+        ):
+            returned = paper_agent.main(
+                [
+                    "--runtime-root",
+                    "/tmp/v332-run",
+                    "process",
+                    "market-cycle-1",
+                ]
+            )
+        self.assertEqual(0, returned)
+        process.assert_called_once_with(
+            runtime_root=Path("/tmp/v332-run"),
+            theory_package=paper_agent._DEFAULT_V332_THEORY_PACKAGE,
+            cycle_id="market-cycle-1",
         )
         self.assertEqual(
             canonical_bytes(result) + b"\n", output.buffer.getvalue()

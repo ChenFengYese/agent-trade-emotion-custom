@@ -362,6 +362,55 @@ class FileCycleRepository:
             raise MarketCycleRepositoryError("MARKET_CYCLE_DIRECTORY_UNSAFE")
         return cycle_root
 
+    def list_cycle_ids(self) -> tuple[str, ...]:
+        """List cycles that own controller state, excluding raw-only captures.
+
+        The shared ``cycles/`` root also contains raw capture directories.  A
+        setup capture can therefore exist without ever becoming a market-cycle
+        state machine.  Treating that directory as a damaged prior Decision
+        makes Review continuity depend on unrelated raw storage.  A directory
+        becomes enumerable here only after its ``state/`` owner exists; once
+        that owner exists, a missing or unsafe head remains a fail-closed
+        repository error.
+        """
+
+        try:
+            root_metadata = self.root.lstat()
+        except FileNotFoundError:
+            return ()
+        if stat.S_ISLNK(root_metadata.st_mode) or not stat.S_ISDIR(
+            root_metadata.st_mode
+        ):
+            raise MarketCycleRepositoryError("MARKET_CYCLE_ROOT_UNSAFE")
+        cycle_ids: list[str] = []
+        for candidate in self.root.iterdir():
+            if _IDENTIFIER_RE.fullmatch(candidate.name) is None:
+                continue
+            metadata = candidate.lstat()
+            if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+                raise MarketCycleRepositoryError("MARKET_CYCLE_DIRECTORY_UNSAFE")
+            state_root = candidate / "state"
+            try:
+                state_metadata = state_root.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(state_metadata.st_mode) or not stat.S_ISDIR(
+                state_metadata.st_mode
+            ):
+                raise MarketCycleRepositoryError("MARKET_CYCLE_STATE_DIRECTORY_UNSAFE")
+            try:
+                head_metadata = (candidate / _STATE_HEAD).lstat()
+            except FileNotFoundError as exc:
+                raise MarketCycleRepositoryError(
+                    "MARKET_CYCLE_STATE_HEAD_MISSING"
+                ) from exc
+            if stat.S_ISLNK(head_metadata.st_mode) or not stat.S_ISREG(
+                head_metadata.st_mode
+            ):
+                raise MarketCycleRepositoryError("MARKET_CYCLE_STATE_HEAD_UNSAFE")
+            cycle_ids.append(candidate.name)
+        return tuple(sorted(cycle_ids))
+
     @contextmanager
     def locked(self, cycle_id: str) -> Iterator[None]:
         """Hold the one inter-thread/inter-process lock for a cycle."""

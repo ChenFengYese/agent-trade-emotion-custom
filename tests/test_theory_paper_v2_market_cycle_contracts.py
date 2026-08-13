@@ -477,10 +477,32 @@ class MarketCycleContractTest(unittest.TestCase):
         with self.assertRaisesRegex(
             MarketCycleContractError, "same theory identity"
         ):
+            mixed_path = {
+                "schema_id": "agent_trade_emotion_v332_ordered_outcome_path",
+                "schema_version": "1.0.0",
+                "status": "CENSORED",
+                "path_start_at": plan.agent_delivered_at,
+                "path_end_at": outcome.due_at,
+                "interval": "15m",
+                "intrabar_order": "UNRESOLVED_WITHIN_BAR",
+                "points": [],
+                "coverage": {
+                    "expected_point_count": 0,
+                    "observed_point_count": 0,
+                    "gap_count": 0,
+                    "covers_all_closed_intervals": False,
+                },
+                "missing_reason": "ORDERED_PATH_UNAVAILABLE",
+                "source_health": [],
+            }
             build_review(
                 plan,
                 self._plan_ref(plan),
-                replace(outcome, theory_identity=V332_THEORY_IDENTITY),
+                replace(
+                    outcome,
+                    path_observations=mixed_path,
+                    theory_identity=V332_THEORY_IDENTITY,
+                ),
                 self._outcome_ref(outcome),
                 review_id="mixed-identity-review",
                 reviewed_at="2026-08-11T00:16:03+00:00",

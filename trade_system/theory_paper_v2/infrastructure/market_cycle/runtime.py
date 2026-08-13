@@ -13,6 +13,8 @@ from typing import Any, Mapping
 from ...application.market_cycle.data_profiles import (
     AssetDataProfileMarketDataAdapter,
 )
+from ...application.market_cycle.agent_session import AgentSessionService
+from ...application.market_cycle.attention import AttentionService
 from ...application.market_cycle.ports import ClockPort, MarketDataPort
 from ...application.market_cycle.service import AdvanceResult, CycleService
 from ...domain.contracts.canonical import (
@@ -55,8 +57,10 @@ from ..market_data.okx_snapshot import OkxBaselineMarketData
 from ..market_data.okx_transport import OkxPublicTransport
 from ..market_data.raw_capture import FileRawCaptureStore
 from .clock import SystemUTCMonotonicClock
+from .attention_repository import FileAttentionRepository
 from .codex_mailbox import LocalMarketCycleAgentMailbox
 from .controller_state import FileControllerState
+from .goal_identity import current_codex_goal_identity
 from .okx_outcome import OkxMarkOutcome
 from .paper_context import PaperDecisionContextProvider
 from .paper_ledger import FilePaperLedger
@@ -886,6 +890,56 @@ class RunManifestGate:
         return observed
 
 
+class V332GoalRegistryGate:
+    """Verify that this process is the exact policy-bound persistent Goal."""
+
+    def __init__(
+        self,
+        runtime_root: Path,
+        *,
+        paper_account_policy: Mapping[str, Any],
+    ) -> None:
+        logical_agent_id = paper_account_policy.get("logical_agent_id")
+        agent_generation = paper_account_policy.get("agent_generation")
+        if (
+            not isinstance(logical_agent_id, str)
+            or not logical_agent_id
+            or type(agent_generation) is not int
+            or agent_generation < 1
+        ):
+            raise MarketCycleRuntimeError("V332_GOAL_POLICY_BINDING_INVALID")
+        self._logical_agent_id = logical_agent_id
+        self._agent_generation = agent_generation
+        self._repository = FileAttentionRepository(runtime_root / "attention")
+        self._sessions = AgentSessionService(self._repository)
+
+    def verify(
+        self, *, physical_goal_id: str | None = None
+    ):  # noqa: ANN201 - domain value is intentionally returned
+        """Replay the registry and match it to the host-only current identity."""
+
+        try:
+            observed_goal_id = (
+                current_codex_goal_identity()
+                if physical_goal_id is None
+                else physical_goal_id
+            )
+            registry = self._sessions.current(self._logical_agent_id)
+            head = self._repository.load(self._logical_agent_id)
+        except (OSError, ValueError) as exc:
+            raise MarketCycleRuntimeError("V332_GOAL_REGISTRY_INVALID") from exc
+        if (
+            head.revision < 1
+            or registry.logical_agent_id != self._logical_agent_id
+            or registry.generation != self._agent_generation
+            or registry.symbol != HYPE_OKX_INSTRUMENT_ID
+            or registry.status not in {"ACTIVE", "IDLE"}
+            or registry.physical_task_id != observed_goal_id
+        ):
+            raise MarketCycleRuntimeError("V332_GOAL_REGISTRY_MISMATCH")
+        return registry
+
+
 class ManifestBoundCycleService:
     """Guard every mutating/recovery use case before delegating to Application."""
 
@@ -895,10 +949,33 @@ class ManifestBoundCycleService:
         service: CycleService,
         repository: FileCycleRepository,
         gate: RunManifestGate,
+        goal_registry_gate: V332GoalRegistryGate | None = None,
     ) -> None:
         self._service = service
         self._repository = repository
         self._gate = gate
+        self._goal_registry_gate = goal_registry_gate
+
+    def _require_current_v332_goal(self) -> None:
+        if self._gate.expected_theory_identity != V332_THEORY_IDENTITY:
+            raise MarketCycleRuntimeError("RUN_V332_GOAL_ROUTE_NOT_APPLICABLE")
+        try:
+            physical_goal_id = current_codex_goal_identity()
+        except ValueError as exc:
+            raise MarketCycleRuntimeError(
+                "RUN_V332_GOAL_IDENTITY_REQUIRED"
+            ) from exc
+        if self._goal_registry_gate is not None:
+            self._goal_registry_gate.verify(physical_goal_id=physical_goal_id)
+
+    def _forbid_v332_goal_worker_control(self, worker_id: str) -> None:
+        if (
+            self._gate.expected_theory_identity == V332_THEORY_IDENTITY
+            and worker_id in {"decision-v1", "review-v1"}
+        ):
+            raise MarketCycleRuntimeError(
+                "RUN_V332_GOAL_WORKER_CONTROL_FORBIDDEN"
+            )
 
     def _binding_path(self, cycle_id: str) -> Path:
         return self._repository.root / cycle_id / CYCLE_RUN_BINDING_RELATIVE_PATH
@@ -1007,13 +1084,10 @@ class ManifestBoundCycleService:
         with self._repository.locked(cycle_id):
             self._require_cycle_binding(cycle_id, require_open=True)
             if self._gate.expected_theory_identity == V332_THEORY_IDENTITY:
-                value = self._service.deliver_worker_result(
-                    cycle_id,
-                    "decision-v1",
-                    media_type=media_type,
-                    expected_body_bytes=decision_bytes,
+                self._require_current_v332_goal()
+                return self._service.deliver_goal_decision(
+                    cycle_id, decision_bytes, media_type=media_type
                 )
-                return str(value["delivery_status"])
             return self._service.deliver_agent_decision(
                 cycle_id, decision_bytes, media_type=media_type
             )
@@ -1028,13 +1102,10 @@ class ManifestBoundCycleService:
         with self._repository.locked(cycle_id):
             self._require_cycle_binding(cycle_id, require_open=True)
             if self._gate.expected_theory_identity == V332_THEORY_IDENTITY:
-                value = self._service.deliver_worker_result(
-                    cycle_id,
-                    "review-v1",
-                    media_type=media_type,
-                    expected_body_bytes=review_bytes,
+                self._require_current_v332_goal()
+                return self._service.deliver_goal_review(
+                    cycle_id, review_bytes, media_type=media_type
                 )
-                return str(value["delivery_status"])
             return self._service.deliver_agent_review(
                 cycle_id, review_bytes, media_type=media_type
             )
@@ -1046,16 +1117,12 @@ class ManifestBoundCycleService:
         *,
         media_type: str = "text/markdown",
     ) -> Mapping[str, Any]:
-        """V3.3.2-only result admission followed by immutable delivery."""
+        """Reject the retired V3.3.2 Worker-result delivery route."""
 
         with self._repository.locked(cycle_id):
             self._require_cycle_binding(cycle_id, require_open=True)
-            if self._gate.expected_theory_identity != V332_THEORY_IDENTITY:
-                raise MarketCycleRuntimeError(
-                    "RUN_WORKER_RESULT_DELIVERY_NOT_SUPPORTED"
-                )
-            return self._service.deliver_worker_result(
-                cycle_id, worker_id, media_type=media_type
+            raise MarketCycleRuntimeError(
+                "RUN_WORKER_RESULT_DELIVERY_NOT_SUPPORTED"
             )
 
     def run_next(self, cycle_id: str) -> AdvanceResult:
@@ -1064,7 +1131,7 @@ class ManifestBoundCycleService:
             return self._service.run_next(cycle_id)
 
     def controller_status(self) -> Mapping[str, Any]:
-        """Read the durable controller schedule without advancing a cycle."""
+        """Read internal Worker deadline/dispatch state without mutating it."""
 
         observed = self._gate.verify(require_open=False)
         value = dict(self._service.controller_status())
@@ -1075,54 +1142,24 @@ class ManifestBoundCycleService:
         value["mutations_allowed"] = observed.status == "OPEN"
         return value
 
-    def controller_schedule_event(
-        self,
-        event_id: str,
-        event_type: str,
-        due_at: str,
-        *,
-        cycle_id: str | None = None,
-    ) -> Mapping[str, Any]:
-        if cycle_id is None:
-            self._gate.verify(require_open=True)
-        else:
-            self._require_cycle_binding(cycle_id, require_open=True)
-        return self._service.controller_schedule_event(
-            event_id, event_type, due_at, cycle_id=cycle_id
-        )
-
-    def controller_acknowledge_wake(
-        self, event_id: str, scheduler_ref: str, scheduled_for: str
-    ) -> Mapping[str, Any]:
-        self._gate.verify(require_open=True)
-        return self._service.controller_acknowledge_wake(
-            event_id, scheduler_ref, scheduled_for
-        )
-
-    def controller_resolve_event(self, event_id: str) -> Mapping[str, Any]:
-        self._gate.verify(require_open=True)
-        return self._service.controller_resolve_event(event_id)
-
     def controller_prepare_worker(
         self,
         cycle_id: str,
         worker_id: str,
-        *,
-        next_slot_at: str | None = None,
     ) -> Mapping[str, Any]:
         self._require_cycle_binding(cycle_id, require_open=True)
+        self._forbid_v332_goal_worker_control(worker_id)
         task_path = self._service.controller_materialize_worker_task(
             cycle_id, worker_id
         )
-        return self._service.controller_prepare_worker(
-            cycle_id, worker_id, task_path, next_slot_at=next_slot_at
-        )
+        return self._service.controller_prepare_worker(cycle_id, worker_id, task_path)
 
     def controller_mark_worker_spawn_requested(
         self, cycle_id: str, worker_id: str, dispatch_id: str
     ) -> Mapping[str, Any]:
         with self._repository.locked(cycle_id):
             self._require_cycle_binding(cycle_id, require_open=True)
+            self._forbid_v332_goal_worker_control(worker_id)
             return self._service.controller_mark_worker_spawn_requested(
                 cycle_id, worker_id, dispatch_id
             )
@@ -1136,6 +1173,7 @@ class ManifestBoundCycleService:
     ) -> Mapping[str, Any]:
         with self._repository.locked(cycle_id):
             self._require_cycle_binding(cycle_id, require_open=True)
+            self._forbid_v332_goal_worker_control(worker_id)
             return self._service.controller_acknowledge_worker_spawn(
                 cycle_id, worker_id, dispatch_id, execution_ref
             )
@@ -1147,6 +1185,7 @@ class ManifestBoundCycleService:
 
         with self._repository.locked(cycle_id):
             self._require_cycle_binding(cycle_id, require_open=True)
+            self._forbid_v332_goal_worker_control(worker_id)
             if self._gate.expected_theory_identity != V332_THEORY_IDENTITY:
                 raise MarketCycleRuntimeError(
                     "RUN_WORKER_RESULT_ADMISSION_NOT_SUPPORTED"
@@ -1164,6 +1203,7 @@ class ManifestBoundCycleService:
     ) -> Mapping[str, Any]:
         with self._repository.locked(cycle_id):
             self._require_cycle_binding(cycle_id, require_open=True)
+            self._forbid_v332_goal_worker_control(worker_id)
             return self._service.controller_complete_worker(
                 cycle_id, worker_id, dispatch_id, output_sha256
             )
@@ -1173,6 +1213,7 @@ class ManifestBoundCycleService:
     ) -> Mapping[str, Any]:
         with self._repository.locked(cycle_id):
             self._require_cycle_binding(cycle_id, require_open=True)
+            self._forbid_v332_goal_worker_control(worker_id)
             return self._service.controller_recover_worker(cycle_id, worker_id)
 
     def controller_expire_worker(
@@ -1180,17 +1221,14 @@ class ManifestBoundCycleService:
     ) -> Mapping[str, Any]:
         with self._repository.locked(cycle_id):
             self._require_cycle_binding(cycle_id, require_open=True)
+            self._forbid_v332_goal_worker_control(worker_id)
             return self._service.controller_expire_worker(cycle_id, worker_id)
 
     def controller_prepare_agent_decision(
         self,
         cycle_id: str,
-        *,
-        next_slot_at: str | None = None,
     ) -> Mapping[str, Any]:
-        return self.controller_prepare_worker(
-            cycle_id, "decision-v1", next_slot_at=next_slot_at
-        )
+        return self.controller_prepare_worker(cycle_id, "decision-v1")
 
     def controller_mark_spawn_requested(
         self, cycle_id: str, dispatch_id: str
@@ -1223,6 +1261,10 @@ class ManifestBoundCycleService:
     ) -> AdvanceResult:
         with self._repository.locked(cycle_id):
             self._require_cycle_binding(cycle_id, require_open=True)
+            if self._gate.expected_theory_identity == V332_THEORY_IDENTITY:
+                raise MarketCycleRuntimeError(
+                    "RUN_V332_GOAL_WORKER_CONTROL_FORBIDDEN"
+                )
             return self._service.controller_expire_agent_decision(
                 cycle_id, reason_code
             )
@@ -1348,6 +1390,7 @@ def build_market_cycle_runtime(
     if experiment_policy is not None and experiment_policy.local_paper_authorized:
         if profile_service is None or experiment_policy.paper_account is None:
             raise MarketCycleRuntimeError("V332_PAPER_CONTEXT_CONFIGURATION_INVALID")
+        attention_repository = FileAttentionRepository(root / "attention")
         decision_context = PaperDecisionContextProvider(
             ledger=FilePaperLedger(root / "paper"),
             profiles=profile_service,
@@ -1355,6 +1398,8 @@ def build_market_cycle_runtime(
             account_id=str(experiment_policy.paper_account["account_id"]),
             paper_account_policy=experiment_policy.paper_account,
             experiment_policy_sha256=experiment_policy.policy_sha256,
+            attention_repository=attention_repository,
+            attention_service=AttentionService(attention_repository),
             cycle_repository=repository,
         )
     mailbox = LocalMarketCycleAgentMailbox(
@@ -1390,10 +1435,21 @@ def build_market_cycle_runtime(
         controller_dispatch=controller_state,
         decision_context=decision_context,
     )
+    goal_registry_gate = None
+    if (
+        identity == V332_THEORY_IDENTITY
+        and experiment_policy is not None
+        and isinstance(experiment_policy.paper_account, Mapping)
+    ):
+        goal_registry_gate = V332GoalRegistryGate(
+            root,
+            paper_account_policy=experiment_policy.paper_account,
+        )
     service = ManifestBoundCycleService(
         service=application_service,
         repository=repository,
         gate=gate,
+        goal_registry_gate=goal_registry_gate,
     )
     return MarketCycleRuntime(
         service=service,

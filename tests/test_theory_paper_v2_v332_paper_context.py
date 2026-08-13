@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 import hashlib
@@ -9,6 +10,12 @@ import unittest
 from trade_system.theory_paper_v2.application.market_cycle.paper import (
     PaperTradingService,
 )
+from trade_system.theory_paper_v2.application.market_cycle.agent_session import (
+    AgentSessionService,
+)
+from trade_system.theory_paper_v2.application.market_cycle.attention import (
+    AttentionService,
+)
 from trade_system.theory_paper_v2.application.market_cycle.source import (
     capture_input_snapshot,
 )
@@ -17,16 +24,26 @@ from trade_system.theory_paper_v2.application.market_cycle.data_profiles import 
 )
 from trade_system.theory_paper_v2.domain.market_cycle.contracts import (
     ArtifactRef,
+    AGENT_OUTPUT_INCOMPLETE,
     BehaviorPlan,
     CycleRequest,
+    Outcome,
+    Review,
 )
 from trade_system.theory_paper_v2.domain.contracts.canonical import (
     canonical_bytes,
     self_digest,
 )
 from trade_system.theory_paper_v2.domain.market_cycle.paper import (
+    PaperBracketV1,
+    PaperCommandV1,
     PaperCostModelV1,
     PaperExecutionIntentV1,
+    PaperMarketSliceV1,
+)
+from trade_system.theory_paper_v2.domain.market_cycle.attention import (
+    AgentRegistry,
+    AttentionRequest,
 )
 from trade_system.theory_paper_v2.domain.market_cycle.theory import (
     V332_THEORY_IDENTITY,
@@ -37,8 +54,12 @@ from trade_system.theory_paper_v2.infrastructure.market_cycle.paper_context impo
 from trade_system.theory_paper_v2.infrastructure.market_cycle.paper_ledger import (
     FilePaperLedger,
 )
+from trade_system.theory_paper_v2.infrastructure.market_cycle.attention_repository import (
+    FileAttentionRepository,
+)
 from trade_system.theory_paper_v2.infrastructure.market_cycle.repository import (
     FileCycleRepository,
+    MarketCycleRepositoryError,
 )
 from trade_system.theory_paper_v2.infrastructure.market_data.okx_profiles import (
     HYPE_OKX_CONTRACT_IDENTITY,
@@ -61,15 +82,69 @@ from tests.test_theory_paper_v2_v332_paper_capability_evaluation import (
 )
 
 
+class _ReviewDecisionAuthority:
+    @staticmethod
+    def current_generation(logical_agent_id: str) -> int | None:
+        return 1
+
+    @staticmethod
+    def verifies_decision(command: PaperCommandV1) -> bool:
+        return True
+
+    @staticmethod
+    def verifies_execution_intent(intent: PaperExecutionIntentV1) -> bool:
+        return True
+
+
+class _ReviewMarketEvidence:
+    def __init__(self, instrument_evidence: object) -> None:
+        self._instrument_evidence = instrument_evidence
+
+    @staticmethod
+    def verifies_market_slice(market: PaperMarketSliceV1) -> bool:
+        return market.source_sha256 == "f" * 64
+
+    def verifies_instrument_spec(self, spec: object, *, available_by: str) -> bool:
+        return bool(
+            self._instrument_evidence.verifies_instrument_spec(
+                spec, available_by=available_by
+            )
+        )
+
+
+def _censored_outcome_path(
+    *, path_start_at: str, path_end_at: str, expected_point_count: int
+) -> dict[str, object]:
+    return {
+        "schema_id": "agent_trade_emotion_v332_ordered_outcome_path",
+        "schema_version": "1.0.0",
+        "status": "CENSORED",
+        "path_start_at": path_start_at,
+        "path_end_at": path_end_at,
+        "interval": "15m",
+        "intrabar_order": "UNRESOLVED_WITHIN_BAR",
+        "points": [],
+        "coverage": {
+            "expected_point_count": expected_point_count,
+            "observed_point_count": 0,
+            "gap_count": expected_point_count,
+            "covers_all_closed_intervals": False,
+        },
+        "missing_reason": "ORDERED_PATH_UNAVAILABLE",
+        "source_health": [],
+    }
+
+
 class _PriorCycleRepository(FileCycleRepository):
     def __init__(self, *, stage: str, artifacts: dict[str, dict[str, object]]):
+        self._cycle_id = str(artifacts["HypothesisRecord"]["cycle_id"])
         self._documents = artifacts
         self._state = SimpleNamespace(
             stage=stage,
             artifact_refs=tuple(
                 ArtifactRef(
                     artifact_type=kind,
-                    artifact_id=f"prior-wait-cycle.{kind.lower()}",
+                    artifact_id=f"{self._cycle_id}.{kind.lower()}",
                     path=f"artifacts/{kind}.json",
                     size_bytes=len(canonical_bytes(document)),
                     sha256=hashlib.sha256(canonical_bytes(document)).hexdigest(),
@@ -78,19 +153,65 @@ class _PriorCycleRepository(FileCycleRepository):
             ),
         )
 
+    def list_cycle_ids(self):
+        return (self._cycle_id,)
+
     def load_state(self, cycle_id: str):
-        if cycle_id != "prior-wait-cycle":
+        if cycle_id != self._cycle_id:
             raise AssertionError(cycle_id)
         return self._state
 
     def load_artifact(self, cycle_id: str, artifact_type: str):
-        if cycle_id != "prior-wait-cycle":
+        if cycle_id != self._cycle_id:
             raise AssertionError(cycle_id)
         return self._documents[artifact_type]
 
 
-def _prior_artifacts(*, complete: bool) -> tuple[dict[str, dict[str, object]], str]:
-    snapshot, reference = _capability_snapshot("prior-wait-cycle", 0)
+class _PriorCyclesRepository(FileCycleRepository):
+    def __init__(
+        self,
+        cycles: dict[str, tuple[str, dict[str, dict[str, object]]]],
+    ) -> None:
+        self._cycles = {
+            cycle_id: _PriorCycleRepository(stage=stage, artifacts=artifacts)
+            for cycle_id, (stage, artifacts) in cycles.items()
+        }
+
+    def list_cycle_ids(self):
+        return tuple(sorted(self._cycles))
+
+    def load_state(self, cycle_id: str):
+        return self._cycles[cycle_id].load_state(cycle_id)
+
+    def load_artifact(self, cycle_id: str, artifact_type: str):
+        return self._cycles[cycle_id].load_artifact(cycle_id, artifact_type)
+
+
+class _CurrentOutcomeRepository(FileCycleRepository):
+    def __init__(self, *, cycle_id: str, outcome: Outcome):
+        self._cycle_id = cycle_id
+        self._outcome = outcome.to_dict()
+
+    def list_cycle_ids(self):
+        return (self._cycle_id,)
+
+    def load_state(self, cycle_id: str):
+        raise MarketCycleRepositoryError("cycle state intentionally unavailable")
+
+    def load_artifact(self, cycle_id: str, artifact_type: str):
+        if cycle_id == self._cycle_id and artifact_type == "Outcome":
+            return self._outcome
+        raise MarketCycleRepositoryError("artifact intentionally unavailable")
+
+
+def _prior_artifacts(
+    *,
+    complete: bool,
+    cycle_id: str = "prior-wait-cycle",
+    reviewed_at: str = "2026-08-13T00:10:03+00:00",
+    review_sentinel: str = "D0_REVIEW_SENTINEL_EXACT_TEXT",
+) -> tuple[dict[str, dict[str, object]], str]:
+    snapshot, reference = _capability_snapshot(cycle_id, 0)
     hypothesis = _capability_hypothesis(
         snapshot,
         reference,
@@ -99,8 +220,8 @@ def _prior_artifacts(*, complete: bool) -> tuple[dict[str, dict[str, object]], s
     )
     hypothesis_raw = canonical_bytes(hypothesis.to_dict())
     plan = BehaviorPlan(
-        plan_id="prior-wait-cycle.plan",
-        cycle_id="prior-wait-cycle",
+        plan_id=f"{cycle_id}.plan",
+        cycle_id=cycle_id,
         hypothesis_record_ref=ArtifactRef(
             artifact_type="HypothesisRecord",
             artifact_id=hypothesis.record_id,
@@ -134,13 +255,80 @@ def _prior_artifacts(*, complete: bool) -> tuple[dict[str, dict[str, object]], s
         "BehaviorPlan": plan.to_dict(),
     }
     if complete:
+        plan_document = plan.to_dict()
+        plan_raw = canonical_bytes(plan_document)
+        plan_ref = ArtifactRef(
+            artifact_type="BehaviorPlan",
+            artifact_id=plan.plan_id,
+            path="artifacts/BehaviorPlan.json",
+            size_bytes=len(plan_raw),
+            sha256=hashlib.sha256(plan_raw).hexdigest(),
+        )
+        censored_path = _censored_outcome_path(
+            path_start_at="2026-08-13T00:09:00+00:00",
+            path_end_at="2026-08-13T00:10:00+00:00",
+            expected_point_count=0,
+        )
+        outcome = Outcome(
+            outcome_id=f"{cycle_id}.outcome",
+            cycle_id=cycle_id,
+            behavior_plan_ref=plan_ref,
+            due_at="2026-08-13T00:10:00+00:00",
+            tolerance_seconds=60,
+            observed_at="2026-08-13T00:10:01+00:00",
+            sealed_at="2026-08-13T00:10:02+00:00",
+            terminal_status="TYPED_MISSING",
+            endpoint_observation=None,
+            typed_missing="UNKNOWN_COVERAGE_LOSS",
+            path_observations=censored_path,
+            raw_refs=(),
+            theory_identity=hypothesis.theory_identity,
+        )
+        outcome_document = outcome.to_dict()
+        outcome_raw = canonical_bytes(outcome_document)
+        outcome_ref = ArtifactRef(
+            artifact_type="Outcome",
+            artifact_id=outcome.outcome_id,
+            path="artifacts/Outcome.json",
+            size_bytes=len(outcome_raw),
+            sha256=hashlib.sha256(outcome_raw).hexdigest(),
+        )
+        review_text = (
+            f"{review_sentinel}: WAIT preserved optionality, but the "
+            "next Decision must compare opportunity cost and fresh geometry.\n"
+        )
+        review_raw = review_text.encode("utf-8")
+        review = Review(
+            review_id=f"{cycle_id}.review",
+            cycle_id=cycle_id,
+            behavior_plan_ref=plan_ref,
+            outcome_ref=outcome_ref,
+            reviewed_at=reviewed_at,
+            outcome_status="TYPED_MISSING",
+            agent_decision_sha256=hypothesis.agent_decision_sha256,
+            projection_status="UNKNOWN",
+            projection_reason=AGENT_OUTPUT_INCOMPLETE,
+            system_facts={
+                "outcome_status": "TYPED_MISSING",
+                "typed_missing": "UNKNOWN_COVERAGE_LOSS",
+                "endpoint_observation": None,
+                "path_observations": censored_path,
+                "outcome_raw_refs": [],
+            },
+            agent_review_delivered_at=reviewed_at,
+            agent_review_request_sha256="d" * 64,
+            agent_review_delivery_path="transport/agent-review-delivery.json",
+            agent_review_delivery_sha256="e" * 64,
+            agent_review_text=review_text,
+            agent_review_size_bytes=len(review_raw),
+            agent_review_sha256=hashlib.sha256(review_raw).hexdigest(),
+            theory_writeback=False,
+            theory_identity=hypothesis.theory_identity,
+        )
         documents.update(
             {
-                "Outcome": {"cycle_id": "prior-wait-cycle", "status": "OBSERVED"},
-                "Review": {
-                    "cycle_id": "prior-wait-cycle",
-                    "agent_decision_sha256": hypothesis.agent_decision_sha256,
-                },
+                "Outcome": outcome_document,
+                "Review": review.to_dict(),
             }
         )
     return documents, hypothesis.agent_decision_sha256
@@ -210,6 +398,19 @@ class V332PaperDecisionContextTests(unittest.TestCase):
                 "effective_to": None,
             },
         }
+        self.attention_repository = FileAttentionRepository(self.root / "attention")
+        self.attention_service = AttentionService(self.attention_repository)
+        AgentSessionService(self.attention_repository).register(
+            AgentRegistry(
+                logical_agent_id=self.policy["logical_agent_id"],
+                symbol=HYPE_OKX_INSTRUMENT_ID,
+                generation=1,
+                continuity_nonce="paper-context-continuity",
+                physical_task_id="paper-context-physical-agent",
+                status="ACTIVE",
+                registered_at=_time(18),
+            )
+        )
         self.provider = PaperDecisionContextProvider(
             ledger=self.ledger,
             profiles=self.profiles,
@@ -217,7 +418,45 @@ class V332PaperDecisionContextTests(unittest.TestCase):
             account_id=self.policy["account_id"],
             paper_account_policy=self.policy,
             experiment_policy_sha256="a" * 64,
+            attention_repository=self.attention_repository,
+            attention_service=self.attention_service,
         )
+
+    def _open_paper_account(self):
+        evidence = AdmittedAssetSlicePaperMarketEvidence(
+            profiles=self.profiles,
+            bindings=(
+                PaperAssetEvidenceBinding(
+                    symbol=HYPE_OKX_INSTRUMENT_ID,
+                    profile_id=HYPE_OKX_DATA_PROFILE.profile_id,
+                    cycle_ids=(self.cycle_id,),
+                ),
+            ),
+        )
+        spec = evidence.latest_instrument_spec(
+            HYPE_OKX_INSTRUMENT_ID,
+            "LINEAR_PERP",
+            available_by=_time(20),
+        )
+        self.assertIsNotNone(spec)
+        assert spec is not None
+        PaperTradingService(
+            self.ledger,
+            cost_models=(PaperCostModelV1(**self.policy["cost_model"]),),
+            market_evidence=evidence,
+        ).open_account(
+            account_id=self.policy["account_id"],
+            account_mode="LINEAR_PERP",
+            owner_logical_agent_id=self.policy["logical_agent_id"],
+            owner_agent_generation=1,
+            base_currency="USDT",
+            permitted_symbol=HYPE_OKX_INSTRUMENT_ID,
+            max_leverage=self.policy["max_leverage"],
+            initial_balance=self.policy["initial_balance"],
+            opened_at=_time(18),
+            instrument_spec=spec,
+        )
+        return self.ledger.load_records(self.policy["account_id"])[-1]
 
     def test_unopened_account_is_explicit_and_digest_bound(self) -> None:
         context = self.provider.context(self.snapshot, self.snapshot_ref)
@@ -257,6 +496,15 @@ class V332PaperDecisionContextTests(unittest.TestCase):
             self.provider.verifies_context(
                 self.snapshot, self.snapshot_ref, altered
             )
+        )
+        review = self.provider.review_context(
+            self.snapshot,
+            self.snapshot_ref,
+            review_cutoff_at=self.snapshot.sealed_at,
+        )
+        self.assertEqual(
+            "NOT_EVALUATED",
+            review["static_no_transition_evaluation"]["status"],
         )
 
     def test_opened_account_context_replays_frozen_prefix_after_later_event(self) -> None:
@@ -339,6 +587,478 @@ class V332PaperDecisionContextTests(unittest.TestCase):
         )
         rebuilt = self.provider.context(self.snapshot, self.snapshot_ref)
         self.assertEqual(context, rebuilt)
+
+    def test_review_context_uses_outcome_fact_cutoff_and_decision_snapshot_mark(
+        self,
+    ) -> None:
+        instrument_evidence = AdmittedAssetSlicePaperMarketEvidence(
+            profiles=self.profiles,
+            bindings=(
+                PaperAssetEvidenceBinding(
+                    symbol=HYPE_OKX_INSTRUMENT_ID,
+                    profile_id=HYPE_OKX_DATA_PROFILE.profile_id,
+                    cycle_ids=(self.cycle_id,),
+                ),
+            ),
+        )
+        spec = instrument_evidence.latest_instrument_spec(
+            HYPE_OKX_INSTRUMENT_ID,
+            "LINEAR_PERP",
+            available_by=_time(18),
+        )
+        self.assertIsNotNone(spec)
+        assert spec is not None
+        service = PaperTradingService(
+            self.ledger,
+            cost_models=(PaperCostModelV1(**self.policy["cost_model"]),),
+            market_evidence=_ReviewMarketEvidence(instrument_evidence),
+            decision_authority=_ReviewDecisionAuthority(),
+            require_execution_intent=True,
+        )
+        service.open_account(
+            account_id=self.policy["account_id"],
+            account_mode="LINEAR_PERP",
+            owner_logical_agent_id=self.policy["logical_agent_id"],
+            owner_agent_generation=1,
+            base_currency="USDT",
+            permitted_symbol=HYPE_OKX_INSTRUMENT_ID,
+            max_leverage=self.policy["max_leverage"],
+            initial_balance=self.policy["initial_balance"],
+            opened_at=_time(18),
+            instrument_spec=spec,
+        )
+        decision_context = self.provider.context(self.snapshot, self.snapshot_ref)
+        command = PaperCommandV1(
+            command_id="review-same-cycle-command",
+            account_id=self.policy["account_id"],
+            logical_agent_id=self.policy["logical_agent_id"],
+            agent_generation=1,
+            decision_cycle_id=self.cycle_id,
+            decision_sha256="9" * 64,
+            expected_account_version=1,
+            symbol=HYPE_OKX_INSTRUMENT_ID,
+            command_type="LIMIT",
+            side="BUY",
+            quantity="1",
+            limit_price="43.2",
+            trigger_price=None,
+            target_order_id=None,
+            reduce_only=False,
+            time_in_force="GTC",
+            submitted_at=_time(21),
+            expires_at=_time(1800),
+            cost_model_id=self.policy["cost_model"]["model_id"],
+        )
+        stop = replace(
+            command,
+            command_id="review-same-cycle-stop",
+            command_type="STOP_LOSS",
+            side="SELL",
+            limit_price=None,
+            trigger_price="42",
+            reduce_only=True,
+        )
+        target = replace(
+            stop,
+            command_id="review-same-cycle-target",
+            command_type="TAKE_PROFIT",
+            trigger_price="45",
+        )
+        bracket = PaperBracketV1(
+            bracket_id=command.command_id,
+            entry=command,
+            protective_stop=stop,
+            take_profits=(target,),
+        )
+        intent = PaperExecutionIntentV1(
+            intent_id=command.command_id,
+            execution_intent_request_sha256="1" * 64,
+            decision_request_sha256="2" * 64,
+            paper_context_sha256=decision_context["paper_context_sha256"],
+            ledger_head_record_sha256=decision_context["ledger_head"][
+                "record_sha256"
+            ],
+            decision_cycle_id=self.cycle_id,
+            decision_sha256=command.decision_sha256,
+            account_id=self.policy["account_id"],
+            logical_agent_id=self.policy["logical_agent_id"],
+            agent_generation=1,
+            expected_account_version=1,
+            symbol=HYPE_OKX_INSTRUMENT_ID,
+            authored_at=_time(21),
+            valid_until=_time(1800),
+            action="OPEN",
+            episode_id="review-same-cycle-episode",
+            transition_id="review-same-cycle-transition",
+            tranche_id="review-same-cycle-tranche",
+            role="CORE",
+            pre_state={"signed_quantity": "0"},
+            target_state={"signed_quantity": "1"},
+            position_delta={"signed_quantity_change": "1"},
+            evidence_delta="The Agent selected this local paper entry.",
+            activation="Submit only this exact bounded paper command.",
+            hard_invalidation="Do not submit after the declared validity window.",
+            risk_budget={
+                "maximum_loss": "100",
+                "notional_cap": "2000",
+                "max_observed_drawdown": "500",
+            },
+            command=command,
+            bracket=bracket,
+        )
+        submitted = service.submit_intent(intent, received_at=_time(22))
+
+        attention = AttentionRequest(
+            request_id="review-same-cycle-attention",
+            logical_agent_id=self.policy["logical_agent_id"],
+            agent_generation=1,
+            continuity_nonce="paper-context-continuity",
+            symbol=HYPE_OKX_INSTRUMENT_ID,
+            mode="WAKE_AFTER",
+            issued_at=_time(23),
+            continue_until=None,
+            earliest_wake_at=_time(30),
+            latest_useful_at=_time(40),
+            reason_summary="Review the same-cycle fill and modeled costs.",
+            requested_focus="Compare exact order, fill, position, and cost facts.",
+            hypothesis_or_episode_ref=self.cycle_id,
+            position_and_open_order_ref=self.policy["account_id"],
+            data_cursor=decision_context["data_evidence"]["data_cursor"],
+            supersedes=None,
+        )
+        self.attention_service.submit_request(
+            attention, received_at=_time(23), expected_revision=1
+        )
+        filled = service.observe(
+            account_id=self.policy["account_id"],
+            expected_account_version=submitted.version,
+            market=PaperMarketSliceV1(
+                symbol=HYPE_OKX_INSTRUMENT_ID,
+                observed_at=_time(24),
+                available_at=_time(25),
+                source_sha256="f" * 64,
+                granularity="QUOTE",
+                path_status="ORDERED",
+                bid="43",
+                ask="43.1",
+                last="43.05",
+                mark="43.05",
+                available_quantity="10",
+            ),
+        )
+        head_at_review = self.ledger.load_records(self.policy["account_id"])[-1]
+        self.assertEqual(filled.version, head_at_review.revision)
+        path_raw_ref = ArtifactRef(
+            artifact_type="RawCapture",
+            artifact_id="review-static-path-raw",
+            path="raw/review-static-path.json",
+            size_bytes=1,
+            sha256="7" * 64,
+        )
+        ordered_path = {
+            "schema_id": "agent_trade_emotion_v332_ordered_outcome_path",
+            "schema_version": "1.0.0",
+            "status": "ORDERED",
+            "path_start_at": _time(21),
+            "path_end_at": _time(2700),
+            "interval": "15m",
+            "intrabar_order": "UNRESOLVED_WITHIN_BAR",
+            "points": [
+                {
+                    "sequence_index": 0,
+                    "opened_at": _time(900),
+                    "closed_at": _time(1800),
+                    "open": "43.3",
+                    "high": "44",
+                    "low": "43",
+                    "close": "43.8",
+                    "confirmed_closed": True,
+                    "available_at": _time(1801),
+                    "raw_sha256": path_raw_ref.sha256,
+                },
+                {
+                    "sequence_index": 1,
+                    "opened_at": _time(1800),
+                    "closed_at": _time(2700),
+                    "open": "43.8",
+                    "high": "44.2",
+                    "low": "43.5",
+                    "close": "44",
+                    "confirmed_closed": True,
+                    "available_at": _time(2701),
+                    "raw_sha256": path_raw_ref.sha256,
+                },
+            ],
+            "coverage": {
+                "expected_point_count": 2,
+                "observed_point_count": 2,
+                "gap_count": 0,
+                "covers_all_closed_intervals": True,
+            },
+            "missing_reason": None,
+            "source_health": [],
+        }
+        outcome = Outcome(
+            outcome_id=f"{self.cycle_id}.outcome",
+            cycle_id=self.cycle_id,
+            behavior_plan_ref=ArtifactRef(
+                artifact_type="BehaviorPlan",
+                artifact_id=f"{self.cycle_id}.plan",
+                path="artifacts/BehaviorPlan.json",
+                size_bytes=1,
+                sha256="6" * 64,
+            ),
+            due_at=_time(2700),
+            tolerance_seconds=60,
+            observed_at=_time(2701),
+            sealed_at=_time(2702),
+            terminal_status="TYPED_MISSING",
+            endpoint_observation=None,
+            typed_missing="ENDPOINT_UNAVAILABLE_WITH_ORDERED_PATH",
+            path_observations=ordered_path,
+            raw_refs=(path_raw_ref,),
+            theory_identity=V332_THEORY_IDENTITY,
+        )
+        self.ledger.append(
+            account_id=self.policy["account_id"],
+            expected_revision=head_at_review.revision,
+            event_id="review-future-market-fact",
+            event_type="MARKET_OBSERVED",
+            occurred_at=_time(2805),
+            payload={
+                "symbol": HYPE_OKX_INSTRUMENT_ID,
+                "observed_at": _time(2805),
+                "available_at": _time(2805),
+                "source_sha256": "8" * 64,
+                "market": PaperMarketSliceV1(
+                    symbol=HYPE_OKX_INSTRUMENT_ID,
+                    observed_at=_time(2805),
+                    available_at=_time(2805),
+                    source_sha256="8" * 64,
+                    granularity="MARK",
+                    path_status="ORDERED",
+                    mark="99",
+                ).to_dict(),
+            },
+        )
+        review_provider = PaperDecisionContextProvider(
+            ledger=self.ledger,
+            profiles=self.profiles,
+            profile_id=HYPE_OKX_DATA_PROFILE.profile_id,
+            account_id=self.policy["account_id"],
+            paper_account_policy=self.policy,
+            experiment_policy_sha256="a" * 64,
+            attention_repository=self.attention_repository,
+            attention_service=self.attention_service,
+            cycle_repository=_CurrentOutcomeRepository(
+                cycle_id=self.cycle_id, outcome=outcome
+            ),
+        )
+        review = review_provider.review_context(
+            self.snapshot,
+            self.snapshot_ref,
+            review_cutoff_at=outcome.sealed_at,
+        )
+
+        self.assertEqual(outcome.sealed_at, review["paper_fact_cutoff_at"])
+        self.assertEqual(
+            self.snapshot.sealed_at,
+            review["data_evidence"]["market_fact_cutoff_at"],
+        )
+        self.assertEqual(head_at_review.revision, review["ledger_head"]["revision"])
+        self.assertEqual([intent.to_dict()], review["same_cycle_execution_intents"])
+        self.assertEqual(attention.to_dict(), review["same_cycle_attention"]["request"])
+        self.assertIn(
+            command.command_id,
+            {
+                item["command_id"]
+                for item in review["orders_and_fills"]["order_history"]
+            },
+        )
+        self.assertEqual(1, len(review["orders_and_fills"]["fills"]))
+        self.assertEqual(1, review["cost_effect"]["fill_count"])
+        self.assertEqual("43.125", review["valuation"]["mark"])
+        self.assertEqual(
+            "DECISION_SNAPSHOT_MARK_ONLY",
+            review["valuation"]["mark_basis"]["status"],
+        )
+        static_evaluation = review["static_no_transition_evaluation"]
+        self.assertEqual(
+            "OBSERVED", static_evaluation["status"], static_evaluation
+        )
+        self.assertEqual(1, len(static_evaluation["results"]))
+        self.assertEqual(
+            "IDEALIZED_STATIC_REFERENCE",
+            static_evaluation["results"][0]["static_endpoint"]["status"],
+        )
+        self.assertTrue(
+            review_provider.verifies_review_context(
+                self.snapshot,
+                self.snapshot_ref,
+                review,
+                review_cutoff_at=outcome.sealed_at,
+            )
+        )
+        censored_provider = PaperDecisionContextProvider(
+            ledger=self.ledger,
+            profiles=self.profiles,
+            profile_id=HYPE_OKX_DATA_PROFILE.profile_id,
+            account_id=self.policy["account_id"],
+            paper_account_policy=self.policy,
+            experiment_policy_sha256="a" * 64,
+            attention_repository=self.attention_repository,
+            attention_service=self.attention_service,
+            cycle_repository=_CurrentOutcomeRepository(
+                cycle_id=self.cycle_id,
+                outcome=replace(
+                    outcome,
+                    path_observations=_censored_outcome_path(
+                        path_start_at=_time(21),
+                        path_end_at=_time(2700),
+                        expected_point_count=2,
+                    ),
+                ),
+            ),
+        )
+        censored = censored_provider.review_context(
+            self.snapshot,
+            self.snapshot_ref,
+            review_cutoff_at=outcome.sealed_at,
+        )
+        self.assertEqual(
+            "CENSORED",
+            censored["static_no_transition_evaluation"]["status"],
+        )
+
+    def test_latest_complete_review_is_inlined_without_paper_intent(self) -> None:
+        self._open_paper_account()
+        complete_artifacts, _ = _prior_artifacts(complete=True)
+        provider = PaperDecisionContextProvider(
+            ledger=self.ledger,
+            profiles=self.profiles,
+            profile_id=HYPE_OKX_DATA_PROFILE.profile_id,
+            account_id=self.policy["account_id"],
+            paper_account_policy=self.policy,
+            experiment_policy_sha256="a" * 64,
+            attention_repository=self.attention_repository,
+            attention_service=self.attention_service,
+            cycle_repository=_PriorCycleRepository(
+                stage="COMPLETE", artifacts=complete_artifacts
+            ),
+        )
+
+        context = provider.context(self.snapshot, self.snapshot_ref)
+
+        self.assertEqual([], context["prior_execution_intents"])
+        self.assertIsNone(context["latest_transition"])
+        self.assertEqual(
+            "PRIOR_COMPLETE_OBSERVED", context["prior_decision_status"]
+        )
+        prior = context["latest_prior_decision"]
+        self.assertEqual("prior-wait-cycle", prior["decision_cycle_id"])
+        self.assertIsNone(prior["execution_intent_sha256"])
+        self.assertIn(
+            "D0_REVIEW_SENTINEL_EXACT_TEXT",
+            prior["agent_review_body"]["text"],
+        )
+        self.assertEqual(
+            complete_artifacts["Review"]["agent_review_sha256"],
+            prior["agent_review_body"]["sha256"],
+        )
+        self.assertEqual(
+            prior["artifact_refs"]["Review"],
+            prior["agent_review_body"]["artifact_ref"],
+        )
+        self.assertTrue(
+            provider.verifies_context(self.snapshot, self.snapshot_ref, context)
+        )
+
+    def test_newer_complete_review_is_not_hidden_by_older_intent(self) -> None:
+        head = self._open_paper_account()
+        older_artifacts, older_decision_sha256 = _prior_artifacts(
+            complete=True,
+            cycle_id="older-intent-cycle",
+            reviewed_at="2026-08-13T00:10:03+00:00",
+            review_sentinel="OLDER_REVIEW_MUST_NOT_WIN",
+        )
+        newer_artifacts, _ = _prior_artifacts(
+            complete=True,
+            cycle_id="newer-complete-cycle",
+            reviewed_at="2026-08-13T00:11:03+00:00",
+            review_sentinel="NEWER_REVIEW_MUST_WIN",
+        )
+        older_intent = PaperExecutionIntentV1(
+            intent_id="older-cycle-wait",
+            execution_intent_request_sha256="1" * 64,
+            decision_request_sha256="2" * 64,
+            paper_context_sha256="3" * 64,
+            ledger_head_record_sha256=head.record_sha256,
+            decision_cycle_id="older-intent-cycle",
+            decision_sha256=older_decision_sha256,
+            account_id=self.policy["account_id"],
+            logical_agent_id=self.policy["logical_agent_id"],
+            agent_generation=1,
+            expected_account_version=head.revision,
+            symbol=HYPE_OKX_INSTRUMENT_ID,
+            authored_at=_time(19),
+            valid_until=_time(30),
+            action="WAIT",
+            episode_id="older-episode",
+            transition_id="older-transition",
+            tranche_id=None,
+            role="CASH_FLAT",
+            pre_state={"signed_quantity": "0"},
+            target_state={"signed_quantity": "0"},
+            position_delta={"signed_quantity_change": "0"},
+            evidence_delta="Older cycle evidence.",
+            activation="Wait for fresh evidence.",
+            hard_invalidation="A later sealed decision supersedes it.",
+            risk_budget={
+                "maximum_loss": "1",
+                "notional_cap": "1",
+                "max_observed_drawdown": "1",
+            },
+            command=None,
+        )
+        self.ledger.append(
+            account_id=self.policy["account_id"],
+            expected_revision=head.revision,
+            event_id="older-cycle-wait-recorded",
+            event_type="INTENT_RECORDED",
+            occurred_at=_time(19),
+            payload={"execution_intent": older_intent.to_dict()},
+        )
+        provider = PaperDecisionContextProvider(
+            ledger=self.ledger,
+            profiles=self.profiles,
+            profile_id=HYPE_OKX_DATA_PROFILE.profile_id,
+            account_id=self.policy["account_id"],
+            paper_account_policy=self.policy,
+            experiment_policy_sha256="a" * 64,
+            attention_repository=self.attention_repository,
+            attention_service=self.attention_service,
+            cycle_repository=_PriorCyclesRepository(
+                {
+                    "older-intent-cycle": ("COMPLETE", older_artifacts),
+                    "newer-complete-cycle": ("COMPLETE", newer_artifacts),
+                }
+            ),
+        )
+
+        context = provider.context(self.snapshot, self.snapshot_ref)
+
+        self.assertEqual(
+            older_intent.to_dict(), context["latest_transition"]
+        )
+        prior = context["latest_prior_decision"]
+        self.assertEqual("newer-complete-cycle", prior["decision_cycle_id"])
+        self.assertIsNone(prior["execution_intent_sha256"])
+        self.assertIn(
+            "NEWER_REVIEW_MUST_WIN", prior["agent_review_body"]["text"]
+        )
+        self.assertNotIn(
+            "OLDER_REVIEW_MUST_NOT_WIN", prior["agent_review_body"]["text"]
+        )
 
     def test_context_carries_forward_commandless_wait_intent(self) -> None:
         pending_artifacts, prior_decision_sha256 = _prior_artifacts(complete=False)
@@ -442,6 +1162,8 @@ class V332PaperDecisionContextTests(unittest.TestCase):
             account_id=self.policy["account_id"],
             paper_account_policy=self.policy,
             experiment_policy_sha256="a" * 64,
+            attention_repository=self.attention_repository,
+            attention_service=self.attention_service,
             cycle_repository=_PriorCycleRepository(
                 stage="BEHAVIOR_PLANNED", artifacts=pending_artifacts
             ),
@@ -453,6 +1175,28 @@ class V332PaperDecisionContextTests(unittest.TestCase):
         self.assertIsNone(pending["latest_prior_decision"])
 
         complete_artifacts, _ = _prior_artifacts(complete=True)
+        attention_request = AttentionRequest(
+            request_id="paper-context-attention",
+            logical_agent_id=self.policy["logical_agent_id"],
+            agent_generation=1,
+            continuity_nonce="paper-context-continuity",
+            symbol=HYPE_OKX_INSTRUMENT_ID,
+            mode="WAKE_AFTER",
+            issued_at=_time(19),
+            continue_until=None,
+            earliest_wake_at=_time(20),
+            latest_useful_at=_time(30),
+            reason_summary="WAIT remains unresolved; preserve a bounded next review.",
+            requested_focus="Compare activation, opportunity cost, and fresh geometry.",
+            hypothesis_or_episode_ref="paper-context-episode",
+            position_and_open_order_ref=self.policy["account_id"],
+            data_cursor="paper-context-cursor-001",
+        )
+        self.attention_service.submit_request(
+            attention_request,
+            received_at=_time(19),
+            expected_revision=1,
+        )
         complete_provider = PaperDecisionContextProvider(
             ledger=self.ledger,
             profiles=self.profiles,
@@ -460,6 +1204,8 @@ class V332PaperDecisionContextTests(unittest.TestCase):
             account_id=self.policy["account_id"],
             paper_account_policy=self.policy,
             experiment_policy_sha256="a" * 64,
+            attention_repository=self.attention_repository,
+            attention_service=self.attention_service,
             cycle_repository=_PriorCycleRepository(
                 stage="COMPLETE", artifacts=complete_artifacts
             ),
@@ -475,6 +1221,115 @@ class V332PaperDecisionContextTests(unittest.TestCase):
             {"HypothesisRecord", "BehaviorPlan", "Outcome", "Review"},
             set(prior["artifact_refs"]),
         )
+        self.assertEqual("1.3.0", complete["schema_version"])
+        self.assertEqual(
+            complete_artifacts["HypothesisRecord"]["agent_decision_text"],
+            prior["agent_decision_body"]["text"],
+        )
+        self.assertIn(
+            "D0_REVIEW_SENTINEL_EXACT_TEXT",
+            prior["agent_review_body"]["text"],
+        )
+        self.assertEqual(
+            complete_artifacts["Review"]["agent_review_sha256"],
+            prior["agent_review_body"]["sha256"],
+        )
+        continuity = complete["continuity_projection"]
+        self.assertEqual(
+            ["WAIT"],
+            continuity["terminal_non_execution_suffix"]["actions"],
+        )
+        self.assertEqual(
+            attention_request.to_dict(),
+            continuity["latest_attention_request"]["request"],
+        )
+        self.assertEqual(
+            attention_request.agent_owned_sha256,
+            continuity["latest_attention_request"]["request_sha256"],
+        )
+        self.assertEqual(
+            {"UNRESOLVED_AGENT_JUDGMENT"},
+            {
+                item["status"]
+                for item in continuity["subjective_assessments"].values()
+            },
+        )
+        self.assertTrue(
+            complete_provider.verifies_context(
+                self.snapshot, self.snapshot_ref, complete
+            )
+        )
+        complete_artifacts["Review"]["agent_review_text"] = "tampered review\n"
+        self.assertFalse(
+            complete_provider.verifies_context(
+                self.snapshot, self.snapshot_ref, complete
+            )
+        )
+
+        def append_non_execution(
+            source: PaperExecutionIntentV1,
+            *,
+            intent_id: str,
+            action: str,
+            episode_id: str,
+            transition_id: str,
+        ) -> PaperExecutionIntentV1:
+            current_head = self.ledger.load_records(self.policy["account_id"])[-1]
+            candidate = replace(
+                source,
+                intent_id=intent_id,
+                ledger_head_record_sha256=current_head.record_sha256,
+                expected_account_version=current_head.revision,
+                decision_cycle_id=intent_id,
+                action=action,
+                episode_id=episode_id,
+                transition_id=transition_id,
+                position_delta={"signed_quantity_change": "0"},
+            )
+            self.ledger.append(
+                account_id=self.policy["account_id"],
+                expected_revision=current_head.revision,
+                event_id=f"{intent_id}-recorded",
+                event_type="INTENT_RECORDED",
+                occurred_at=_time(19),
+                payload={"execution_intent": candidate.to_dict()},
+            )
+            return candidate
+
+        hold = append_non_execution(
+            wait,
+            intent_id="paper-context-hold",
+            action="HOLD",
+            episode_id="paper-context-episode",
+            transition_id="paper-context-hold-transition",
+        )
+        suffix = self.provider.context(self.snapshot, self.snapshot_ref)[
+            "continuity_projection"
+        ]["terminal_non_execution_suffix"]
+        self.assertEqual(["WAIT", "HOLD"], suffix["actions"])
+        conditional = append_non_execution(
+            hold,
+            intent_id="paper-context-conditional",
+            action="CONDITIONAL",
+            episode_id="paper-context-episode",
+            transition_id="paper-context-conditional-transition",
+        )
+        suffix = self.provider.context(self.snapshot, self.snapshot_ref)[
+            "continuity_projection"
+        ]["terminal_non_execution_suffix"]
+        self.assertEqual(0, suffix["length"])
+        append_non_execution(
+            conditional,
+            intent_id="paper-context-watch",
+            action="WATCH",
+            episode_id="paper-context-episode-2",
+            transition_id="paper-context-watch-transition",
+        )
+        suffix = self.provider.context(self.snapshot, self.snapshot_ref)[
+            "continuity_projection"
+        ]["terminal_non_execution_suffix"]
+        self.assertEqual(["WATCH"], suffix["actions"])
+        self.assertEqual("paper-context-episode-2", suffix["episode_id"])
 
 
 if __name__ == "__main__":

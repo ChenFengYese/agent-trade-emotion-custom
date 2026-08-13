@@ -38,11 +38,12 @@ OUTPUT_CONTRACT_SCHEMA_ID = (
     "agent-trade-emotion.v332-capability-assessor-findings-contract"
 )
 SCHEMA_VERSION = "1.0.0"
-OUTPUT_CONTRACT_SCHEMA_VERSION = "1.1.0"
+OUTPUT_CONTRACT_SCHEMA_VERSION = "1.2.0"
 REQUEST_NAME = "capability-assessor-request.json"
 RESULT_NAME = "capability-assessor-findings.json"
 _MAX_BYTES = 8 * 1024 * 1024
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_ATTENTION_STREAM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+\-]{0,255}$")
 _REQUEST_FIELDS = frozenset(
     {
         "schema_id",
@@ -147,6 +148,35 @@ class LocalCapabilityAssessorMailbox:
     def result_path(self, cycle_id: str) -> Path:
         return self._path(cycle_id, RESULT_NAME)
 
+    def _attention_checkpoint_path(
+        self, logical_agent_id: object, revision: object
+    ) -> Path:
+        if (
+            type(logical_agent_id) is not str
+            or _ATTENTION_STREAM_ID_RE.fullmatch(logical_agent_id) is None
+            or type(revision) is not int
+            or revision < 2
+        ):
+            raise CapabilityAssessorMailboxError(
+                "ASSESSOR_ATTENTION_CHECKPOINT_PATH_INVALID"
+            )
+        events_root = self._root / "attention" / "streams" / logical_agent_id / "events"
+        path = events_root / f"{revision:08d}.json"
+        try:
+            resolved_root = events_root.resolve(strict=True)
+            resolved = path.resolve(strict=True)
+            resolved.relative_to(resolved_root)
+            metadata = path.lstat()
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            raise CapabilityAssessorMailboxError(
+                "ASSESSOR_ATTENTION_CHECKPOINT_PATH_INVALID"
+            ) from exc
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+            raise CapabilityAssessorMailboxError(
+                "ASSESSOR_ATTENTION_CHECKPOINT_PATH_INVALID"
+            )
+        return resolved
+
     def output_contract(
         self,
         *,
@@ -197,6 +227,7 @@ class LocalCapabilityAssessorMailbox:
                 "ASSESSOR_OUTPUT_CONTRACT_TASK_BASIS_INVALID"
             )
         cycle_ids = [cycle_id]
+        points_by_cycle: dict[str, Mapping[str, Any]] = {}
         if evidence_kind == "PAPER":
             points = task_basis.get("decision_points")
             if not isinstance(points, list) or not points:
@@ -216,6 +247,7 @@ class LocalCapabilityAssessorMailbox:
                     )
                 if point_cycle not in cycle_ids:
                     cycle_ids.append(point_cycle)
+                points_by_cycle[point_cycle] = point
         evidence_sources: list[dict[str, Any]] = []
         for source_cycle in cycle_ids:
             transport = self._path(source_cycle, REQUEST_NAME).parent
@@ -249,13 +281,63 @@ class LocalCapabilityAssessorMailbox:
                     }
                 )
             if "ATTENTION_REQUEST" in source_kinds:
+                point = points_by_cycle[source_cycle]
+                checkpoint_revision = point.get("attention_checkpoint_revision")
+                checkpoint_event_sha256 = point.get(
+                    "attention_checkpoint_event_sha256"
+                )
+                checkpoint_document_sha256 = point.get(
+                    "attention_checkpoint_document_sha256"
+                )
+                stream_head_revision = point.get("attention_stream_head_revision")
+                stream_head_event_sha256 = point.get(
+                    "attention_stream_head_event_sha256"
+                )
+                stream_head_document_sha256 = point.get(
+                    "attention_stream_head_document_sha256"
+                )
+                attention_sha256 = point.get("attention_sha256")
+                if (
+                    type(checkpoint_revision) is not int
+                    or checkpoint_revision < 2
+                    or stream_head_revision != checkpoint_revision
+                    or stream_head_event_sha256 != checkpoint_event_sha256
+                    or any(
+                        type(value) is not str
+                        or _SHA256_RE.fullmatch(value) is None
+                        for value in (
+                            checkpoint_event_sha256,
+                            checkpoint_document_sha256,
+                            stream_head_event_sha256,
+                            stream_head_document_sha256,
+                            attention_sha256,
+                        )
+                    )
+                ):
+                    raise CapabilityAssessorMailboxError(
+                        "ASSESSOR_OUTPUT_CONTRACT_TASK_BASIS_INVALID"
+                    )
+                checkpoint_path = self._attention_checkpoint_path(
+                    point.get("logical_agent_id"), checkpoint_revision
+                )
                 evidence_sources.append(
                     {
                         "cycle_id": source_cycle,
                         "source_kind": "ATTENTION_REQUEST",
-                        "path": str((transport / "attention-decision.json").absolute()),
-                        "json_pointer": "",
-                        "bytes": "CANONICAL_DOCUMENT_BYTES_WITHOUT_TRAILING_LF",
+                        "path": str(checkpoint_path),
+                        "json_pointer": "/payload/request",
+                        "bytes": "CANONICAL_JSON_VALUE_BYTES",
+                        "source_sha256": attention_sha256,
+                        "checkpoint_document_sha256": (
+                            checkpoint_document_sha256
+                        ),
+                        "checkpoint_event_sha256": checkpoint_event_sha256,
+                        "checkpoint_revision": checkpoint_revision,
+                        "stream_head_document_sha256": (
+                            stream_head_document_sha256
+                        ),
+                        "stream_head_event_sha256": stream_head_event_sha256,
+                        "stream_head_revision": stream_head_revision,
                     }
                 )
         return {

@@ -16,10 +16,7 @@ from types import MappingProxyType
 from typing import Mapping, Sequence
 
 from ...application.market_cycle.agent_session import AgentSessionService
-from ...application.market_cycle.attention import (
-    AttentionApplicationError,
-    AttentionService,
-)
+from ...application.market_cycle.attention import AttentionApplicationError
 from ...domain.contracts.canonical import canonical_bytes, loads_json_strict
 from ...domain.market_cycle.paper import PaperCommandV1, PaperExecutionIntentV1
 from .repository import FileCycleRepository, MarketCycleRepositoryError
@@ -60,14 +57,19 @@ def _bindings(
 class SealedCyclePaperDecisionAuthority:
     """Implement ``PaperDecisionAuthorityPort`` from existing durable facts.
 
-    A command is accepted only when all three independent bindings agree:
+    A command is accepted only when the durable bindings agree:
 
     * ``AgentSessionService.current`` reports the command generation;
-    * an immutable AttentionRequest from that generation references the
-      command's exact, explicitly admitted cycle and symbol; and
+    * the caller-supplied finite scope admits the exact decision cycle; and
     * the cycle repository exposes a sealed HypothesisRecord (and, when
       present, the derived BehaviorPlan) carrying the exact digest before the
       command submission time.
+
+    The post-decision execution-intent request separately binds the current
+    persistent Goal's physical identity, the immutable decision request,
+    paper context and ledger head.  Attention/checkpoint state is deliberately
+    outside this authority: failing to write a next-check preference cannot
+    deny an otherwise legal local-paper action.
 
     The repository remains the sole owner of decision artifacts.  This class
     holds no index, cache, or second copy of them.
@@ -77,7 +79,6 @@ class SealedCyclePaperDecisionAuthority:
         self,
         *,
         sessions: AgentSessionService,
-        attention: AttentionService,
         cycle_repository: FileCycleRepository,
         agent_cycle_bindings: Mapping[str, Sequence[str]],
     ) -> None:
@@ -85,16 +86,11 @@ class SealedCyclePaperDecisionAuthority:
             raise PaperDecisionAuthorityConfigurationError(
                 "PAPER_DECISION_AGENT_SESSION_SERVICE_INVALID"
             )
-        if not isinstance(attention, AttentionService):
-            raise PaperDecisionAuthorityConfigurationError(
-                "PAPER_DECISION_ATTENTION_SERVICE_INVALID"
-            )
         if not isinstance(cycle_repository, FileCycleRepository):
             raise PaperDecisionAuthorityConfigurationError(
                 "PAPER_DECISION_CYCLE_REPOSITORY_INVALID"
             )
         self._sessions = sessions
-        self._attention = attention
         self._cycles = cycle_repository
         self._bindings = _bindings(agent_cycle_bindings)
 
@@ -117,7 +113,6 @@ class SealedCyclePaperDecisionAuthority:
             return False
         try:
             registry = self._sessions.current(command.logical_agent_id)
-            state = self._attention.status(command.logical_agent_id)
         except AttentionApplicationError:
             return False
         if (
@@ -126,23 +121,9 @@ class SealedCyclePaperDecisionAuthority:
         ):
             return False
 
-        # An explicit durable Agent-owned reference closes the otherwise
-        # missing identity link between a generic market cycle and its logical
-        # trading Agent.  Merely finding the same SHA somewhere is insufficient.
-        exact_reference_exists = any(
-            request.agent_generation == command.agent_generation
-            and request.continuity_nonce == registry.continuity_nonce
-            and request.symbol == command.symbol
-            and request.hypothesis_or_episode_ref == command.decision_cycle_id
-            and _moment(request.issued_at) <= _moment(command.submitted_at)
-            for request in state.requests.values()
-        )
-        return bool(
-            exact_reference_exists
-            and self._cycle_verifies(
-                command,
-                cycle_id=command.decision_cycle_id,
-            )
+        return self._cycle_verifies(
+            command,
+            cycle_id=command.decision_cycle_id,
         )
 
     def verifies_execution_intent(
@@ -369,7 +350,6 @@ class SealedCyclePaperDecisionAuthority:
             return False
         try:
             registry = self._sessions.current(execution_intent.logical_agent_id)
-            state = self._attention.status(execution_intent.logical_agent_id)
             record = self._cycles.load_artifact(
                 execution_intent.decision_cycle_id, "HypothesisRecord"
             )
@@ -379,19 +359,9 @@ class SealedCyclePaperDecisionAuthority:
         except (AttentionApplicationError, MarketCycleRepositoryError):
             return False
         authored_at = _moment(execution_intent.authored_at)
-        exact_reference_exists = any(
-            request.agent_generation == execution_intent.agent_generation
-            and request.continuity_nonce == registry.continuity_nonce
-            and request.symbol == execution_intent.symbol
-            and request.hypothesis_or_episode_ref
-            == execution_intent.decision_cycle_id
-            and _moment(request.issued_at) <= authored_at
-            for request in state.requests.values()
-        )
         return bool(
             registry.generation == execution_intent.agent_generation
             and registry.symbol == execution_intent.symbol
-            and exact_reference_exists
             and record.get("cycle_id") == execution_intent.decision_cycle_id
             and record.get("agent_decision_sha256")
             == execution_intent.decision_sha256

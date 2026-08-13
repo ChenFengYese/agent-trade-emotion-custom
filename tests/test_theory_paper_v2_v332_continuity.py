@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,7 +30,6 @@ from trade_system.theory_paper_v2.domain.market_cycle.experiment import (
     ExperimentPolicyV1,
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.continuity_checkpoint import (
-    ATTENTION_WINDOW_MISSED,
     OWNER_HEAD_DIVERGENCE,
     ContinuityCheckpointError,
     FileContinuityCheckpointStore,
@@ -53,6 +52,7 @@ class FakeService:
         self.revision = 0
         self.worker_dispatches: dict[str, dict[str, object]] = {}
         self.controller_status_calls = 0
+        self.valid_cycles: set[str] = set()
 
     def controller_status(self) -> dict[str, object]:
         self.controller_status_calls += 1
@@ -63,15 +63,52 @@ class FakeService:
         }
 
     def verify_cycle_read(self, cycle_id: str) -> None:
-        raise AssertionError(f"unexpected cycle {cycle_id}")
+        if cycle_id not in self.valid_cycles:
+            raise AssertionError(f"unexpected cycle {cycle_id}")
+
+
+@dataclass(frozen=True)
+class FakeArtifactRef:
+    artifact_type: str
+    sha256: str = "9" * 64
+
+    def to_dict(self) -> dict[str, str]:
+        return {"artifact_type": self.artifact_type, "sha256": self.sha256}
+
+
+@dataclass(frozen=True)
+class FakeState:
+    cycle_id: str
+    stage: str
+    revision: int
+    artifact_refs: tuple[FakeArtifactRef, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "cycle_id": self.cycle_id,
+            "stage": self.stage,
+            "revision": self.revision,
+            "artifact_refs": [item.to_dict() for item in self.artifact_refs],
+        }
 
 
 @dataclass
 class FakeRepository:
     root: Path
+    states: dict[str, object] = field(default_factory=dict)
+    requests: dict[str, object] = field(default_factory=dict)
+    artifacts: dict[tuple[str, str], dict[str, object]] = field(
+        default_factory=dict
+    )
 
     def load_state(self, cycle_id: str) -> object:
-        raise AssertionError(f"unexpected cycle {cycle_id}")
+        return self.states[cycle_id]
+
+    def load_request(self, cycle_id: str) -> object:
+        return self.requests[cycle_id]
+
+    def load_artifact(self, cycle_id: str, artifact_type: str) -> dict[str, object]:
+        return self.artifacts[(cycle_id, artifact_type)]
 
 
 def _policy(run_id: str, starts_at: str) -> ExperimentPolicyV1:
@@ -137,11 +174,6 @@ def _paper_policy(run_id: str, starts_at: str) -> ExperimentPolicyV1:
             "effective_to": "2026-08-15T00:00:00+00:00",
         },
     }
-    document["restart_if"] = [
-        ABSOLUTE_SLOT_GAP,
-        OWNER_HEAD_DIVERGENCE,
-        ATTENTION_WINDOW_MISSED,
-    ]
     return ExperimentPolicyV1.from_dict(document)
 
 
@@ -338,24 +370,49 @@ class ContinuityCheckpointTests(unittest.TestCase):
             data_cursor="cursor-continuity-1",
         )
         attention.submit_request(request)
-        return store, clock, attention, request
+        return store, runtime, clock, attention, request
 
-    def test_agent_attention_capacity_skip_is_owner_derived_and_single_use(self) -> None:
-        store, clock, attention, request = self._paper_store("capacity")
-        attention.admit_request(
-            request.logical_agent_id,
-            request.request_id,
-            decision="REJECTED",
-            decided_at="2026-08-13T00:00:30+00:00",
-            scheduled_wake_at=None,
-            runtime_reason="CAPACITY_UNAVAILABLE",
-            dispatch_ref=None,
+    @staticmethod
+    def _add_agent_decision_cycle(
+        runtime: object, *, cycle_id: str, delivered_at: str
+    ) -> None:
+        repository = runtime.repository
+        service = runtime.service
+        (repository.root / cycle_id).mkdir()
+        service.valid_cycles.add(cycle_id)
+        reference = FakeArtifactRef("HypothesisRecord")
+        repository.states[cycle_id] = FakeState(
+            cycle_id=cycle_id,
+            stage="ANALYZED",
+            revision=2,
+            artifact_refs=(
+                FakeArtifactRef("InputSnapshot", "8" * 64),
+                reference,
+            ),
+        )
+        repository.requests[cycle_id] = SimpleNamespace(
+            requested_at=delivered_at,
+            venue_id="OKX",
+            instrument_id="HYPE-USDT-SWAP",
+        )
+        repository.artifacts[(cycle_id, "HypothesisRecord")] = {
+            "agent_delivered_at": delivered_at
+        }
+
+    def test_agent_attention_followup_decision_is_owner_derived_and_single_use(
+        self,
+    ) -> None:
+        store, runtime, clock, _attention, request = self._paper_store("followup")
+        self._add_agent_decision_cycle(
+            runtime,
+            cycle_id="cycle-followup-on-time",
+            delivered_at="2026-08-13T00:06:00+00:00",
         )
         clock.value = "2026-08-13T00:06:00+00:00"
         record = store.record_agent_attention(request_id=request.request_id)
         self.assertEqual(record.slot_kind, "AGENT_ATTENTION")
         self.assertEqual(record.source_event_id, request.request_id)
-        self.assertEqual(record.attempt_status, "CAPACITY_SKIPPED")
+        self.assertEqual(record.attempt_status, "ATTEMPTED_TERMINAL")
         self.assertEqual(record.slot_scheduled_at, request.earliest_wake_at)
         self.assertEqual(record.latest_useful_at, request.latest_useful_at)
         with self.assertRaisesRegex(
@@ -364,15 +421,11 @@ class ContinuityCheckpointTests(unittest.TestCase):
             store.record_agent_attention(request_id=request.request_id)
 
     def test_agent_attention_does_not_substitute_for_a_missing_base_slot(self) -> None:
-        store, clock, attention, request = self._paper_store("base-gap")
-        attention.admit_request(
-            request.logical_agent_id,
-            request.request_id,
-            decision="REJECTED",
-            decided_at="2026-08-13T00:00:30+00:00",
-            scheduled_wake_at=None,
-            runtime_reason="CAPACITY_UNAVAILABLE",
-            dispatch_ref=None,
+        store, runtime, clock, _attention, request = self._paper_store("base-gap")
+        self._add_agent_decision_cycle(
+            runtime,
+            cycle_id="cycle-base-gap-followup",
+            delivered_at="2026-08-13T00:06:00+00:00",
         )
         clock.value = "2026-08-13T01:00:10+00:00"
         attention_record = store.record_agent_attention(
@@ -384,17 +437,27 @@ class ContinuityCheckpointTests(unittest.TestCase):
         self.assertEqual(recovered.action, "RESTART_REQUIRED")
         self.assertEqual(recovered.issue_code, ABSOLUTE_SLOT_GAP)
 
-    def test_agent_attention_past_latest_without_terminal_requires_restart(self) -> None:
-        store, clock, _attention, request = self._paper_store("missed")
+    def test_agent_attention_late_followup_is_recorded_without_supervisor_action(self) -> None:
+        store, runtime, clock, _attention, request = self._paper_store("missed")
         clock.value = "2026-08-13T00:11:00+00:00"
         recovered = store.recover()
-        self.assertEqual(recovered.action, "RESTART_REQUIRED")
-        self.assertEqual(recovered.issue_code, ATTENTION_WINDOW_MISSED)
+        self.assertEqual(recovered.action, "CONTINUE")
+        self.assertIsNone(recovered.issue_code)
+        with self.assertRaisesRegex(
+            ContinuityCheckpointError,
+            "CONTINUITY_ATTENTION_FOLLOWUP_DECISION_NOT_OBSERVED",
+        ):
+            store.record_agent_attention(request_id=request.request_id)
+        self._add_agent_decision_cycle(
+            runtime,
+            cycle_id="cycle-followup-late",
+            delivered_at="2026-08-13T00:11:00+00:00",
+        )
         record = store.record_agent_attention(request_id=request.request_id)
         self.assertEqual(record.attempt_status, "NOT_ATTEMPTED")
-        self.assertEqual(record.issue_code, ATTENTION_WINDOW_MISSED)
-        self.assertEqual(record.disposition, "RESTART_REQUIRED")
-        self.assertEqual(store.recover().action, "RESTART_REQUIRED")
+        self.assertIsNone(record.issue_code)
+        self.assertEqual(record.disposition, "CONTINUE")
+        self.assertEqual(store.recover().action, "CONTINUE")
 
     def _recovery_store(self, suffix: str, *, status: str):
         root = self.root.parent / f"recovery-{suffix}"

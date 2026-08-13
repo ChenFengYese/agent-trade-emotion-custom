@@ -151,7 +151,7 @@ class PaperExecutionIntentMailboxError(ValueError):
 def _paper_context_values(
     context: Mapping[str, Any], *, symbol: object
 ) -> dict[str, Any]:
-    """Select the execution facts an isolated paper-action worker needs."""
+    """Select the execution facts the persistent trading Goal needs."""
 
     account = context.get("account")
     policy = context.get("paper_account_policy")

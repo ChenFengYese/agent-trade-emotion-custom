@@ -51,6 +51,7 @@ PAPER_EVENT_TYPES = frozenset(
         "ACCOUNT_OPENED",
         "INTENT_RECORDED",
         "COMMAND_ACCEPTED",
+        "STATIC_NO_TRANSITION_PREREGISTERED",
         "ORDER_OPENED",
         "ORDER_HELD",
         "ORDER_ACTIVATED",
@@ -98,6 +99,57 @@ PAPER_NON_EXECUTABLE_ACTIONS = frozenset(
 PAPER_BRACKET_ELIGIBLE_ACTIONS = frozenset({"OPEN", "PROBE"})
 PAPER_POSITION_ROLES = frozenset(
     {"CORE", "TACTICAL", "HEDGE", "PROBE", "RUNNER", "CASH_FLAT", "OTHER"}
+)
+
+STATIC_NO_TRANSITION_POLICY_ID = "STATIC_NO_TRANSITION_V1"
+
+
+def _static_no_transition_policy_document() -> dict[str, Any]:
+    return {
+        "schema_id": "agent-trade-emotion.static-no-transition-policy",
+        "schema_version": "1.1.0",
+        "purpose": "IDEALIZED_STATIC_REFERENCE_DIAGNOSTIC_ONLY",
+        "eligibility": "FIRST_FLAT_TO_PROTECTED_BRACKET_PER_EPISODE",
+        "path_requirement": "ORDERED_CLOSED_15M_FULLY_AFTER_PREREGISTRATION",
+        "entry_reference": "LIMIT_BAR_TOUCH_NOT_EXECUTION_TRUTH",
+        "intrabar_order": "UNRESOLVED_WITHIN_BAR",
+        "position_reference": (
+            "HYPOTHETICAL_FULL_INITIAL_EXPOSURE_UNCHANGED_TO_ENDPOINT"
+        ),
+        "endpoint_reference": "LAST_ORDERED_CLOSE",
+        "cost_policy": "MODELED_COMPONENTS_EXPLICIT_UNKNOWN_NEVER_IMPUTED",
+        "episode_policy": (
+            "ONE_ROOT_COMPARATOR_LATER_SEGMENTS_ONGOING_NOT_INDEPENDENT"
+        ),
+        "comparison_admissibility": "NOT_COMPARABLE_WITH_ACTUAL_PAPER_EPISODE",
+        "prohibited_interpretation": "NO_ACTUAL_VS_STATIC_SUPERIORITY_CONCLUSION",
+    }
+
+
+STATIC_NO_TRANSITION_POLICY_SHA256 = canonical_digest(
+    _static_no_transition_policy_document()
+)
+STATIC_NO_TRANSITION_SCHEMA_SHA256 = canonical_digest(
+    {
+        "schema_id": "agent-trade-emotion.static-no-transition-comparator",
+        "schema_version": "1.0.0",
+        "fields": [
+            "comparator_id",
+            "policy_id",
+            "policy_sha256",
+            "schema_sha256",
+            "preregistered_at",
+            "account_pre_version",
+            "account_pre_head_record_sha256",
+            "intent_sha256",
+            "bracket_sha256",
+            "execution_intent",
+            "reference",
+            "instrument_spec",
+            "cost_model",
+            "cost_model_sha256",
+        ],
+    }
 )
 
 _IDENTIFIER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -1412,6 +1464,414 @@ class InstrumentSpecV1:
         }
 
 
+def _static_no_transition_reference(
+    intent: PaperExecutionIntentV1,
+    instrument_spec: InstrumentSpecV1,
+    cost_model: PaperCostModelV1,
+) -> dict[str, Any]:
+    bracket = intent.bracket
+    if bracket is None:
+        raise PaperContractError("static comparator requires a protected bracket")
+    entry = bracket.entry
+    stop = bracket.protective_stop
+    return {
+        "episode_id": intent.episode_id,
+        "decision_cycle_id": intent.decision_cycle_id,
+        "entry_order_id": entry.command_id,
+        "entry_side": entry.side,
+        "entry_price": entry.limit_price,
+        "initial_quantity": entry.quantity,
+        "entry_expires_at": entry.expires_at,
+        "intent_valid_until": intent.valid_until,
+        "protective_stop": {
+            "order_id": stop.command_id,
+            "price": stop.trigger_price,
+            "quantity": stop.quantity,
+        },
+        "take_profits": [
+            {
+                "order_id": target.command_id,
+                "price": target.trigger_price,
+                "quantity": target.quantity,
+            }
+            for target in bracket.take_profits
+        ],
+        "contract_multiplier": instrument_spec.contract_multiplier,
+        "quantity_basis": instrument_spec.quantity_basis,
+        "cost_model_id": cost_model.model_id,
+        "cost_model_sha256": cost_model.model_digest,
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class StaticNoTransitionComparatorV1:
+    """Pre-outcome idealized diagnostic frozen beside the first episode bracket.
+
+    This is neither a paper command nor execution truth.  Its hypothetical
+    full-size hold has no matched same-fill/cost actual arm, so it cannot
+    support an actual-versus-static superiority conclusion.  Later intents in
+    the same episode link back to this one root and are not independent samples.
+    """
+
+    comparator_id: str
+    policy_id: str
+    policy_sha256: str
+    schema_sha256: str
+    preregistered_at: str
+    account_pre_version: int
+    account_pre_head_record_sha256: str
+    intent_sha256: str
+    bracket_sha256: str
+    execution_intent: Mapping[str, Any]
+    reference: Mapping[str, Any]
+    instrument_spec: Mapping[str, Any]
+    cost_model: Mapping[str, Any]
+    cost_model_sha256: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "comparator_id",
+            _identifier(self.comparator_id, field="comparator_id"),
+        )
+        if self.policy_id != STATIC_NO_TRANSITION_POLICY_ID:
+            raise PaperContractError("static comparator policy mismatch")
+        if self.policy_sha256 != STATIC_NO_TRANSITION_POLICY_SHA256:
+            raise PaperContractError("static comparator policy digest mismatch")
+        if self.schema_sha256 != STATIC_NO_TRANSITION_SCHEMA_SHA256:
+            raise PaperContractError("static comparator schema digest mismatch")
+        preregistered_at = _timestamp(
+            self.preregistered_at, field="comparator.preregistered_at"
+        )
+        if type(self.account_pre_version) is not int or self.account_pre_version < 1:
+            raise PaperContractError("static comparator account_pre_version must be >= 1")
+        object.__setattr__(
+            self,
+            "account_pre_head_record_sha256",
+            _sha256(
+                self.account_pre_head_record_sha256,
+                field="comparator.account_pre_head_record_sha256",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "intent_sha256",
+            _sha256(self.intent_sha256, field="comparator.intent_sha256"),
+        )
+        object.__setattr__(
+            self,
+            "bracket_sha256",
+            _sha256(self.bracket_sha256, field="comparator.bracket_sha256"),
+        )
+        object.__setattr__(
+            self,
+            "cost_model_sha256",
+            _sha256(
+                self.cost_model_sha256,
+                field="comparator.cost_model_sha256",
+            ),
+        )
+        if not isinstance(self.execution_intent, Mapping):
+            raise PaperContractError("static comparator intent must be an object")
+        intent = PaperExecutionIntentV1.from_dict(self.execution_intent)
+        bracket = intent.bracket
+        if (
+            bracket is None
+            or intent.action not in PAPER_BRACKET_ELIGIBLE_ACTIONS
+            or Decimal(intent.pre_state["signed_quantity"]) != 0
+        ):
+            raise PaperContractError(
+                "static comparator requires a flat protected bracket"
+            )
+        if self.comparator_id != f"static-{intent.intent_sha256[:32]}":
+            raise PaperContractError("static comparator id mismatch")
+        if self.intent_sha256 != intent.intent_sha256:
+            raise PaperContractError("static comparator intent digest mismatch")
+        if self.bracket_sha256 != canonical_digest(bracket.to_dict()):
+            raise PaperContractError("static comparator bracket digest mismatch")
+        if (
+            self.account_pre_version != intent.expected_account_version
+            or self.account_pre_head_record_sha256
+            != intent.ledger_head_record_sha256
+        ):
+            raise PaperContractError("static comparator account head mismatch")
+        preregistered = datetime.fromisoformat(
+            preregistered_at.replace("Z", "+00:00")
+        )
+        if not (
+            datetime.fromisoformat(intent.authored_at.replace("Z", "+00:00"))
+            <= preregistered
+            <= datetime.fromisoformat(intent.valid_until.replace("Z", "+00:00"))
+        ):
+            raise PaperContractError("static comparator registration time mismatch")
+        if not isinstance(self.instrument_spec, Mapping):
+            raise PaperContractError("static comparator instrument must be an object")
+        instrument_spec = InstrumentSpecV1(**dict(self.instrument_spec))
+        if instrument_spec.symbol != intent.symbol:
+            raise PaperContractError("static comparator instrument mismatch")
+        if not isinstance(self.cost_model, Mapping):
+            raise PaperContractError("static comparator cost model must be an object")
+        cost_model = PaperCostModelV1(**dict(self.cost_model))
+        if (
+            cost_model.model_id != bracket.entry.cost_model_id
+            or cost_model.model_digest != self.cost_model_sha256
+        ):
+            raise PaperContractError("static comparator cost model mismatch")
+        expected_reference = _static_no_transition_reference(
+            intent, instrument_spec, cost_model
+        )
+        if (
+            not isinstance(self.reference, Mapping)
+            or _thaw_json(self.reference) != expected_reference
+        ):
+            raise PaperContractError("static comparator reference mismatch")
+        for field_name in (
+            "execution_intent",
+            "reference",
+            "instrument_spec",
+            "cost_model",
+        ):
+            object.__setattr__(
+                self,
+                field_name,
+                _freeze_json(getattr(self, field_name), field=f"comparator.{field_name}"),
+            )
+
+    @property
+    def comparator_sha256(self) -> str:
+        return canonical_digest(self.to_dict())
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        execution_intent: PaperExecutionIntentV1,
+        preregistered_at: str,
+        account_pre_version: int,
+        account_pre_head_record_sha256: str,
+        instrument_spec: InstrumentSpecV1,
+        cost_model: PaperCostModelV1,
+    ) -> "StaticNoTransitionComparatorV1":
+        bracket = execution_intent.bracket
+        if bracket is None:
+            raise PaperContractError("static comparator requires a protected bracket")
+        return cls(
+            comparator_id=f"static-{execution_intent.intent_sha256[:32]}",
+            policy_id=STATIC_NO_TRANSITION_POLICY_ID,
+            policy_sha256=STATIC_NO_TRANSITION_POLICY_SHA256,
+            schema_sha256=STATIC_NO_TRANSITION_SCHEMA_SHA256,
+            preregistered_at=preregistered_at,
+            account_pre_version=account_pre_version,
+            account_pre_head_record_sha256=account_pre_head_record_sha256,
+            intent_sha256=execution_intent.intent_sha256,
+            bracket_sha256=canonical_digest(bracket.to_dict()),
+            execution_intent=execution_intent.to_dict(),
+            reference=_static_no_transition_reference(
+                execution_intent, instrument_spec, cost_model
+            ),
+            instrument_spec=instrument_spec.to_dict(),
+            cost_model=cost_model.to_dict(),
+            cost_model_sha256=cost_model.model_digest,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_id": "agent-trade-emotion.static-no-transition-comparator",
+            "schema_version": "1.0.0",
+            "comparator_id": self.comparator_id,
+            "policy_id": self.policy_id,
+            "policy_sha256": self.policy_sha256,
+            "schema_sha256": self.schema_sha256,
+            "preregistered_at": self.preregistered_at,
+            "account_pre_version": self.account_pre_version,
+            "account_pre_head_record_sha256": self.account_pre_head_record_sha256,
+            "intent_sha256": self.intent_sha256,
+            "bracket_sha256": self.bracket_sha256,
+            "execution_intent": _thaw_json(self.execution_intent),
+            "reference": _thaw_json(self.reference),
+            "instrument_spec": _thaw_json(self.instrument_spec),
+            "cost_model": _thaw_json(self.cost_model),
+            "cost_model_sha256": self.cost_model_sha256,
+        }
+
+    @classmethod
+    def from_dict(
+        cls, value: Mapping[str, Any]
+    ) -> "StaticNoTransitionComparatorV1":
+        expected = {
+            "schema_id",
+            "schema_version",
+            "comparator_id",
+            "policy_id",
+            "policy_sha256",
+            "schema_sha256",
+            "preregistered_at",
+            "account_pre_version",
+            "account_pre_head_record_sha256",
+            "intent_sha256",
+            "bracket_sha256",
+            "execution_intent",
+            "reference",
+            "instrument_spec",
+            "cost_model",
+            "cost_model_sha256",
+        }
+        if not isinstance(value, Mapping) or set(value) != expected:
+            raise PaperContractError("static comparator fields mismatch")
+        if (
+            value["schema_id"]
+            != "agent-trade-emotion.static-no-transition-comparator"
+            or value["schema_version"] != "1.0.0"
+        ):
+            raise PaperContractError("static comparator schema mismatch")
+        return cls(
+            **{
+                key: value[key]
+                for key in expected - {"schema_id", "schema_version"}
+            }
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class StaticNoTransitionEpisodeLinkV1:
+    """Bind a later episode intent to its single non-independent root reference."""
+
+    status: str
+    episode_id: str
+    continuation_index: int
+    root_comparator_id: str
+    root_comparator_sha256: str
+    root_intent_sha256: str
+    current_intent_sha256: str
+    comparison_status: str
+    comparison_reason: str
+
+    def __post_init__(self) -> None:
+        if self.status != "ONGOING_NOT_INDEPENDENT":
+            raise PaperContractError("static comparator linkage status mismatch")
+        object.__setattr__(
+            self, "episode_id", _identifier(self.episode_id, field="episode_id")
+        )
+        if type(self.continuation_index) is not int or self.continuation_index < 1:
+            raise PaperContractError(
+                "static comparator continuation_index must be >= 1"
+            )
+        object.__setattr__(
+            self,
+            "root_comparator_id",
+            _identifier(self.root_comparator_id, field="root_comparator_id"),
+        )
+        for field_name in (
+            "root_comparator_sha256",
+            "root_intent_sha256",
+            "current_intent_sha256",
+        ):
+            object.__setattr__(
+                self,
+                field_name,
+                _sha256(getattr(self, field_name), field=field_name),
+            )
+        if self.root_intent_sha256 == self.current_intent_sha256:
+            raise PaperContractError(
+                "static comparator linkage cannot relabel the root intent"
+            )
+        if self.comparison_status != "NOT_COMPARABLE":
+            raise PaperContractError(
+                "static comparator linkage must remain NOT_COMPARABLE"
+            )
+        if self.comparison_reason != "OVERLAPPING_EPISODE_SEGMENT_NOT_INDEPENDENT":
+            raise PaperContractError("static comparator linkage reason mismatch")
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        root_comparator: StaticNoTransitionComparatorV1,
+        current_intent: PaperExecutionIntentV1,
+        continuation_index: int,
+    ) -> "StaticNoTransitionEpisodeLinkV1":
+        root_intent = PaperExecutionIntentV1.from_dict(
+            root_comparator.execution_intent
+        )
+        if root_intent.episode_id != current_intent.episode_id:
+            raise PaperContractError("static comparator linkage episode mismatch")
+        return cls(
+            status="ONGOING_NOT_INDEPENDENT",
+            episode_id=current_intent.episode_id,
+            continuation_index=continuation_index,
+            root_comparator_id=root_comparator.comparator_id,
+            root_comparator_sha256=root_comparator.comparator_sha256,
+            root_intent_sha256=root_comparator.intent_sha256,
+            current_intent_sha256=current_intent.intent_sha256,
+            comparison_status="NOT_COMPARABLE",
+            comparison_reason="OVERLAPPING_EPISODE_SEGMENT_NOT_INDEPENDENT",
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_id": "agent-trade-emotion.static-no-transition-episode-link",
+            "schema_version": "1.0.0",
+            "status": self.status,
+            "episode_id": self.episode_id,
+            "continuation_index": self.continuation_index,
+            "root_comparator_id": self.root_comparator_id,
+            "root_comparator_sha256": self.root_comparator_sha256,
+            "root_intent_sha256": self.root_intent_sha256,
+            "current_intent_sha256": self.current_intent_sha256,
+            "comparison_status": self.comparison_status,
+            "comparison_reason": self.comparison_reason,
+        }
+
+    @classmethod
+    def from_dict(
+        cls, value: Mapping[str, Any]
+    ) -> "StaticNoTransitionEpisodeLinkV1":
+        expected = {
+            "schema_id",
+            "schema_version",
+            "status",
+            "episode_id",
+            "continuation_index",
+            "root_comparator_id",
+            "root_comparator_sha256",
+            "root_intent_sha256",
+            "current_intent_sha256",
+            "comparison_status",
+            "comparison_reason",
+        }
+        if not isinstance(value, Mapping) or set(value) != expected:
+            raise PaperContractError("static comparator linkage fields mismatch")
+        if (
+            value["schema_id"]
+            != "agent-trade-emotion.static-no-transition-episode-link"
+            or value["schema_version"] != "1.0.0"
+        ):
+            raise PaperContractError("static comparator linkage schema mismatch")
+        return cls(
+            **{
+                key: value[key]
+                for key in expected - {"schema_id", "schema_version"}
+            }
+        )
+
+    def verifies(
+        self,
+        *,
+        root_comparator: StaticNoTransitionComparatorV1,
+        current_intent: PaperExecutionIntentV1,
+        continuation_index: int,
+    ) -> bool:
+        try:
+            expected = self.create(
+                root_comparator=root_comparator,
+                current_intent=current_intent,
+                continuation_index=continuation_index,
+            )
+        except PaperContractError:
+            return False
+        return self == expected
+
+
 @dataclass(frozen=True, slots=True)
 class CarryAccrualV1:
     accrual_id: str
@@ -2020,8 +2480,11 @@ class PaperLedgerRecordV1:
         object.__setattr__(self, "occurred_at", _timestamp(self.occurred_at, field="occurred_at"))
         object.__setattr__(self, "payload", _freeze_json(self.payload, field="payload"))
         if self.event_type == "COMMAND_ACCEPTED":
+            payload_fields = set(self.payload)
+            linkage_present = "static_comparator_linkage" in payload_fields
+            payload_fields.discard("static_comparator_linkage")
             if (
-                set(self.payload) not in (
+                payload_fields not in (
                     {"command"},
                     {"command", "execution_intent", "accepted_at"},
                     {"command", "commands", "execution_intent", "accepted_at"},
@@ -2065,11 +2528,34 @@ class PaperLedgerRecordV1:
                     raise PaperContractError(
                         "paper command event receipt time mismatch"
                     )
+                if linkage_present:
+                    linkage_value = self.payload["static_comparator_linkage"]
+                    if not isinstance(linkage_value, Mapping):
+                        raise PaperContractError(
+                            "static comparator linkage payload mismatch"
+                        )
+                    linkage = StaticNoTransitionEpisodeLinkV1.from_dict(
+                        linkage_value
+                    )
+                    if (
+                        linkage.episode_id != intent.episode_id
+                        or linkage.current_intent_sha256 != intent.intent_sha256
+                    ):
+                        raise PaperContractError(
+                            "static comparator linkage intent mismatch"
+                        )
+            elif linkage_present:
+                raise PaperContractError(
+                    "direct paper command cannot carry comparator linkage"
+                )
             elif command.submitted_at != self.occurred_at:
                 raise PaperContractError("paper command event time mismatch")
         if self.event_type == "INTENT_RECORDED":
+            payload_fields = set(self.payload)
+            linkage_present = "static_comparator_linkage" in payload_fields
+            payload_fields.discard("static_comparator_linkage")
             if (
-                set(self.payload) != {"execution_intent"}
+                payload_fields != {"execution_intent"}
                 or not isinstance(self.payload.get("execution_intent"), Mapping)
             ):
                 raise PaperContractError("paper intent event payload mismatch")
@@ -2082,6 +2568,22 @@ class PaperLedgerRecordV1:
                 )
             if intent.account_id != self.account_id:
                 raise PaperContractError("paper intent event account mismatch")
+            if linkage_present:
+                linkage_value = self.payload["static_comparator_linkage"]
+                if not isinstance(linkage_value, Mapping):
+                    raise PaperContractError(
+                        "static comparator linkage payload mismatch"
+                    )
+                linkage = StaticNoTransitionEpisodeLinkV1.from_dict(
+                    linkage_value
+                )
+                if (
+                    linkage.episode_id != intent.episode_id
+                    or linkage.current_intent_sha256 != intent.intent_sha256
+                ):
+                    raise PaperContractError(
+                        "static comparator linkage intent mismatch"
+                    )
             received_at = datetime.fromisoformat(
                 self.occurred_at.replace("Z", "+00:00")
             )
@@ -2095,6 +2597,23 @@ class PaperLedgerRecordV1:
                 )
             ):
                 raise PaperContractError("paper intent event receipt time mismatch")
+        if self.event_type == "STATIC_NO_TRANSITION_PREREGISTERED":
+            if (
+                set(self.payload) != {"comparator"}
+                or not isinstance(self.payload.get("comparator"), Mapping)
+            ):
+                raise PaperContractError("static comparator event payload mismatch")
+            comparator = StaticNoTransitionComparatorV1.from_dict(
+                self.payload["comparator"]
+            )
+            intent = PaperExecutionIntentV1.from_dict(
+                comparator.execution_intent
+            )
+            if (
+                intent.account_id != self.account_id
+                or comparator.preregistered_at != self.occurred_at
+            ):
+                raise PaperContractError("static comparator event binding mismatch")
         object.__setattr__(self, "record_sha256", _sha256(self.record_sha256, field="record_sha256"))
         if canonical_digest(self._digest_payload()) != self.record_sha256:
             raise PaperContractError("record_sha256 does not bind the record")

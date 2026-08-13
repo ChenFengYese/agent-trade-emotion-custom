@@ -2313,18 +2313,6 @@ def build_parser() -> argparse.ArgumentParser:
     theory_cycle.add_argument("--run-dir", required=True)
     theory_cycle.add_argument("--at", default="", help="optional deterministic UTC timestamp")
     theory_cycle.set_defaults(handler=command_theory_paper_cycle)
-    theory_submit = subparsers.add_parser(
-        "theory-paper-submit",
-        help="validate and apply one agent-authored decision to the local paper account",
-    )
-    theory_submit.add_argument("--run-dir", required=True)
-    theory_submit.add_argument(
-        "--decision",
-        default="",
-        help="decision JSON; omitted to use the deterministic decision template",
-    )
-    theory_submit.add_argument("--at", default="", help="optional deterministic UTC timestamp")
-    theory_submit.set_defaults(handler=command_theory_paper_submit)
     theory_review = subparsers.add_parser(
         "theory-paper-review",
         help="freeze the due eight-hour theory, method, and paper-performance review",
@@ -2339,22 +2327,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     theory_status.add_argument("--run-dir", required=True)
     theory_status.set_defaults(handler=command_theory_paper_status)
-    theory_chaos = subparsers.add_parser(
-        "theory-paper-manual-chaos",
-        help="inject a separately attributed manual emotion trade into the paper account",
-    )
-    theory_chaos.add_argument("--run-dir", required=True)
-    theory_chaos.add_argument(
-        "--idempotency-key",
-        required=True,
-        help="caller-stable retry key; reused keys must carry the same payload",
-    )
-    theory_chaos.add_argument("--symbol", required=True)
-    theory_chaos.add_argument("--side", choices=("BUY", "SELL"), required=True)
-    theory_chaos.add_argument("--notional-usdt", type=float, required=True)
-    theory_chaos.add_argument("--reason", required=True)
-    theory_chaos.add_argument("--at", default="", help="optional deterministic UTC timestamp")
-    theory_chaos.set_defaults(handler=command_theory_paper_manual_chaos)
     theory_finalize = subparsers.add_parser(
         "theory-paper-finalize",
         help="stop new risk and seal the descriptive 72-hour paper report",

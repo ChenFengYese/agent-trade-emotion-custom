@@ -407,6 +407,24 @@ def _parse_closed_candles(
     }
 
 
+def parse_okx_closed_candles_response(
+    response: CapturedPublicResponse,
+    *,
+    cutoff_at: str,
+    include_volume: bool = False,
+) -> dict[str, Any]:
+    """Parse one sealed OKX 15m history response at a frozen PIT cutoff."""
+
+    cutoff_ms = _epoch_milliseconds(
+        _moment(cutoff_at, code="OKX_CLOSED_CANDLE_TIME_INVALID")
+    )
+    return _parse_closed_candles(
+        response,
+        cutoff_ms=cutoff_ms,
+        include_volume=include_volume,
+    )
+
+
 def _source_health(response: CapturedPublicResponse) -> dict[str, Any]:
     return {
         "component_id": response.component_id,
@@ -646,6 +664,7 @@ __all__ = [
     "MAX_CLOSED_BAR_AGE_MILLISECONDS",
     "MAX_REALTIME_STALENESS_MILLISECONDS",
     "MIN_BASELINE_CANDLES",
+    "parse_okx_closed_candles_response",
     "OKX_SWAP_CONTRACT_TYPE",
     "OKX_VENUE_ID",
     "OkxBaselineMarketData",

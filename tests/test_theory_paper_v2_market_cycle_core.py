@@ -46,6 +46,9 @@ from trade_system.theory_paper_v2.infrastructure.market_cycle.controller_state i
 from trade_system.theory_paper_v2.infrastructure.market_cycle.repository import (
     FileCycleRepository,
 )
+from trade_system.theory_paper_v2.infrastructure.market_cycle.runtime import (
+    ManifestBoundCycleService,
+)
 from trade_system.theory_paper_v2.presentation import market_cycle as market_cycle_cli
 from trade_system.theory_paper_v2.presentation.market_cycle import _parser
 
@@ -315,6 +318,16 @@ class MarketCycleCoreTest(unittest.TestCase):
         )
         self.assertEqual(service.run_next(cycle_id).state.stage, "ANALYZED")
         self.assertEqual(service.run_next(cycle_id).state.stage, "PLAN_SEALED")
+        pending = service.run_next(cycle_id)
+        self.assertFalse(pending.changed)
+        self.assertEqual(pending.state.stage, "PLAN_SEALED")
+        self.assertEqual(pending.pending_reason, "OUTCOME_WINDOW_NOT_OPEN")
+        self.assertFalse(
+            any(
+                str(event_id).startswith("outcome-due:")
+                for event_id in service.controller_status()["events"]
+            )
+        )
 
     def _to_outcome_sealed(
         self,
@@ -608,12 +621,39 @@ class MarketCycleCoreTest(unittest.TestCase):
         self,
     ) -> None:
         parsed = _parser().parse_args(
-            ["controller-expire-worker", "deadline-expired", "decision-v1"]
+            ["controller-expire-worker", "deadline-expired", "daily-deep-v1"]
         )
         self.assertEqual(parsed.command, "controller-expire-worker")
         self.assertEqual(parsed.cycle_id, "deadline-expired")
-        self.assertEqual(parsed.worker_id, "decision-v1")
+        self.assertEqual(parsed.worker_id, "daily-deep-v1")
         self.assertFalse(hasattr(parsed, "reason_code"))
+        for worker_id in ("decision-v1", "review-v1"):
+            with self.subTest(worker_id=worker_id), self.assertRaises(SystemExit):
+                _parser().parse_args(
+                    ["controller-expire-worker", "deadline-expired", worker_id]
+                )
+        with self.assertRaises(SystemExit):
+            _parser().parse_args(["controller-resolve-event", "obsolete-event"])
+        with self.assertRaises(SystemExit):
+            _parser().parse_args(
+                [
+                    "controller-prepare-worker",
+                    "cycle",
+                    "daily-deep-v1",
+                    "--next-slot-at",
+                    "2026-08-11T00:30:00+00:00",
+                ]
+            )
+        for service_type in (CycleService, ManifestBoundCycleService):
+            for method_name in (
+                "controller_schedule_event",
+                "controller_acknowledge_wake",
+                "controller_resolve_event",
+            ):
+                with self.subTest(
+                    service_type=service_type.__name__, method_name=method_name
+                ):
+                    self.assertFalse(hasattr(service_type, method_name))
         for command in (
             "controller-prepare-worker",
             "controller-mark-worker-spawn-requested",
@@ -631,9 +671,8 @@ class MarketCycleCoreTest(unittest.TestCase):
                 )
             elif command == "controller-complete-worker":
                 arguments.extend(["dispatch-paper-action", "a" * 64])
-            with self.subTest(command=command):
-                paper_action = _parser().parse_args(arguments)
-                self.assertEqual(paper_action.worker_id, "paper-action-v1")
+            with self.subTest(command=command), self.assertRaises(SystemExit):
+                _parser().parse_args(arguments)
 
         with tempfile.TemporaryDirectory() as temporary:
             runtime_root = Path(temporary)
@@ -885,13 +924,13 @@ class MarketCycleCoreTest(unittest.TestCase):
                             str(runtime_root),
                             "controller-expire-worker",
                             request_only_cycle,
-                            "decision-v1",
+                            "daily-deep-v1",
                         ]
                     ),
                     0,
                 )
             cli_runtime.service.controller_expire_worker.assert_called_once_with(
-                request_only_cycle, "decision-v1"
+                request_only_cycle, "daily-deep-v1"
             )
             write.assert_called_once_with(expired)
     def test_three_readable_agent_text_formats_round_trip_verbatim(self) -> None:
@@ -1703,7 +1742,6 @@ class MarketCycleCoreTest(unittest.TestCase):
                 cycle_id,
                 "decision-v1",
                 task_path,
-                next_slot_at="2026-08-11T00:30:00+00:00",
             )
             self.assertEqual(prepared["status"], "PREPARED")
             self.assertEqual(

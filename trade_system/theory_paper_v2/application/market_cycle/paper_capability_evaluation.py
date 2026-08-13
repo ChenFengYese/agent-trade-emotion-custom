@@ -8,8 +8,15 @@ from decimal import Decimal, InvalidOperation
 import hashlib
 from typing import Any, Mapping, Sequence
 
-from ...domain.contracts.canonical import canonical_bytes, canonical_digest
-from ...domain.market_cycle.attention import AgentRegistry, AttentionRequest
+from ...domain.contracts.canonical import (
+    canonical_bytes,
+    canonical_digest,
+    loads_json_strict,
+)
+from ...domain.market_cycle.attention import (
+    AgentRegistry,
+    AttentionRequest,
+)
 from ...domain.market_cycle.contracts import (
     ArtifactRef,
     BehaviorPlan,
@@ -53,13 +60,13 @@ class PaperDecisionEvidenceInputV1:
     execution_intent: PaperExecutionIntentV1
     pre_ledger_head: PaperLedgerRecordV1
     post_ledger_head: PaperLedgerRecordV1
-    attention_request: AttentionRequest
+    current_agent: AgentRegistry
     cycle_stage: str = "BEHAVIOR_PLANNED"
 
 
 @dataclass(frozen=True, slots=True)
 class AttentionSchedulingEvidenceInputV1:
-    """Exact facts for one Agent attention choice; no paper command is required."""
+    """Exact facts for one self-managed checkpoint and its real next decision."""
 
     snapshot: InputSnapshot
     snapshot_ref: ArtifactRef
@@ -68,9 +75,9 @@ class AttentionSchedulingEvidenceInputV1:
     hypothesis: HypothesisRecord
     behavior_plan: BehaviorPlan
     pre_ledger_head: PaperLedgerRecordV1
-    attention_decision_request_document: Mapping[str, Any]
     attention_request: AttentionRequest
-    attention_receipt_document: Mapping[str, Any]
+    attention_checkpoint_event_document: Mapping[str, Any]
+    attention_stream_head_document: Mapping[str, Any]
     current_agent: AgentRegistry
 
 
@@ -79,55 +86,27 @@ PaperCapabilityEvidenceInputV1 = (
 )
 
 
-_ATTENTION_DECISION_REQUEST_FIELDS = frozenset(
+_ATTENTION_CHECKPOINT_EVENT_FIELDS = frozenset(
     {
         "schema_id",
         "schema_version",
-        "cycle_id",
         "logical_agent_id",
-        "agent_generation",
-        "continuity_nonce",
-        "symbol",
-        "account_id",
-        "expected_account_version",
-        "ledger_head_record_sha256",
-        "paper_context_sha256",
-        "decision_request_sha256",
-        "agent_request_document_sha256",
-        "behavior_plan_id",
-        "behavior_plan_sha256",
-        "agent_decision_sha256",
-        "data_slice_sha256",
-        "data_cursor",
-        "attention_revision",
-        "required_supersedes",
-        "issued_at",
-        "valid_until",
-        "output_contract",
-        "output_relative_path",
-        "instructions",
+        "revision",
+        "prior_event_sha256",
+        "event_id",
+        "event_type",
+        "occurred_at",
+        "payload",
+        "event_sha256",
     }
 )
-_ATTENTION_RECEIPT_FIELDS = frozenset(
+_ATTENTION_STREAM_HEAD_FIELDS = frozenset(
     {
         "schema_id",
         "schema_version",
-        "cycle_id",
-        "attention_decision_request_sha256",
-        "agent_request_document_sha256",
-        "behavior_plan_sha256",
-        "paper_context_sha256",
-        "ledger_head_record_sha256",
-        "data_cursor",
         "logical_agent_id",
-        "agent_generation",
-        "continuity_nonce",
-        "symbol",
-        "account_id",
-        "attention_request_id",
-        "attention_request_sha256",
-        "attention_document_sha256",
-        "received_at",
+        "revision",
+        "event_sha256",
     }
 )
 
@@ -227,7 +206,7 @@ def _verify_request_and_context(
     if (
         context.get("schema_id")
         != "agent-trade-emotion.v332-paper-decision-context"
-        or context.get("schema_version") != "1.2.0"
+        or context.get("schema_version") != "1.3.0"
         or context.get("status") != "OBSERVED"
         or context.get("cycle_id") != evidence.snapshot.cycle_id
         or context.get("snapshot_ref") != evidence.snapshot_ref.to_dict()
@@ -317,11 +296,318 @@ def _verify_request_and_context(
     )
 
 
+def _expected_terminal_non_execution_suffix(
+    prior_intents: Sequence[PaperExecutionIntentV1],
+) -> Mapping[str, Any]:
+    suffix: list[PaperExecutionIntentV1] = []
+    if prior_intents:
+        episode_id = prior_intents[-1].episode_id
+        for intent in reversed(prior_intents):
+            if intent.episode_id != episode_id or intent.action not in {
+                "WAIT",
+                "HOLD",
+                "WATCH",
+            }:
+                break
+            suffix.append(intent)
+        suffix.reverse()
+    return {
+        "status": "EXACT" if prior_intents else "NO_PRIOR_INTENT",
+        "episode_id": None if not suffix else suffix[-1].episode_id,
+        "length": len(suffix),
+        "wait_count": sum(item.action == "WAIT" for item in suffix),
+        "hold_count": sum(item.action == "HOLD" for item in suffix),
+        "watch_count": sum(item.action == "WATCH" for item in suffix),
+        "actions": [item.action for item in suffix],
+        "intent_sha256s": [item.intent_sha256 for item in suffix],
+        "first_transition_id": None if not suffix else suffix[0].transition_id,
+        "last_transition_id": None if not suffix else suffix[-1].transition_id,
+    }
+
+
+def _expected_episode_transition_tail(
+    prior_intents: Sequence[PaperExecutionIntentV1],
+) -> list[Mapping[str, Any]]:
+    if not prior_intents:
+        return []
+    episode_id = prior_intents[-1].episode_id
+    tail: list[PaperExecutionIntentV1] = []
+    for intent in reversed(prior_intents):
+        if intent.episode_id != episode_id:
+            break
+        tail.append(intent)
+    tail.reverse()
+    return [
+        {
+            "intent_sha256": item.intent_sha256,
+            "decision_cycle_id": item.decision_cycle_id,
+            "decision_sha256": item.decision_sha256,
+            "episode_id": item.episode_id,
+            "transition_id": item.transition_id,
+            "action": item.action,
+            "role": item.role,
+            "target_state": loads_json_strict(canonical_bytes(item.target_state)),
+        }
+        for item in tail
+    ]
+
+
+def _expected_mechanical_state(context: Mapping[str, Any]) -> Mapping[str, Any]:
+    account = context.get("account")
+    orders_and_fills = context.get("orders_and_fills")
+    if not isinstance(account, Mapping) or not isinstance(orders_and_fills, Mapping):
+        raise PaperCapabilityEvaluationError(
+            "paper context continuity lacks mechanical account facts"
+        )
+    positions = account.get("positions")
+    orders = account.get("orders")
+    if not isinstance(positions, list) or not isinstance(orders, list):
+        raise PaperCapabilityEvaluationError(
+            "paper context account lacks mechanical positions or orders"
+        )
+    symbol = account.get("permitted_symbol")
+    matching = tuple(
+        item
+        for item in positions
+        if isinstance(item, Mapping) and item.get("symbol") == symbol
+    )
+    signed_quantity = (
+        "0"
+        if not matching
+        else matching[0].get("quantity")
+        if len(matching) == 1
+        else None
+    )
+    state_counts: dict[str, int] = {}
+    for order in orders:
+        if not isinstance(order, Mapping) or not isinstance(order.get("state"), str):
+            raise PaperCapabilityEvaluationError(
+                "paper context account contains an invalid order fact"
+            )
+        state = str(order["state"])
+        state_counts[state] = state_counts.get(state, 0) + 1
+    arrays = {}
+    for field in ("open_orders", "order_history", "fills", "unresolved"):
+        value = orders_and_fills.get(field)
+        if not isinstance(value, list):
+            raise PaperCapabilityEvaluationError(
+                "paper context orders-and-fills projection is incomplete"
+            )
+        arrays[field] = value
+    return {
+        "status": (
+            "EXACT_MECHANICAL_FACTS"
+            if signed_quantity is not None
+            else "AMBIGUOUS_MULTIPLE_POSITIONS"
+        ),
+        "source_refs": {
+            "account_sha256": canonical_digest(account),
+            "orders_and_fills_sha256": canonical_digest(orders_and_fills),
+        },
+        "account_version": account.get("version"),
+        "position_count": len(matching),
+        "account_signed_quantity": signed_quantity,
+        "open_order_count": len(arrays["open_orders"]),
+        "order_history_count": len(arrays["order_history"]),
+        "fill_count": len(arrays["fills"]),
+        "unresolved_order_count": len(arrays["unresolved"]),
+        "order_state_counts": {
+            key: state_counts[key] for key in sorted(state_counts)
+        },
+    }
+
+
+def _verify_continuity_projection(
+    context: Mapping[str, Any],
+    *,
+    prior_intents: Sequence[PaperExecutionIntentV1],
+) -> None:
+    projection = context.get("continuity_projection")
+    expected_fields = frozenset(
+        {
+            "schema_id",
+            "projection_version",
+            "authority",
+            "source_refs",
+            "terminal_non_execution_suffix",
+            "episode_transition_tail",
+            "latest_attention_request",
+            "mechanical_state",
+            "subjective_assessments",
+        }
+    )
+    if (
+        not isinstance(projection, Mapping)
+        or frozenset(projection) != expected_fields
+        or projection.get("schema_id")
+        != "agent-trade-emotion.v332-continuity-projection"
+        or projection.get("projection_version") != "1.0.0"
+        or projection.get("authority")
+        != "NON_AUTHORITATIVE_READ_ONLY_FACT_PROJECTION"
+    ):
+        raise PaperCapabilityEvaluationError(
+            "paper context continuity projection contract is invalid"
+        )
+    sources = projection.get("source_refs")
+    expected_source_fields = frozenset(
+        {
+            "execution_intent_sha256s",
+            "ledger_head_record_sha256",
+            "snapshot_ref",
+            "attention_stream_revision",
+            "attention_stream_head_event_sha256",
+            "prior_agent_texts",
+        }
+    )
+    head = context.get("ledger_head")
+    if (
+        not isinstance(sources, Mapping)
+        or frozenset(sources) != expected_source_fields
+        or sources.get("execution_intent_sha256s")
+        != [item.intent_sha256 for item in prior_intents]
+        or not isinstance(head, Mapping)
+        or sources.get("ledger_head_record_sha256") != head.get("record_sha256")
+        or sources.get("snapshot_ref") != context.get("snapshot_ref")
+        or type(sources.get("attention_stream_revision")) is not int
+        or sources.get("attention_stream_revision", -1) < 0
+        or not isinstance(sources.get("prior_agent_texts"), Mapping)
+    ):
+        raise PaperCapabilityEvaluationError(
+            "paper context continuity source binding is invalid"
+        )
+    attention_revision = int(sources["attention_stream_revision"])
+    attention_head = sources.get("attention_stream_head_event_sha256")
+    if (attention_revision == 0) != (attention_head is None):
+        raise PaperCapabilityEvaluationError(
+            "paper context attention stream head is invalid"
+        )
+    if attention_head is not None and (
+        not isinstance(attention_head, str)
+        or len(attention_head) != 64
+        or any(character not in "0123456789abcdef" for character in attention_head)
+    ):
+        raise PaperCapabilityEvaluationError(
+            "paper context attention stream digest is invalid"
+        )
+    if projection.get(
+        "terminal_non_execution_suffix"
+    ) != _expected_terminal_non_execution_suffix(prior_intents):
+        raise PaperCapabilityEvaluationError(
+            "paper context terminal non-execution suffix is invalid"
+        )
+    if projection.get("episode_transition_tail") != _expected_episode_transition_tail(
+        prior_intents
+    ):
+        raise PaperCapabilityEvaluationError(
+            "paper context episode transition tail is invalid"
+        )
+    if projection.get("mechanical_state") != _expected_mechanical_state(context):
+        raise PaperCapabilityEvaluationError(
+            "paper context mechanical continuity facts are invalid"
+        )
+
+    latest_attention = projection.get("latest_attention_request")
+    if not isinstance(latest_attention, Mapping) or frozenset(latest_attention) != {
+        "status",
+        "source_refs",
+        "active_request_id",
+        "request_status",
+        "accepted_at",
+        "request_sha256",
+        "request",
+    }:
+        raise PaperCapabilityEvaluationError(
+            "paper context latest attention request is invalid"
+        )
+    attention_sources = latest_attention.get("source_refs")
+    if (
+        not isinstance(attention_sources, Mapping)
+        or attention_sources.get("stream_revision") != attention_revision
+        or attention_sources.get("stream_head_event_sha256") != attention_head
+    ):
+        raise PaperCapabilityEvaluationError(
+            "paper context attention source binding is invalid"
+        )
+    if latest_attention.get("status") == "NO_ATTENTION_REQUEST":
+        if frozenset(attention_sources) != {
+            "stream_revision",
+            "stream_head_event_sha256",
+        } or any(
+            latest_attention.get(field) is not None
+            for field in ("request_status", "accepted_at", "request_sha256", "request")
+        ):
+            raise PaperCapabilityEvaluationError(
+                "paper context empty attention projection is invalid"
+            )
+    elif latest_attention.get("status") == "EXACT_AGENT_ATTENTION_REQUEST":
+        try:
+            attention_request = AttentionRequest.from_dict(
+                latest_attention.get("request")
+            )
+        except (TypeError, ValueError) as exc:
+            raise PaperCapabilityEvaluationError(
+                "paper context exact attention request is invalid"
+            ) from exc
+        digest = attention_request.agent_owned_sha256
+        if (
+            frozenset(attention_sources)
+            != {
+                "stream_revision",
+                "stream_head_event_sha256",
+                "attention_request_sha256",
+            }
+            or attention_sources.get("attention_request_sha256") != digest
+            or latest_attention.get("request_sha256") != digest
+            or not isinstance(latest_attention.get("request_status"), str)
+            or not isinstance(latest_attention.get("accepted_at"), str)
+        ):
+            raise PaperCapabilityEvaluationError(
+                "paper context exact attention binding is invalid"
+            )
+    else:
+        raise PaperCapabilityEvaluationError(
+            "paper context attention projection status is invalid"
+        )
+
+    latest = None if not prior_intents else prior_intents[-1]
+    subjective = projection.get("subjective_assessments")
+    if not isinstance(subjective, Mapping) or frozenset(subjective) != {
+        "trigger_capture",
+        "geometry_deterioration",
+        "opportunity_cost",
+    }:
+        raise PaperCapabilityEvaluationError(
+            "paper context subjective assessment boundary is invalid"
+        )
+    if any(
+        not isinstance(subjective.get(field), Mapping)
+        or subjective[field].get("status") != "UNRESOLVED_AGENT_JUDGMENT"
+        for field in subjective
+    ):
+        raise PaperCapabilityEvaluationError(
+            "paper context must not infer Agent-owned continuity judgments"
+        )
+    trigger = subjective["trigger_capture"]
+    geometry = subjective["geometry_deterioration"]
+    if (
+        trigger.get("prior_agent_declaration")
+        != (None if latest is None else latest.activation)
+        or geometry.get("prior_evidence_delta")
+        != (None if latest is None else latest.evidence_delta)
+        or geometry.get("prior_hard_invalidation")
+        != (None if latest is None else latest.hard_invalidation)
+    ):
+        raise PaperCapabilityEvaluationError(
+            "paper context subjective source text is invalid"
+        )
+
+
 def _context_continuity_binding(
     context: Mapping[str, Any],
     *,
     prior_intents: Sequence[PaperExecutionIntentV1],
 ) -> tuple[str, str | None, str | None, Mapping[str, str], str, str]:
+    _verify_continuity_projection(context, prior_intents=prior_intents)
     status = context.get("prior_decision_status")
     latest = context.get("latest_prior_decision")
     projection = context.get("episode_exposure_projection")
@@ -374,19 +660,28 @@ def _context_continuity_binding(
             "execution_intent_sha256",
             "cycle_stage",
             "artifact_refs",
+            "agent_decision_body",
+            "agent_review_body",
         }:
             raise PaperCapabilityEvaluationError(
                 "completed prior decision binding is incomplete"
             )
-        if not prior_intents or (
-            latest.get("decision_cycle_id") != prior_intents[-1].decision_cycle_id
-            or latest.get("decision_sha256") != prior_intents[-1].decision_sha256
-            or latest.get("execution_intent_sha256")
-            != prior_intents[-1].intent_sha256
+        matching_prior_intents = tuple(
+            item
+            for item in prior_intents
+            if item.decision_cycle_id == latest.get("decision_cycle_id")
+        )
+        expected_intent_sha256 = (
+            None
+            if not matching_prior_intents
+            else matching_prior_intents[-1].intent_sha256
+        )
+        if (
+            latest.get("execution_intent_sha256") != expected_intent_sha256
             or latest.get("cycle_stage") != "COMPLETE"
         ):
             raise PaperCapabilityEvaluationError(
-                "completed prior decision does not bind the latest exact intent"
+                "completed prior decision does not bind its optional exact intent"
             )
         raw_refs = latest.get("artifact_refs")
         expected_types = ("HypothesisRecord", "BehaviorPlan", "Outcome", "Review")
@@ -409,10 +704,81 @@ def _context_continuity_binding(
             raise PaperCapabilityEvaluationError(
                 "completed prior decision artifact type is invalid"
             )
+        body_specs = (
+            (
+                "agent_decision_body",
+                refs["HypothesisRecord"],
+                "/agent_decision_text",
+                latest.get("decision_sha256"),
+            ),
+            (
+                "agent_review_body",
+                refs["Review"],
+                "/agent_review_text",
+                None,
+            ),
+        )
+        for field, reference, pointer, expected_sha256 in body_specs:
+            body = latest.get(field)
+            if not isinstance(body, Mapping) or frozenset(body) != {
+                "text",
+                "size_bytes",
+                "sha256",
+                "artifact_ref",
+                "source_json_pointer",
+            }:
+                raise PaperCapabilityEvaluationError(
+                    "completed prior Agent text body is incomplete"
+                )
+            text = body.get("text")
+            raw = text.encode("utf-8") if isinstance(text, str) else b""
+            try:
+                body_ref = ArtifactRef.from_dict(body.get("artifact_ref"))
+            except (TypeError, ValueError) as exc:
+                raise PaperCapabilityEvaluationError(
+                    "completed prior Agent text body ref is invalid"
+                ) from exc
+            if (
+                not raw
+                or body.get("size_bytes") != len(raw)
+                or body.get("sha256") != hashlib.sha256(raw).hexdigest()
+                or body_ref != reference
+                or body.get("source_json_pointer") != pointer
+                or (
+                    expected_sha256 is not None
+                    and body.get("sha256") != expected_sha256
+                )
+            ):
+                raise PaperCapabilityEvaluationError(
+                    "completed prior Agent text body binding is invalid"
+                )
+        continuity = context["continuity_projection"]
+        text_sources = continuity["source_refs"]["prior_agent_texts"]
+        expected_text_sources = {
+            field: {
+                "sha256": latest[field]["sha256"],
+                "artifact_ref": latest[field]["artifact_ref"],
+            }
+            for field in ("agent_decision_body", "agent_review_body")
+        }
+        if (
+            text_sources != expected_text_sources
+            or continuity["subjective_assessments"]["opportunity_cost"].get(
+                "source_refs"
+            )
+            != expected_text_sources
+        ):
+            raise PaperCapabilityEvaluationError(
+                "completed prior Agent texts do not bind continuity projection"
+            )
         return (
             str(status),
             str(latest["decision_cycle_id"]),
-            str(latest["execution_intent_sha256"]),
+            (
+                None
+                if latest["execution_intent_sha256"] is None
+                else str(latest["execution_intent_sha256"])
+            ),
             {kind: refs[kind].sha256 for kind in expected_types},
             str(projection_status),
             projection_sha256,
@@ -429,6 +795,17 @@ def _context_continuity_binding(
     if not prior_intents and status != "NO_PRIOR_INTENT":
         raise PaperCapabilityEvaluationError(
             "paper context prior decision status conflicts with empty intent history"
+        )
+    continuity = context["continuity_projection"]
+    if (
+        continuity["source_refs"]["prior_agent_texts"] != {}
+        or continuity["subjective_assessments"]["opportunity_cost"].get(
+            "source_refs"
+        )
+        != {}
+    ):
+        raise PaperCapabilityEvaluationError(
+            "incomplete prior decision cannot project Agent text bodies"
         )
     return (
         str(status),
@@ -499,70 +876,55 @@ def _verify_behavior_plan(evidence: AttentionSchedulingEvidenceInputV1) -> None:
         )
 
 
-def _verify_attention_scheduling_sidecars(
+def _attention_window(attention: AttentionRequest) -> tuple[str, str]:
+    """Translate the Goal's own mode into the interval for its next decision."""
+
+    if attention.continue_until is not None:
+        return attention.issued_at, attention.continue_until
+    assert attention.earliest_wake_at is not None
+    return attention.earliest_wake_at, attention.latest_useful_at
+
+
+def _followup_window_status(
+    *, followup_decision_at: str, window_start_at: str, window_end_at: str
+) -> str:
+    followup = _time(followup_decision_at, field="followup_decision_at")
+    start = _time(window_start_at, field="self_selected_window_start_at")
+    end = _time(window_end_at, field="self_selected_window_end_at")
+    if followup < start:
+        return "BEFORE_SELF_SELECTED_WINDOW"
+    if followup > end:
+        return "AFTER_SELF_SELECTED_WINDOW"
+    return "WITHIN_SELF_SELECTED_WINDOW"
+
+
+def _verify_attention_checkpoint(
     evidence: AttentionSchedulingEvidenceInputV1,
     *,
     policy: ExperimentPolicyV1,
     paper_policy: Mapping[str, Any],
-    request_sha256: str,
-) -> tuple[str, str, str, str]:
-    issued = evidence.attention_decision_request_document
-    receipt = evidence.attention_receipt_document
+) -> tuple[str, str, str, str, str, str, str, str]:
+    event = evidence.attention_checkpoint_event_document
+    head = evidence.attention_stream_head_document
     attention = evidence.attention_request
     current = evidence.current_agent
-    plan = evidence.behavior_plan
     context = evidence.paper_context
-    pre = evidence.pre_ledger_head
-    cycle_id = evidence.snapshot.cycle_id
-    output_contract = issued.get("output_contract")
-    structured_output_contract_valid = bool(
-        isinstance(output_contract, Mapping)
-        and output_contract.get("schema_id")
-        == "agent-trade-emotion.attention-decision-output-contract"
-        and output_contract.get("schema_version") == "1.1.0"
-        and output_contract.get("canonical_encoding")
-        == "RFC8259_CANONICAL_COMPACT_UTF8_SORTED_KEYS_PLUS_ONE_NEWLINE"
-        and output_contract.get("output_relative_path")
-        == "transport/attention-decision.json"
-        and output_contract.get("fixed_values")
-        == {
-            "logical_agent_id": current.logical_agent_id,
-            "agent_generation": current.generation,
-            "continuity_nonce": current.continuity_nonce,
-            "symbol": policy.instrument_id,
-            "hypothesis_or_episode_ref": cycle_id,
-            "position_and_open_order_ref": paper_policy["account_id"],
-            "data_cursor": attention.data_cursor,
-            "supersedes": attention.supersedes,
-        }
-        and isinstance(attention, AttentionRequest)
-        and output_contract.get("exact_fields") == sorted(attention.to_dict())
-        and isinstance(output_contract.get("field_constraints"), Mapping)
-        and isinstance(output_contract.get("mode_constraints"), Mapping)
-        and isinstance(output_contract.get("global_constraints"), list)
-        and "EXACT_FIELDS_IS_CANONICAL_WIRE_ORDER_FOR_THIS_OBJECT"
-        in output_contract["global_constraints"]
-        and "ALL_OBJECT_KEYS_RECURSIVELY_ASCENDING_UTF16_CODE_UNITS"
-        in output_contract["global_constraints"]
-    )
     if (
-        not isinstance(issued, Mapping)
-        or frozenset(issued) != _ATTENTION_DECISION_REQUEST_FIELDS
-        or issued.get("schema_id")
-        != "agent-trade-emotion.attention-decision-request"
-        or issued.get("schema_version") != "1.0.0"
+        not isinstance(event, Mapping)
+        or frozenset(event) != _ATTENTION_CHECKPOINT_EVENT_FIELDS
+        or event.get("schema_id") != "agent-trade-emotion.v332-attention-event"
+        or event.get("schema_version") != "1.0.0"
     ):
         raise PaperCapabilityEvaluationError(
-            "attention decision request sidecar is invalid"
+            "durable attention checkpoint event is invalid"
         )
     if (
-        not isinstance(receipt, Mapping)
-        or frozenset(receipt) != _ATTENTION_RECEIPT_FIELDS
-        or receipt.get("schema_id")
-        != "agent-trade-emotion.attention-decision-receipt"
-        or receipt.get("schema_version") != "1.0.0"
+        not isinstance(head, Mapping)
+        or frozenset(head) != _ATTENTION_STREAM_HEAD_FIELDS
+        or head.get("schema_id") != "agent-trade-emotion.v332-attention-head"
+        or head.get("schema_version") != "1.0.0"
     ):
-        raise PaperCapabilityEvaluationError("trusted attention receipt is invalid")
+        raise PaperCapabilityEvaluationError("durable attention stream head is invalid")
     if not isinstance(attention, AttentionRequest) or not isinstance(
         current, AgentRegistry
     ):
@@ -576,109 +938,92 @@ def _verify_attention_scheduling_sidecars(
         or current.generation != attention.agent_generation
         or current.continuity_nonce != attention.continuity_nonce
         or current.symbol != attention.symbol
+        or current.logical_agent_id != paper_policy["logical_agent_id"]
+        or current.generation != paper_policy["agent_generation"]
+        or current.symbol != policy.instrument_id
     ):
         raise PaperCapabilityEvaluationError(
             "attention request does not bind the current physical Agent"
         )
-
-    request_document_sha256 = hashlib.sha256(
-        canonical_bytes(evidence.request_document) + b"\n"
-    ).hexdigest()
-    plan_sha256 = canonical_digest(plan.to_dict())
-    issued_sha256 = hashlib.sha256(canonical_bytes(issued) + b"\n").hexdigest()
-    attention_document_sha256 = hashlib.sha256(
-        canonical_bytes(attention.to_dict()) + b"\n"
-    ).hexdigest()
-    receipt_sha256 = hashlib.sha256(canonical_bytes(receipt) + b"\n").hexdigest()
+    event_body = dict(event)
+    event_sha256 = event_body.pop("event_sha256", None)
+    payload = event.get("payload")
+    accepted_at = payload.get("accepted_at") if isinstance(payload, Mapping) else None
+    checkpoint_document_sha256 = canonical_digest(event)
+    head_document_sha256 = canonical_digest(head)
     if (
-        issued.get("cycle_id") != cycle_id
-        or issued.get("logical_agent_id") != current.logical_agent_id
-        or issued.get("agent_generation") != current.generation
-        or issued.get("continuity_nonce") != current.continuity_nonce
-        or issued.get("symbol") != policy.instrument_id
-        or issued.get("account_id") != paper_policy["account_id"]
-        or issued.get("expected_account_version") != pre.revision
-        or issued.get("ledger_head_record_sha256") != pre.record_sha256
-        or issued.get("paper_context_sha256")
-        != context.get("paper_context_sha256")
-        or issued.get("decision_request_sha256") != request_sha256
-        or issued.get("agent_request_document_sha256")
-        != request_document_sha256
-        or issued.get("behavior_plan_id") != plan.plan_id
-        or issued.get("behavior_plan_sha256") != plan_sha256
-        or issued.get("agent_decision_sha256") != plan.agent_decision_sha256
-        or not isinstance(issued.get("data_slice_sha256"), str)
-        or issued.get("data_cursor") != attention.data_cursor
-        or issued.get("required_supersedes") != attention.supersedes
-        or type(issued.get("attention_revision")) is not int
-        or issued.get("attention_revision", -1) < 0
-        or not structured_output_contract_valid
-        or issued.get("output_relative_path")
-        != "transport/attention-decision.json"
-        or not isinstance(issued.get("instructions"), str)
-        or not issued.get("instructions")
+        event_sha256 != canonical_digest(event_body)
+        or event.get("logical_agent_id") != attention.logical_agent_id
+        or type(event.get("revision")) is not int
+        or event.get("revision", 0) < 2
+        or event.get("event_id") != f"request:{attention.request_id}"
+        or event.get("event_type") != "ATTENTION_REQUEST_SUBMITTED"
+        or event.get("occurred_at") != accepted_at
+        or not isinstance(payload, Mapping)
+        or frozenset(payload) != {"request", "accepted_at"}
+        or payload.get("request") != attention.to_dict()
+        or not isinstance(accepted_at, str)
     ):
         raise PaperCapabilityEvaluationError(
-            "attention sidecar does not bind context, cursor, plan and current Agent"
+            "durable attention checkpoint does not bind exact Agent-owned bytes"
         )
+    projection = context.get("continuity_projection")
+    latest = (
+        projection.get("latest_attention_request")
+        if isinstance(projection, Mapping)
+        else None
+    )
+    latest_sources = latest.get("source_refs") if isinstance(latest, Mapping) else None
     if (
         attention.logical_agent_id != paper_policy["logical_agent_id"]
         or attention.agent_generation != paper_policy["agent_generation"]
         or attention.symbol != policy.instrument_id
-        or attention.hypothesis_or_episode_ref != cycle_id
+        or attention.hypothesis_or_episode_ref is None
         or attention.position_and_open_order_ref != paper_policy["account_id"]
+        or not isinstance(latest, Mapping)
+        or latest.get("status") != "EXACT_AGENT_ATTENTION_REQUEST"
+        or latest.get("active_request_id") != attention.request_id
+        or latest.get("request_status") != "PENDING"
+        or latest.get("accepted_at") != accepted_at
+        or latest.get("request_sha256") != attention.agent_owned_sha256
+        or latest.get("request") != attention.to_dict()
+        or not isinstance(latest_sources, Mapping)
+        or latest_sources.get("attention_request_sha256")
+        != attention.agent_owned_sha256
+        or head.get("logical_agent_id") != attention.logical_agent_id
+        or head.get("revision") != event.get("revision")
+        or head.get("event_sha256") != event_sha256
+        or latest_sources.get("stream_revision") != head.get("revision")
+        or latest_sources.get("stream_head_event_sha256") != event_sha256
     ):
         raise PaperCapabilityEvaluationError(
-            "attention request does not bind the exact cycle and paper account"
+            "paper context does not bind the exact durable attention checkpoint head"
         )
-    issued_at = _time(issued.get("issued_at"), field="attention_sidecar.issued_at")
-    valid_until = _time(
-        issued.get("valid_until"), field="attention_sidecar.valid_until"
-    )
-    received_at = _time(receipt.get("received_at"), field="attention_receipt.received_at")
+    followup_decision_at = evidence.hypothesis.agent_delivered_at
     if not (
-        _time(plan.sealed_at, field="behavior_plan.sealed_at")
-        <= issued_at
-        <= _time(attention.issued_at, field="attention.issued_at")
-        <= received_at
-        <= valid_until
-        and _time(attention.latest_useful_at, field="attention.latest_useful_at")
-        <= valid_until
-        and received_at
+        _time(attention.issued_at, field="attention.issued_at")
+        <= _time(accepted_at, field="attention_checkpoint.accepted_at")
+        <= _time(followup_decision_at, field="followup_decision_at")
         < _time(evidence.snapshot.outcome_due_at, field="snapshot.outcome_due_at")
     ):
         raise PaperCapabilityEvaluationError(
-            "attention sidecar or trusted receipt chronology is invalid"
+            "attention checkpoint and real follow-up decision chronology is invalid"
         )
-    expected_receipt = {
-        "schema_id": "agent-trade-emotion.attention-decision-receipt",
-        "schema_version": "1.0.0",
-        "cycle_id": cycle_id,
-        "attention_decision_request_sha256": issued_sha256,
-        "agent_request_document_sha256": request_document_sha256,
-        "behavior_plan_sha256": plan_sha256,
-        "paper_context_sha256": context["paper_context_sha256"],
-        "ledger_head_record_sha256": pre.record_sha256,
-        "data_cursor": attention.data_cursor,
-        "logical_agent_id": attention.logical_agent_id,
-        "agent_generation": attention.agent_generation,
-        "continuity_nonce": attention.continuity_nonce,
-        "symbol": attention.symbol,
-        "account_id": paper_policy["account_id"],
-        "attention_request_id": attention.request_id,
-        "attention_request_sha256": attention.agent_owned_sha256,
-        "attention_document_sha256": attention_document_sha256,
-        "received_at": receipt["received_at"],
-    }
-    if dict(receipt) != expected_receipt:
-        raise PaperCapabilityEvaluationError(
-            "trusted attention receipt does not bind exact Agent-owned bytes"
-        )
+    window_start_at, window_end_at = _attention_window(attention)
+    window_status = _followup_window_status(
+        followup_decision_at=followup_decision_at,
+        window_start_at=window_start_at,
+        window_end_at=window_end_at,
+    )
     return (
-        issued_sha256,
-        attention_document_sha256,
-        receipt_sha256,
-        str(receipt["received_at"]),
+        checkpoint_document_sha256,
+        str(event_sha256),
+        head_document_sha256,
+        str(accepted_at),
+        window_start_at,
+        window_end_at,
+        followup_decision_at,
+        window_status,
     )
 
 
@@ -917,24 +1262,29 @@ def _verify_intent_and_heads(
     _verify_intent_request(evidence, request_sha256=request_sha256)
 
 
-def _verify_attention(
+def _verify_current_goal_agent(
     evidence: PaperDecisionEvidenceInputV1,
     *,
     policy: ExperimentPolicyV1,
     paper_policy: Mapping[str, Any],
 ) -> None:
-    request = evidence.attention_request
-    if not isinstance(request, AttentionRequest) or (
-        request.logical_agent_id != paper_policy["logical_agent_id"]
-        or request.agent_generation != paper_policy["agent_generation"]
-        or request.symbol != policy.instrument_id
-        or request.hypothesis_or_episode_ref != evidence.snapshot.cycle_id
-        or request.position_and_open_order_ref != paper_policy["account_id"]
-        or _time(request.issued_at, field="attention.issued_at")
-        < _time(evidence.hypothesis.sealed_at, field="hypothesis.sealed_at")
+    current = evidence.current_agent
+    physical_task_id = evidence.execution_intent_request_document.get(
+        "physical_task_id"
+    )
+    intent = evidence.execution_intent
+    if not isinstance(current, AgentRegistry) or (
+        current.physical_task_id is None
+        or physical_task_id != current.physical_task_id
+        or current.logical_agent_id != intent.logical_agent_id
+        or current.logical_agent_id != paper_policy["logical_agent_id"]
+        or current.generation != intent.agent_generation
+        or current.generation != paper_policy["agent_generation"]
+        or current.symbol != intent.symbol
+        or current.symbol != policy.instrument_id
     ):
         raise PaperCapabilityEvaluationError(
-            "attention request does not bind the exact Agent decision and account"
+            "intent request does not bind the current long-lived Goal Agent"
         )
 
 
@@ -956,6 +1306,10 @@ def _source_bytes(
             )
         return canonical_bytes(evidence.execution_intent.to_dict())
     if source_kind == "ATTENTION_REQUEST":
+        if not isinstance(evidence, AttentionSchedulingEvidenceInputV1):
+            raise PaperCapabilityEvaluationError(
+                "trading and position evidence has no attention source"
+            )
         return canonical_bytes(evidence.attention_request.to_dict())
     raise PaperCapabilityEvaluationError("source_kind is unsupported")
 
@@ -1039,9 +1393,11 @@ def _bind_point(
         paper_policy=paper_policy,
         request_sha256=request_sha256,
     )
-    _verify_attention(evidence, policy=policy, paper_policy=paper_policy)
+    _verify_current_goal_agent(
+        evidence, policy=policy, paper_policy=paper_policy
+    )
     intent = evidence.execution_intent
-    attention = evidence.attention_request
+    current_agent = evidence.current_agent
     return BoundPaperDecisionPointV1(
         cycle_id=evidence.snapshot.cycle_id,
         snapshot_id=evidence.snapshot.snapshot_id,
@@ -1063,9 +1419,7 @@ def _bind_point(
         action=intent.action,
         account_id=intent.account_id,
         logical_agent_id=intent.logical_agent_id,
-        physical_task_id=str(
-            evidence.execution_intent_request_document["physical_task_id"]
-        ),
+        physical_task_id=str(current_agent.physical_task_id),
         agent_generation=intent.agent_generation,
         symbol=intent.symbol,
         episode_id=intent.episode_id,
@@ -1077,11 +1431,6 @@ def _bind_point(
         post_ledger_revision=evidence.post_ledger_head.revision,
         post_ledger_head_sha256=evidence.post_ledger_head.record_sha256,
         post_ledger_occurred_at=evidence.post_ledger_head.occurred_at,
-        attention_request_id=attention.request_id,
-        attention_sha256=attention.agent_owned_sha256,
-        attention_mode=attention.mode,
-        attention_issued_at=attention.issued_at,
-        attention_latest_useful_at=attention.latest_useful_at,
         lawful_actions=evidence.snapshot.lawful_actions,
         prior_intent_sha256s=prior_intents,
         cycle_completion_status=completion_status,
@@ -1117,19 +1466,32 @@ def _bind_attention_point(
     _verify_hypothesis(evidence, request_sha256=request_sha256)
     _verify_behavior_plan(evidence)
     (
-        attention_decision_request_sha256,
-        attention_document_sha256,
-        attention_receipt_sha256,
-        attention_received_at,
-    ) = _verify_attention_scheduling_sidecars(
+        checkpoint_document_sha256,
+        checkpoint_event_sha256,
+        stream_head_document_sha256,
+        checkpoint_accepted_at,
+        window_start_at,
+        window_end_at,
+        followup_decision_at,
+        followup_window_status,
+    ) = _verify_attention_checkpoint(
         evidence,
         policy=policy,
         paper_policy=paper_policy,
-        request_sha256=request_sha256,
     )
     attention = evidence.attention_request
-    issued = evidence.attention_decision_request_document
+    event = evidence.attention_checkpoint_event_document
+    head = evidence.attention_stream_head_document
     current = evidence.current_agent
+    data_evidence = evidence.paper_context.get("data_evidence")
+    if (
+        not isinstance(data_evidence, Mapping)
+        or not isinstance(data_evidence.get("slice_sha256"), str)
+        or not isinstance(data_evidence.get("data_cursor"), str)
+    ):
+        raise PaperCapabilityEvaluationError(
+            "paper context lacks exact current data evidence"
+        )
     return BoundAttentionSchedulingPointV1(
         cycle_id=evidence.snapshot.cycle_id,
         snapshot_id=evidence.snapshot.snapshot_id,
@@ -1153,22 +1515,23 @@ def _bind_attention_point(
         symbol=attention.symbol,
         pre_ledger_revision=evidence.pre_ledger_head.revision,
         pre_ledger_head_sha256=evidence.pre_ledger_head.record_sha256,
-        data_slice_sha256=str(issued["data_slice_sha256"]),
-        data_cursor=attention.data_cursor,
-        attention_decision_request_sha256=(
-            attention_decision_request_sha256
-        ),
-        attention_decision_request_issued_at=str(issued["issued_at"]),
-        attention_decision_request_valid_until=str(issued["valid_until"]),
+        data_slice_sha256=str(data_evidence["slice_sha256"]),
+        data_cursor=str(data_evidence["data_cursor"]),
         attention_request_id=attention.request_id,
         attention_sha256=attention.agent_owned_sha256,
-        attention_document_sha256=attention_document_sha256,
         attention_mode=attention.mode,
         attention_issued_at=attention.issued_at,
-        attention_earliest_at=attention.earliest,
-        attention_latest_useful_at=attention.latest_useful_at,
-        attention_receipt_sha256=attention_receipt_sha256,
-        attention_received_at=attention_received_at,
+        attention_checkpoint_document_sha256=checkpoint_document_sha256,
+        attention_checkpoint_event_sha256=checkpoint_event_sha256,
+        attention_checkpoint_revision=int(event["revision"]),
+        attention_checkpoint_accepted_at=checkpoint_accepted_at,
+        attention_stream_head_document_sha256=stream_head_document_sha256,
+        attention_stream_head_event_sha256=str(head["event_sha256"]),
+        attention_stream_head_revision=int(head["revision"]),
+        self_selected_window_start_at=window_start_at,
+        self_selected_window_end_at=window_end_at,
+        followup_decision_at=followup_decision_at,
+        followup_window_status=followup_window_status,
         source_sha256s={
             kind: hashlib.sha256(_source_bytes(evidence, kind)).hexdigest()
             for kind in ATTENTION_SCHEDULING_EVIDENCE_SOURCE_KINDS

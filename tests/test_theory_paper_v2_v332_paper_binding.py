@@ -9,12 +9,8 @@ import unittest
 from trade_system.theory_paper_v2.application.market_cycle.agent_session import (
     AgentSessionService,
 )
-from trade_system.theory_paper_v2.application.market_cycle.attention import (
-    AttentionService,
-)
 from trade_system.theory_paper_v2.domain.market_cycle.attention import (
     AgentRegistry,
-    AttentionRequest,
 )
 from trade_system.theory_paper_v2.domain.market_cycle.paper import (
     CarryAccrualV1,
@@ -109,7 +105,6 @@ class V332PaperDecisionAuthorityBindingTests(unittest.TestCase):
 
         attention_repository = FileAttentionRepository(root / "attention")
         self.sessions = AgentSessionService(attention_repository)
-        self.attention = AttentionService(attention_repository)
         self.sessions.register(
             AgentRegistry(
                 logical_agent_id="btc-trader",
@@ -121,28 +116,8 @@ class V332PaperDecisionAuthorityBindingTests(unittest.TestCase):
                 registered_at="2026-08-11T00:00:00+00:00",
             )
         )
-        self.attention.submit_request(
-            AttentionRequest(
-                request_id="btc-attention-001",
-                logical_agent_id="btc-trader",
-                agent_generation=1,
-                continuity_nonce="btc-trader-generation-1",
-                symbol="BTC-USDT-SWAP",
-                mode="WAKE_AFTER",
-                issued_at="2026-08-11T00:00:04+00:00",
-                continue_until=None,
-                earliest_wake_at="2026-08-11T00:10:00+00:00",
-                latest_useful_at="2026-08-11T01:00:00+00:00",
-                reason_summary="Re-check the sealed BTC decision.",
-                requested_focus="Decision path and bounded paper risk.",
-                hypothesis_or_episode_ref=self.cycle_id,
-                position_and_open_order_ref="paper-btc-account",
-                data_cursor="btc-data-cursor-001",
-            )
-        )
         self.authority = SealedCyclePaperDecisionAuthority(
             sessions=self.sessions,
-            attention=self.attention,
             cycle_repository=self.cycles,
             agent_cycle_bindings={"btc-trader": (self.cycle_id,)},
         )
@@ -179,7 +154,6 @@ class V332PaperDecisionAuthorityBindingTests(unittest.TestCase):
     def test_command_cannot_borrow_a_matching_digest_from_another_cycle(self) -> None:
         multi_cycle_authority = SealedCyclePaperDecisionAuthority(
             sessions=self.sessions,
-            attention=self.attention,
             cycle_repository=self.cycles,
             agent_cycle_bindings={
                 "btc-trader": (self.cycle_id, "another-cycle"),
@@ -200,7 +174,6 @@ class V332PaperDecisionAuthorityBindingTests(unittest.TestCase):
         )
         unbound = SealedCyclePaperDecisionAuthority(
             sessions=self.sessions,
-            attention=self.attention,
             cycle_repository=self.cycles,
             agent_cycle_bindings={"btc-trader": ("another-cycle",)},
         )

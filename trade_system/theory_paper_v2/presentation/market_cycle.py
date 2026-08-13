@@ -19,7 +19,6 @@ from ..domain.market_cycle.evidence import (
 )
 from ..domain.market_cycle.experiment import ExperimentPolicyV1
 from ..domain.market_cycle.theory import (
-    CURRENT_THEORY_IDENTITY,
     V332_THEORY_IDENTITY,
     V332_THEORY_REVISION,
 )
@@ -29,12 +28,10 @@ from ..infrastructure.market_data.okx_profiles import (
 )
 from ..application.market_cycle.service import (
     CONTROLLER_CYCLE_WORKER_IDS,
-    CONTROLLER_DECISION_DEADLINE_EXPIRED,
 )
 from ..infrastructure.market_cycle.clock import SystemUTCMonotonicClock
 from ..infrastructure.market_cycle.runtime import (
     DEFAULT_RUNTIME_ROOT,
-    DEFAULT_THEORY_PACKAGE,
     build_market_cycle_runtime,
     initialize_v332_run,
 )
@@ -44,6 +41,11 @@ from ..infrastructure.market_cycle.operational_evaluation_store import (
 
 _DEFAULT_V332_THEORY_PACKAGE = (
     Path(__file__).resolve().parents[3] / "theory" / "versions" / "v3.3.2"
+)
+_V332_CONTROLLER_WORKER_IDS = tuple(
+    worker_id
+    for worker_id in CONTROLLER_CYCLE_WORKER_IDS
+    if worker_id not in {"decision-v1", "review-v1"}
 )
 
 
@@ -68,9 +70,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--theory-version",
-        choices=("3.3.1", "3.3.2"),
-        default="3.3.1",
-        help="select the exact supported frozen theory identity",
+        choices=("3.3.2",),
+        default="3.3.2",
+        help="the current command surface is bound to frozen V3.3.2",
     )
     parser.add_argument(
         "--allow-public-collection",
@@ -85,8 +87,8 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help=(
-            "frozen V3.3.1 package directory; optional only when running from "
-            f"a checkout containing {DEFAULT_THEORY_PACKAGE}"
+            "frozen V3.3.2 package directory; optional when running from a "
+            "checkout containing the bundled V3.3.2 package"
         ),
     )
     commands = parser.add_subparsers(dest="command", required=True)
@@ -168,58 +170,10 @@ def _parser() -> argparse.ArgumentParser:
         help="non-authoritative format hint; readable UTF-8 body admission is content-based",
     )
 
-    deliver_worker_result = commands.add_parser(
-        "deliver-worker-result",
-        help=(
-            "V3.3.2 only: validate the controller-materialized result.json "
-            "before creating its immutable decision or review delivery"
-        ),
-    )
-    deliver_worker_result.add_argument("cycle_id")
-    deliver_worker_result.add_argument(
-        "worker_id", choices=("decision-v1", "review-v1")
-    )
-    deliver_worker_result.add_argument(
-        "--media-type",
-        default="text/markdown",
-        help="media type for the admitted verbatim Worker body",
-    )
-
     commands.add_parser(
         "controller-status",
-        help="read the durable earliest-event and dispatch state without advancing",
+        help="read internal Worker deadline and dispatch state without advancing",
     )
-
-    schedule = commands.add_parser(
-        "controller-schedule-event",
-        help="persist one bounded controller event; performs no external wake itself",
-    )
-    schedule.add_argument("event_id")
-    schedule.add_argument(
-        "event_type",
-        choices=(
-            "NEXT_SLOT",
-            "OUTCOME_DUE",
-            "WORKER_HARD_STOP",
-            "REVIEW_DEADLINE",
-        ),
-    )
-    schedule.add_argument("due_at")
-    schedule.add_argument("--cycle-id")
-
-    wake_ack = commands.add_parser(
-        "controller-ack-wake",
-        help="record an external scheduler acknowledgement for one durable event",
-    )
-    wake_ack.add_argument("event_id")
-    wake_ack.add_argument("scheduler_ref")
-    wake_ack.add_argument("scheduled_for")
-
-    resolve = commands.add_parser(
-        "controller-resolve-event",
-        help="resolve one event only after its idempotent controller action completed",
-    )
-    resolve.add_argument("event_id")
 
     prepare = commands.add_parser(
         "controller-prepare-worker",
@@ -227,9 +181,8 @@ def _parser() -> argparse.ArgumentParser:
     )
     prepare.add_argument("cycle_id")
     prepare.add_argument(
-        "worker_id", choices=CONTROLLER_CYCLE_WORKER_IDS
+        "worker_id", choices=_V332_CONTROLLER_WORKER_IDS
     )
-    prepare.add_argument("--next-slot-at")
 
     spawn = commands.add_parser(
         "controller-mark-worker-spawn-requested",
@@ -237,7 +190,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     spawn.add_argument("cycle_id")
     spawn.add_argument(
-        "worker_id", choices=CONTROLLER_CYCLE_WORKER_IDS
+        "worker_id", choices=_V332_CONTROLLER_WORKER_IDS
     )
     spawn.add_argument("dispatch_id")
 
@@ -247,7 +200,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     spawn_ack.add_argument("cycle_id")
     spawn_ack.add_argument(
-        "worker_id", choices=CONTROLLER_CYCLE_WORKER_IDS
+        "worker_id", choices=_V332_CONTROLLER_WORKER_IDS
     )
     spawn_ack.add_argument("dispatch_id")
     spawn_ack.add_argument("execution_ref")
@@ -258,7 +211,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     complete.add_argument("cycle_id")
     complete.add_argument(
-        "worker_id", choices=CONTROLLER_CYCLE_WORKER_IDS
+        "worker_id", choices=_V332_CONTROLLER_WORKER_IDS
     )
     complete.add_argument("dispatch_id")
     complete.add_argument("output_sha256")
@@ -269,7 +222,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     recover.add_argument("cycle_id")
     recover.add_argument(
-        "worker_id", choices=CONTROLLER_CYCLE_WORKER_IDS
+        "worker_id", choices=_V332_CONTROLLER_WORKER_IDS
     )
 
     expire_worker = commands.add_parser(
@@ -278,30 +231,19 @@ def _parser() -> argparse.ArgumentParser:
     )
     expire_worker.add_argument("cycle_id")
     expire_worker.add_argument(
-        "worker_id", choices=CONTROLLER_CYCLE_WORKER_IDS
+        "worker_id", choices=_V332_CONTROLLER_WORKER_IDS
     )
 
-    expire = commands.add_parser(
-        "controller-expire-decision",
-        help="close an overdue INPUT_SEALED decision with the fixed typed reason",
-    )
-    expire.add_argument("cycle_id")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    expected_identity = (
-        V332_THEORY_IDENTITY
-        if args.theory_version == "3.3.2"
-        else CURRENT_THEORY_IDENTITY
-    )
+    expected_identity = V332_THEORY_IDENTITY
     theory_package = args.theory_package
-    if theory_package is None and expected_identity == V332_THEORY_IDENTITY:
+    if theory_package is None:
         theory_package = _DEFAULT_V332_THEORY_PACKAGE
     if args.command == "initialize-run":
-        if expected_identity != V332_THEORY_IDENTITY:
-            raise ValueError("initialize-run is available only for V3.3.2")
         if args.allow_public_collection:
             raise ValueError("initialize-run does not collect public data")
         policy_path = args.policy_file
@@ -333,16 +275,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     if args.command == "create":
         requested_at = SystemUTCMonotonicClock()()
-        instrument = args.instrument or (
-            HYPE_OKX_INSTRUMENT_ID
-            if expected_identity == V332_THEORY_IDENTITY
-            else "BTC-USDT-SWAP"
-        )
-        data_profile = args.data_profile or (
-            HYPE_OKX_DATA_PROFILE.market_data_profile
-            if expected_identity == V332_THEORY_IDENTITY
-            else "BASELINE_PRICE"
-        )
+        instrument = args.instrument or HYPE_OKX_INSTRUMENT_ID
+        data_profile = args.data_profile or HYPE_OKX_DATA_PROFILE.market_data_profile
         contract_identity = (
             args.contract_identity or runtime.run_manifest.market_contract_identity
         )
@@ -379,8 +313,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         _write(runtime.service.status(args.cycle_id).to_dict())
         return 0
     if args.command == "evaluate-operational":
-        if expected_identity != V332_THEORY_IDENTITY:
-            raise ValueError("operational evaluation is available only for V3.3.2")
         package = FileOperationalEvaluationStore(runtime).evaluate_and_seal(
             cycle_id=args.cycle_id,
             evaluation_id=(
@@ -423,44 +355,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         _write({"cycle_id": args.cycle_id, "delivery_status": status})
         return 0
-    if args.command == "deliver-worker-result":
-        _write(
-            runtime.service.deliver_worker_result(
-                args.cycle_id,
-                args.worker_id,
-                media_type=args.media_type,
-            )
-        )
-        return 0
     if args.command == "controller-status":
         _write(runtime.service.controller_status())
-        return 0
-    if args.command == "controller-schedule-event":
-        _write(
-            runtime.service.controller_schedule_event(
-                args.event_id,
-                args.event_type,
-                args.due_at,
-                cycle_id=args.cycle_id,
-            )
-        )
-        return 0
-    if args.command == "controller-ack-wake":
-        _write(
-            runtime.service.controller_acknowledge_wake(
-                args.event_id, args.scheduler_ref, args.scheduled_for
-            )
-        )
-        return 0
-    if args.command == "controller-resolve-event":
-        _write(runtime.service.controller_resolve_event(args.event_id))
         return 0
     if args.command == "controller-prepare-worker":
         _write(
             runtime.service.controller_prepare_worker(
                 args.cycle_id,
                 args.worker_id,
-                next_slot_at=args.next_slot_at,
             )
         )
         return 0
@@ -503,19 +405,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             runtime.service.controller_expire_worker(
                 args.cycle_id, args.worker_id
             )
-        )
-        return 0
-    if args.command == "controller-expire-decision":
-        result = runtime.service.controller_expire_agent_decision(
-            args.cycle_id, CONTROLLER_DECISION_DEADLINE_EXPIRED
-        )
-        _write(
-            {
-                "changed": result.changed,
-                "pending_reason": result.pending_reason,
-                "pending_ref": result.pending_ref,
-                "state": result.state.to_dict(),
-            }
         )
         return 0
     raise AssertionError("unreachable command")

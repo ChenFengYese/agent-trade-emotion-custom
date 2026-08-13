@@ -1,4 +1,9 @@
-"""Rebuildable workbench projection over data, attention, and paper owners."""
+"""Rebuildable workbench projection over data, Goal-checkpoint, and paper owners.
+
+The checkpoint projection exposes only the Agent registry and its latest
+Agent-authored next-check request.  There is no approval, wake receipt,
+dispatch, or wake-packet projection.
+"""
 
 from __future__ import annotations
 
@@ -67,9 +72,9 @@ class WorkbenchProjectionService:
             raise WorkbenchProjectionError("WORKBENCH_CYCLE_ID_DUPLICATE")
         if cycle_ids and self._cycle_repository is None:
             raise WorkbenchProjectionError("WORKBENCH_CYCLE_REPOSITORY_REQUIRED")
-        attention_service = AttentionService(self._attention_repository)
-        attention_projections = tuple(
-            attention_service.status(logical_agent_id)
+        checkpoint_service = AttentionService(self._attention_repository)
+        checkpoint_projections = tuple(
+            checkpoint_service.status(logical_agent_id)
             for logical_agent_id in logical_agent_ids
         )
         paper_records = tuple(
@@ -184,7 +189,9 @@ class WorkbenchProjectionService:
                     )
         return WorkbenchSnapshotV1(
             data_coverage=tuple(project_data_coverage(item) for item in data_slices),
-            agent_states=tuple(project_agent_state(item) for item in attention_projections),
+            agent_states=tuple(
+                project_agent_state(item) for item in checkpoint_projections
+            ),
             paper_accounts=tuple(
                 project_paper_account(account, valuation, cost_effect)
                 for account, valuation, cost_effect in zip(

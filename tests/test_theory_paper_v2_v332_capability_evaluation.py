@@ -9,6 +9,7 @@ from trade_system.theory_paper_v2.application.market_cycle.capability_evaluation
     bind_utf8_decision_span,
     build_blind_capability_task,
     build_pre_outcome_capability_assessment,
+    sealed_decision_author_reference,
 )
 from trade_system.theory_paper_v2.domain.contracts.canonical import (
     canonical_bytes,
@@ -190,6 +191,7 @@ def _span(excerpt: str) -> Utf8DecisionSpanV1:
 
 def _task(capability_id: str):  # noqa: ANN202
     snapshot, snapshot_ref = _snapshot_and_ref()
+    hypothesis = _hypothesis(snapshot, snapshot_ref)
     task = build_blind_capability_task(
         task_id=f"{_CYCLE_ID}.{capability_id.lower()}",
         capability_id=capability_id,
@@ -197,12 +199,12 @@ def _task(capability_id: str):  # noqa: ANN202
         snapshot=snapshot,
         snapshot_ref=snapshot_ref,
         request_document=_REQUEST,
-        subject_agent_id="trader-hype-001",
+        subject_agent_id=sealed_decision_author_reference(hypothesis),
         assessor_id="assessor-independent-001",
-        created_at="2026-08-13T12:00:03+00:00",
+        created_at="2026-08-13T12:00:11+00:00",
         assessment_due_at="2026-08-13T12:59:00+00:00",
     )
-    return task, snapshot, snapshot_ref, _hypothesis(snapshot, snapshot_ref)
+    return task, snapshot, snapshot_ref, hypothesis
 
 
 class V332CapabilityEvaluationTests(unittest.TestCase):
@@ -251,6 +253,10 @@ class V332CapabilityEvaluationTests(unittest.TestCase):
             document["decision_sha256"], hypothesis.agent_decision_sha256
         )
         self.assertEqual(
+            document["subject_agent_id"],
+            f"sealed-decision-author:{hypothesis.agent_delivery_sha256}",
+        )
+        self.assertEqual(
             document["assessment_vector"],
             {
                 "operational": "PRE_OUTCOME_BINDINGS_VERIFIED",
@@ -262,6 +268,10 @@ class V332CapabilityEvaluationTests(unittest.TestCase):
         )
         self.assertNotIn("score", document)
         self.assertNotIn("total_score", document)
+        self.assertIn(
+            "SUBJECT_REFERENCE_IS_SEALED_DELIVERY_NOT_PHYSICAL_GOAL_IDENTITY",
+            document["limitations"],
+        )
         self.assertNotIn("outcome", inspect.signature(
             build_pre_outcome_capability_assessment
         ).parameters)
@@ -377,6 +387,20 @@ class V332CapabilityEvaluationTests(unittest.TestCase):
                         {"cycle_id": _CYCLE_ID, "bounded": False}
                     ),
                 },
+                snapshot=snapshot,
+                snapshot_ref=snapshot_ref,
+                hypothesis=hypothesis,
+                assessed_at="2026-08-13T12:00:12+00:00",
+                findings=findings,
+            )
+        with self.assertRaisesRegex(
+            CapabilityEvaluationContractError, "sealed decision author"
+        ):
+            build_pre_outcome_capability_assessment(
+                assessment_id=f"{task.task_id}.author-tamper",
+                task=replace(task, subject_agent_id="sealed-decision-author:" + "0" * 64),
+                policy=_policy("HYPOTHESIS_GENERATION"),
+                request_document=_REQUEST,
                 snapshot=snapshot,
                 snapshot_ref=snapshot_ref,
                 hypothesis=hypothesis,

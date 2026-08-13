@@ -25,6 +25,8 @@ from ...domain.market_cycle.paper import (
     PaperLedgerRecordV1,
     PaperMarketSliceV1,
     PaperPositionV1,
+    StaticNoTransitionComparatorV1,
+    StaticNoTransitionEpisodeLinkV1,
 )
 
 
@@ -188,6 +190,54 @@ def _project_event(
     )
 
 
+def _root_static_comparator(
+    records: Sequence[PaperLedgerRecordV1], *, episode_id: str
+) -> StaticNoTransitionComparatorV1 | None:
+    roots: list[StaticNoTransitionComparatorV1] = []
+    for record in records:
+        if record.event_type != "STATIC_NO_TRANSITION_PREREGISTERED":
+            continue
+        value = record.payload.get("comparator")
+        if not isinstance(value, Mapping):
+            raise PaperTradingError("PAPER_STATIC_COMPARATOR_EVENT_INVALID")
+        comparator = StaticNoTransitionComparatorV1.from_dict(value)
+        root_intent = PaperExecutionIntentV1.from_dict(
+            comparator.execution_intent
+        )
+        if root_intent.episode_id == episode_id:
+            roots.append(comparator)
+    if len(roots) > 1:
+        raise PaperTradingError("PAPER_STATIC_COMPARATOR_EPISODE_DUPLICATE")
+    return roots[0] if roots else None
+
+
+def _episode_linkage_for_intent(
+    records: Sequence[PaperLedgerRecordV1],
+    *,
+    execution_intent: PaperExecutionIntentV1,
+) -> StaticNoTransitionEpisodeLinkV1 | None:
+    root = _root_static_comparator(
+        records, episode_id=execution_intent.episode_id
+    )
+    if root is None:
+        return None
+    prior_continuations = sum(
+        1
+        for record in records
+        if record.event_type in {"INTENT_RECORDED", "COMMAND_ACCEPTED"}
+        and isinstance(record.payload.get("static_comparator_linkage"), Mapping)
+        and record.payload["static_comparator_linkage"].get(
+            "root_comparator_id"
+        )
+        == root.comparator_id
+    )
+    return StaticNoTransitionEpisodeLinkV1.create(
+        root_comparator=root,
+        current_intent=execution_intent,
+        continuation_index=prior_continuations + 1,
+    )
+
+
 def replay_paper_account(
     records: Sequence[PaperLedgerRecordV1],
 ) -> PaperAccountVersionV1:
@@ -229,6 +279,13 @@ def replay_paper_account(
     orders: dict[str, OrderTruthV1] = {}
     applied_commands: list[str] = []
     recorded_intent_ids: set[str] = set()
+    accepted_execution_intents: dict[str, PaperExecutionIntentV1] = {}
+    accepted_bracket_episode_counts: dict[str, int] = {}
+    static_comparator_episodes: set[str] = set()
+    static_comparators_by_episode: dict[
+        str, StaticNoTransitionComparatorV1
+    ] = {}
+    static_continuation_counts: dict[str, int] = {}
     last_fact_at = records[0].occurred_at
     last_market_observed_at: str | None = None
     last_market_available_at: str | None = None
@@ -236,7 +293,38 @@ def replay_paper_account(
     sourced_carry_economic_keys: set[tuple[str, str, str, str]] = set()
     sourced_funding_by_effective: dict[str, CarryAccrualV1] = {}
 
-    for record in records[1:]:
+    def verify_static_episode_linkage(
+        payload: Mapping[str, Any], intent: PaperExecutionIntentV1
+    ) -> None:
+        root = static_comparators_by_episode.get(intent.episode_id)
+        linkage_value = payload.get("static_comparator_linkage")
+        if root is None:
+            if linkage_value is not None:
+                raise PaperTradingError(
+                    "PAPER_STATIC_COMPARATOR_LINKAGE_WITHOUT_ROOT"
+                )
+            return
+        if not isinstance(linkage_value, Mapping):
+            raise PaperTradingError("PAPER_STATIC_COMPARATOR_LINKAGE_MISSING")
+        try:
+            linkage = StaticNoTransitionEpisodeLinkV1.from_dict(
+                linkage_value
+            )
+        except PaperContractError as exc:
+            raise PaperTradingError(
+                "PAPER_STATIC_COMPARATOR_LINKAGE_INVALID"
+            ) from exc
+        expected_index = static_continuation_counts.get(root.comparator_id, 0) + 1
+        if not linkage.verifies(
+            root_comparator=root,
+            current_intent=intent,
+            continuation_index=expected_index,
+        ):
+            raise PaperTradingError("PAPER_STATIC_COMPARATOR_LINKAGE_INVALID")
+        static_continuation_counts[root.comparator_id] = expected_index
+
+    for record_index, record in enumerate(records[1:], start=1):
+        previous_record = records[record_index - 1]
         if record.account_id != account_id:
             raise PaperTradingError("PAPER_RECORD_ACCOUNT_MISMATCH")
         if _dt(record.occurred_at) < _dt(last_fact_at):
@@ -264,6 +352,7 @@ def replay_paper_account(
                 or execution_intent.intent_id in recorded_intent_ids
             ):
                 raise PaperTradingError("PAPER_EXECUTION_INTENT_EVENT_INVALID")
+            verify_static_episode_linkage(payload, execution_intent)
             generation = execution_intent.agent_generation
             if generation < owner_agent_generation:
                 raise PaperTradingError("PAPER_AGENT_GENERATION_REGRESSION")
@@ -325,9 +414,53 @@ def replay_paper_account(
                     raise PaperTradingError(
                         "PAPER_EXECUTION_INTENT_COMMAND_MISMATCH"
                     )
+                verify_static_episode_linkage(payload, execution_intent)
                 if execution_intent.intent_id in recorded_intent_ids:
                     raise PaperTradingError("PAPER_EXECUTION_INTENT_ID_DUPLICATE")
                 recorded_intent_ids.add(execution_intent.intent_id)
+                accepted_execution_intents[execution_intent.intent_id] = (
+                    execution_intent
+                )
+                if execution_intent.bracket is not None:
+                    episode_id = execution_intent.episode_id
+                    accepted_bracket_episode_counts[episode_id] = (
+                        accepted_bracket_episode_counts.get(episode_id, 0) + 1
+                    )
+        if record.event_type == "STATIC_NO_TRANSITION_PREREGISTERED":
+            value = payload.get("comparator")
+            if not isinstance(value, Mapping):
+                raise PaperTradingError("PAPER_STATIC_COMPARATOR_EVENT_INVALID")
+            try:
+                comparator = StaticNoTransitionComparatorV1.from_dict(value)
+                intent = PaperExecutionIntentV1.from_dict(
+                    comparator.execution_intent
+                )
+            except PaperContractError as exc:
+                raise PaperTradingError(
+                    "PAPER_STATIC_COMPARATOR_EVENT_INVALID"
+                ) from exc
+            accepted_intent = accepted_execution_intents.get(intent.intent_id)
+            if (
+                previous_record.event_type != "COMMAND_ACCEPTED"
+                or not isinstance(
+                    previous_record.payload.get("execution_intent"), Mapping
+                )
+                or canonical_digest(
+                    previous_record.payload["execution_intent"]
+                )
+                != intent.intent_sha256
+                or accepted_intent != intent
+                or comparator.account_pre_version != previous_record.revision - 1
+                or comparator.account_pre_head_record_sha256
+                != previous_record.previous_record_sha256
+                or comparator.preregistered_at != previous_record.occurred_at
+                or record.occurred_at != previous_record.occurred_at
+                or accepted_bracket_episode_counts.get(intent.episode_id) != 1
+                or intent.episode_id in static_comparator_episodes
+            ):
+                raise PaperTradingError("PAPER_STATIC_COMPARATOR_EVENT_INVALID")
+            static_comparator_episodes.add(intent.episode_id)
+            static_comparators_by_episode[intent.episode_id] = comparator
         if record.event_type == "MARKET_OBSERVED":
             market_payload = payload.get("market")
             if market_payload is not None:
@@ -859,6 +992,14 @@ class PaperTradingService:
             raise PaperTradingError("PAPER_INTENT_TIME_REGRESSION")
         if execution_intent.symbol != state.permitted_symbol:
             raise PaperTradingError("PAPER_ACCOUNT_SYMBOL_MISMATCH")
+        intent_payload: dict[str, Any] = {
+            "execution_intent": execution_intent.to_dict()
+        }
+        linkage = _episode_linkage_for_intent(
+            records, execution_intent=execution_intent
+        )
+        if linkage is not None:
+            intent_payload["static_comparator_linkage"] = linkage.to_dict()
         self._ledger.append_many(
             account_id=execution_intent.account_id,
             expected_revision=state.version,
@@ -869,9 +1010,7 @@ class PaperTradingService:
                     ),
                     "event_type": "INTENT_RECORDED",
                     "occurred_at": received_at,
-                    "payload": {
-                        "execution_intent": execution_intent.to_dict()
-                    },
+                    "payload": intent_payload,
                 },
             ),
         )
@@ -903,13 +1042,24 @@ class PaperTradingService:
             None,
         )
         if prior is not None:
-            expected_payload = {
+            expected_payload: dict[str, Any] = {
                 "command": command.to_dict(),
                 "commands": tuple(item.to_dict() for item in bracket.commands),
                 "execution_intent": execution_intent.to_dict(),
                 "accepted_at": accepted_at,
             }
-            if prior.payload != expected_payload or prior.occurred_at != accepted_at:
+            if (
+                any(
+                    prior.payload.get(key) != value
+                    for key, value in expected_payload.items()
+                )
+                or set(prior.payload)
+                not in (
+                    set(expected_payload),
+                    {*expected_payload, "static_comparator_linkage"},
+                )
+                or prior.occurred_at != accepted_at
+            ):
                 raise PaperTradingError("PAPER_EXECUTION_INTENT_ID_CONFLICT")
             return state
         if any(
@@ -968,12 +1118,17 @@ class PaperTradingService:
         if planned_stop_loss > Decimal(execution_intent.risk_budget["maximum_loss"]):
             raise PaperTradingError("PAPER_INTENT_PLANNED_STOP_LOSS_EXCEEDED")
 
+        linkage = _episode_linkage_for_intent(
+            records, execution_intent=execution_intent
+        )
         accepted_payload: dict[str, Any] = {
             "command": command.to_dict(),
             "commands": tuple(item.to_dict() for item in bracket.commands),
             "execution_intent": execution_intent.to_dict(),
             "accepted_at": accepted_at,
         }
+        if linkage is not None:
+            accepted_payload["static_comparator_linkage"] = linkage.to_dict()
         events: list[Mapping[str, Any]] = [
             {
                 "event_id": _event_id("command-accepted", accepted_payload),
@@ -982,6 +1137,41 @@ class PaperTradingService:
                 "payload": accepted_payload,
             }
         ]
+        prior_bracket_in_episode = any(
+            record.event_type == "COMMAND_ACCEPTED"
+            and isinstance(record.payload.get("execution_intent"), Mapping)
+            and record.payload["execution_intent"].get("episode_id")
+            == execution_intent.episode_id
+            and isinstance(
+                record.payload["execution_intent"].get("bracket"), Mapping
+            )
+            for record in records
+        )
+        current_position = _position_by_symbol(state.positions, command.symbol)
+        if (
+            not prior_bracket_in_episode
+            and Decimal(current_position.quantity) == 0
+        ):
+            comparator = StaticNoTransitionComparatorV1.create(
+                execution_intent=execution_intent,
+                preregistered_at=accepted_at,
+                account_pre_version=state.version,
+                account_pre_head_record_sha256=records[-1].record_sha256,
+                instrument_spec=state.instrument_spec,
+                cost_model=model,
+            )
+            comparator_payload = {"comparator": comparator.to_dict()}
+            events.append(
+                {
+                    "event_id": _event_id(
+                        "static-no-transition-preregistered",
+                        comparator_payload,
+                    ),
+                    "event_type": "STATIC_NO_TRANSITION_PREREGISTERED",
+                    "occurred_at": accepted_at,
+                    "payload": comparator_payload,
+                }
+            )
         for index, item in enumerate(bracket.commands):
             order = OrderTruthV1(
                 order_id=item.command_id,
@@ -1127,6 +1317,11 @@ class PaperTradingService:
         if execution_intent is not None:
             accepted_payload["execution_intent"] = execution_intent.to_dict()
             accepted_payload["accepted_at"] = accepted_at
+            linkage = _episode_linkage_for_intent(
+                records, execution_intent=execution_intent
+            )
+            if linkage is not None:
+                accepted_payload["static_comparator_linkage"] = linkage.to_dict()
         accepted = {
             "event_id": _event_id("command-accepted", accepted_payload),
             "event_type": "COMMAND_ACCEPTED",

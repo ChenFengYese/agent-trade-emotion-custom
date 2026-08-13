@@ -241,6 +241,13 @@ def _build_operational_evaluation_facts_from_verified_cycle(
         raise OperationalEvaluationContractError("policy and cycle theory revisions differ")
 
     endpoint_measure = _endpoint_measure(snapshot, outcome)
+    path_status = outcome.path_observations.get("status")
+    if path_status == "ORDERED":
+        path_dimension = "ORDERED_CLOSED_15M_PATH_AVAILABLE_NOT_SCORED"
+    elif path_status == "PARTIAL":
+        path_dimension = "CENSORED_PARTIAL_ORDERED_FUTURE_PATH"
+    else:
+        path_dimension = "CENSORED_NO_ORDERED_FUTURE_PATH"
     dimension_statuses = {
         "market_state": "AGENT_REVIEW_AVAILABLE_NOT_SCORED",
         "direction": (
@@ -248,7 +255,7 @@ def _build_operational_evaluation_facts_from_verified_cycle(
             if outcome.terminal_status == "OBSERVED"
             else "NOT_EVALUATED_OUTCOME_MISSING"
         ),
-        "path": "CENSORED_NO_ORDERED_FUTURE_PATH",
+        "path": path_dimension,
         "level": "CENSORED_NO_PATH_OR_PREREGISTERED_ZONE",
         "timing": "NOT_EVALUATED_NO_PREREGISTERED_EVENT_WINDOW",
         "mechanism": "NOT_EVALUATED_AGENT_REVIEW_ONLY",
@@ -289,7 +296,11 @@ def _build_operational_evaluation_facts_from_verified_cycle(
         dimension_statuses=dimension_statuses,
         limitations=(
             "ENDPOINT_CHANGE_IS_NOT_PREDICTION_ACCURACY",
-            "NO_ORDERED_FUTURE_PATH_OR_MAE_MFE",
+            (
+                "ORDERED_15M_PATH_HAS_UNRESOLVED_INTRABAR_ORDER"
+                if path_status == "ORDERED"
+                else "NO_COMPLETE_ORDERED_FUTURE_PATH_OR_MAE_MFE"
+            ),
             "NO_PREREGISTERED_ACTION_OR_POSITION_COMPARATOR",
             "PAPER_EXECUTION_IS_NOT_ACTUAL_EXECUTION",
             "NO_PROFITABILITY_OR_GENERALIZATION_CLAIM",

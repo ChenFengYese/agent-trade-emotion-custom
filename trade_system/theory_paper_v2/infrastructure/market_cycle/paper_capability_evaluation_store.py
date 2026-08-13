@@ -10,7 +10,6 @@ import stat
 from typing import Any, Callable, Mapping, Sequence, TypeVar
 
 from ...application.market_cycle.agent_session import AgentSessionService
-from ...application.market_cycle.attention import AttentionService
 from ...application.market_cycle.paper_capability_evaluation import (
     AttentionSchedulingEvidenceInputV1,
     PaperCapabilityEvidenceInputV1,
@@ -19,6 +18,7 @@ from ...application.market_cycle.paper_capability_evaluation import (
     build_pre_outcome_paper_capability_task,
 )
 from ...domain.contracts.canonical import canonical_bytes, canonical_digest, loads_json_strict
+from ...domain.market_cycle.attention import AttentionRequest
 from ...domain.market_cycle.contracts import (
     ArtifactRef,
     BehaviorPlan,
@@ -34,7 +34,6 @@ from ...domain.market_cycle.paper_capability_evaluation import (
     PreOutcomePaperCapabilityTaskV1,
 )
 from ...v32_durable_json import write_once_json
-from .attention_decision_mailbox import LocalAttentionDecisionMailbox
 from .attention_repository import FileAttentionRepository
 from .capability_assessor_mailbox import (
     CapabilityAssessorMailboxError,
@@ -73,15 +72,10 @@ class FilePaperCapabilityEvaluationStore:
         self._repository = runtime.repository
         self._clock = trusted
         self._ledger = FilePaperLedger(runtime.runtime_root / "paper")
-        attention_repository = FileAttentionRepository(runtime.runtime_root / "attention")
-        self._sessions = AgentSessionService(attention_repository)
-        attention = AttentionService(attention_repository)
-        self._attention_mailbox = LocalAttentionDecisionMailbox(
-            runtime.repository.root,
-            cycle_repository=runtime.repository,
-            attention=attention,
-            clock=trusted,
+        self._attention_repository = FileAttentionRepository(
+            runtime.runtime_root / "attention"
         )
+        self._sessions = AgentSessionService(self._attention_repository)
         self._intent_mailbox = LocalPaperExecutionIntentMailbox(
             runtime.repository.root, clock=trusted
         )
@@ -140,26 +134,6 @@ class FilePaperCapabilityEvaluationStore:
                 "PAPER_CAPABILITY_SNAPSHOT_REF_INVALID"
             )
         return values[0]
-
-    def _worker_ref(self, cycle_id: str) -> str:
-        try:
-            worker = self._runtime.controller_state.recover_worker(
-                cycle_id, "decision-v1"
-            )
-        except Exception as exc:
-            raise PaperCapabilityEvaluationStoreError(
-                "PAPER_CAPABILITY_CONTROLLER_WORKER_UNAVAILABLE"
-            ) from exc
-        if (
-            not isinstance(worker, Mapping)
-            or worker.get("status") != "COMPLETED"
-            or not isinstance(worker.get("spawn_execution_ref"), str)
-            or not worker["spawn_execution_ref"]
-        ):
-            raise PaperCapabilityEvaluationStoreError(
-                "PAPER_CAPABILITY_CONTROLLER_WORKER_NOT_COMPLETED"
-            )
-        return str(worker["spawn_execution_ref"])
 
     def _assessor_worker(
         self, cycle_id: str, *, required_status: str
@@ -253,7 +227,6 @@ class FilePaperCapabilityEvaluationStore:
             )
         try:
             received_intent = self._intent_mailbox.receive(cycle_id)
-            received_attention = self._attention_mailbox.receive(cycle_id)
         except ValueError as exc:
             raise PaperCapabilityEvaluationStoreError(
                 "PAPER_CAPABILITY_AGENT_SIDECAR_INVALID"
@@ -264,7 +237,6 @@ class FilePaperCapabilityEvaluationStore:
             code="PAPER_CAPABILITY_INTENT_REQUEST_INVALID",
         )
         physical_task_id = intent_request.get("physical_task_id")
-        worker_ref = self._worker_ref(cycle_id)
         try:
             registry = self._sessions.current(intent.logical_agent_id)
         except ValueError as exc:
@@ -272,8 +244,7 @@ class FilePaperCapabilityEvaluationStore:
                 "PAPER_CAPABILITY_AGENT_REGISTRY_MISSING"
             ) from exc
         if (
-            physical_task_id != worker_ref
-            or registry.physical_task_id != worker_ref
+            physical_task_id != registry.physical_task_id
             or registry.logical_agent_id != intent.logical_agent_id
             or registry.generation != intent.agent_generation
             or registry.symbol != intent.symbol
@@ -310,7 +281,7 @@ class FilePaperCapabilityEvaluationStore:
             execution_intent=intent,
             pre_ledger_head=pre,
             post_ledger_head=post,
-            attention_request=received_attention.request,
+            current_agent=registry,
             cycle_stage=state.stage,
         )
 
@@ -350,33 +321,48 @@ class FilePaperCapabilityEvaluationStore:
                 "PAPER_CAPABILITY_CONTEXT_MISSING"
             )
         try:
-            received_attention = self._attention_mailbox.receive(cycle_id)
-        except ValueError as exc:
-            raise PaperCapabilityEvaluationStoreError(
-                "PAPER_CAPABILITY_ATTENTION_SIDECAR_INVALID"
-            ) from exc
-        attention_request_document, _ = self._read_document(
-            self._attention_mailbox.decision_request_path(cycle_id),
-            code="PAPER_CAPABILITY_ATTENTION_REQUEST_INVALID",
-        )
-        attention_receipt_document, _ = self._read_document(
-            self._attention_mailbox.receipt_path(cycle_id),
-            code="PAPER_CAPABILITY_ATTENTION_RECEIPT_INVALID",
-        )
-        worker_ref = self._worker_ref(cycle_id)
-        request = received_attention.request
-        try:
+            continuity = context["continuity_projection"]
+            latest = continuity["latest_attention_request"]
+            if latest.get("status") != "EXACT_AGENT_ATTENTION_REQUEST":
+                raise ValueError("attention checkpoint unavailable")
+            request = AttentionRequest.from_dict(latest["request"])
+            sources = latest["source_refs"]
+            head_revision = sources["stream_revision"]
+            head_event_sha256 = sources["stream_head_event_sha256"]
+            if type(head_revision) is not int or head_revision < 2:
+                raise ValueError("attention checkpoint revision invalid")
+            events = self._attention_repository.replay(request.logical_agent_id)
+            event = events[head_revision - 1]
+            event_document = event.to_dict()
+            if (
+                event.event_sha256 != head_event_sha256
+                or event.event_type != "ATTENTION_REQUEST_SUBMITTED"
+                or event.payload.get("request") != request.to_dict()
+                or event.payload.get("accepted_at") != latest.get("accepted_at")
+                or latest.get("active_request_id") != request.request_id
+                or latest.get("request_status") != "PENDING"
+                or latest.get("request_sha256") != request.agent_owned_sha256
+            ):
+                raise ValueError("attention checkpoint head mismatch")
+            head_document = {
+                "schema_id": "agent-trade-emotion.v332-attention-head",
+                "schema_version": "1.0.0",
+                "logical_agent_id": request.logical_agent_id,
+                "revision": head_revision,
+                "event_sha256": head_event_sha256,
+            }
             registry = self._sessions.current(request.logical_agent_id)
-        except ValueError as exc:
+        except (IndexError, KeyError, RuntimeError, TypeError, ValueError) as exc:
             raise PaperCapabilityEvaluationStoreError(
-                "PAPER_CAPABILITY_AGENT_REGISTRY_MISSING"
+                "PAPER_CAPABILITY_ATTENTION_CHECKPOINT_INVALID"
             ) from exc
         if (
-            registry.physical_task_id != worker_ref
-            or registry.logical_agent_id != request.logical_agent_id
+            registry.logical_agent_id != request.logical_agent_id
             or registry.generation != request.agent_generation
             or registry.continuity_nonce != request.continuity_nonce
             or registry.symbol != request.symbol
+            or registry.physical_task_id is None
+            or registry.status not in {"ACTIVE", "IDLE"}
         ):
             raise PaperCapabilityEvaluationStoreError(
                 "PAPER_CAPABILITY_PHYSICAL_TASK_BINDING_MISMATCH"
@@ -402,9 +388,9 @@ class FilePaperCapabilityEvaluationStore:
             hypothesis=hypothesis,
             behavior_plan=behavior_plan,
             pre_ledger_head=pre,
-            attention_decision_request_document=attention_request_document,
             attention_request=request,
-            attention_receipt_document=attention_receipt_document,
+            attention_checkpoint_event_document=event_document,
+            attention_stream_head_document=head_document,
             current_agent=registry,
         )
 
@@ -492,6 +478,24 @@ class FilePaperCapabilityEvaluationStore:
             for index, cycle in enumerate(cycles)
         )
 
+    @staticmethod
+    def _subject_agent_id(
+        facts: Sequence[PaperCapabilityEvidenceInputV1],
+    ) -> str:
+        physical_ids = {
+            fact.current_agent.physical_task_id for fact in facts
+        }
+        if len(physical_ids) != 1:
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_LONG_GOAL_AGENT_IDENTITY_MISMATCH"
+            )
+        subject = next(iter(physical_ids))
+        if not isinstance(subject, str) or not subject:
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_LONG_GOAL_AGENT_IDENTITY_MISSING"
+            )
+        return subject
+
     def prepare_assessor(
         self,
         *,
@@ -509,7 +513,7 @@ class FilePaperCapabilityEvaluationStore:
             for cycle in sorted(set(cycles)):
                 stack.enter_context(self._repository.locked(cycle))
             facts = self._facts(cycles, capability_id=capability_id, policy=policy)
-            subject = self._worker_ref(cycles[0])
+            subject = self._subject_agent_id(facts)
             issued_at = self._clock()
             if not isinstance(issued_at, str):
                 raise PaperCapabilityEvaluationStoreError(
@@ -617,7 +621,7 @@ class FilePaperCapabilityEvaluationStore:
             for cycle in sorted(set(cycles)):
                 stack.enter_context(self._repository.locked(cycle))
             facts = self._facts(cycles, capability_id=capability_id, policy=policy)
-            subject = self._worker_ref(cycles[0])
+            subject = self._subject_agent_id(facts)
             assessor = self._assessor_worker(
                 anchor, required_status="DISPATCHED"
             )

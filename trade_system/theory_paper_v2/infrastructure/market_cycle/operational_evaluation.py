@@ -204,6 +204,10 @@ def _replay_outcome(
                 price_field="MARK_PRICE",
                 due_at=plan.outcome_due_at,
                 tolerance_seconds=plan.outcome_tolerance_seconds,
+                # V3.3.2 always preregisters the forward path at the sealed
+                # Agent decision time.  The stored Outcome cannot opt out of
+                # replay merely by deleting or downgrading its path schema.
+                path_start_at=plan.agent_delivered_at,
             )
         )
     except (OSError, TypeError, ValueError, _ReplaySideEffectForbidden) as exc:
@@ -226,7 +230,7 @@ def _verify_observed_outcome_semantics(
 
     endpoint = outcome.endpoint_observation
     _require(isinstance(endpoint, Mapping), "observed Outcome endpoint is unavailable")
-    _require(len(outcome.raw_refs) == 1, "observed Outcome must bind one raw capture")
+    _require(outcome.raw_refs, "observed Outcome must bind raw capture evidence")
     expected = {
         "terminal_status": "OBSERVED",
         "value": endpoint.get("value"),
@@ -236,6 +240,14 @@ def _verify_observed_outcome_semantics(
         "observed_at": outcome.observed_at,
         "raw_ref": outcome.raw_refs[0].to_dict(),
         "source_health": outcome.path_observations.get("source_health"),
+        "path_observations": {
+            key: value
+            for key, value in outcome.path_observations.items()
+            if key != "source_health"
+        },
+        "additional_raw_refs": [
+            reference.to_dict() for reference in outcome.raw_refs[1:]
+        ],
     }
     actual = {
         "terminal_status": replayed.terminal_status,
@@ -246,6 +258,12 @@ def _verify_observed_outcome_semantics(
         "observed_at": replayed.observed_at,
         "raw_ref": replayed.raw_ref,
         "source_health": list(replayed.source_health),
+        "path_observations": (
+            {}
+            if replayed.path_observations is None
+            else dict(replayed.path_observations)
+        ),
+        "additional_raw_refs": list(replayed.additional_raw_refs),
     }
     _require(
         canonical_bytes(actual) == canonical_bytes(expected),
@@ -267,9 +285,47 @@ def _verify_typed_missing_outcome_semantics(
     )
     if not outcome.raw_refs:
         return
-    _require(len(outcome.raw_refs) == 1, "typed-missing Outcome raw set is invalid")
     replayed = _replay_outcome(
         runtime, request=request, plan=plan, outcome=outcome
+    )
+    source_health = outcome.path_observations.get("source_health")
+    _require(
+        isinstance(source_health, (list, tuple)),
+        "typed-missing Outcome source health is invalid",
+    )
+    mark_raw_ref: Mapping[str, Any] | None = None
+    path_raw_refs: list[Mapping[str, Any]] = []
+    for item in source_health:
+        _require(
+            isinstance(item, Mapping),
+            "typed-missing Outcome source health is invalid",
+        )
+        raw_ref = item.get("raw_ref")
+        if raw_ref is None:
+            continue
+        _require(
+            isinstance(raw_ref, Mapping),
+            "typed-missing Outcome source health raw ref is invalid",
+        )
+        if item.get("component_id") == "OUTCOME_MARK_PRICE":
+            _require(
+                mark_raw_ref is None,
+                "typed-missing Outcome mark raw set is ambiguous",
+            )
+            mark_raw_ref = raw_ref
+        elif item.get("component_id") == "OUTCOME_CLOSED_CANDLES_15M":
+            path_raw_refs.append(raw_ref)
+    expected_refs = ([] if mark_raw_ref is None else [mark_raw_ref]) + path_raw_refs
+    deduplicated_refs: list[Mapping[str, Any]] = []
+    digests: set[object] = set()
+    for reference in expected_refs:
+        if reference.get("sha256") not in digests:
+            deduplicated_refs.append(reference)
+            digests.add(reference.get("sha256"))
+    _require(
+        canonical_bytes([reference.to_dict() for reference in outcome.raw_refs])
+        == canonical_bytes(deduplicated_refs),
+        "typed-missing Outcome raw set is invalid",
     )
     expected = {
         "terminal_status": "MISSING",
@@ -279,8 +335,14 @@ def _verify_typed_missing_outcome_semantics(
         "available_at": None,
         "observed_at": outcome.observed_at,
         "missing_reason": outcome.typed_missing,
-        "raw_ref": outcome.raw_refs[0].to_dict(),
-        "source_health": outcome.path_observations.get("source_health"),
+        "raw_ref": None if mark_raw_ref is None else dict(mark_raw_ref),
+        "source_health": source_health,
+        "path_observations": {
+            key: value
+            for key, value in outcome.path_observations.items()
+            if key != "source_health"
+        },
+        "additional_raw_refs": [dict(reference) for reference in path_raw_refs],
     }
     actual = {
         "terminal_status": getattr(replayed, "terminal_status", None),
@@ -292,6 +354,14 @@ def _verify_typed_missing_outcome_semantics(
         "missing_reason": getattr(replayed, "missing_reason", None),
         "raw_ref": getattr(replayed, "raw_ref", None),
         "source_health": list(getattr(replayed, "source_health", ())),
+        "path_observations": (
+            {}
+            if getattr(replayed, "path_observations", None) is None
+            else dict(replayed.path_observations)
+        ),
+        "additional_raw_refs": list(
+            getattr(replayed, "additional_raw_refs", ())
+        ),
     }
     _require(
         canonical_bytes(actual) == canonical_bytes(expected),

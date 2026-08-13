@@ -3,8 +3,10 @@ from __future__ import annotations
 from pathlib import Path
 from datetime import datetime, timedelta
 import hashlib
+import os
 import tempfile
 import unittest
+from unittest import mock
 
 from tests.test_theory_paper_v2_v332_hype_data import _json, _seal, _seal_core
 from trade_system.theory_paper_v2.application.market_cycle.agent_session import (
@@ -57,6 +59,7 @@ from trade_system.theory_paper_v2.infrastructure.market_cycle.runtime import (
     RUN_MANIFEST_SCHEMA_VERSION,
     V332_RUNTIME_CONTRACT_IDENTITY,
     FrozenRunManifest,
+    V332GoalRegistryGate,
     build_market_cycle_runtime,
     current_implementation_identity,
     initialize_run_identity_seal,
@@ -103,6 +106,8 @@ _V332_THEORY_FILES = (
     "08_SANDISK_USDT_TEACHING_CASE.md",
     "09_STATE_TRANSITION_AND_EVALUATION.md",
 )
+_GOAL_THREAD_ID = "019ff5a3-529a-77d2-a3e4-595710406637"
+_GOAL_PHYSICAL_ID = f"codex-thread:{_GOAL_THREAD_ID}"
 
 
 class _FixedRuntimeClock:
@@ -132,60 +137,23 @@ class _TypedMissingOutcome:
         )
 
 
-def _dispatch_worker(runtime: object, cycle_id: str, worker_id: str) -> None:
-    """Use the production controller materializer for a scripted Agent fixture."""
-
-    prepared = runtime.service.controller_prepare_worker(
-        cycle_id, worker_id
-    )
-    dispatch_id = prepared["dispatch_id"]
-    runtime.service.controller_mark_worker_spawn_requested(
-        cycle_id, worker_id, dispatch_id
-    )
-    runtime.service.controller_acknowledge_worker_spawn(
-        cycle_id,
-        worker_id,
-        dispatch_id,
-        f"scripted-agent:v332-offline-{worker_id}",
-    )
-
-
-def _deliver_and_complete_worker(
+def _deliver_goal_result(
     runtime: object,
     cycle_id: str,
     worker_id: str,
     body: bytes,
 ) -> None:
-    _dispatch_worker(runtime, cycle_id, worker_id)
-    task_path = runtime.runtime_root / "agents" / f"{cycle_id}--{worker_id}" / "task.json"
-    task = loads_json_strict(task_path.read_bytes())
-    result = {
-        "schema_id": "agent_trade_emotion_v331_worker_result",
-        "schema_version": "1.0.0",
-        "run_id": runtime.run_manifest.run_id,
-        "cycle_id": cycle_id,
-        "worker_id": worker_id,
-        "status": "COMPLETED",
-        "started_at": task["timing"]["created_at"],
-        "completed_at": task["timing"]["created_at"],
-        "elapsed_seconds": 0,
-        "input_refs": [
-            {field: item[field] for field in ("role", "path", "sha256")}
-            for item in task["input_refs"]
-        ],
-        "body_markdown": body.decode("utf-8"),
-    }
-    (task_path.parent / "result.json").write_bytes(
-        canonical_bytes(result) + b"\n"
-    )
-    if worker_id == "review-v1":
-        result = runtime.service.deliver_agent_review(cycle_id, body)
-        output_name = "agent-review-delivery.json"
-        text_field = "review_text"
-    else:
-        result = runtime.service.deliver_agent_decision(cycle_id, body)
-        output_name = "agent-delivery.json"
-        text_field = "decision_text"
+    with mock.patch.dict(
+        os.environ, {"CODEX_THREAD_ID": _GOAL_THREAD_ID}, clear=False
+    ):
+        if worker_id == "review-v1":
+            result = runtime.service.deliver_agent_review(cycle_id, body)
+            output_name = "agent-review-delivery.json"
+            text_field = "review_text"
+        else:
+            result = runtime.service.deliver_agent_decision(cycle_id, body)
+            output_name = "agent-delivery.json"
+            text_field = "decision_text"
     if result != "CREATED":
         raise AssertionError(f"unexpected Agent delivery result: {result}")
     delivery_path = (
@@ -197,24 +165,17 @@ def _deliver_and_complete_worker(
     )
     delivery = loads_json_strict(delivery_path.read_bytes())
     if body.decode("utf-8") != delivery[text_field]:
-        raise AssertionError("admitted Worker body changed during delivery")
-    dispatch = runtime.service.controller_recover_worker(cycle_id, worker_id)
-    runtime.service.controller_complete_worker(
-        cycle_id,
-        worker_id,
-        dispatch["dispatch_id"],
-        hashlib.sha256(delivery_path.read_bytes()).hexdigest(),
-    )
+        raise AssertionError("admitted Goal body changed during delivery")
 
 
 def _deliver_and_complete_decision(runtime: object, cycle_id: str) -> None:
-    _deliver_and_complete_worker(
+    _deliver_goal_result(
         runtime, cycle_id, "decision-v1", _DECISION_BYTES
     )
 
 
 def _deliver_and_complete_review(runtime: object, cycle_id: str) -> None:
-    _deliver_and_complete_worker(
+    _deliver_goal_result(
         runtime, cycle_id, "review-v1", _REVIEW_BYTES
     )
 
@@ -284,6 +245,25 @@ def _build_offline_runtime(runtime_root: Path) -> tuple[object, FileRawCaptureSt
         theory_package=_V332_PACKAGE,
         expected_theory_identity=V332_THEORY_IDENTITY,
         clock=clock,
+    )
+    goal_repository = FileAttentionRepository(runtime_root / "attention")
+    AgentSessionService(goal_repository).register(
+        AgentRegistry(
+            logical_agent_id="offline-hype-paper-goal",
+            symbol="HYPE-USDT-SWAP",
+            generation=1,
+            continuity_nonce="offline-hype-paper-goal-g1",
+            physical_task_id=_GOAL_PHYSICAL_ID,
+            status="ACTIVE",
+            registered_at=clock.current,
+        )
+    )
+    runtime.service._goal_registry_gate = V332GoalRegistryGate(
+        runtime_root,
+        paper_account_policy={
+            "logical_agent_id": "offline-hype-paper-goal",
+            "agent_generation": 1,
+        },
     )
     return runtime, raw_store, clock
 
@@ -477,7 +457,6 @@ class V332OfflineEndToEndTests(unittest.TestCase):
             )
             decision_authority = SealedCyclePaperDecisionAuthority(
                 sessions=sessions,
-                attention=attention,
                 cycle_repository=runtime.repository,
                 agent_cycle_bindings={"HYPE_TRADER": (cycle_id,)},
             )

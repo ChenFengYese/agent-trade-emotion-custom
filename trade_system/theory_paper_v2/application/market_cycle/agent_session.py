@@ -1,16 +1,8 @@
-"""Logical trading-Agent registration and generation recovery use cases."""
+"""Persistent logical trading-Goal registration and generation recovery."""
 
 from __future__ import annotations
 
-from datetime import datetime
-from typing import Any, Mapping
-
-from ...domain.market_cycle.attention import (
-    AgentRegistry,
-    AttentionRequest,
-    WakePacket,
-    WakeReceipt,
-)
+from ...domain.market_cycle.attention import AgentRegistry
 from .attention import (
     AttentionApplicationError,
     AttentionProjection,
@@ -113,65 +105,6 @@ class AgentSessionService:
             payload={"registry": recovered.to_dict()},
         )
         return recovered
-
-    def build_wake_packet(
-        self,
-        logical_agent_id: str,
-        request_id: str,
-        *,
-        actual_wake_at: str,
-        last_agent_decision_ref: str | None,
-        last_agent_review_ref: str | None,
-        market_delta: Mapping[str, Any],
-        paper_state: Mapping[str, Any],
-        absence_events: tuple[Mapping[str, Any], ...] = (),
-        shared_context: Mapping[str, Any],
-        unknowns: tuple[str, ...] = (),
-        packet_id: str | None = None,
-    ) -> WakePacket:
-        """Build from durable request/receipt bytes; callers cannot patch them."""
-
-        state = self.status(logical_agent_id)
-        registry = state.registry
-        if registry is None:
-            raise AttentionApplicationError("ATTENTION_AGENT_NOT_REGISTERED")
-        request: AttentionRequest = state.request(request_id)
-        receipt: WakeReceipt = state.receipt(request_id)
-        if receipt.decision not in {"APPROVED", "DEFERRED"}:
-            raise AttentionApplicationError("ATTENTION_REQUEST_NOT_ADMITTED")
-        scheduled_value = receipt.scheduled_wake_at
-        assert scheduled_value is not None
-        try:
-            actual = datetime.fromisoformat(actual_wake_at.replace("Z", "+00:00"))
-            scheduled = datetime.fromisoformat(
-                scheduled_value.replace("Z", "+00:00")
-            )
-        except (AttributeError, ValueError) as exc:
-            raise AttentionApplicationError("ATTENTION_WAKE_TIME_INVALID") from exc
-        if (
-            actual.tzinfo is None
-            or actual.utcoffset() is None
-            or scheduled.tzinfo is None
-            or scheduled.utcoffset() is None
-        ):
-            raise AttentionApplicationError("ATTENTION_WAKE_TIME_INVALID")
-        return WakePacket(
-            packet_id=packet_id
-            or f"wake-packet:{request_id}:generation:{registry.generation}",
-            request=request,
-            receipt=receipt,
-            registry=registry,
-            last_agent_decision_ref=last_agent_decision_ref,
-            last_agent_review_ref=last_agent_review_ref,
-            market_delta=market_delta,
-            paper_state=paper_state,
-            absence_events=absence_events,
-            shared_context=shared_context,
-            actual_wake_at=actual_wake_at,
-            runtime_delay_seconds=int((actual - scheduled).total_seconds()),
-            unknowns=unknowns,
-        )
-
 
 AgentLifecycleService = AgentSessionService
 

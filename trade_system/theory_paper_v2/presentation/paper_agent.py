@@ -1,4 +1,4 @@
-"""Thin replay-only CLI for one Agent-owned V3.3.2 paper action."""
+"""Thin replay-only CLI for one persistent-Goal V3.3.2 paper action."""
 
 from __future__ import annotations
 
@@ -12,6 +12,10 @@ from ..domain.market_cycle.theory import V332_THEORY_IDENTITY
 from ..infrastructure.market_cycle.paper_runtime import (
     V332AgentPaperActionPort,
     V332HypePaperRuntime,
+)
+from ..infrastructure.market_cycle.goal_identity import (
+    CodexGoalIdentityError,
+    current_codex_goal_identity,
 )
 from ..infrastructure.market_cycle.runtime import build_market_cycle_runtime
 
@@ -32,7 +36,7 @@ def _parser() -> argparse.ArgumentParser:
         prog="v332-paper-agent",
         allow_abbrev=False,
         description=(
-            "Commit one already-authored Agent paper action through the "
+            "Prepare or commit one Agent-owned paper action through the "
             "frozen V3.3.2 replay-only runtime."
         ),
     )
@@ -49,6 +53,23 @@ def _parser() -> argparse.ArgumentParser:
         help="exact frozen V3.3.2 theory package",
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser(
+        "setup",
+        allow_abbrev=False,
+        help="open the policy-frozen account for the current Codex Goal",
+    )
+    prepare = commands.add_parser(
+        "prepare",
+        allow_abbrev=False,
+        help="issue the Goal-bound intent request for one decision cycle",
+    )
+    prepare.add_argument("decision_cycle_id")
+    process = commands.add_parser(
+        "process",
+        allow_abbrev=False,
+        help="apply one admitted market cycle to the local-paper ledger",
+    )
+    process.add_argument("cycle_id")
     commit = commands.add_parser(
         "commit",
         allow_abbrev=False,
@@ -58,13 +79,10 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def commit_paper_action(
-    *,
-    runtime_root: Path,
-    theory_package: Path,
-    decision_cycle_id: str,
-) -> Mapping[str, Any]:
-    """Commit one sealed Agent action through the sole local-paper port."""
+def _paper_runtime(
+    *, runtime_root: Path, theory_package: Path
+) -> V332HypePaperRuntime:
+    """Compose the policy-bound local-paper runtime without external access."""
 
     runtime = build_market_cycle_runtime(
         runtime_root=runtime_root,
@@ -79,12 +97,98 @@ def commit_paper_action(
     setup_cycle_id = paper_account.get("setup_cycle_id")
     if not isinstance(setup_cycle_id, str) or not setup_cycle_id:
         raise ValueError("V332_PAPER_AGENT_SETUP_CYCLE_REQUIRED")
-
-    paper_runtime = V332HypePaperRuntime(
-        runtime,
-        setup_cycle_id=setup_cycle_id,
+    return V332HypePaperRuntime(
+        runtime, setup_cycle_id=setup_cycle_id
     )
-    result = V332AgentPaperActionPort(paper_runtime).commit_paper_action(
+
+
+def _action_port(
+    *, runtime_root: Path, theory_package: Path
+) -> V332AgentPaperActionPort:
+    """Compose the sole direct local-paper transaction port."""
+
+    paper = _paper_runtime(
+        runtime_root=runtime_root,
+        theory_package=theory_package,
+    )
+    current_goal_id = _current_codex_goal_identity()
+    if paper._registered_goal_identity() != current_goal_id:
+        raise ValueError("V332_PAPER_AGENT_CALLER_GOAL_MISMATCH")
+    return V332AgentPaperActionPort(paper)
+
+
+def _current_codex_goal_identity() -> str:
+    """Derive identity only from the Codex host's current task environment."""
+
+    try:
+        return current_codex_goal_identity()
+    except CodexGoalIdentityError as exc:
+        raise ValueError(
+            "V332_PAPER_AGENT_CODEX_THREAD_ID_REQUIRED"
+        ) from exc
+
+
+def setup_paper_account(
+    *,
+    runtime_root: Path,
+    theory_package: Path,
+) -> Mapping[str, Any]:
+    """Open the frozen account for this Goal with no caller identity controls."""
+
+    paper = _paper_runtime(
+        runtime_root=runtime_root,
+        theory_package=theory_package,
+    )
+    current_goal_id = _current_codex_goal_identity()
+    account = paper.setup()
+    physical_goal_id = paper._registered_goal_identity()
+    if physical_goal_id != current_goal_id:
+        raise ValueError("V332_PAPER_AGENT_CALLER_GOAL_MISMATCH")
+    status = paper.status()
+    return {
+        "schema_id": "agent-trade-emotion.v332-paper-agent-setup",
+        "schema_version": "1.0.0",
+        "status": "SETUP",
+        "run_id": paper._runtime.run_manifest.run_id,
+        "physical_goal_id": physical_goal_id,
+        "logical_agent_id": paper.logical_agent_id,
+        "agent_generation": paper.agent_generation,
+        "account_id": account.account_id,
+        "account_version": account.version,
+        "ledger_head_record_sha256": status["ledger_head_record_sha256"],
+        "external_orders_supported": False,
+    }
+
+
+def prepare_paper_action(
+    *,
+    runtime_root: Path,
+    theory_package: Path,
+    decision_cycle_id: str,
+) -> Mapping[str, Any]:
+    """Issue one sealed intent request to the registered persistent Goal."""
+
+    result = _action_port(
+        runtime_root=runtime_root,
+        theory_package=theory_package,
+    ).prepare_paper_action(decision_cycle_id=decision_cycle_id)
+    if not isinstance(result, Mapping):
+        raise TypeError("V332_PAPER_AGENT_RESULT_INVALID")
+    return result
+
+
+def commit_paper_action(
+    *,
+    runtime_root: Path,
+    theory_package: Path,
+    decision_cycle_id: str,
+) -> Mapping[str, Any]:
+    """Commit one sealed Agent action through the sole local-paper port."""
+
+    result = _action_port(
+        runtime_root=runtime_root,
+        theory_package=theory_package,
+    ).commit_paper_action(
         decision_cycle_id=decision_cycle_id
     )
     if not isinstance(result, Mapping):
@@ -92,13 +196,41 @@ def commit_paper_action(
     return result
 
 
+def process_market_cycle(
+    *,
+    runtime_root: Path,
+    theory_package: Path,
+    cycle_id: str,
+) -> Mapping[str, Any]:
+    """Process one admitted market cycle with no caller fill controls."""
+
+    result = _action_port(
+        runtime_root=runtime_root,
+        theory_package=theory_package,
+    ).process_market_cycle(cycle_id=cycle_id)
+    if not isinstance(result, Mapping):
+        raise TypeError("V332_PAPER_AGENT_RESULT_INVALID")
+    return result
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = _parser().parse_args(argv)
-    result = commit_paper_action(
-        runtime_root=arguments.runtime_root,
-        theory_package=arguments.theory_package,
-        decision_cycle_id=arguments.decision_cycle_id,
-    )
+    common = {
+        "runtime_root": arguments.runtime_root,
+        "theory_package": arguments.theory_package,
+    }
+    if arguments.command == "setup":
+        result = setup_paper_account(**common)
+    elif arguments.command == "prepare":
+        result = prepare_paper_action(
+            **common, decision_cycle_id=arguments.decision_cycle_id
+        )
+    elif arguments.command == "process":
+        result = process_market_cycle(**common, cycle_id=arguments.cycle_id)
+    else:
+        result = commit_paper_action(
+            **common, decision_cycle_id=arguments.decision_cycle_id
+        )
     _write(result)
     return 0
 

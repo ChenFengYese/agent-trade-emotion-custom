@@ -14,6 +14,7 @@ from tests.test_theory_paper_v2_v332_experiment_runtime import (
     _policy as _experiment_policy,
 )
 from tests.test_theory_paper_v2_v332_offline_e2e import (
+    _GOAL_PHYSICAL_ID,
     _TypedMissingOutcome,
     _FixedRuntimeClock,
     _deliver_and_complete_decision,
@@ -44,6 +45,12 @@ from trade_system.theory_paper_v2.domain.market_cycle.theory import (
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.operational_evaluation import (
     evaluate_completed_cycle_operationally,
+)
+from trade_system.theory_paper_v2.infrastructure.market_cycle.codex_mailbox import (
+    MarketCycleAgentMailboxError,
+)
+from trade_system.theory_paper_v2.infrastructure.market_cycle.okx_outcome import (
+    OkxMarkOutcome,
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.operational_evaluation_store import (
     FileOperationalEvaluationStore,
@@ -174,6 +181,47 @@ class V332OperationalEvaluationTests(unittest.TestCase):
         runtime.service.run_next(cycle_id)
         runtime.service.run_next(cycle_id)
         _deliver_and_complete_decision(runtime, cycle_id)
+        decision_delivery = loads_json_strict(
+            (
+                root
+                / "cycles"
+                / cycle_id
+                / "transport"
+                / "agent-delivery.json"
+            ).read_bytes()
+        )
+        self.assertEqual(
+            decision_delivery["physical_goal_id"], _GOAL_PHYSICAL_ID
+        )
+        self.assertEqual(decision_delivery["schema_version"], "1.1.0")
+        with mock.patch.dict(
+            "os.environ",
+            {"CODEX_THREAD_ID": _GOAL_PHYSICAL_ID.removeprefix("codex-thread:")},
+            clear=False,
+        ):
+            self.assertEqual(
+                runtime.service.deliver_agent_decision(
+                    cycle_id,
+                    decision_delivery["decision_text"].encode("utf-8"),
+                ),
+                "EXISTING_IDENTICAL",
+            )
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "CODEX_THREAD_ID": (
+                    "119ff5a3-529a-77d2-a3e4-595710406637"
+                )
+            },
+            clear=False,
+        ), self.assertRaisesRegex(
+            MarketCycleAgentMailboxError,
+            "MARKET_CYCLE_AGENT_DELIVERY_GOAL_CONFLICT",
+        ):
+            runtime.service.deliver_agent_decision(
+                cycle_id,
+                decision_delivery["decision_text"].encode("utf-8"),
+            )
         runtime.service.run_next(cycle_id)
         runtime.service.run_next(cycle_id)
         plan = BehaviorPlan.from_dict(
@@ -204,6 +252,19 @@ class V332OperationalEvaluationTests(unittest.TestCase):
         runtime.service.run_next(cycle_id)
         runtime.service.run_next(cycle_id)
         _deliver_and_complete_review(runtime, cycle_id)
+        review_delivery = loads_json_strict(
+            (
+                root
+                / "cycles"
+                / cycle_id
+                / "transport"
+                / "agent-review-delivery.json"
+            ).read_bytes()
+        )
+        self.assertEqual(
+            review_delivery["physical_goal_id"], _GOAL_PHYSICAL_ID
+        )
+        self.assertEqual(review_delivery["schema_version"], "1.1.0")
         runtime.service.run_next(cycle_id)
         runtime.service.run_next(cycle_id)
         self.assertEqual(runtime.service.status(cycle_id).stage, "COMPLETE")
@@ -252,6 +313,29 @@ class V332OperationalEvaluationTests(unittest.TestCase):
         self.assertIn(
             "PREDICTION_NOT_SCORED", evaluated.dimension_statuses["direction"]
         )
+
+    def test_operational_replay_always_binds_agent_delivery_as_path_start(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime, cycle_id = self._completed_fixture(
+                Path(temporary) / "run", outcome_mode="OBSERVED"
+            )
+            plan = BehaviorPlan.from_dict(
+                runtime.repository.load_artifact(cycle_id, "BehaviorPlan")
+            )
+            requests: list[object] = []
+            original_observe = OkxMarkOutcome.observe
+
+            def recording_observe(adapter: object, request: object):  # noqa: ANN202
+                requests.append(request)
+                return original_observe(adapter, request)  # type: ignore[arg-type]
+
+            with mock.patch.object(
+                OkxMarkOutcome, "observe", new=recording_observe
+            ):
+                self._evaluate(runtime, cycle_id)
+
+        self.assertEqual(1, len(requests))
+        self.assertEqual(plan.agent_delivered_at, requests[0].path_start_at)
 
     def test_decision_time_raw_cannot_support_a_forged_observed_endpoint(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

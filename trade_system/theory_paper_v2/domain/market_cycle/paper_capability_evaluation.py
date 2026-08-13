@@ -20,7 +20,7 @@ from ..contracts.canonical import canonical_digest
 PAPER_CAPABILITY_SCHEMA_ID = (
     "agent-trade-emotion.v332-pre-outcome-paper-capability-assessment"
 )
-PAPER_CAPABILITY_SCHEMA_VERSION = "1.0.0"
+PAPER_CAPABILITY_SCHEMA_VERSION = "1.2.0"
 PAPER_CAPABILITY_IDS = frozenset(
     {"TRADING_DECISION", "POSITION_MANAGEMENT", "ATTENTION_SCHEDULING"}
 )
@@ -51,7 +51,6 @@ PAPER_CAPABILITY_CRITERIA: Mapping[str, tuple[str, ...]] = MappingProxyType(
 PAPER_EVIDENCE_SOURCE_KINDS = (
     "DECISION_TEXT",
     "EXECUTION_INTENT",
-    "ATTENTION_REQUEST",
 )
 ATTENTION_SCHEDULING_EVIDENCE_SOURCE_KINDS = (
     "DECISION_TEXT",
@@ -156,7 +155,10 @@ class PaperEvidenceSpanV1:
 
     def __post_init__(self) -> None:
         _identifier(self.cycle_id, field="cycle_id")
-        if self.source_kind not in PAPER_EVIDENCE_SOURCE_KINDS:
+        if self.source_kind not in frozenset(
+            PAPER_EVIDENCE_SOURCE_KINDS
+            + ATTENTION_SCHEDULING_EVIDENCE_SOURCE_KINDS
+        ):
             raise PaperCapabilityEvaluationError("source_kind is unsupported")
         _sha256(self.source_sha256, field="source_sha256")
         _sha256(self.selected_utf8_sha256, field="selected_utf8_sha256")
@@ -292,11 +294,6 @@ class BoundPaperDecisionPointV1:
     post_ledger_revision: int
     post_ledger_head_sha256: str
     post_ledger_occurred_at: str
-    attention_request_id: str
-    attention_sha256: str
-    attention_mode: str
-    attention_issued_at: str
-    attention_latest_useful_at: str
     lawful_actions: tuple[str, ...]
     prior_intent_sha256s: tuple[str, ...]
     cycle_completion_status: str
@@ -321,8 +318,6 @@ class BoundPaperDecisionPointV1:
             "episode_id",
             "transition_id",
             "role",
-            "attention_request_id",
-            "attention_mode",
         ):
             _identifier(getattr(self, field), field=field)
         if self.tranche_id is not None:
@@ -338,7 +333,6 @@ class BoundPaperDecisionPointV1:
             "paper_context_sha256",
             "pre_ledger_head_sha256",
             "post_ledger_head_sha256",
-            "attention_sha256",
         ):
             _sha256(getattr(self, field), field=field)
         for field in (
@@ -348,8 +342,6 @@ class BoundPaperDecisionPointV1:
             "intent_authored_at",
             "intent_valid_until",
             "post_ledger_occurred_at",
-            "attention_issued_at",
-            "attention_latest_useful_at",
         ):
             _time(getattr(self, field), field=field)
         if not (
@@ -366,16 +358,6 @@ class BoundPaperDecisionPointV1:
             self.post_ledger_occurred_at, field="post_ledger_occurred_at"
         ):
             raise PaperCapabilityEvaluationError("intent expired before ledger admission")
-        if _time(self.attention_issued_at, field="attention_issued_at") < _time(
-            self.decision_sealed_at, field="decision_sealed_at"
-        ):
-            raise PaperCapabilityEvaluationError(
-                "attention request cannot precede the sealed decision"
-            )
-        if _time(
-            self.attention_latest_useful_at, field="attention_latest_useful_at"
-        ) <= _time(self.attention_issued_at, field="attention_issued_at"):
-            raise PaperCapabilityEvaluationError("attention window is invalid")
         if type(self.decision_size_bytes) is not int or self.decision_size_bytes < 1:
             raise PaperCapabilityEvaluationError(
                 "decision_size_bytes must be a positive integer"
@@ -411,23 +393,20 @@ class BoundPaperDecisionPointV1:
             "PRIOR_COMPLETE_OBSERVED",
         }:
             raise PaperCapabilityEvaluationError("prior_decision_status is invalid")
-        complete_fields = (
-            self.prior_complete_cycle_id,
-            self.prior_complete_intent_sha256,
-        )
         artifact_keys = frozenset(
             {"HypothesisRecord", "BehaviorPlan", "Outcome", "Review"}
         )
         if self.prior_decision_status == "PRIOR_COMPLETE_OBSERVED":
-            if any(value is None for value in complete_fields):
+            if self.prior_complete_cycle_id is None:
                 raise PaperCapabilityEvaluationError(
                     "complete prior decision identity is incomplete"
                 )
             _identifier(self.prior_complete_cycle_id, field="prior_complete_cycle_id")
-            _sha256(
-                self.prior_complete_intent_sha256,
-                field="prior_complete_intent_sha256",
-            )
+            if self.prior_complete_intent_sha256 is not None:
+                _sha256(
+                    self.prior_complete_intent_sha256,
+                    field="prior_complete_intent_sha256",
+                )
             if (
                 not isinstance(self.prior_complete_artifact_sha256s, Mapping)
                 or frozenset(self.prior_complete_artifact_sha256s) != artifact_keys
@@ -443,8 +422,10 @@ class BoundPaperDecisionPointV1:
                 for key in sorted(artifact_keys)
             }
         else:
-            if any(value is not None for value in complete_fields) or dict(
-                self.prior_complete_artifact_sha256s
+            if (
+                self.prior_complete_cycle_id is not None
+                or self.prior_complete_intent_sha256 is not None
+                or dict(self.prior_complete_artifact_sha256s)
             ):
                 raise PaperCapabilityEvaluationError(
                     "incomplete prior decision cannot carry complete artifact bindings"
@@ -465,7 +446,8 @@ class BoundPaperDecisionPointV1:
         )
         if (
             not isinstance(self.source_sha256s, Mapping)
-            or frozenset(self.source_sha256s) != frozenset(PAPER_EVIDENCE_SOURCE_KINDS)
+            or frozenset(self.source_sha256s)
+            != frozenset(PAPER_EVIDENCE_SOURCE_KINDS)
         ):
             raise PaperCapabilityEvaluationError("source_sha256s are incomplete")
         sources = {
@@ -475,10 +457,9 @@ class BoundPaperDecisionPointV1:
         if (
             sources["DECISION_TEXT"] != self.decision_sha256
             or sources["EXECUTION_INTENT"] != self.intent_sha256
-            or sources["ATTENTION_REQUEST"] != self.attention_sha256
         ):
             raise PaperCapabilityEvaluationError(
-                "source digests do not bind decision, intent and attention"
+                "source digests do not bind decision and intent"
             )
         object.__setattr__(self, "lawful_actions", lawful)
         object.__setattr__(self, "prior_intent_sha256s", prior)
@@ -495,9 +476,8 @@ class BoundPaperDecisionPointV1:
 
     @property
     def evidence_ready_at(self) -> datetime:
-        return max(
-            _time(self.post_ledger_occurred_at, field="post_ledger_occurred_at"),
-            _time(self.attention_issued_at, field="attention_issued_at"),
+        return _time(
+            self.post_ledger_occurred_at, field="post_ledger_occurred_at"
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -534,11 +514,6 @@ class BoundPaperDecisionPointV1:
             "post_ledger_revision": self.post_ledger_revision,
             "post_ledger_head_sha256": self.post_ledger_head_sha256,
             "post_ledger_occurred_at": self.post_ledger_occurred_at,
-            "attention_request_id": self.attention_request_id,
-            "attention_sha256": self.attention_sha256,
-            "attention_mode": self.attention_mode,
-            "attention_issued_at": self.attention_issued_at,
-            "attention_latest_useful_at": self.attention_latest_useful_at,
             "lawful_actions": list(self.lawful_actions),
             "prior_intent_sha256s": list(self.prior_intent_sha256s),
             "cycle_completion_status": self.cycle_completion_status,
@@ -572,9 +547,7 @@ class BoundPaperDecisionPointV1:
                 "symbol", "episode_id", "transition_id", "tranche_id", "role",
                 "pre_ledger_revision", "pre_ledger_head_sha256",
                 "post_ledger_revision", "post_ledger_head_sha256",
-                "post_ledger_occurred_at", "attention_request_id",
-                "attention_sha256", "attention_mode", "attention_issued_at",
-                "attention_latest_useful_at", "lawful_actions",
+                "post_ledger_occurred_at", "lawful_actions",
                 "prior_intent_sha256s", "cycle_completion_status",
                 "prior_decision_status", "prior_complete_cycle_id",
                 "prior_complete_intent_sha256",
@@ -594,7 +567,7 @@ class BoundPaperDecisionPointV1:
 
 @dataclass(frozen=True, slots=True)
 class BoundAttentionSchedulingPointV1:
-    """Digest-only binding of one Agent-owned, trusted-receipt attention choice."""
+    """One Goal-owned checkpoint plus the real next decision it governed."""
 
     cycle_id: str
     snapshot_id: str
@@ -620,18 +593,21 @@ class BoundAttentionSchedulingPointV1:
     pre_ledger_head_sha256: str
     data_slice_sha256: str
     data_cursor: str
-    attention_decision_request_sha256: str
-    attention_decision_request_issued_at: str
-    attention_decision_request_valid_until: str
     attention_request_id: str
     attention_sha256: str
-    attention_document_sha256: str
     attention_mode: str
     attention_issued_at: str
-    attention_earliest_at: str
-    attention_latest_useful_at: str
-    attention_receipt_sha256: str
-    attention_received_at: str
+    attention_checkpoint_document_sha256: str
+    attention_checkpoint_event_sha256: str
+    attention_checkpoint_revision: int
+    attention_checkpoint_accepted_at: str
+    attention_stream_head_document_sha256: str
+    attention_stream_head_event_sha256: str
+    attention_stream_head_revision: int
+    self_selected_window_start_at: str
+    self_selected_window_end_at: str
+    followup_decision_at: str
+    followup_window_status: str
     source_sha256s: Mapping[str, str]
 
     def __post_init__(self) -> None:
@@ -658,10 +634,11 @@ class BoundAttentionSchedulingPointV1:
             "paper_context_sha256",
             "pre_ledger_head_sha256",
             "data_slice_sha256",
-            "attention_decision_request_sha256",
             "attention_sha256",
-            "attention_document_sha256",
-            "attention_receipt_sha256",
+            "attention_checkpoint_document_sha256",
+            "attention_checkpoint_event_sha256",
+            "attention_stream_head_document_sha256",
+            "attention_stream_head_event_sha256",
         ):
             _sha256(getattr(self, field), field=field)
         for field in (
@@ -669,51 +646,52 @@ class BoundAttentionSchedulingPointV1:
             "outcome_due_at",
             "decision_sealed_at",
             "behavior_plan_sealed_at",
-            "attention_decision_request_issued_at",
-            "attention_decision_request_valid_until",
             "attention_issued_at",
-            "attention_earliest_at",
-            "attention_latest_useful_at",
-            "attention_received_at",
+            "attention_checkpoint_accepted_at",
+            "self_selected_window_start_at",
+            "self_selected_window_end_at",
+            "followup_decision_at",
         ):
             _time(getattr(self, field), field=field)
         snapshot = _time(self.snapshot_sealed_at, field="snapshot_sealed_at")
         decision = _time(self.decision_sealed_at, field="decision_sealed_at")
         plan = _time(self.behavior_plan_sealed_at, field="behavior_plan_sealed_at")
-        sidecar_issued = _time(
-            self.attention_decision_request_issued_at,
-            field="attention_decision_request_issued_at",
-        )
-        sidecar_valid = _time(
-            self.attention_decision_request_valid_until,
-            field="attention_decision_request_valid_until",
-        )
         attention_issued = _time(self.attention_issued_at, field="attention_issued_at")
-        earliest = _time(self.attention_earliest_at, field="attention_earliest_at")
-        latest = _time(
-            self.attention_latest_useful_at, field="attention_latest_useful_at"
+        accepted = _time(
+            self.attention_checkpoint_accepted_at,
+            field="attention_checkpoint_accepted_at",
         )
-        received = _time(self.attention_received_at, field="attention_received_at")
+        window_start = _time(
+            self.self_selected_window_start_at,
+            field="self_selected_window_start_at",
+        )
+        window_end = _time(
+            self.self_selected_window_end_at,
+            field="self_selected_window_end_at",
+        )
+        followup = _time(self.followup_decision_at, field="followup_decision_at")
         outcome = _time(self.outcome_due_at, field="outcome_due_at")
         if not (
-            snapshot
-            <= decision
-            <= plan
-            <= sidecar_issued
-            <= attention_issued
-            <= received
-            < outcome
+            attention_issued <= accepted <= followup <= decision <= plan < outcome
+            and snapshot <= decision
         ):
             raise PaperCapabilityEvaluationError(
                 "attention scheduling point chronology is invalid"
             )
-        if not (
-            sidecar_issued < sidecar_valid
-            and attention_issued <= earliest <= latest <= sidecar_valid
-            and received <= sidecar_valid
-        ):
+        if not attention_issued <= window_start <= window_end:
             raise PaperCapabilityEvaluationError(
-                "attention scheduling request or receipt window is invalid"
+                "self-selected attention window is invalid"
+            )
+        expected_window_status = (
+            "BEFORE_SELF_SELECTED_WINDOW"
+            if followup < window_start
+            else "AFTER_SELF_SELECTED_WINDOW"
+            if followup > window_end
+            else "WITHIN_SELF_SELECTED_WINDOW"
+        )
+        if self.followup_window_status != expected_window_status:
+            raise PaperCapabilityEvaluationError(
+                "followup_window_status does not match the exact decision time"
             )
         if type(self.decision_size_bytes) is not int or self.decision_size_bytes < 1:
             raise PaperCapabilityEvaluationError(
@@ -723,6 +701,18 @@ class BoundAttentionSchedulingPointV1:
             raise PaperCapabilityEvaluationError("agent_generation must be >= 1")
         if type(self.pre_ledger_revision) is not int or self.pre_ledger_revision < 1:
             raise PaperCapabilityEvaluationError("pre_ledger_revision must be >= 1")
+        if (
+            type(self.attention_checkpoint_revision) is not int
+            or self.attention_checkpoint_revision < 2
+            or type(self.attention_stream_head_revision) is not int
+            or self.attention_stream_head_revision
+            != self.attention_checkpoint_revision
+            or self.attention_stream_head_event_sha256
+            != self.attention_checkpoint_event_sha256
+        ):
+            raise PaperCapabilityEvaluationError(
+                "attention checkpoint must be the exact frozen stream head"
+            )
         expected_kinds = frozenset(ATTENTION_SCHEDULING_EVIDENCE_SOURCE_KINDS)
         if (
             not isinstance(self.source_sha256s, Mapping)
@@ -750,7 +740,7 @@ class BoundAttentionSchedulingPointV1:
 
     @property
     def evidence_ready_at(self) -> datetime:
-        return _time(self.attention_received_at, field="attention_received_at")
+        return _time(self.followup_decision_at, field="followup_decision_at")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -778,24 +768,31 @@ class BoundAttentionSchedulingPointV1:
             "pre_ledger_head_sha256": self.pre_ledger_head_sha256,
             "data_slice_sha256": self.data_slice_sha256,
             "data_cursor": self.data_cursor,
-            "attention_decision_request_sha256": (
-                self.attention_decision_request_sha256
-            ),
-            "attention_decision_request_issued_at": (
-                self.attention_decision_request_issued_at
-            ),
-            "attention_decision_request_valid_until": (
-                self.attention_decision_request_valid_until
-            ),
             "attention_request_id": self.attention_request_id,
             "attention_sha256": self.attention_sha256,
-            "attention_document_sha256": self.attention_document_sha256,
             "attention_mode": self.attention_mode,
             "attention_issued_at": self.attention_issued_at,
-            "attention_earliest_at": self.attention_earliest_at,
-            "attention_latest_useful_at": self.attention_latest_useful_at,
-            "attention_receipt_sha256": self.attention_receipt_sha256,
-            "attention_received_at": self.attention_received_at,
+            "attention_checkpoint_document_sha256": (
+                self.attention_checkpoint_document_sha256
+            ),
+            "attention_checkpoint_event_sha256": (
+                self.attention_checkpoint_event_sha256
+            ),
+            "attention_checkpoint_revision": self.attention_checkpoint_revision,
+            "attention_checkpoint_accepted_at": (
+                self.attention_checkpoint_accepted_at
+            ),
+            "attention_stream_head_document_sha256": (
+                self.attention_stream_head_document_sha256
+            ),
+            "attention_stream_head_event_sha256": (
+                self.attention_stream_head_event_sha256
+            ),
+            "attention_stream_head_revision": self.attention_stream_head_revision,
+            "self_selected_window_start_at": self.self_selected_window_start_at,
+            "self_selected_window_end_at": self.self_selected_window_end_at,
+            "followup_decision_at": self.followup_decision_at,
+            "followup_window_status": self.followup_window_status,
             "source_sha256s": dict(self.source_sha256s),
         }
 
@@ -813,13 +810,15 @@ class BoundAttentionSchedulingPointV1:
                 "logical_agent_id", "physical_task_id", "agent_generation",
                 "continuity_nonce", "symbol", "pre_ledger_revision",
                 "pre_ledger_head_sha256", "data_slice_sha256", "data_cursor",
-                "attention_decision_request_sha256",
-                "attention_decision_request_issued_at",
-                "attention_decision_request_valid_until", "attention_request_id",
-                "attention_sha256", "attention_document_sha256", "attention_mode",
-                "attention_issued_at", "attention_earliest_at",
-                "attention_latest_useful_at", "attention_receipt_sha256",
-                "attention_received_at", "source_sha256s",
+                "attention_request_id", "attention_sha256", "attention_mode",
+                "attention_issued_at", "attention_checkpoint_document_sha256",
+                "attention_checkpoint_event_sha256", "attention_checkpoint_revision",
+                "attention_checkpoint_accepted_at",
+                "attention_stream_head_document_sha256",
+                "attention_stream_head_event_sha256",
+                "attention_stream_head_revision", "self_selected_window_start_at",
+                "self_selected_window_end_at", "followup_decision_at",
+                "followup_window_status", "source_sha256s",
             }
         )
         return cls(**dict(_exact(value, fields=fields)))
@@ -882,7 +881,7 @@ class PreOutcomePaperCapabilityTaskV1:
             )
         if self.capability_id == "ATTENTION_SCHEDULING" and len(points) < 1:
             raise PaperCapabilityEvaluationError(
-                "ATTENTION_SCHEDULING requires at least one fresh decision point"
+                "ATTENTION_SCHEDULING requires a checkpoint followed by a real decision"
             )
         if not points:
             raise PaperCapabilityEvaluationError("decision_points cannot be empty")
@@ -956,8 +955,13 @@ class PreOutcomePaperCapabilityTaskV1:
                     )
                 if (
                     current.prior_decision_status != "PRIOR_COMPLETE_OBSERVED"
-                    or current.prior_complete_cycle_id != previous.cycle_id
-                    or current.prior_complete_intent_sha256
+                    or current.prior_complete_cycle_id is None
+                ):
+                    raise PaperCapabilityEvaluationError(
+                        "later paper context must bind the latest completed Review chain"
+                    )
+                if current.prior_complete_cycle_id == previous.cycle_id and (
+                    current.prior_complete_intent_sha256
                     != previous.intent_sha256
                     or current.prior_complete_artifact_sha256s.get(
                         "HypothesisRecord"
@@ -965,7 +969,7 @@ class PreOutcomePaperCapabilityTaskV1:
                     != previous.hypothesis_record_sha256
                 ):
                     raise PaperCapabilityEvaluationError(
-                        "later paper context must bind the prior completed decision chain"
+                        "same-cycle completed Review must cross-bind the prior intent"
                     )
         if self.capability_id == "ATTENTION_SCHEDULING":
             identities = {
@@ -987,11 +991,13 @@ class PreOutcomePaperCapabilityTaskV1:
                 if not (
                     _time(previous.snapshot_sealed_at, field="snapshot_sealed_at")
                     < _time(current.snapshot_sealed_at, field="snapshot_sealed_at")
-                    and _time(previous.attention_received_at, field="attention_received_at")
-                    < _time(current.attention_received_at, field="attention_received_at")
+                    and _time(previous.followup_decision_at, field="followup_decision_at")
+                    < _time(current.followup_decision_at, field="followup_decision_at")
+                    and previous.attention_checkpoint_revision
+                    < current.attention_checkpoint_revision
                 ):
                     raise PaperCapabilityEvaluationError(
-                        "attention decision points must be fresh and time ordered"
+                        "attention checkpoint follow-ups must be fresh and time ordered"
                     )
         object.__setattr__(self, "criteria", criteria)
         object.__setattr__(self, "decision_points", points)

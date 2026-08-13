@@ -10,17 +10,10 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import (
     canonical_bytes,
     loads_json_strict,
 )
-from trade_system.theory_paper_v2.domain.market_cycle.attention import (
-    ATTENTION_MODES,
-    AttentionRequest,
-)
 from trade_system.theory_paper_v2.domain.market_cycle.paper import (
     BRACKET_ACTIVATION_POLICY,
     BRACKET_EXIT_POLICY,
     PaperExecutionIntentV1,
-)
-from trade_system.theory_paper_v2.infrastructure.market_cycle.attention_decision_mailbox import (
-    _attention_output_contract,
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.paper_intent_mailbox import (
     LocalPaperExecutionIntentMailbox,
@@ -101,74 +94,6 @@ class V332PaperActionOutputContractTests(unittest.TestCase):
             valid_until="2026-08-13T08:06:00Z",
         )
         return mailbox, issued, request_sha256
-
-    def test_attention_contract_is_complete_without_python_source_lookup(self) -> None:
-        contract = _attention_output_contract(
-            cycle_id="hype-decision-1",
-            logical_agent_id="HYPE_TRADER",
-            agent_generation=1,
-            continuity_nonce="hype-continuity-g1",
-            symbol="HYPE-USDT-SWAP",
-            account_id="hype-paper",
-            data_cursor="f" * 64,
-            required_supersedes=None,
-            issued_at="2026-08-13T08:00:30Z",
-            valid_until="2026-08-13T08:06:00Z",
-        )
-        fixed = contract["fixed_values"]
-        self.assertEqual("1.1.0", contract["schema_version"])
-        authored = AttentionRequest(
-            request_id="hype-attention-1",
-            logical_agent_id=fixed["logical_agent_id"],
-            agent_generation=fixed["agent_generation"],
-            continuity_nonce=fixed["continuity_nonce"],
-            symbol=fixed["symbol"],
-            mode="WAKE_AFTER",
-            issued_at="2026-08-13T08:01:00Z",
-            continue_until=None,
-            earliest_wake_at="2026-08-13T08:03:00Z",
-            latest_useful_at="2026-08-13T08:05:00Z",
-            reason_summary="The current path needs one near-term recheck.",
-            requested_focus="Reassess activation and invalidation evidence.",
-            hypothesis_or_episode_ref=fixed["hypothesis_or_episode_ref"],
-            position_and_open_order_ref=fixed[
-                "position_and_open_order_ref"
-            ],
-            data_cursor=fixed["data_cursor"],
-            supersedes=fixed["supersedes"],
-        )
-        self.assertEqual(sorted(authored.to_dict()), contract["exact_fields"])
-        self.assertEqual(
-            sorted(ATTENTION_MODES),
-            contract["field_constraints"]["mode"]["allowed_values"],
-        )
-        self.assertEqual(
-            None,
-            contract["mode_constraints"]["WAKE_AFTER"]["continue_until"],
-        )
-        self.assertTrue(canonical_bytes(authored.to_dict()))
-        ordered = {
-            field: authored.to_dict()[field]
-            for field in contract["exact_fields"]
-        }
-        external_agent_bytes = (
-            json.dumps(
-                ordered,
-                ensure_ascii=False,
-                allow_nan=False,
-                separators=(",", ":"),
-            ).encode("utf-8")
-            + b"\n"
-        )
-        self.assertEqual(
-            canonical_bytes(authored.to_dict()) + b"\n",
-            external_agent_bytes,
-        )
-        self.assertIn(
-            "ALL_OBJECT_KEYS_RECURSIVELY_ASCENDING_UTF16_CODE_UNITS",
-            contract["global_constraints"],
-        )
-        self._assert_external_wire_order(contract["exact_fields"])
 
     def test_fresh_execution_request_publishes_13_command_and_bracket_contract(
         self,

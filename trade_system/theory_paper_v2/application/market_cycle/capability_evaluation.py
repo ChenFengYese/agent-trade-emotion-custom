@@ -143,6 +143,22 @@ def bind_utf8_decision_span(
     )
 
 
+def sealed_decision_author_reference(hypothesis: HypothesisRecord) -> str:
+    """Name the immutable author slot without claiming an unavailable identity.
+
+    The current decision envelope does not contain a physical Goal identity.
+    Its create-once transport digest is nevertheless an exact reference to the
+    author of that sealed decision, and is safer than retaining a controller
+    Worker execution reference that no longer owns V3.3.2 decisions.
+    """
+
+    if not isinstance(hypothesis, HypothesisRecord):
+        raise CapabilityEvaluationContractError(
+            "hypothesis must be a sealed HypothesisRecord"
+        )
+    return f"sealed-decision-author:{hypothesis.agent_delivery_sha256}"
+
+
 def build_blind_capability_task(
     *,
     task_id: str,
@@ -254,9 +270,12 @@ def build_pre_outcome_capability_assessment(
         hypothesis.cycle_id != snapshot.cycle_id
         or hypothesis.input_snapshot_ref != snapshot_ref
         or hypothesis.agent_request_sha256 != request_sha256
+        or task.subject_agent_id
+        != sealed_decision_author_reference(hypothesis)
     ):
         raise CapabilityEvaluationContractError(
-            "HypothesisRecord does not bind the task request and snapshot"
+            "HypothesisRecord does not bind the task request, snapshot, or "
+            "sealed decision author"
         )
     decision_raw = hypothesis.agent_decision_text.encode("utf-8", errors="strict")
     if (
@@ -280,11 +299,14 @@ def build_pre_outcome_capability_assessment(
         raise CapabilityEvaluationContractError(
             "assessment must be completed before Outcome is due"
         )
-    if _time(task.created_at, field="task.created_at") > _time(
-        hypothesis.agent_delivered_at, field="hypothesis.agent_delivered_at"
-    ):
+    task_created = _time(task.created_at, field="task.created_at")
+    if task_created < _time(hypothesis.sealed_at, field="hypothesis.sealed_at"):
         raise CapabilityEvaluationContractError(
-            "blind task must be frozen before the Agent decision is delivered"
+            "pre-outcome task cannot precede the sealed Agent decision"
+        )
+    if assessed < task_created:
+        raise CapabilityEvaluationContractError(
+            "assessment cannot precede the pre-outcome task"
         )
 
     exact_findings = tuple(findings)
@@ -322,6 +344,7 @@ def build_pre_outcome_capability_assessment(
         assessment_vector=capability_vector_for(exact_findings),
         limitations=(
             "QUALITY_ASSESSMENT_IS_NOT_PREDICTIVE_ACCURACY",
+            "SUBJECT_REFERENCE_IS_SEALED_DELIVERY_NOT_PHYSICAL_GOAL_IDENTITY",
             "IDENTITY_SEPARATION_IS_NOT_ORGANIZATIONAL_INDEPENDENCE_PROOF",
             "ASSESSOR_EXTERNAL_INFORMATION_ACCESS_IS_NOT_TECHNICALLY_BLOCKED",
             "SINGLE_SAMPLE_IS_NOT_GENERALIZATION",
@@ -334,4 +357,5 @@ __all__ = [
     "bind_utf8_decision_span",
     "build_blind_capability_task",
     "build_pre_outcome_capability_assessment",
+    "sealed_decision_author_reference",
 ]
