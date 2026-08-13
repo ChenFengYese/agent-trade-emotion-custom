@@ -22,6 +22,7 @@ from trade_system.theory_paper_v2.domain.market_cycle.contracts import (
 )
 from trade_system.theory_paper_v2.domain.contracts.canonical import (
     canonical_bytes,
+    self_digest,
 )
 from trade_system.theory_paper_v2.domain.market_cycle.paper import (
     PaperCostModelV1,
@@ -224,6 +225,15 @@ class V332PaperDecisionContextTests(unittest.TestCase):
         self.assertEqual("ACCOUNT_NOT_OPENED", context["status"])
         self.assertEqual(0, context["ledger_head"]["revision"])
         self.assertIsNone(context["account"])
+        self.assertIn(
+            "MARKET", context["paper_action_space"]["standalone_command_types"]
+        )
+        self.assertEqual(
+            ["LIMIT"],
+            context["paper_action_space"]["protected_flat_entry"][
+                "entry_command_types"
+            ],
+        )
         self.assertTrue(
             self.provider.verifies_context(
                 self.snapshot, self.snapshot_ref, context
@@ -231,6 +241,18 @@ class V332PaperDecisionContextTests(unittest.TestCase):
         )
         altered = dict(context)
         altered["status"] = "OBSERVED"
+        self.assertFalse(
+            self.provider.verifies_context(
+                self.snapshot, self.snapshot_ref, altered
+            )
+        )
+        altered = dict(context)
+        altered["paper_action_space"] = {
+            **context["paper_action_space"],
+            "standalone_command_types": ["LIMIT"],
+        }
+        altered.pop("paper_context_sha256")
+        altered = self_digest(altered, "paper_context_sha256")
         self.assertFalse(
             self.provider.verifies_context(
                 self.snapshot, self.snapshot_ref, altered

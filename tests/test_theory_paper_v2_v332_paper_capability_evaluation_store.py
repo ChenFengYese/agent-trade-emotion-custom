@@ -67,16 +67,7 @@ def _position_evidence_points():  # noqa: ANN201
         pre_head=capability_fixture._opening_head(),
         prior_intents=(),
     )
-    request = {
-        **base.execution_intent_request_document,
-        "output_schema_version": "1.3.0",
-        "output_contract": {
-            "schema_id": (
-                "agent-trade-emotion.paper-execution-intent-output-contract"
-            ),
-            "schema_version": "1.1.0",
-        },
-    }
+    request = dict(base.execution_intent_request_document)
     original = base.execution_intent
     template = intent_fixture.V332PaperExecutionIntentTests._bracket_intent()
     assert template.bracket is not None

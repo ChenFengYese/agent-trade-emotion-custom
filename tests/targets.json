@@ -925,6 +925,7 @@
         "tests.test_theory_paper_v2_v332_execution_intent.V332PaperExecutionIntentTests.test_intent_binds_every_command_field_and_transition_semantics",
         "tests.test_theory_paper_v2_v332_execution_intent.V332PaperExecutionIntentTests.test_intent_required_service_rejects_direct_command_and_replays_intent",
         "tests.test_theory_paper_v2_v332_execution_intent.V332PaperExecutionIntentTests.test_non_executable_wait_is_persisted_without_order_or_fill",
+        "tests.test_theory_paper_v2_v332_execution_intent.V332PaperExecutionIntentTests.test_readable_text_fields_reject_json_objects",
         "tests.test_theory_paper_v2_v332_execution_intent.V332PaperExecutionIntentTests.test_bracket_13_round_trip_rejects_invalid_geometry_and_preserves_12",
         "tests.test_theory_paper_v2_v332_execution_intent.V332PaperExecutionIntentTests.test_bracket_entry_activates_exits_then_stop_cancels_targets",
         "tests.test_theory_paper_v2_v332_execution_intent.V332PaperExecutionIntentTests.test_zero_fill_bracket_expiry_cancels_held_exits",

@@ -18,6 +18,8 @@ from ...domain.market_cycle.contracts import (
 )
 from ...domain.market_cycle.experiment import ExperimentPolicyV1
 from ...domain.market_cycle.paper import (
+    PAPER_BRACKET_ELIGIBLE_ACTIONS,
+    PAPER_NON_EXECUTABLE_ACTIONS,
     PaperExecutionIntentV1,
     PaperLedgerRecordV1,
 )
@@ -225,7 +227,7 @@ def _verify_request_and_context(
     if (
         context.get("schema_id")
         != "agent-trade-emotion.v332-paper-decision-context"
-        or context.get("schema_version") != "1.1.0"
+        or context.get("schema_version") != "1.2.0"
         or context.get("status") != "OBSERVED"
         or context.get("cycle_id") != evidence.snapshot.cycle_id
         or context.get("snapshot_ref") != evidence.snapshot_ref.to_dict()
@@ -233,6 +235,16 @@ def _verify_request_and_context(
         or context_sha256 != canonical_digest(candidate)
     ):
         raise PaperCapabilityEvaluationError("paper context binding is invalid")
+    action_space = context.get("paper_action_space")
+    if (
+        not isinstance(action_space, Mapping)
+        or action_space.get("schema_id")
+        != "agent-trade-emotion.paper-action-space"
+        or action_space.get("schema_version") != "1.0.0"
+    ):
+        raise PaperCapabilityEvaluationError(
+            "paper context lacks the published paper action space"
+        )
     account = context.get("account")
     head = context.get("ledger_head")
     if not isinstance(account, Mapping) or not isinstance(head, Mapping):
@@ -706,11 +718,81 @@ def _verify_intent_request(
     request_document_bytes = canonical_bytes(evidence.request_document) + b"\n"
     intent_request_bytes = canonical_bytes(document) + b"\n"
     output_contract = document.get("output_contract")
+    readable_text_constraint = {
+        "json_type": "STRING",
+        "non_empty_after_strip": True,
+        "maximum_characters": 16_384,
+    }
+    output_contract_fields = {
+        "schema_id",
+        "schema_version",
+        "canonical_encoding",
+        "write_semantics",
+        "canonical_decimal_format",
+        "output_relative_path",
+        "exact_fields",
+        "fixed_values",
+        "dynamic_values",
+        "allowed_values",
+        "field_constraints",
+        "paper_action_space",
+        "context_values",
+        "state_shapes",
+        "command_shape",
+        "bracket_shape",
+        "action_constraints",
+        "global_constraints",
+    }
+    field_constraints = (
+        output_contract.get("field_constraints")
+        if isinstance(output_contract, Mapping)
+        else None
+    )
+    action_constraints = (
+        output_contract.get("action_constraints")
+        if isinstance(output_contract, Mapping)
+        else None
+    )
+    expected_fixed_values = {
+        "schema_id": "agent-trade-emotion.paper-execution-intent",
+        "schema_version": "1.3.0",
+        "decision_request_sha256": request_sha256,
+        "paper_context_sha256": intent.paper_context_sha256,
+        "ledger_head_record_sha256": intent.ledger_head_record_sha256,
+        "decision_cycle_id": intent.decision_cycle_id,
+        "decision_sha256": intent.decision_sha256,
+        "account_id": intent.account_id,
+        "logical_agent_id": intent.logical_agent_id,
+        "agent_generation": intent.agent_generation,
+        "expected_account_version": intent.expected_account_version,
+        "symbol": intent.symbol,
+    }
     fresh_output_contract_valid = (
         isinstance(output_contract, Mapping)
+        and set(output_contract) == output_contract_fields
         and output_contract.get("schema_id")
         == "agent-trade-emotion.paper-execution-intent-output-contract"
-        and output_contract.get("schema_version") in {"1.0.0", "1.1.0"}
+        and output_contract.get("schema_version") == "1.2.0"
+        and output_contract.get("output_relative_path")
+        == "transport/paper-execution-intent.json"
+        and output_contract.get("exact_fields") == list(intent.to_dict())
+        and output_contract.get("fixed_values") == expected_fixed_values
+        and isinstance(field_constraints, Mapping)
+        and all(
+            field_constraints.get(field_name) == readable_text_constraint
+            for field_name in (
+                "evidence_delta",
+                "activation",
+                "hard_invalidation",
+            )
+        )
+        and canonical_bytes(output_contract.get("paper_action_space"))
+        == canonical_bytes(evidence.paper_context.get("paper_action_space"))
+        and isinstance(action_constraints, Mapping)
+        and action_constraints.get("non_executable_actions")
+        == sorted(PAPER_NON_EXECUTABLE_ACTIONS)
+        and action_constraints.get("bracket_allowed_actions")
+        == sorted(PAPER_BRACKET_ELIGIBLE_ACTIONS)
     )
     if (
         document.get("schema_id")
@@ -738,15 +820,8 @@ def _verify_intent_request(
         != "agent-trade-emotion.paper-execution-intent"
         or document.get("output_schema_version")
         != intent.wire_schema_version
-        or intent.wire_schema_version not in {"1.2.0", "1.3.0"}
-        or (
-            intent.wire_schema_version == "1.3.0"
-            and not fresh_output_contract_valid
-        )
-        or (
-            intent.wire_schema_version == "1.2.0"
-            and output_contract is not None
-        )
+        or intent.wire_schema_version != "1.3.0"
+        or not fresh_output_contract_valid
     ):
         raise PaperCapabilityEvaluationError(
             "execution intent request does not bind the Agent intent"

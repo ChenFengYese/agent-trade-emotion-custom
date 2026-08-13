@@ -18,7 +18,10 @@ from ...domain.market_cycle.paper import (
     BRACKET_ACTIVATION_POLICY,
     BRACKET_EXIT_POLICY,
     PAPER_AGENT_ACTIONS,
+    PAPER_BRACKET_ENTRY_COMMAND_TYPES,
+    PAPER_BRACKET_ELIGIBLE_ACTIONS,
     PAPER_COMMAND_TYPES,
+    PAPER_NON_EXECUTABLE_ACTIONS,
     PAPER_POSITION_ROLES,
     PAPER_SIDES,
     PAPER_TIME_IN_FORCE,
@@ -42,7 +45,9 @@ _LEGACY_OUTPUT_SCHEMA_VERSION = "1.2.0"
 _OUTPUT_CONTRACT_SCHEMA_ID = (
     "agent-trade-emotion.paper-execution-intent-output-contract"
 )
-_OUTPUT_CONTRACT_SCHEMA_VERSION = "1.1.0"
+_OUTPUT_CONTRACT_SCHEMA_VERSION = "1.2.0"
+PAPER_ACTION_SPACE_SCHEMA_ID = "agent-trade-emotion.paper-action-space"
+PAPER_ACTION_SPACE_SCHEMA_VERSION = "1.0.0"
 _CANONICAL_ENCODING = (
     "RFC8259_CANONICAL_COMPACT_UTF8_SORTED_KEYS_PLUS_ONE_NEWLINE"
 )
@@ -192,6 +197,110 @@ def _paper_context_values(
     }
 
 
+def _paper_action_space_from_values(
+    context_values: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Publish execution capabilities without choosing an Agent action."""
+
+    required = (
+        "current_signed_quantity",
+        "cost_model_id",
+        "policy_maximum_loss",
+        "policy_notional_cap",
+        "policy_max_observed_drawdown",
+    )
+    execution_status = (
+        "AVAILABLE_WITHIN_PUBLISHED_CONTRACT"
+        if all(context_values.get(field) is not None for field in required)
+        else "ACCOUNT_OR_POLICY_NOT_READY"
+    )
+    return {
+        "schema_id": PAPER_ACTION_SPACE_SCHEMA_ID,
+        "schema_version": PAPER_ACTION_SPACE_SCHEMA_VERSION,
+        "execution_status": execution_status,
+        "agent_ownership": (
+            "AGENT_CHOOSES_ACTION_SIDE_QUANTITY_PRICE_TIMING_OR_NON_EXECUTION"
+        ),
+        "reference_action_boundary": (
+            "A lawful market reference action may be unsupported for local paper; "
+            "the system blocks rather than rewrites it."
+        ),
+        "standalone_command_types": sorted(PAPER_COMMAND_TYPES),
+        "non_executable_actions": sorted(PAPER_NON_EXECUTABLE_ACTIONS),
+        "protected_flat_entry": {
+            "eligible_actions": sorted(PAPER_BRACKET_ELIGIBLE_ACTIONS),
+            "required_pre_state_signed_quantity": "0",
+            "entry_command_types": sorted(PAPER_BRACKET_ENTRY_COMMAND_TYPES),
+            "entry_must_equal_top_level_command": True,
+            "entry_reduce_only": False,
+            "protective_stop_required": True,
+            "protective_stop_must_cover_full_entry_quantity": True,
+            "take_profit_total_quantity_must_not_exceed_entry": True,
+            "activation_policy": BRACKET_ACTIVATION_POLICY,
+            "exit_policy": BRACKET_EXIT_POLICY,
+            "market_with_bracket_status": "UNSUPPORTED_USE_BOUNDED_LIMIT_OR_NON_EXECUTABLE_REFERENCE",
+        },
+        "current_signed_quantity": context_values.get(
+            "current_signed_quantity"
+        ),
+        "cost_model_id": context_values.get("cost_model_id"),
+        "policy_limits": {
+            "maximum_loss": context_values.get("policy_maximum_loss"),
+            "notional_cap": context_values.get("policy_notional_cap"),
+            "max_observed_drawdown": context_values.get(
+                "policy_max_observed_drawdown"
+            ),
+        },
+        "binding_stages": {
+            "available_in_predecision_context": [
+                "paper_context_sha256",
+                "ledger_head_record_sha256",
+                "current_signed_quantity",
+                "cost_model_id",
+                "policy_limits",
+            ],
+            "bound_in_postdecision_request": [
+                "request.decision_request_sha256",
+                "request.decision_sha256",
+                "request.issued_at",
+                "request.valid_until_ceiling",
+            ],
+            "bound_after_request_is_sealed": [
+                "execution_intent_request_sha256"
+            ],
+            "agent_authored_in_intent": [
+                "intent_id",
+                "episode_id",
+                "transition_id",
+                "tranche_id",
+                "action",
+                "role",
+                "pre_state",
+                "target_state",
+                "position_delta",
+                "evidence_delta",
+                "activation",
+                "hard_invalidation",
+                "risk_budget",
+                "command",
+                "bracket",
+                "intent.authored_at",
+                "intent.valid_until",
+            ],
+        },
+    }
+
+
+def paper_action_space_contract(
+    context: Mapping[str, Any], *, symbol: object
+) -> dict[str, Any]:
+    """Derive the same static action space for decision and action packets."""
+
+    return _paper_action_space_from_values(
+        _paper_context_values(context, symbol=symbol)
+    )
+
+
 def _paper_output_contract(
     *, request: Mapping[str, Any], context_values: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -209,6 +318,7 @@ def _paper_output_contract(
         "symbol": request["symbol"],
         "cost_model_id": context_values.get("cost_model_id"),
     }
+    action_space = _paper_action_space_from_values(context_values)
     return {
         "schema_id": _OUTPUT_CONTRACT_SCHEMA_ID,
         "schema_version": _OUTPUT_CONTRACT_SCHEMA_VERSION,
@@ -283,6 +393,62 @@ def _paper_output_contract(
             "command.side": sorted(PAPER_SIDES),
             "command.time_in_force": sorted(PAPER_TIME_IN_FORCE),
         },
+        "field_constraints": {
+            "intent_id": {
+                "json_type": "STRING",
+                "format": "SAFE_IDENTIFIER",
+                "minimum_length": 1,
+                "maximum_length": 128,
+            },
+            "episode_id": {
+                "json_type": "STRING",
+                "format": "SAFE_IDENTIFIER",
+                "minimum_length": 1,
+                "maximum_length": 128,
+            },
+            "transition_id": {
+                "json_type": "STRING",
+                "format": "SAFE_IDENTIFIER",
+                "minimum_length": 1,
+                "maximum_length": 128,
+            },
+            "tranche_id": {
+                "json_type": "STRING_OR_NULL",
+                "format_when_string": "SAFE_IDENTIFIER",
+                "minimum_length_when_string": 1,
+                "maximum_length_when_string": 128,
+            },
+            "action": {
+                "json_type": "STRING",
+                "allowed_values_from": "allowed_values.action",
+            },
+            "role": {
+                "json_type": "STRING",
+                "allowed_values_from": "allowed_values.role",
+            },
+            "pre_state": {"json_type": "OBJECT"},
+            "target_state": {"json_type": "OBJECT"},
+            "position_delta": {"json_type": "OBJECT"},
+            "risk_budget": {"json_type": "OBJECT"},
+            "evidence_delta": {
+                "json_type": "STRING",
+                "non_empty_after_strip": True,
+                "maximum_characters": 16384,
+            },
+            "activation": {
+                "json_type": "STRING",
+                "non_empty_after_strip": True,
+                "maximum_characters": 16384,
+            },
+            "hard_invalidation": {
+                "json_type": "STRING",
+                "non_empty_after_strip": True,
+                "maximum_characters": 16384,
+            },
+            "command": {"json_type": "OBJECT_OR_NULL"},
+            "bracket": {"json_type": "OBJECT_OR_NULL"},
+        },
+        "paper_action_space": action_space,
         "context_values": dict(context_values),
         "state_shapes": {
             "pre_state": {
@@ -373,7 +539,12 @@ def _paper_output_contract(
             },
             "entry": {
                 "shape": "command_shape",
-                "command_type": "LIMIT",
+                "command_type": next(
+                    iter(sorted(PAPER_BRACKET_ENTRY_COMMAND_TYPES))
+                ),
+                "allowed_command_types": sorted(
+                    PAPER_BRACKET_ENTRY_COMMAND_TYPES
+                ),
                 "reduce_only": False,
             },
             "protective_stop": {
@@ -403,19 +574,16 @@ def _paper_output_contract(
             ],
         },
         "action_constraints": {
-            "non_executable_actions": [
-                "WATCH",
-                "WAIT",
-                "CONDITIONAL",
-                "HOLD",
-                "REENTRY_PENDING",
-                "OTHER",
+            "non_executable_actions": action_space[
+                "non_executable_actions"
             ],
             "non_executable_shape": (
                 "command=null; bracket=null; position delta zero"
             ),
             "all_other_actions_require_command": True,
-            "bracket_allowed_actions": ["OPEN", "PROBE"],
+            "bracket_allowed_actions": action_space[
+                "protected_flat_entry"
+            ]["eligible_actions"],
             "bracket_requires_flat_pre_state": True,
         },
         "global_constraints": [

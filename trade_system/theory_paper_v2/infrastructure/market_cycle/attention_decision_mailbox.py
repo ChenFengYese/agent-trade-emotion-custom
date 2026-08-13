@@ -53,7 +53,7 @@ _AGENT_REQUEST_SCHEMA_ID = (
 )
 _AGENT_REQUEST_SCHEMA_VERSION = "1.0.0"
 _PAPER_CONTEXT_SCHEMA_ID = "agent-trade-emotion.v332-paper-decision-context"
-_PAPER_CONTEXT_SCHEMA_VERSION = "1.1.0"
+_PAPER_CONTEXT_SCHEMA_VERSION = "1.2.0"
 _OUTPUT_CONTRACT_SCHEMA_ID = (
     "agent-trade-emotion.attention-decision-output-contract"
 )

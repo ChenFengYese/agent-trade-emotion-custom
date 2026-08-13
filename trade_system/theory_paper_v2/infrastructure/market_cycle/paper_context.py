@@ -38,13 +38,14 @@ from ..market_data.paper_evidence import (
     PaperAssetEvidenceBinding,
 )
 from .paper_ledger import FilePaperLedger
+from .paper_intent_mailbox import paper_action_space_contract
 from .repository import FileCycleRepository, MarketCycleRepositoryError
 
 
 PAPER_DECISION_CONTEXT_SCHEMA_ID = (
     "agent-trade-emotion.v332-paper-decision-context"
 )
-PAPER_DECISION_CONTEXT_SCHEMA_VERSION = "1.1.0"
+PAPER_DECISION_CONTEXT_SCHEMA_VERSION = "1.2.0"
 
 
 class PaperDecisionContextError(ValueError):
@@ -392,6 +393,7 @@ class PaperDecisionContextProvider:
                 "target_reconciliation": "UNKNOWN",
                 "ambiguity_reason": "NO_PRIOR_INTENT",
             },
+            "paper_action_space": None,
         }
         if prefix:
             account = replay_paper_account(prefix)
@@ -511,6 +513,9 @@ class PaperDecisionContextProvider:
                     ),
                 }
             )
+        base["paper_action_space"] = paper_action_space_contract(
+            base, symbol=snapshot.instrument_id
+        )
         return self_digest(base, "paper_context_sha256")
 
     def context(

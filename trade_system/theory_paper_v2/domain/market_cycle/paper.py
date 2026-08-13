@@ -92,6 +92,10 @@ PAPER_AGENT_ACTIONS = frozenset(
         "OTHER",
     }
 )
+PAPER_NON_EXECUTABLE_ACTIONS = frozenset(
+    {"WATCH", "WAIT", "CONDITIONAL", "HOLD", "REENTRY_PENDING", "OTHER"}
+)
+PAPER_BRACKET_ELIGIBLE_ACTIONS = frozenset({"OPEN", "PROBE"})
 PAPER_POSITION_ROLES = frozenset(
     {"CORE", "TACTICAL", "HEDGE", "PROBE", "RUNNER", "CASH_FLAT", "OTHER"}
 )
@@ -394,6 +398,7 @@ class PaperCommandV1:
 
 BRACKET_ACTIVATION_POLICY = "AFTER_FIRST_ENTRY_FILL_NEXT_FORWARD_SLICE"
 BRACKET_EXIT_POLICY = "STOP_CANCELS_ENTRY_AND_TARGETS_TARGETS_SHARE_REMAINING_EXPOSURE"
+PAPER_BRACKET_ENTRY_COMMAND_TYPES = frozenset({"LIMIT"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -426,7 +431,10 @@ class PaperBracketV1:
         entry = self.entry
         exits = (self.protective_stop, *profits)
         commands = (entry, *exits)
-        if entry.command_type != "LIMIT" or entry.reduce_only:
+        if (
+            entry.command_type not in PAPER_BRACKET_ENTRY_COMMAND_TYPES
+            or entry.reduce_only
+        ):
             raise PaperContractError("bracket entry must be a non-reduce LIMIT")
         if self.protective_stop.command_type != "STOP_LOSS":
             raise PaperContractError("bracket protective stop must be STOP_LOSS")
@@ -709,16 +717,8 @@ class PaperExecutionIntentV1:
             value = getattr(self, field_name)
             if not isinstance(value, str) or not value.strip() or len(value) > 16_384:
                 raise PaperContractError(f"intent {field_name} must be readable text")
-        non_executable_actions = {
-            "WATCH",
-            "WAIT",
-            "CONDITIONAL",
-            "HOLD",
-            "REENTRY_PENDING",
-            "OTHER",
-        }
         if self.command is not None:
-            if self.action in non_executable_actions:
+            if self.action in PAPER_NON_EXECUTABLE_ACTIONS:
                 raise PaperContractError(
                     "non-executable action cannot carry a paper command"
                 )
@@ -751,7 +751,7 @@ class PaperExecutionIntentV1:
                     self.wire_schema_version != "1.3.0"
                     or self.bracket.bracket_id != self.intent_id
                     or self.bracket.entry != command
-                    or self.action not in {"OPEN", "PROBE"}
+                    or self.action not in PAPER_BRACKET_ELIGIBLE_ACTIONS
                 ):
                     raise PaperContractError("intent bracket binding mismatch")
                 if any(
@@ -780,7 +780,7 @@ class PaperExecutionIntentV1:
                     )
         elif self.bracket is not None:
             raise PaperContractError("paper bracket requires an exact entry command")
-        elif self.action not in non_executable_actions:
+        elif self.action not in PAPER_NON_EXECUTABLE_ACTIONS:
             raise PaperContractError("action requires an exact paper command")
         elif quantity_change != 0 or target_quantity != pre_quantity:
             raise PaperContractError(

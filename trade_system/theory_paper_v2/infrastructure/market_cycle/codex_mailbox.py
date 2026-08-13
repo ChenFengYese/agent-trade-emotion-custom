@@ -74,6 +74,7 @@ _DECISION_INSTRUCTIONS = (
 _LOCAL_PAPER_DECISION_INSTRUCTIONS = (
     *_DECISION_INSTRUCTIONS[:-1],
     "This run authorizes only a separately supplied, digest-bound local paper account context and Agent-authored paper execution intent; this market packet alone cannot create a paper command.",
+    "Before proposing a paper-executable action, read packet.paper_context.paper_action_space: standalone MARKET may be available, while a protected flat-entry bracket currently requires a bounded LIMIT entry; unsupported combinations remain lawful reference ideas but will be blocked rather than rewritten.",
     "No private account facts, credentials, external orders, funds, testnet, or live execution are authorized.",
 )
 _REVIEW_INSTRUCTIONS = (

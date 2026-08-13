@@ -48,6 +48,11 @@ from trade_system.theory_paper_v2.domain.market_cycle.paper_capability_evaluatio
 from trade_system.theory_paper_v2.domain.market_cycle.theory import (
     V332_THEORY_IDENTITY,
 )
+from trade_system.theory_paper_v2.infrastructure.market_cycle.paper_intent_mailbox import (
+    _paper_context_values,
+    _paper_output_contract,
+    paper_action_space_contract,
+)
 from trade_system.theory_paper_v2.infrastructure.market_data.okx_profiles import (
     HYPE_OKX_CONTRACT_IDENTITY,
     HYPE_OKX_DATA_PROFILE,
@@ -268,7 +273,7 @@ def _context(
     assert policy.paper_account is not None
     base = {
         "schema_id": "agent-trade-emotion.v332-paper-decision-context",
-        "schema_version": "1.1.0",
+        "schema_version": "1.2.0",
         "status": "OBSERVED",
         "cycle_id": snapshot.cycle_id,
         "snapshot_ref": snapshot_ref.to_dict(),
@@ -366,6 +371,9 @@ def _context(
                 for artifact_type, sha256 in artifact_hashes.items()
             },
         }
+    base["paper_action_space"] = paper_action_space_contract(
+        base, symbol=snapshot.instrument_id
+    )
     return self_digest(base, "paper_context_sha256")
 
 
@@ -377,7 +385,7 @@ def _intent_request(
     pre_head: PaperLedgerRecordV1,
     minute: int,
 ) -> dict[str, object]:
-    return {
+    document: dict[str, object] = {
         "schema_id": "agent-trade-emotion.paper-execution-intent-request",
         "schema_version": "1.0.0",
         "cycle_id": hypothesis.cycle_id,
@@ -398,10 +406,17 @@ def _intent_request(
         "valid_until": _iso(minute, 30),
         "allowed_actions": sorted(PAPER_AGENT_ACTIONS),
         "output_schema_id": "agent-trade-emotion.paper-execution-intent",
-        "output_schema_version": "1.2.0",
+        "output_schema_version": "1.3.0",
         "output_relative_path": "transport/paper-execution-intent.json",
         "instructions": "Return one Agent-owned local-paper intent.",
     }
+    document["output_contract"] = _paper_output_contract(
+        request=document,
+        context_values=_paper_context_values(
+            context, symbol="HYPE-USDT-SWAP"
+        ),
+    )
+    return document
 
 
 def _evidence(
@@ -480,7 +495,7 @@ def _evidence(
             "stress_note": "Modeled spread, impact and fee; funding remains UNKNOWN.",
         },
         command=None,
-        wire_schema_version="1.2.0",
+        wire_schema_version="1.3.0",
     )
     post_head = PaperLedgerRecordV1.create(
         account_id=_ACCOUNT,
@@ -791,6 +806,49 @@ class V332PaperCapabilityEvaluationTests(unittest.TestCase):
             created_at=_iso(0, 9),
             assessment_due_at=_iso(9, 0),
         )
+        incomplete_request = dict(evidence.execution_intent_request_document)
+        incomplete_contract = dict(incomplete_request["output_contract"])
+        incomplete_constraints = dict(incomplete_contract["field_constraints"])
+        incomplete_constraints.pop("activation")
+        incomplete_contract["field_constraints"] = incomplete_constraints
+        incomplete_request["output_contract"] = incomplete_contract
+        incomplete_intent = replace(
+            evidence.execution_intent,
+            execution_intent_request_sha256=hashlib.sha256(
+                canonical_bytes(incomplete_request) + b"\n"
+            ).hexdigest(),
+        )
+        incomplete_post_head = PaperLedgerRecordV1.create(
+            account_id=evidence.post_ledger_head.account_id,
+            revision=evidence.post_ledger_head.revision,
+            previous_record_sha256=(
+                evidence.post_ledger_head.previous_record_sha256
+            ),
+            event_id=evidence.post_ledger_head.event_id,
+            event_type=evidence.post_ledger_head.event_type,
+            occurred_at=evidence.post_ledger_head.occurred_at,
+            payload={"execution_intent": incomplete_intent.to_dict()},
+        )
+        with self.assertRaisesRegex(
+            PaperCapabilityEvaluationError, "execution intent request"
+        ):
+            build_pre_outcome_paper_capability_task(
+                task_id="trading-task-incomplete-output-contract",
+                capability_id="TRADING_DECISION",
+                policy=policy,
+                evidence_points=(
+                    replace(
+                        evidence,
+                        execution_intent_request_document=incomplete_request,
+                        execution_intent=incomplete_intent,
+                        post_ledger_head=incomplete_post_head,
+                    ),
+                ),
+                subject_agent_id=_PHYSICAL_TASK,
+                assessor_id="independent-assessor",
+                created_at=_iso(0, 9),
+                assessment_due_at=_iso(9, 0),
+            )
         findings = (
             _finding(
                 PAPER_CAPABILITY_CRITERIA["TRADING_DECISION"][0],

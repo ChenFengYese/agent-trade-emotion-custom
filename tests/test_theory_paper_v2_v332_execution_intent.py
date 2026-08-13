@@ -117,6 +117,19 @@ def _intent(*, command: PaperCommandV1 | None = None) -> PaperExecutionIntentV1:
 
 
 class V332PaperExecutionIntentTests(unittest.TestCase):
+    def test_readable_text_fields_reject_json_objects(self) -> None:
+        for field_name in (
+            "evidence_delta",
+            "activation",
+            "hard_invalidation",
+        ):
+            with self.subTest(field_name=field_name):
+                with self.assertRaisesRegex(PaperContractError, "readable text"):
+                    replace(
+                        _intent(),
+                        **{field_name: {"status": "BLOCKED_SAFE_WAIT"}},
+                    )
+
     @staticmethod
     def _bracket_intent(*, ledger_head: str = "4" * 64) -> PaperExecutionIntentV1:
         entry = replace(

@@ -24,6 +24,7 @@ from trade_system.theory_paper_v2.infrastructure.market_cycle.attention_decision
 from trade_system.theory_paper_v2.infrastructure.market_cycle.paper_intent_mailbox import (
     LocalPaperExecutionIntentMailbox,
     PaperExecutionIntentMailboxError,
+    paper_action_space_contract,
 )
 from trade_system.theory_paper_v2.v32_durable_json import write_once_json
 
@@ -143,7 +144,7 @@ class V332PaperActionOutputContractTests(unittest.TestCase):
             )
             contract = issued.document["output_contract"]
             self.assertEqual("1.3.0", issued.document["output_schema_version"])
-            self.assertEqual("1.1.0", contract["schema_version"])
+            self.assertEqual("1.2.0", contract["schema_version"])
             self.assertEqual(
                 "1.3.0", contract["fixed_values"]["schema_version"]
             )
@@ -180,6 +181,68 @@ class V332PaperActionOutputContractTests(unittest.TestCase):
             self.assertEqual(
                 "UNIQUE_SAFE_IDENTIFIER_NOT_EQUAL_TO_INTENT_ID",
                 contract["bracket_shape"]["protective_stop"]["command_id"],
+            )
+            for field_name in (
+                "evidence_delta",
+                "activation",
+                "hard_invalidation",
+            ):
+                with self.subTest(field_name=field_name):
+                    self.assertEqual(
+                        "STRING",
+                        contract["field_constraints"][field_name]["json_type"],
+                    )
+            self.assertEqual(
+                ["LIMIT"],
+                contract["paper_action_space"]["protected_flat_entry"][
+                    "entry_command_types"
+                ],
+            )
+            self.assertIn(
+                "MARKET",
+                contract["paper_action_space"]["standalone_command_types"],
+            )
+            self.assertEqual(
+                "UNSUPPORTED_USE_BOUNDED_LIMIT_OR_NON_EXECUTABLE_REFERENCE",
+                contract["paper_action_space"]["protected_flat_entry"][
+                    "market_with_bracket_status"
+                ],
+            )
+            binding_stages = contract["paper_action_space"]["binding_stages"]
+            self.assertIn(
+                "paper_context_sha256",
+                binding_stages["available_in_predecision_context"],
+            )
+            self.assertIn(
+                "request.decision_sha256",
+                binding_stages["bound_in_postdecision_request"],
+            )
+            self.assertEqual(
+                ["execution_intent_request_sha256"],
+                binding_stages["bound_after_request_is_sealed"],
+            )
+            self.assertIn(
+                "intent.authored_at",
+                binding_stages["agent_authored_in_intent"],
+            )
+            self.assertIn(
+                "intent.valid_until",
+                binding_stages["agent_authored_in_intent"],
+            )
+            agent_request = loads_json_strict(
+                (
+                    root
+                    / cycle_id
+                    / "transport"
+                    / "agent-request.json"
+                ).read_bytes()
+            )
+            paper_context = agent_request["packet"]["paper_context"]
+            self.assertEqual(
+                paper_action_space_contract(
+                    paper_context, symbol="HYPE-USDT-SWAP"
+                ),
+                contract["paper_action_space"],
             )
 
             fixed = contract["fixed_values"]
