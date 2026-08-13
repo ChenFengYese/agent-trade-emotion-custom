@@ -45,7 +45,7 @@ _LEGACY_OUTPUT_SCHEMA_VERSION = "1.2.0"
 _OUTPUT_CONTRACT_SCHEMA_ID = (
     "agent-trade-emotion.paper-execution-intent-output-contract"
 )
-_OUTPUT_CONTRACT_SCHEMA_VERSION = "1.2.0"
+_OUTPUT_CONTRACT_SCHEMA_VERSION = "1.3.0"
 PAPER_ACTION_SPACE_SCHEMA_ID = "agent-trade-emotion.paper-action-space"
 PAPER_ACTION_SPACE_SCHEMA_VERSION = "1.0.0"
 _CANONICAL_ENCODING = (
@@ -351,7 +351,7 @@ def _paper_output_contract(
             ],
         },
         "output_relative_path": _INTENT_PATH.as_posix(),
-        "exact_fields": list(_INTENT_FIELDS_13),
+        "exact_fields": sorted(_INTENT_FIELDS_13),
         "fixed_values": {
             "schema_id": _OUTPUT_SCHEMA_ID,
             "schema_version": _FRESH_OUTPUT_SCHEMA_VERSION,
@@ -492,7 +492,7 @@ def _paper_output_contract(
         },
         "command_shape": {
             "nullable": True,
-            "exact_fields": list(_COMMAND_FIELDS),
+            "exact_fields": sorted(_COMMAND_FIELDS),
             "fixed_values": command_fixed,
             "dynamic_bindings": {
                 "command_id": (
@@ -526,7 +526,7 @@ def _paper_output_contract(
         },
         "bracket_shape": {
             "nullable": True,
-            "exact_fields": list(_BRACKET_FIELDS),
+            "exact_fields": sorted(_BRACKET_FIELDS),
             "fixed_values": {
                 "schema_id": "agent-trade-emotion.paper-bracket",
                 "schema_version": "1.0.0",
@@ -587,6 +587,8 @@ def _paper_output_contract(
             "bracket_requires_flat_pre_state": True,
         },
         "global_constraints": [
+            "EXACT_FIELDS_LISTS_ARE_CANONICAL_WIRE_ORDER_FOR_DECLARED_OBJECTS",
+            "ALL_OBJECT_KEYS_RECURSIVELY_ASCENDING_UTF16_CODE_UNITS",
             "ALL_DECIMALS_ARE_CANONICAL_STRINGS_NOT_JSON_NUMBERS",
             "READABLE_TEXT_FIELDS_ARE_NON_EMPTY_AND_AT_MOST_16384_CHARS",
             "COMMAND_REQUIRES_NON_NULL_CONTEXT_VALUES.COST_MODEL_ID",
@@ -757,10 +759,12 @@ class LocalPaperExecutionIntentMailbox:
             "output_relative_path": _INTENT_PATH.as_posix(),
             "instructions": (
                 "Read output_contract, construct and validate all final bytes "
-                "before creating the target, then create exactly one "
-                "canonical Agent-owned intent without rewriting it. The "
-                "system may permit or block it but must not choose its action "
-                "or size."
+                "before creating the target, and treat every exact_fields list "
+                "as that object's canonical wire order. Recursively order all "
+                "JSON object keys by ascending UTF-16 code units, use compact "
+                "UTF-8, and write exactly one trailing LF. Create exactly one "
+                "Agent-owned intent and never rewrite it. The system may permit "
+                "or block it but must not choose its action or size."
             ),
         }
         document["output_contract"] = _paper_output_contract(

@@ -515,15 +515,11 @@ def _verify_attention_scheduling_sidecars(
     pre = evidence.pre_ledger_head
     cycle_id = evidence.snapshot.cycle_id
     output_contract = issued.get("output_contract")
-    legacy_output_contract = (
-        "trade_system.theory_paper_v2.domain.market_cycle.attention."
-        "AttentionRequest"
-    )
     structured_output_contract_valid = bool(
         isinstance(output_contract, Mapping)
         and output_contract.get("schema_id")
         == "agent-trade-emotion.attention-decision-output-contract"
-        and output_contract.get("schema_version") == "1.0.0"
+        and output_contract.get("schema_version") == "1.1.0"
         and output_contract.get("canonical_encoding")
         == "RFC8259_CANONICAL_COMPACT_UTF8_SORTED_KEYS_PLUS_ONE_NEWLINE"
         and output_contract.get("output_relative_path")
@@ -539,30 +535,15 @@ def _verify_attention_scheduling_sidecars(
             "data_cursor": attention.data_cursor,
             "supersedes": attention.supersedes,
         }
-        and isinstance(output_contract.get("exact_fields"), list)
-        and set(output_contract["exact_fields"])
-        == {
-            "request_id",
-            "logical_agent_id",
-            "agent_generation",
-            "continuity_nonce",
-            "symbol",
-            "mode",
-            "issued_at",
-            "continue_until",
-            "earliest_wake_at",
-            "latest_useful_at",
-            "reason_summary",
-            "requested_focus",
-            "hypothesis_or_episode_ref",
-            "position_and_open_order_ref",
-            "data_cursor",
-            "supersedes",
-        }
-        and len(output_contract["exact_fields"]) == 16
+        and isinstance(attention, AttentionRequest)
+        and output_contract.get("exact_fields") == sorted(attention.to_dict())
         and isinstance(output_contract.get("field_constraints"), Mapping)
         and isinstance(output_contract.get("mode_constraints"), Mapping)
         and isinstance(output_contract.get("global_constraints"), list)
+        and "EXACT_FIELDS_IS_CANONICAL_WIRE_ORDER_FOR_THIS_OBJECT"
+        in output_contract["global_constraints"]
+        and "ALL_OBJECT_KEYS_RECURSIVELY_ASCENDING_UTF16_CODE_UNITS"
+        in output_contract["global_constraints"]
     )
     if (
         not isinstance(issued, Mapping)
@@ -631,10 +612,7 @@ def _verify_attention_scheduling_sidecars(
         or issued.get("required_supersedes") != attention.supersedes
         or type(issued.get("attention_revision")) is not int
         or issued.get("attention_revision", -1) < 0
-        or (
-            output_contract != legacy_output_contract
-            and not structured_output_contract_valid
-        )
+        or not structured_output_contract_valid
         or issued.get("output_relative_path")
         != "transport/attention-decision.json"
         or not isinstance(issued.get("instructions"), str)
@@ -772,10 +750,12 @@ def _verify_intent_request(
         and set(output_contract) == output_contract_fields
         and output_contract.get("schema_id")
         == "agent-trade-emotion.paper-execution-intent-output-contract"
-        and output_contract.get("schema_version") == "1.2.0"
+        and output_contract.get("schema_version") == "1.3.0"
+        and output_contract.get("canonical_encoding")
+        == "RFC8259_CANONICAL_COMPACT_UTF8_SORTED_KEYS_PLUS_ONE_NEWLINE"
         and output_contract.get("output_relative_path")
         == "transport/paper-execution-intent.json"
-        and output_contract.get("exact_fields") == list(intent.to_dict())
+        and output_contract.get("exact_fields") == sorted(intent.to_dict())
         and output_contract.get("fixed_values") == expected_fixed_values
         and isinstance(field_constraints, Mapping)
         and all(
@@ -793,6 +773,10 @@ def _verify_intent_request(
         == sorted(PAPER_NON_EXECUTABLE_ACTIONS)
         and action_constraints.get("bracket_allowed_actions")
         == sorted(PAPER_BRACKET_ELIGIBLE_ACTIONS)
+        and "EXACT_FIELDS_LISTS_ARE_CANONICAL_WIRE_ORDER_FOR_DECLARED_OBJECTS"
+        in output_contract.get("global_constraints", ())
+        and "ALL_OBJECT_KEYS_RECURSIVELY_ASCENDING_UTF16_CODE_UNITS"
+        in output_contract.get("global_constraints", ())
     )
     if (
         document.get("schema_id")

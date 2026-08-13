@@ -53,6 +53,9 @@ from trade_system.theory_paper_v2.infrastructure.market_cycle.paper_intent_mailb
     _paper_output_contract,
     paper_action_space_contract,
 )
+from trade_system.theory_paper_v2.infrastructure.market_cycle.attention_decision_mailbox import (
+    _attention_output_contract,
+)
 from trade_system.theory_paper_v2.infrastructure.market_data.okx_profiles import (
     HYPE_OKX_CONTRACT_IDENTITY,
     HYPE_OKX_DATA_PROFILE,
@@ -627,9 +630,17 @@ def _attention_evidence(
         "required_supersedes": None,
         "issued_at": _iso(0, 6),
         "valid_until": _iso(2, 0),
-        "output_contract": (
-            "trade_system.theory_paper_v2.domain.market_cycle.attention."
-            "AttentionRequest"
+        "output_contract": _attention_output_contract(
+            cycle_id=base.snapshot.cycle_id,
+            logical_agent_id=_AGENT,
+            agent_generation=1,
+            continuity_nonce=attention.continuity_nonce,
+            symbol=attention.symbol,
+            account_id=_ACCOUNT,
+            data_cursor=attention.data_cursor,
+            required_supersedes=None,
+            issued_at=_iso(0, 6),
+            valid_until=_iso(2, 0),
         ),
         "output_relative_path": "transport/attention-decision.json",
         "instructions": "Agent alone chooses attention mode and reasoning.",
@@ -755,6 +766,28 @@ class V332PaperCapabilityEvaluationTests(unittest.TestCase):
         self.assertEqual(
             task, PreOutcomePaperCapabilityTaskV1.from_dict(task.to_dict())
         )
+        stale_sidecar = dict(evidence.attention_decision_request_document)
+        stale_contract = dict(stale_sidecar["output_contract"])
+        stale_contract["schema_version"] = "1.0.0"
+        stale_sidecar["output_contract"] = stale_contract
+        with self.assertRaisesRegex(
+            PaperCapabilityEvaluationError, "attention sidecar"
+        ):
+            build_pre_outcome_paper_capability_task(
+                task_id="attention-stale-output-contract",
+                capability_id="ATTENTION_SCHEDULING",
+                policy=policy,
+                evidence_points=(
+                    replace(
+                        evidence,
+                        attention_decision_request_document=stale_sidecar,
+                    ),
+                ),
+                subject_agent_id=_PHYSICAL_TASK,
+                assessor_id="independent-assessor",
+                created_at=_iso(0, 8),
+                assessment_due_at=_iso(9, 0),
+            )
 
     def test_attention_scheduling_rejects_receipt_or_physical_agent_tamper(self) -> None:
         policy = _policy("ATTENTION_SCHEDULING")
@@ -842,6 +875,47 @@ class V332PaperCapabilityEvaluationTests(unittest.TestCase):
                         execution_intent_request_document=incomplete_request,
                         execution_intent=incomplete_intent,
                         post_ledger_head=incomplete_post_head,
+                    ),
+                ),
+                subject_agent_id=_PHYSICAL_TASK,
+                assessor_id="independent-assessor",
+                created_at=_iso(0, 9),
+                assessment_due_at=_iso(9, 0),
+            )
+        stale_request = dict(evidence.execution_intent_request_document)
+        stale_contract = dict(stale_request["output_contract"])
+        stale_contract["schema_version"] = "1.2.0"
+        stale_request["output_contract"] = stale_contract
+        stale_intent = replace(
+            evidence.execution_intent,
+            execution_intent_request_sha256=hashlib.sha256(
+                canonical_bytes(stale_request) + b"\n"
+            ).hexdigest(),
+        )
+        stale_post_head = PaperLedgerRecordV1.create(
+            account_id=evidence.post_ledger_head.account_id,
+            revision=evidence.post_ledger_head.revision,
+            previous_record_sha256=(
+                evidence.post_ledger_head.previous_record_sha256
+            ),
+            event_id=evidence.post_ledger_head.event_id,
+            event_type=evidence.post_ledger_head.event_type,
+            occurred_at=evidence.post_ledger_head.occurred_at,
+            payload={"execution_intent": stale_intent.to_dict()},
+        )
+        with self.assertRaisesRegex(
+            PaperCapabilityEvaluationError, "execution intent request"
+        ):
+            build_pre_outcome_paper_capability_task(
+                task_id="trading-task-stale-output-contract",
+                capability_id="TRADING_DECISION",
+                policy=policy,
+                evidence_points=(
+                    replace(
+                        evidence,
+                        execution_intent_request_document=stale_request,
+                        execution_intent=stale_intent,
+                        post_ledger_head=stale_post_head,
                     ),
                 ),
                 subject_agent_id=_PHYSICAL_TASK,

@@ -57,7 +57,7 @@ _PAPER_CONTEXT_SCHEMA_VERSION = "1.2.0"
 _OUTPUT_CONTRACT_SCHEMA_ID = (
     "agent-trade-emotion.attention-decision-output-contract"
 )
-_OUTPUT_CONTRACT_SCHEMA_VERSION = "1.0.0"
+_OUTPUT_CONTRACT_SCHEMA_VERSION = "1.1.0"
 _CANONICAL_ENCODING = (
     "RFC8259_CANONICAL_COMPACT_UTF8_SORTED_KEYS_PLUS_ONE_NEWLINE"
 )
@@ -214,7 +214,10 @@ def _attention_output_contract(
         "schema_version": _OUTPUT_CONTRACT_SCHEMA_VERSION,
         "canonical_encoding": _CANONICAL_ENCODING,
         "output_relative_path": _DECISION_PATH.as_posix(),
-        "exact_fields": list(_ATTENTION_OUTPUT_FIELDS),
+        # ``exact_fields`` is the literal wire order, not the domain model's
+        # presentation order.  This prevents an external Agent from following
+        # the published list while still producing non-canonical bytes.
+        "exact_fields": sorted(_ATTENTION_OUTPUT_FIELDS),
         "fixed_values": {
             "logical_agent_id": logical_agent_id,
             "agent_generation": agent_generation,
@@ -270,6 +273,8 @@ def _attention_output_contract(
             },
         },
         "global_constraints": [
+            "EXACT_FIELDS_IS_CANONICAL_WIRE_ORDER_FOR_THIS_OBJECT",
+            "ALL_OBJECT_KEYS_RECURSIVELY_ASCENDING_UTF16_CODE_UNITS",
             "EXACTLY_ONE_OF_CONTINUE_UNTIL_OR_EARLIEST_WAKE_AT_IS_NON_NULL",
             "REQUEST_ID_MUST_NOT_EQUAL_SUPERSEDES",
             "AGENT_CHOOSES_MODE_TIMING_REASON_AND_REQUESTED_FOCUS",
@@ -591,9 +596,13 @@ class LocalAttentionDecisionMailbox:
             ),
             "output_relative_path": _DECISION_PATH.as_posix(),
             "instructions": (
-                "Write one canonical AttentionRequest. You alone choose mode, "
-                "timing, reason, and requested_focus; the system only checks "
-                "the frozen identity, account, data, and validity bounds."
+                "Read output_contract and build all final bytes before the "
+                "create-once write. Treat exact_fields as the canonical wire "
+                "order for that object; recursively order every JSON object "
+                "by ascending UTF-16 code units, use compact UTF-8, and write "
+                "exactly one trailing LF. Never rewrite the file. You alone "
+                "choose mode, timing, reason, and requested_focus; the system "
+                "only checks frozen identity, account, data, and time bounds."
             ),
         }
         try:

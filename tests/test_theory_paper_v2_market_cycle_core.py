@@ -614,6 +614,26 @@ class MarketCycleCoreTest(unittest.TestCase):
         self.assertEqual(parsed.cycle_id, "deadline-expired")
         self.assertEqual(parsed.worker_id, "decision-v1")
         self.assertFalse(hasattr(parsed, "reason_code"))
+        for command in (
+            "controller-prepare-worker",
+            "controller-mark-worker-spawn-requested",
+            "controller-ack-worker-spawn",
+            "controller-complete-worker",
+            "controller-recover-worker",
+            "controller-expire-worker",
+        ):
+            arguments = [command, "paper-action-cycle", "paper-action-v1"]
+            if command == "controller-mark-worker-spawn-requested":
+                arguments.append("dispatch-paper-action")
+            elif command == "controller-ack-worker-spawn":
+                arguments.extend(
+                    ["dispatch-paper-action", "codex:/root/paper-agent"]
+                )
+            elif command == "controller-complete-worker":
+                arguments.extend(["dispatch-paper-action", "a" * 64])
+            with self.subTest(command=command):
+                paper_action = _parser().parse_args(arguments)
+                self.assertEqual(paper_action.worker_id, "paper-action-v1")
 
         with tempfile.TemporaryDirectory() as temporary:
             runtime_root = Path(temporary)

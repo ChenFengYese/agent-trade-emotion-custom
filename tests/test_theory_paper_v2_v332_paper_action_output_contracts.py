@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -30,6 +31,19 @@ from trade_system.theory_paper_v2.v32_durable_json import write_once_json
 
 
 class V332PaperActionOutputContractTests(unittest.TestCase):
+    def _assert_external_wire_order(self, fields: list[str]) -> None:
+        document = {field: field for field in fields}
+        external_agent_bytes = (
+            json.dumps(
+                document,
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            + b"\n"
+        )
+        self.assertEqual(canonical_bytes(document) + b"\n", external_agent_bytes)
+
     @staticmethod
     def _agent_request(root: Path, cycle_id: str) -> str:
         packet = {
@@ -102,6 +116,7 @@ class V332PaperActionOutputContractTests(unittest.TestCase):
             valid_until="2026-08-13T08:06:00Z",
         )
         fixed = contract["fixed_values"]
+        self.assertEqual("1.1.0", contract["schema_version"])
         authored = AttentionRequest(
             request_id="hype-attention-1",
             logical_agent_id=fixed["logical_agent_id"],
@@ -122,7 +137,7 @@ class V332PaperActionOutputContractTests(unittest.TestCase):
             data_cursor=fixed["data_cursor"],
             supersedes=fixed["supersedes"],
         )
-        self.assertEqual(list(authored.to_dict()), contract["exact_fields"])
+        self.assertEqual(sorted(authored.to_dict()), contract["exact_fields"])
         self.assertEqual(
             sorted(ATTENTION_MODES),
             contract["field_constraints"]["mode"]["allowed_values"],
@@ -132,6 +147,28 @@ class V332PaperActionOutputContractTests(unittest.TestCase):
             contract["mode_constraints"]["WAKE_AFTER"]["continue_until"],
         )
         self.assertTrue(canonical_bytes(authored.to_dict()))
+        ordered = {
+            field: authored.to_dict()[field]
+            for field in contract["exact_fields"]
+        }
+        external_agent_bytes = (
+            json.dumps(
+                ordered,
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            + b"\n"
+        )
+        self.assertEqual(
+            canonical_bytes(authored.to_dict()) + b"\n",
+            external_agent_bytes,
+        )
+        self.assertIn(
+            "ALL_OBJECT_KEYS_RECURSIVELY_ASCENDING_UTF16_CODE_UNITS",
+            contract["global_constraints"],
+        )
+        self._assert_external_wire_order(contract["exact_fields"])
 
     def test_fresh_execution_request_publishes_13_command_and_bracket_contract(
         self,
@@ -144,13 +181,31 @@ class V332PaperActionOutputContractTests(unittest.TestCase):
             )
             contract = issued.document["output_contract"]
             self.assertEqual("1.3.0", issued.document["output_schema_version"])
-            self.assertEqual("1.2.0", contract["schema_version"])
+            self.assertEqual("1.3.0", contract["schema_version"])
             self.assertEqual(
                 "1.3.0", contract["fixed_values"]["schema_version"]
             )
             self.assertEqual(
                 "CREATE_ONCE_NO_REWRITE",
                 contract["write_semantics"]["mode"],
+            )
+            self.assertEqual(
+                sorted(contract["exact_fields"]), contract["exact_fields"]
+            )
+            self.assertEqual(
+                sorted(contract["command_shape"]["exact_fields"]),
+                contract["command_shape"]["exact_fields"],
+            )
+            self.assertEqual(
+                sorted(contract["bracket_shape"]["exact_fields"]),
+                contract["bracket_shape"]["exact_fields"],
+            )
+            self._assert_external_wire_order(contract["exact_fields"])
+            self._assert_external_wire_order(
+                contract["command_shape"]["exact_fields"]
+            )
+            self._assert_external_wire_order(
+                contract["bracket_shape"]["exact_fields"]
             )
             self.assertIn(
                 "56.06",
@@ -282,8 +337,25 @@ class V332PaperActionOutputContractTests(unittest.TestCase):
                 command=None,
                 bracket=None,
             )
-            self.assertEqual(list(intent.to_dict()), contract["exact_fields"])
-            write_once_json(mailbox.intent_path(cycle_id), intent.to_dict())
+            self.assertEqual(sorted(intent.to_dict()), contract["exact_fields"])
+            ordered_intent = {
+                field: intent.to_dict()[field]
+                for field in contract["exact_fields"]
+            }
+            external_agent_bytes = (
+                json.dumps(
+                    ordered_intent,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                + b"\n"
+            )
+            self.assertEqual(
+                canonical_bytes(intent.to_dict()) + b"\n",
+                external_agent_bytes,
+            )
+            mailbox.intent_path(cycle_id).write_bytes(external_agent_bytes)
             self.assertEqual(intent, mailbox.receive(cycle_id).intent)
 
     def test_mailbox_recomputes_and_rejects_a_tampered_output_contract(self) -> None:

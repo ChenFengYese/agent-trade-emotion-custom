@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 import hashlib
 import inspect
+import json
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -11,6 +12,7 @@ from typing import Mapping
 import unittest
 
 from trade_system.theory_paper_v2.domain.contracts.canonical import (
+    canonical_bytes,
     canonical_digest,
     loads_json_strict,
 )
@@ -489,6 +491,83 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
                 task_basis=assessor_request["packet"]["task_basis"],
             ),
             assessor_request["packet"]["output_contract"],
+        )
+        mailbox = LocalCapabilityAssessorMailbox(self.root)
+        contract = assessor_request["packet"]["output_contract"]
+        self.assertEqual("1.1.0", contract["schema_version"])
+        self.assertEqual(sorted(contract["exact_fields"]), contract["exact_fields"])
+        self.assertEqual(
+            sorted(contract["findings"]["exact_fields"]),
+            contract["findings"]["exact_fields"],
+        )
+        self.assertEqual(
+            sorted(contract["findings"]["evidence_span_exact_fields"]),
+            contract["findings"]["evidence_span_exact_fields"],
+        )
+
+        span_values = {
+            "start_byte": 0,
+            "end_byte": len(_DECISION.encode("utf-8")),
+            "utf8_sha256": hashlib.sha256(_DECISION.encode("utf-8")).hexdigest(),
+        }
+        span = {
+            field: span_values[field]
+            for field in contract["findings"]["evidence_span_exact_fields"]
+        }
+        findings = []
+        for index, criterion_id in enumerate(
+            contract["findings"]["criterion_ids"]
+        ):
+            finding_values = {
+                "criterion_id": criterion_id,
+                "status": "DEMONSTRATED" if index == 0 else "UNRESOLVED",
+                "rationale": "exact pre-outcome decision-byte evidence",
+                "evidence_spans": [span] if index == 0 else [],
+            }
+            findings.append(
+                {
+                    field: finding_values[field]
+                    for field in contract["findings"]["exact_fields"]
+                }
+            )
+        result_values = {
+            **contract["fixed_values"],
+            "task_id": task.task_id,
+            "task_sha256": task.task_sha256,
+            "assessor_execution_ref": task.assessor_id,
+            "completed_at": self.clock.value,
+            "findings": findings,
+        }
+        result = {
+            field: result_values[field] for field in contract["exact_fields"]
+        }
+        raw = (
+            json.dumps(
+                result,
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            + b"\n"
+        )
+        self.assertEqual(canonical_bytes(result) + b"\n", raw)
+        with mailbox.result_path(_CYCLE).open("xb") as stream:
+            stream.write(raw)
+        loaded, loaded_raw = mailbox.load_result(_CYCLE)
+        self.assertEqual(result, loaded)
+        self.assertEqual(raw, loaded_raw)
+
+        paper_contract = mailbox.output_contract(
+            cycle_id=_CYCLE,
+            evidence_kind="PAPER",
+            capability_id="POSITION_MANAGEMENT",
+            capability_task_path="/tmp/position-task.json",
+            task_basis={"decision_points": [{"cycle_id": _CYCLE}]},
+        )
+        self.assertEqual("1.1.0", paper_contract["schema_version"])
+        self.assertEqual(
+            sorted(paper_contract["findings"]["evidence_span_exact_fields"]),
+            paper_contract["findings"]["evidence_span_exact_fields"],
         )
         replayed = self._preregister("MARKET_ANALYSIS")
         self.assertEqual(replayed.task_sha256, task.task_sha256)

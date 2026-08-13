@@ -38,6 +38,7 @@ OUTPUT_CONTRACT_SCHEMA_ID = (
     "agent-trade-emotion.v332-capability-assessor-findings-contract"
 )
 SCHEMA_VERSION = "1.0.0"
+OUTPUT_CONTRACT_SCHEMA_VERSION = "1.1.0"
 REQUEST_NAME = "capability-assessor-request.json"
 RESULT_NAME = "capability-assessor-findings.json"
 _MAX_BYTES = 8 * 1024 * 1024
@@ -72,32 +73,32 @@ _PACKET_FIELDS = frozenset(
     }
 )
 _RESULT_FIELD_ORDER = (
+    "assessor_execution_ref",
+    "capability_id",
+    "completed_at",
+    "cycle_id",
+    "findings",
     "schema_id",
     "schema_version",
-    "cycle_id",
-    "worker_id",
-    "capability_id",
     "task_id",
     "task_sha256",
-    "assessor_execution_ref",
-    "completed_at",
-    "findings",
+    "worker_id",
 )
 _RESULT_FIELDS = frozenset(_RESULT_FIELD_ORDER)
 _FINDING_FIELD_ORDER = (
     "criterion_id",
-    "status",
-    "rationale",
     "evidence_spans",
+    "rationale",
+    "status",
 )
-_GENERAL_SPAN_FIELDS = ("start_byte", "end_byte", "utf8_sha256")
+_GENERAL_SPAN_FIELDS = ("end_byte", "start_byte", "utf8_sha256")
 _PAPER_SPAN_FIELDS = (
     "cycle_id",
+    "end_byte",
+    "selected_utf8_sha256",
     "source_kind",
     "source_sha256",
     "start_byte",
-    "end_byte",
-    "selected_utf8_sha256",
 )
 
 
@@ -259,7 +260,7 @@ class LocalCapabilityAssessorMailbox:
                 )
         return {
             "schema_id": OUTPUT_CONTRACT_SCHEMA_ID,
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": OUTPUT_CONTRACT_SCHEMA_VERSION,
             "canonical_encoding": (
                 "RFC8259_CANONICAL_COMPACT_UTF8_SORTED_KEYS_PLUS_ONE_NEWLINE"
             ),
@@ -294,6 +295,12 @@ class LocalCapabilityAssessorMailbox:
                 "allowed_source_kinds": list(source_kinds),
                 "selected_bytes_sha256_must_match": True,
             },
+            "global_constraints": [
+                "EXACT_FIELDS_LISTS_ARE_CANONICAL_WIRE_ORDER_FOR_DECLARED_OBJECTS",
+                "RECURSIVELY_SORT_ALL_OBJECT_KEYS_BY_UTF16_CODE_UNITS",
+                "SERIALIZE_COMPACT_UTF8_AND_APPEND_EXACTLY_ONE_LF",
+                "BUILD_COMPLETE_DOCUMENT_BEFORE_CREATE_ONCE_WRITE",
+            ],
         }
 
     def _validate_packet(self, packet: Mapping[str, Any]) -> None:
@@ -430,6 +437,7 @@ __all__ = [
     "CapabilityAssessorMailboxError",
     "LocalCapabilityAssessorMailbox",
     "OUTPUT_CONTRACT_SCHEMA_ID",
+    "OUTPUT_CONTRACT_SCHEMA_VERSION",
     "REQUEST_NAME",
     "REQUEST_SCHEMA_ID",
     "RESULT_NAME",

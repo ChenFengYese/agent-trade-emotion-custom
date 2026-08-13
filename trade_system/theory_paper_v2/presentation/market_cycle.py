@@ -28,6 +28,7 @@ from ..infrastructure.market_data.okx_profiles import (
     HYPE_OKX_INSTRUMENT_ID,
 )
 from ..application.market_cycle.service import (
+    CONTROLLER_CYCLE_WORKER_IDS,
     CONTROLLER_DECISION_DEADLINE_EXPIRED,
 )
 from ..infrastructure.market_cycle.clock import SystemUTCMonotonicClock
@@ -222,11 +223,11 @@ def _parser() -> argparse.ArgumentParser:
 
     prepare = commands.add_parser(
         "controller-prepare-worker",
-        help="bind one existing Daily, Decision or Review Worker task before spawn",
+        help="materialize and bind one supported cycle Worker task before spawn",
     )
     prepare.add_argument("cycle_id")
     prepare.add_argument(
-        "worker_id", choices=("daily-deep-v1", "decision-v1", "review-v1")
+        "worker_id", choices=CONTROLLER_CYCLE_WORKER_IDS
     )
     prepare.add_argument("--next-slot-at")
 
@@ -236,7 +237,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     spawn.add_argument("cycle_id")
     spawn.add_argument(
-        "worker_id", choices=("daily-deep-v1", "decision-v1", "review-v1")
+        "worker_id", choices=CONTROLLER_CYCLE_WORKER_IDS
     )
     spawn.add_argument("dispatch_id")
 
@@ -246,7 +247,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     spawn_ack.add_argument("cycle_id")
     spawn_ack.add_argument(
-        "worker_id", choices=("daily-deep-v1", "decision-v1", "review-v1")
+        "worker_id", choices=CONTROLLER_CYCLE_WORKER_IDS
     )
     spawn_ack.add_argument("dispatch_id")
     spawn_ack.add_argument("execution_ref")
@@ -257,7 +258,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     complete.add_argument("cycle_id")
     complete.add_argument(
-        "worker_id", choices=("daily-deep-v1", "decision-v1", "review-v1")
+        "worker_id", choices=CONTROLLER_CYCLE_WORKER_IDS
     )
     complete.add_argument("dispatch_id")
     complete.add_argument("output_sha256")
@@ -268,7 +269,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     recover.add_argument("cycle_id")
     recover.add_argument(
-        "worker_id", choices=("daily-deep-v1", "decision-v1", "review-v1")
+        "worker_id", choices=CONTROLLER_CYCLE_WORKER_IDS
     )
 
     expire_worker = commands.add_parser(
@@ -277,7 +278,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     expire_worker.add_argument("cycle_id")
     expire_worker.add_argument(
-        "worker_id", choices=("daily-deep-v1", "decision-v1", "review-v1")
+        "worker_id", choices=CONTROLLER_CYCLE_WORKER_IDS
     )
 
     expire = commands.add_parser(
