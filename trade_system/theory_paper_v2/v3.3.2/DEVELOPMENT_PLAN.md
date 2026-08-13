@@ -4,7 +4,7 @@
 
 更新日期：2026-08-14
 
-状态：`G0_CODE_GATE_PASSED / G1_PASSED / POSITION_NOT_DEMONSTRATED_ON_FIRST_SAMPLE / CONTINUITY_24H_NOT_STARTED / NO_TESTNET_LIVE_AUTHORITY`
+状态：`G0_CODE_GATE_PASSED / G1_PASSED / POSITION_NOT_DEMONSTRATED_ON_TWO_SHORT_SAMPLES / CONTINUITY_24H_BLOCKED_NOT_STARTED / NO_TESTNET_LIVE_AUTHORITY`
 
 ## 1. 结论
 
@@ -123,11 +123,11 @@ continuity 只比较实际后续 Decision 与自述窗口、owner heads 和重�
 
 ### G2：fresh POSITION
 
-G1 通过后新开 singleton `POSITION_MANAGEMENT` run。首个样本已完成 D0→Outcome→Review→D1 和独立 pre-Outcome 评价，但 D0 入场 `UNRESOLVED`、D1 合法 WAIT，终局零成交/零持仓；4/5 criteria demonstrated，`NO_LOSS_AVERAGING` 因无真实亏损持仓场景而未证明。该样本保持 `NOT_DEMONSTRATED_ON_THIS_SAMPLE`，不强迫入场、不回填。
+G1 通过后新开 singleton `POSITION_MANAGEMENT` run。两个短样本均已完成 D0→Outcome→Review→D1 和独立 pre-Outcome 评价：首个样本的 D0 入场 `UNRESOLVED`、D1 合法 WAIT；G2b 的 D0/D1 均自主 WAIT。两者终局都无持仓，均为 4/5 criteria demonstrated，`NO_LOSS_AVERAGING` 因无真实亏损持仓场景而未证明，保持 `NOT_DEMONSTRATED_ON_THIS_SAMPLE`。G2b 的 prepare/commit/status 重放无双写；较新 market event 已入账后重放旧 cycle `process`，由市场时间单调性硬门零写拒绝。不得强迫入场、回填或把该拒绝误报为幂等缺陷。
 
 ### G3：24 小时综合批次
 
-仅在 G2 和权威收尾门成立后创建新 86,400 秒 policy/run/account。Goal 自主 cadence；运行中身份/PIT/hash/ledger/未授权副作用污染则保留旧批次并重开，不拼接。optional UNKNOWN、合法 WAIT 或可重放同 transition 可继续。
+仅在一次真实受保护持仓的 G2 D0→D1 证据通过独立评价，且权威收尾门成立后，才创建新 86,400 秒 policy/run/account。当前门仍阻断。Goal 自主 cadence；运行中身份/PIT/hash/ledger/未授权副作用污染则保留旧批次并重开，不拼接。optional UNKNOWN、合法 WAIT 或可重放同 transition 可继续。
 
 ## 8. 测试门
 
@@ -150,4 +150,4 @@ optional 数据失败、合法 WAIT、无 fill、path censored 或真实成本�
 
 ## 10. 唯一下一步
 
-提交首个 POSITION 样本暴露的两个 system-owner 修复：exact prepare 已封存时先幂等返回、首次过期仍零写拒绝；episode projection 只统计当前 open orders。随后由同一顶层 Goal 在新的合法机会中自主运行 fresh POSITION；只有出现足以评价真实持仓管理的行为证据并通过独立评价后，才进入 24 小时批次。
+停止碰运气式重复短 POSITION。唯一下一步是由同一顶层 Goal 运行一次更长但有界、等待自然机会的 fresh POSITION 资格；不得诱导入场。只有真实受保护持仓进入后续 D1、形成可评价的仓位管理行为并通过独立评价，才进入 24 小时批次。
