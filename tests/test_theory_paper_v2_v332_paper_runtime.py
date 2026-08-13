@@ -973,7 +973,24 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
             first_intent["issued_at"],
         )
 
-        self.clock.current = "2026-08-13T12:00:25.750000+00:00"
+        plan = self.runtime.repository.load_artifact(cycle_id, "BehaviorPlan")
+        request_path = (
+            self.runtime_root
+            / "cycles"
+            / cycle_id
+            / "transport"
+            / "paper-execution-intent-request.json"
+        )
+        binding_path = (
+            self.runtime_root
+            / "cycles"
+            / cycle_id
+            / "transport"
+            / "decision-goal-binding.json"
+        )
+        sealed_request = request_path.read_bytes()
+        sealed_binding = binding_path.read_bytes()
+        self.clock.current = plan["outcome_due_at"]
         trusted_now = self.runtime.controller_state.trusted_now
         with patch.object(
             self.runtime.controller_state,
@@ -985,8 +1002,31 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
             ).prepare_paper_action(
                 decision_cycle_id=cycle_id
             )
-        self.assertEqual(1, retry_clock.call_count)
+        self.assertEqual(0, retry_clock.call_count)
         self.assertEqual(first_intent, retried_intent)
+        self.assertEqual(sealed_request, request_path.read_bytes())
+        self.assertEqual(sealed_binding, binding_path.read_bytes())
+
+    def test_direct_first_prepare_after_hard_stop_is_zero_write(self) -> None:
+        self._setup_account()
+        cycle_id = self._seal_decision("hype-decision-expired-first-prepare")
+        plan = self.runtime.repository.load_artifact(cycle_id, "BehaviorPlan")
+        self.clock.current = plan["outcome_due_at"]
+
+        with self.assertRaisesRegex(
+            V332PaperRuntimeError, "ACTION_WINDOW_EXPIRED"
+        ):
+            V332AgentPaperActionPort(self.paper).prepare_paper_action(
+                decision_cycle_id=cycle_id
+            )
+
+        transport_root = self.runtime_root / "cycles" / cycle_id / "transport"
+        self.assertFalse(
+            (transport_root / "paper-execution-intent-request.json").exists()
+        )
+        self.assertFalse(
+            (transport_root / "decision-goal-binding.json").exists()
+        )
 
     def test_persistent_goal_prepares_and_commits_without_paper_worker(self) -> None:
         cycle_id, prepared, _ = self._prepare_direct_paper_action()

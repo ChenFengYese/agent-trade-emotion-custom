@@ -822,11 +822,13 @@ class V332HypePaperRuntime:
             valid_until=valid_until,
             invalid_code="V332_PAPER_INTENT_REQUEST_INVALID",
         )
-        trusted_now = self._require_action_window(
-            decision_cycle_id,
-            valid_until=valid_until,
-        )
-        issued_at = recovered_issued_at or trusted_now
+        if recovered_issued_at is None:
+            issued_at = self._require_action_window(
+                decision_cycle_id,
+                valid_until=valid_until,
+            )
+        else:
+            issued_at = recovered_issued_at
         try:
             hypothesis = self._runtime.repository.load_artifact(
                 decision_cycle_id, "HypothesisRecord"

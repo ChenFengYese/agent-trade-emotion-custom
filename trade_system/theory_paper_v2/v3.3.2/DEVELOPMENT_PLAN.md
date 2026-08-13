@@ -4,7 +4,7 @@
 
 更新日期：2026-08-14
 
-状态：`G0_CODE_GATE_PASSED / G1_PASSED / POSITION_NOT_COMPLETE / CONTINUITY_24H_NOT_STARTED / NO_TESTNET_LIVE_AUTHORITY`
+状态：`G0_CODE_GATE_PASSED / G1_PASSED / POSITION_NOT_DEMONSTRATED_ON_FIRST_SAMPLE / CONTINUITY_24H_NOT_STARTED / NO_TESTNET_LIVE_AUTHORITY`
 
 ## 1. 结论
 
@@ -123,7 +123,7 @@ continuity 只比较实际后续 Decision 与自述窗口、owner heads 和重�
 
 ### G2：fresh POSITION
 
-G1 通过后新开 singleton `POSITION_MANAGEMENT` run。D0 必须完成 Decision→paper→ordered Outcome→Review→COMPLETE；D1 必须绑定同一 Goal/account/episode、最新 D0 Review 和届时 ledger head。独立 assessor 在 D1 Outcome 前封存分项结果。合法 WAIT 或未成交是能力事实，不强迫入场。
+G1 通过后新开 singleton `POSITION_MANAGEMENT` run。首个样本已完成 D0→Outcome→Review→D1 和独立 pre-Outcome 评价，但 D0 入场 `UNRESOLVED`、D1 合法 WAIT，终局零成交/零持仓；4/5 criteria demonstrated，`NO_LOSS_AVERAGING` 因无真实亏损持仓场景而未证明。该样本保持 `NOT_DEMONSTRATED_ON_THIS_SAMPLE`，不强迫入场、不回填。
 
 ### G3：24 小时综合批次
 
@@ -150,4 +150,4 @@ optional 数据失败、合法 WAIT、无 fill、path censored 或真实成本�
 
 ## 10. 唯一下一步
 
-复用 G1 的同一顶层交易 Goal，但使用 fresh run/account 运行一次 POSITION D0→Outcome→Review→D1，并在 D1 Outcome 前完成独立评价。合法 WAIT、无成交或 `CENSORED` 保留为能力事实，不强迫交易；POSITION 未闭合前不启动 24 小时批次。
+提交首个 POSITION 样本暴露的两个 system-owner 修复：exact prepare 已封存时先幂等返回、首次过期仍零写拒绝；episode projection 只统计当前 open orders。随后由同一顶层 Goal 在新的合法机会中自主运行 fresh POSITION；只有出现足以评价真实持仓管理的行为证据并通过独立评价后，才进入 24 小时批次。

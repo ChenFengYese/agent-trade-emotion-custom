@@ -638,6 +638,7 @@ class PaperDecisionContextProvider:
         account: Any,
         ledger_head: Mapping[str, Any],
         intents: Sequence[Mapping[str, Any]],
+        orders_and_fills: Mapping[str, Any],
     ) -> Mapping[str, Any]:
         if not intents:
             return {
@@ -690,7 +691,7 @@ class PaperDecisionContextProvider:
             "role": latest.role,
             "intended_target_signed_quantity": target,
             "account_signed_quantity": actual,
-            "open_order_count": len(account.orders),
+            "open_order_count": len(orders_and_fills["open_orders"]),
             "target_reconciliation": (
                 "MATCHES_INTENT_TARGET" if actual == target else "EXECUTION_DIFFERS"
             ),
@@ -1093,6 +1094,7 @@ class PaperDecisionContextProvider:
                             account=account,
                             ledger_head=head,
                             intents=prior_intents,
+                            orders_and_fills=orders_and_fills,
                         )
                     ),
                     "continuity_projection": self._continuity_projection(

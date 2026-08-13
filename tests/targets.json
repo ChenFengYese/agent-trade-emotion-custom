@@ -951,6 +951,7 @@
         "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_opened_account_context_replays_frozen_prefix_after_later_event",
         "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_context_carries_forward_commandless_wait_intent",
         "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_review_context_uses_outcome_fact_cutoff_and_decision_snapshot_mark",
+        "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_episode_projection_counts_only_current_open_orders",
         "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_latest_complete_review_is_inlined_without_paper_intent",
         "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_newer_complete_review_is_not_hidden_by_older_intent"
       ],
@@ -1032,6 +1033,7 @@
         "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_recomputed_notional_and_unbounded_short_reject_before_mutation",
         "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_action_window_rejects_request_and_receipt_at_outcome_hard_stop",
         "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_direct_prepare_owns_time_and_retry_reuses_sealed_time",
+        "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_direct_first_prepare_after_hard_stop_is_zero_write",
         "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_persistent_goal_prepares_and_commits_without_paper_worker",
         "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_idle_persistent_goal_can_resume_and_use_direct_port",
         "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_direct_commit_rejects_decision_goal_binding_tamper",

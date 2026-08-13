@@ -507,6 +507,87 @@ class V332PaperDecisionContextTests(unittest.TestCase):
             review["static_no_transition_evaluation"]["status"],
         )
 
+    def test_episode_projection_counts_only_current_open_orders(self) -> None:
+        intent = PaperExecutionIntentV1(
+            intent_id="paper-context-open-order-count",
+            execution_intent_request_sha256="1" * 64,
+            decision_request_sha256="2" * 64,
+            paper_context_sha256="3" * 64,
+            ledger_head_record_sha256="4" * 64,
+            decision_cycle_id="paper-context-open-order-count-cycle",
+            decision_sha256="5" * 64,
+            account_id=self.policy["account_id"],
+            logical_agent_id=self.policy["logical_agent_id"],
+            agent_generation=1,
+            expected_account_version=4,
+            symbol=HYPE_OKX_INSTRUMENT_ID,
+            authored_at=_time(19),
+            valid_until=_time(30),
+            action="WAIT",
+            episode_id="paper-context-open-order-count-episode",
+            transition_id="paper-context-open-order-count-transition",
+            tranche_id=None,
+            role="CASH_FLAT",
+            pre_state={"signed_quantity": "0"},
+            target_state={"signed_quantity": "0"},
+            position_delta={"signed_quantity_change": "0"},
+            evidence_delta="No discriminating observation yet.",
+            activation="Reassess on the declared next review.",
+            hard_invalidation="A new sealed decision supersedes this wait.",
+            risk_budget={
+                "maximum_loss": "1",
+                "notional_cap": "1",
+                "max_observed_drawdown": "1",
+            },
+            command=None,
+        )
+        terminal_orders = (
+            SimpleNamespace(state="FILLED"),
+            SimpleNamespace(state="CANCELED"),
+            SimpleNamespace(state="REJECTED"),
+        )
+        account = SimpleNamespace(positions=(), orders=terminal_orders)
+        ledger_head = {"record_sha256": "6" * 64}
+        order_history = [
+            {"order_id": "historical-filled", "state": "FILLED"},
+            {"order_id": "historical-canceled", "state": "CANCELED"},
+            {"order_id": "historical-rejected", "state": "REJECTED"},
+        ]
+
+        no_open = self.provider._episode_exposure_projection(
+            account=account,
+            ledger_head=ledger_head,
+            intents=(intent.to_dict(),),
+            orders_and_fills={
+                "open_orders": [],
+                "order_history": order_history,
+                "fills": [],
+                "unresolved": [],
+            },
+        )
+        with_open = self.provider._episode_exposure_projection(
+            account=account,
+            ledger_head=ledger_head,
+            intents=(intent.to_dict(),),
+            orders_and_fills={
+                "open_orders": [
+                    {"order_id": "current-open", "state": "OPEN"},
+                    {
+                        "order_id": "current-partially-filled",
+                        "state": "PARTIALLY_FILLED",
+                    },
+                ],
+                "order_history": order_history,
+                "fills": [],
+                "unresolved": [],
+            },
+        )
+
+        self.assertEqual(0, no_open["open_order_count"])
+        self.assertEqual(2, with_open["open_order_count"])
+        self.assertEqual(3, len(order_history))
+        self.assertEqual(3, len(account.orders))
+
     def test_opened_account_context_replays_frozen_prefix_after_later_event(self) -> None:
         evidence = AdmittedAssetSlicePaperMarketEvidence(
             profiles=self.profiles,

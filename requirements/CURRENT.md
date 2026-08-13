@@ -2,7 +2,7 @@
 
 更新日期：2026-08-14
 
-状态：部分完成 / V3.3.2 代码门与同 Goal G1 短资格已通过；尚未完成 fresh POSITION 或 24 小时实验
+状态：部分完成 / V3.3.2 代码门与同 Goal G1 短资格已通过；fresh POSITION 样本未证明能力，24 小时实验未启动
 
 ## 结论
 
@@ -34,7 +34,9 @@
 | 已完成 | ordered Outcome path、PIT 时间硬化、Review→下一 Decision、same-cycle Review paper facts、严格 funding 与诚实 idealized static diagnostic。 |
 | 已完成 | HYPE public profile、provider clock 归一化、paper ledger/valuation/workbench、E0 与独立 capability assessor transport；发布门的 283 个去重检查通过。 |
 | 已完成 | G1 使用同一 physical Goal 完成两种自选 cadence、direct WAIT commit、fresh process、Outcome/Review/COMPLETE 与 fresh-process 幂等重放；无实际 wake/approval/Worker 或外部副作用。 |
-| 未完成 | fresh POSITION 正式样本、matched actual/static 效果比较、权威 run close、24 小时综合批次与最终复盘。 |
+| 已完成 | fresh POSITION 的 D0→Outcome→Review→D1 与独立 pre-Outcome 评价已封存；4/5 criteria demonstrated，但零成交/零持仓使 `NO_LOSS_AVERAGING` 为 `NOT_DEMONSTRATED`，总体 `NOT_DEMONSTRATED_ON_THIS_SAMPLE`。 |
+| 已完成 | G2 暴露的过期 exact prepare 重放顺序和历史订单误计 open orders 两个系统缺陷已修复；冻结 G2 工件不回填、不改判。 |
+| 未完成 | 能覆盖真实持仓管理场景的 fresh POSITION 证据、matched actual/static 效果比较、权威 run close、24 小时综合批次与最终复盘。 |
 
 ## 权限与声明边界
 
@@ -51,4 +53,4 @@
 
 ## 下一步
 
-复用已通过 G1 的同一顶层交易 Goal，另开 fresh run/account 完成 POSITION D0→Outcome→Review→D1 与 D1 Outcome 前独立评价；不得强迫 Agent 入场，也不得启动 24 小时批次。
+提交 G2 后的两个 system-owner 修复。之后仅在同一顶层交易 Goal 自主选择的下一次合法机会中开 fresh POSITION；不得强迫入场或把零持仓样本改判，POSITION 未证明前不得启动 24 小时批次。
