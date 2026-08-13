@@ -427,6 +427,63 @@ class MarketCycleOptionalDataTests(unittest.TestCase):
             adapter.capture(_request(profile=OKX_PUBLIC_OPTIONAL_PROFILE))
         self.assertEqual(7, len(sink.rows))
 
+        bounded_ahead_oi = _Response(
+            _body(
+                [
+                    {
+                        "instType": "SWAP",
+                        "instId": "BTC-USDT-SWAP",
+                        "oi": "12345",
+                        "oiCcy": "123.45",
+                        "oiUsd": "8024250",
+                        # The provider clock is 126ms beyond the local response
+                        # receipt for this fixture. Preserve it
+                        # as provenance but never promote it to knowledge time.
+                        "ts": str(_milliseconds(base) + 2026),
+                    }
+                ]
+            )
+        )
+        adapter, _, _ = _adapter(
+            base,
+            outcomes=_responses(base, optional_override={6: bounded_ahead_oi}),
+        )
+        observed = adapter.capture(_request(profile=OKX_PUBLIC_OPTIONAL_PROFILE))
+        oi = observed.optional_observations["okx_open_interest"]
+        self.assertEqual(
+            _time_text(base + timedelta(milliseconds=2026)),
+            oi["value"]["provider_as_of"],
+        )
+        self.assertEqual(
+            _time_text(base + timedelta(milliseconds=1900)),
+            oi["observed_at"],
+        )
+        self.assertEqual(
+            _time_text(base + timedelta(seconds=2)), oi["available_at"]
+        )
+        self.assertEqual(126, oi["provider_clock_ahead_milliseconds"])
+
+        future_oi = _Response(
+            _body(
+                [
+                    {
+                        "instType": "SWAP",
+                        "instId": "BTC-USDT-SWAP",
+                        "oi": "12345",
+                        "oiCcy": "123.45",
+                        "ts": str(_milliseconds(base + timedelta(seconds=10))),
+                    }
+                ]
+            )
+        )
+        adapter, _, sink = _adapter(
+            base,
+            outcomes=_responses(base, optional_override={6: future_oi}),
+        )
+        with self.assertRaises(OkxDerivativesIntegrityError):
+            adapter.capture(_request(profile=OKX_PUBLIC_OPTIONAL_PROFILE))
+        self.assertEqual(7, len(sink.rows))
+
         future_trade = _Response(
             _body(
                 [

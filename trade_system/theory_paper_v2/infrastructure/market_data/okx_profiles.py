@@ -200,23 +200,25 @@ def _observed_at(name: str, observation: Mapping[str, Any]) -> str:
     elif name == "closed_15m_bars":
         value = observation.get("last_closed_at")
     else:
-        inner = observation.get("value")
-        if isinstance(inner, Mapping):
-            value = inner.get("provider_as_of")
-        elif isinstance(inner, (list, tuple)) and inner:
-            times = [
-                item.get("provider_as_of")
-                for item in inner
-                if isinstance(item, Mapping)
-            ]
-            value = max(
-                times,
-                key=lambda item: _moment(
-                    item, code="V332_HYPE_OPTIONAL_EVENT_TIME_INVALID"
-                ),
-            ) if len(times) == len(inner) else None
-        else:
-            value = None
+        value = observation.get("observed_at")
+        if value is None:
+            inner = observation.get("value")
+            if isinstance(inner, Mapping):
+                value = inner.get("provider_as_of")
+            elif isinstance(inner, (list, tuple)) and inner:
+                times = [
+                    item.get("provider_as_of")
+                    for item in inner
+                    if isinstance(item, Mapping)
+                ]
+                value = max(
+                    times,
+                    key=lambda item: _moment(
+                        item, code="V332_HYPE_OPTIONAL_EVENT_TIME_INVALID"
+                    ),
+                ) if len(times) == len(inner) else None
+            else:
+                value = None
     return _time_text(value, code=f"V332_HYPE_{name.upper()}_EVENT_TIME_INVALID")
 
 

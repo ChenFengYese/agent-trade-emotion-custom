@@ -34,6 +34,7 @@ from trade_system.theory_paper_v2.infrastructure.market_data.okx_transport impor
     INSTRUMENT_PATH,
     MARK_PRICE_PATH,
     MAX_PUBLIC_RESPONSE_BYTES,
+    OPEN_INTEREST_PATH,
     SERVER_TIME_PATH,
     build_public_get_request,
 )
@@ -173,6 +174,25 @@ def _candles_body(*, unconfirmed_index: int | None = None) -> bytes:
     return _json({"code": "0", "msg": "", "data": list(reversed(rows))})
 
 
+def _open_interest_body(*, provider_at: datetime) -> bytes:
+    return _json(
+        {
+            "code": "0",
+            "msg": "",
+            "data": [
+                {
+                    "instType": "SWAP",
+                    "instId": HYPE_OKX_INSTRUMENT_ID,
+                    "oi": "12345",
+                    "oiCcy": "1234.5",
+                    "oiUsd": "53240.625",
+                    "ts": _ms(provider_at),
+                }
+            ],
+        }
+    )
+
+
 def _seal_core(
     store: FileRawCaptureStore,
     *,
@@ -246,6 +266,18 @@ class V332HypeDataTests(unittest.TestCase):
     def test_sealed_hype_core_admits_raw_bound_slice_and_pure_projection(self) -> None:
         cycle_id = "hype-cycle-admitted"
         _seal_core(self.store, cycle_id=cycle_id)
+        _seal(
+            self.store,
+            cycle_id=cycle_id,
+            capture_id="open-interest",
+            component_id="OPEN_INTEREST",
+            path=OPEN_INTEREST_PATH,
+            query={"instId": HYPE_OKX_INSTRUMENT_ID, "instType": "SWAP"},
+            body=_open_interest_body(
+                provider_at=_BASE + timedelta(seconds=14, milliseconds=26)
+            ),
+            start_offset=12,
+        )
 
         result = self._replay(cycle_id)
 
@@ -257,7 +289,7 @@ class V332HypeDataTests(unittest.TestCase):
         self.assertEqual("HYPE", data_slice.instrument_identity.base_asset)
         self.assertEqual("USDT", data_slice.instrument_identity.quote_asset)
         self.assertEqual("USDT", data_slice.instrument_identity.settle_asset)
-        self.assertEqual(4, len(data_slice.raw_refs))
+        self.assertEqual(5, len(data_slice.raw_refs))
         mark = data_slice.core_observations["mark_price"]
         self.assertEqual("USDT_PER_HYPE", mark["unit"])
         self.assertEqual("OKX", mark["venue"])
@@ -267,6 +299,19 @@ class V332HypeDataTests(unittest.TestCase):
         self.assertEqual("100", first_bar["volume_contracts"])
         self.assertEqual("100", first_bar["volume_base"])
         self.assertEqual("4000", first_bar["volume_quote"])
+        open_interest = data_slice.optional_observations["okx_open_interest"]
+        self.assertEqual(
+            _time(13),
+            open_interest["observed_at"],
+        )
+        self.assertEqual(_time(14), open_interest["available_at"])
+        self.assertEqual(
+            (_BASE + timedelta(seconds=14, milliseconds=26))
+            .isoformat()
+            .replace("+00:00", "Z"),
+            open_interest["value"]["provider_as_of"],
+        )
+        self.assertEqual(1026, open_interest["provider_clock_ahead_milliseconds"])
 
         projected = project_market_data_observation(data_slice)
         self.assertIsInstance(projected, MarketDataObservation)
