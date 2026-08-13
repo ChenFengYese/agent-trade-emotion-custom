@@ -220,6 +220,12 @@ class V332HypePaperRuntime:
     def setup(self) -> PaperAccountVersionV1:
         """Bind the host Goal and open its raw-bound LINEAR_PERP account."""
 
+        with self._runtime.mutation_guard():
+            return self._setup()
+
+    def _setup(self) -> PaperAccountVersionV1:
+        """Run setup inside the caller-held run lifecycle guard."""
+
         trusted_now = self._runtime.controller_state.trusted_now()
         physical_task_id = _current_codex_goal_identity()
         continuity_nonce = "v332-goal-g1-" + hashlib.sha256(
@@ -1339,6 +1345,14 @@ class V332AgentPaperActionPort:
     ) -> Mapping[str, Any]:
         """Issue the sole create-once intent request to the registered Goal."""
 
+        with self._paper._runtime.mutation_guard():
+            return self._prepare_paper_action(decision_cycle_id=decision_cycle_id)
+
+    def _prepare_paper_action(
+        self, *, decision_cycle_id: str
+    ) -> Mapping[str, Any]:
+        """Prepare while the direct Goal holds the lifecycle guard."""
+
         physical_goal_id = self._paper._require_current_goal_caller()
         cycle_id = self._cycle(decision_cycle_id)
         valid_until = self._paper._paper_action_hard_stop(cycle_id)
@@ -1388,6 +1402,12 @@ class V332AgentPaperActionPort:
         otherwise MARK; callers cannot tune fill granularity or submit an
         action through this maintenance surface.
         """
+
+        with self._paper._runtime.mutation_guard():
+            return self._process_market_cycle(cycle_id=cycle_id)
+
+    def _process_market_cycle(self, *, cycle_id: str) -> Mapping[str, Any]:
+        """Process market facts while holding the run lifecycle guard."""
 
         physical_goal_id = self._paper._require_current_goal_caller()
         safe_cycle = self._cycle(cycle_id)
@@ -1615,6 +1635,14 @@ class V332AgentPaperActionPort:
         self, *, decision_cycle_id: str
     ) -> Mapping[str, Any]:
         """Commit one exact Goal-authored intent without supervisor approval."""
+
+        with self._paper._runtime.mutation_guard():
+            return self._commit_paper_action(decision_cycle_id=decision_cycle_id)
+
+    def _commit_paper_action(
+        self, *, decision_cycle_id: str
+    ) -> Mapping[str, Any]:
+        """Commit while the direct Goal holds the lifecycle guard."""
 
         physical_goal_id = self._paper._require_current_goal_caller()
         decision_cycle_id = self._cycle(decision_cycle_id)

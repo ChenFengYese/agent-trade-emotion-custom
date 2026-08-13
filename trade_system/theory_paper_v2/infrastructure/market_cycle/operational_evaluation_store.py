@@ -212,43 +212,44 @@ class FileOperationalEvaluationStore:
     ) -> dict[str, Any]:
         """Seal first replay at controller time, or return its validated winner."""
 
-        with self._runtime.repository.locked(cycle_id):
-            binding = self._binding(cycle_id)
-            path = self.package_path(cycle_id)
-            try:
-                path.lstat()
-            except FileNotFoundError:
-                pass
-            else:
-                persisted = self._read_package(path, expected_binding=binding)
-                self._confirm_existing_request(
-                    persisted,
+        with self._runtime.mutation_guard():
+            with self._runtime.repository.locked(cycle_id):
+                binding = self._binding(cycle_id)
+                path = self.package_path(cycle_id)
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    persisted = self._read_package(path, expected_binding=binding)
+                    self._confirm_existing_request(
+                        persisted,
+                        evaluation_id=evaluation_id,
+                        evidence_policy=evidence_policy,
+                    )
+                    return persisted
+
+                evaluated_at = self._runtime.controller_state.trusted_now()
+                facts = evaluate_completed_cycle_operationally(
+                    runtime=self._runtime,
+                    cycle_id=cycle_id,
                     evaluation_id=evaluation_id,
+                    evaluated_at=evaluated_at,
                     evidence_policy=evidence_policy,
                 )
+                package = self._package(facts, binding=binding)
+                try:
+                    write_once_json(path, package)
+                except (CanonicalContractError, OSError) as exc:
+                    raise OperationalEvaluationStoreError(
+                        "OPERATIONAL_EVALUATION_PACKAGE_WRITE_ONCE_CONFLICT"
+                    ) from exc
+                persisted = self._read_package(path, expected_binding=binding)
+                if canonical_bytes(persisted) != canonical_bytes(package):
+                    raise OperationalEvaluationStoreError(
+                        "OPERATIONAL_EVALUATION_PACKAGE_READBACK_MISMATCH"
+                    )
                 return persisted
-
-            evaluated_at = self._runtime.controller_state.trusted_now()
-            facts = evaluate_completed_cycle_operationally(
-                runtime=self._runtime,
-                cycle_id=cycle_id,
-                evaluation_id=evaluation_id,
-                evaluated_at=evaluated_at,
-                evidence_policy=evidence_policy,
-            )
-            package = self._package(facts, binding=binding)
-            try:
-                write_once_json(path, package)
-            except (CanonicalContractError, OSError) as exc:
-                raise OperationalEvaluationStoreError(
-                    "OPERATIONAL_EVALUATION_PACKAGE_WRITE_ONCE_CONFLICT"
-                ) from exc
-            persisted = self._read_package(path, expected_binding=binding)
-            if canonical_bytes(persisted) != canonical_bytes(package):
-                raise OperationalEvaluationStoreError(
-                    "OPERATIONAL_EVALUATION_PACKAGE_READBACK_MISMATCH"
-                )
-            return persisted
 
     def load(self, cycle_id: str) -> dict[str, Any]:
         """Load and revalidate the one package already sealed for a cycle."""

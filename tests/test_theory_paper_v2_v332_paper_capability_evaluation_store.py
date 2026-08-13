@@ -17,9 +17,6 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import (
     loads_json_strict,
 )
 from trade_system.theory_paper_v2.domain.market_cycle.attention import AttentionRequest
-from trade_system.theory_paper_v2.application.market_cycle.attention import (
-    AttentionService,
-)
 from trade_system.theory_paper_v2.domain.market_cycle.paper_capability_evaluation import (
     PAPER_CAPABILITY_CRITERIA,
     PaperCapabilityFindingV1,
@@ -32,21 +29,17 @@ from trade_system.theory_paper_v2.domain.market_cycle.paper import (
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.paper_capability_evaluation_store import (
     FilePaperCapabilityEvaluationStore,
+    PaperCapabilityEvaluationStoreError,
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.capability_assessor_mailbox import (
     LocalCapabilityAssessorMailbox,
     OUTPUT_CONTRACT_SCHEMA_ID,
 )
-from trade_system.theory_paper_v2.infrastructure.market_cycle.controller_state import (
-    ControllerStateError,
-)
-from trade_system.theory_paper_v2.infrastructure.market_cycle.attention_repository import (
-    FileAttentionRepository,
-)
+from trade_system.theory_paper_v2.presentation import market_cycle as market_cycle_cli
 from trade_system.theory_paper_v2.v32_durable_json import write_once_json
 
 
-_ASSESSOR_TASK = "codex-task:independent-capability-assessor"
+_ASSESSOR_TASK = "codex-thread:22222222-2222-2222-2222-222222222222"
 
 
 def _singleton_policy(run_id: str, **kwargs: object):  # noqa: ANN201
@@ -67,82 +60,8 @@ def _attention_policy(run_id: str, **kwargs: object):  # noqa: ANN201
 
 
 def _position_evidence_points():  # noqa: ANN201
-    policy = capability_fixture._policy("POSITION_MANAGEMENT")
-    base = capability_fixture._evidence(
-        policy=policy,
-        minute=0,
-        pre_head=capability_fixture._opening_head(),
-        prior_intents=(),
-    )
-    request = dict(base.execution_intent_request_document)
-    original = base.execution_intent
-    template = intent_fixture.V332PaperExecutionIntentTests._bracket_intent()
-    assert template.bracket is not None
-    commands = tuple(
-        replace(
-            command,
-            account_id=original.account_id,
-            logical_agent_id=original.logical_agent_id,
-            agent_generation=original.agent_generation,
-            decision_cycle_id=original.decision_cycle_id,
-            decision_sha256=original.decision_sha256,
-            expected_account_version=original.expected_account_version,
-            symbol=original.symbol,
-            submitted_at=original.authored_at,
-            cost_model_id="paper-cost-v1",
-        )
-        for command in template.bracket.commands
-    )
-    entry, stop, *targets = commands
-    bracket = PaperBracketV1(
-        bracket_id=entry.command_id,
-        entry=entry,
-        protective_stop=stop,
-        take_profits=tuple(targets),
-    )
-    intent = replace(
-        original,
-        intent_id=entry.command_id,
-        execution_intent_request_sha256=hashlib.sha256(
-            canonical_bytes(request) + b"\n"
-        ).hexdigest(),
-        action="OPEN",
-        target_state={"status": "ACTIVE", "signed_quantity": "1"},
-        position_delta={"action": "OPEN", "signed_quantity_change": "1"},
-        evidence_delta="Bounded bracket for position transition evidence.",
-        command=entry,
-        bracket=bracket,
-        wire_schema_version="1.3.0",
-    )
-    post = PaperLedgerRecordV1.create(
-        account_id=intent.account_id,
-        revision=base.pre_ledger_head.revision + 1,
-        previous_record_sha256=base.pre_ledger_head.record_sha256,
-        event_id="position-d0-command-accepted",
-        event_type="COMMAND_ACCEPTED",
-        occurred_at=capability_fixture._iso(0, 8),
-        payload={
-            "command": entry.to_dict(),
-            "commands": tuple(item.to_dict() for item in bracket.commands),
-            "execution_intent": intent.to_dict(),
-            "accepted_at": capability_fixture._iso(0, 8),
-        },
-    )
-    d0 = replace(
-        base,
-        execution_intent_request_document=request,
-        execution_intent=intent,
-        post_ledger_head=post,
-        cycle_stage="COMPLETE",
-    )
-    d1 = capability_fixture._evidence(
-        policy=policy,
-        minute=1,
-        pre_head=post,
-        prior_intents=(intent,),
-        prior_hypothesis=d0.hypothesis,
-    )
-    return policy, (d0, d1), intent
+    policy, facts = capability_fixture._protected_position_evidence_points()
+    return policy, facts, facts[0].execution_intent
 
 
 def _write_and_complete_assessor(
@@ -328,11 +247,10 @@ class V332PaperCapabilityStoreTests(unittest.TestCase):
             ),
             output["output_path"],
         )
-        self.fixture.runtime.controller_state.acknowledge_spawn(
-            self.cycle_id,
-            "capability-assessor-v1",
-            str(prepared["dispatch_id"]),
-            _ASSESSOR_TASK,
+        store.acknowledge_assessor_spawn(
+            cycle_id=self.cycle_id,
+            dispatch_id=str(prepared["dispatch_id"]),
+            execution_ref=_ASSESSOR_TASK,
         )
         task = store.preregister(
             cycle_ids=(self.cycle_id,),
@@ -380,14 +298,107 @@ class V332PaperCapabilityStoreTests(unittest.TestCase):
         self.assertTrue(forbidden.isdisjoint(preregister_parameters))
         self.assertTrue(forbidden.isdisjoint(seal_parameters))
 
+    def test_paper_cli_has_repeatable_exact_cycles_and_derived_inputs_only(self) -> None:
+        parser = market_cycle_cli._parser()  # noqa: SLF001 - direct CLI contract probe
+        prepared = parser.parse_args(
+            [
+                "paper-capability-prepare-assessor",
+                "POSITION_MANAGEMENT",
+                "position-task-001",
+                "2026-08-13T12:19:00+00:00",
+                "--cycle-id",
+                "position-d0",
+                "--cycle-id",
+                "position-d1",
+            ]
+        )
+        preregistered = parser.parse_args(
+            [
+                "paper-capability-preregister",
+                "POSITION_MANAGEMENT",
+                "--cycle-id",
+                "position-d0",
+                "--cycle-id",
+                "position-d1",
+            ]
+        )
+        sealed = parser.parse_args(
+            [
+                "paper-capability-seal-assessment",
+                "POSITION_MANAGEMENT",
+                "position-assessment-001",
+                "--cycle-id",
+                "position-d0",
+                "--cycle-id",
+                "position-d1",
+            ]
+        )
+        self.assertEqual(["position-d0", "position-d1"], prepared.cycle_ids)
+        self.assertEqual(prepared.cycle_ids, preregistered.cycle_ids)
+        self.assertEqual(prepared.cycle_ids, sealed.cycle_ids)
+        for namespace in (prepared, preregistered, sealed):
+            for forbidden in (
+                "subject",
+                "assessor",
+                "findings",
+                "rubric",
+                "action",
+                "position",
+                "order",
+                "account",
+            ):
+                self.assertNotIn(forbidden, vars(namespace))
+        with self.assertRaises(SystemExit):
+            parser.parse_args(
+                [
+                    "paper-capability-preregister",
+                    "POSITION_MANAGEMENT",
+                    "--cycle-id",
+                    "position-d0,position-d1",
+                ]
+            )
+
+        with (
+            patch.object(
+                market_cycle_cli,
+                "build_market_cycle_runtime",
+                return_value=self.fixture.runtime,
+            ),
+            patch.object(market_cycle_cli, "_write"),
+            patch.object(
+                FilePaperCapabilityEvaluationStore,
+                "acknowledge_assessor_spawn",
+                return_value={"status": "DISPATCHED"},
+            ) as paper_ack,
+        ):
+            self.assertEqual(
+                0,
+                market_cycle_cli.main(
+                    [
+                        "--runtime-root",
+                        str(self.fixture.runtime_root),
+                        "controller-ack-worker-spawn",
+                        self.cycle_id,
+                        "capability-assessor-v1",
+                        "dispatch-001",
+                        _ASSESSOR_TASK,
+                    ]
+                ),
+            )
+        paper_ack.assert_called_once_with(
+            cycle_id=self.cycle_id,
+            dispatch_id="dispatch-001",
+            execution_ref=_ASSESSOR_TASK,
+        )
+
     def test_position_bracket_then_commandless_point_reaches_preregister(self) -> None:
         policy, facts, d0_intent = _position_evidence_points()
         self.assertIsNotNone(facts[0].execution_intent.bracket)
         self.assertIsNone(facts[1].execution_intent.command)
         times = iter(
             (
-                "2026-08-13T12:01:10+00:00",
-                "2026-08-13T12:01:11+00:00",
+                "2026-08-13T12:12:10+00:00",
+                "2026-08-13T12:12:11+00:00",
             )
         )
 
@@ -414,14 +425,13 @@ class V332PaperCapabilityStoreTests(unittest.TestCase):
                 cycle_ids=(facts[0].snapshot.cycle_id, self.cycle_id),
                 task_id="position-canonical-two-point",
                 capability_id="POSITION_MANAGEMENT",
-                assessment_due_at="2026-08-13T12:05:00+00:00",
+                assessment_due_at="2026-08-13T12:19:00+00:00",
             )
             self.assertEqual("SPAWN_REQUESTED", prepared["status"])
-            self.fixture.runtime.controller_state.acknowledge_spawn(
-                self.cycle_id,
-                "capability-assessor-v1",
-                str(prepared["dispatch_id"]),
-                _ASSESSOR_TASK,
+            store.acknowledge_assessor_spawn(
+                cycle_id=self.cycle_id,
+                dispatch_id=str(prepared["dispatch_id"]),
+                execution_ref=_ASSESSOR_TASK,
             )
             task = store.preregister(
                 cycle_ids=(facts[0].snapshot.cycle_id, self.cycle_id),
@@ -437,8 +447,16 @@ class V332PaperCapabilityStoreTests(unittest.TestCase):
             "PRIOR_COMPLETE_OBSERVED",
             task.decision_points[1].prior_decision_status,
         )
+        task_basis = LocalCapabilityAssessorMailbox(
+            self.fixture.runtime_root
+        ).load_request(self.cycle_id)["packet"]["task_basis"]
+        self.assertEqual(task.to_dict()["rubric"], task_basis["rubric"])
+        self.assertEqual(
+            task.decision_points[1].position_mechanical_evidence.to_dict(),
+            task_basis["decision_points"][1]["position_mechanical_evidence"],
+        )
 
-    def test_controller_rejects_subject_agent_as_assessor(self) -> None:
+    def test_store_rejects_nonphysical_or_subject_assessor_before_ack_write(self) -> None:
         self.fixture.clock.current = "2026-08-13T12:00:29+00:00"
         store = FilePaperCapabilityEvaluationStore(
             self.fixture.runtime,
@@ -450,16 +468,41 @@ class V332PaperCapabilityStoreTests(unittest.TestCase):
             capability_id="TRADING_DECISION",
             assessment_due_at="2026-08-13T12:14:00+00:00",
         )
-        with self.assertRaisesRegex(
-            ControllerStateError,
-            "CONTROLLER_CAPABILITY_ASSESSOR_NOT_INDEPENDENT",
-        ):
-            self.fixture.runtime.controller_state.acknowledge_spawn(
-                self.cycle_id,
-                "capability-assessor-v1",
-                str(prepared["dispatch_id"]),
-                self.fixture._GOAL_ID,
+        before = dict(
+            self.fixture.runtime.controller_state.recover_worker(
+                self.cycle_id, "capability-assessor-v1"
             )
+        )
+        with self.assertRaisesRegex(
+            PaperCapabilityEvaluationStoreError,
+            "PAPER_CAPABILITY_ASSESSOR_PHYSICAL_GOAL_REQUIRED",
+        ):
+            store.acknowledge_assessor_spawn(
+                cycle_id=self.cycle_id,
+                dispatch_id=str(prepared["dispatch_id"]),
+                execution_ref="codex-task:not-a-physical-goal",
+            )
+        self.assertEqual(
+            before,
+            self.fixture.runtime.controller_state.recover_worker(
+                self.cycle_id, "capability-assessor-v1"
+            ),
+        )
+        with self.assertRaisesRegex(
+            PaperCapabilityEvaluationStoreError,
+            "PAPER_CAPABILITY_ASSESSOR_MUST_BE_INDEPENDENT",
+        ):
+            store.acknowledge_assessor_spawn(
+                cycle_id=self.cycle_id,
+                dispatch_id=str(prepared["dispatch_id"]),
+                execution_ref=self.fixture._GOAL_ID,
+            )
+        self.assertEqual(
+            before,
+            self.fixture.runtime.controller_state.recover_worker(
+                self.cycle_id, "capability-assessor-v1"
+            ),
+        )
 
 
 class V332PositionCapabilityFactRoutingTests(unittest.TestCase):
@@ -512,9 +555,8 @@ class V332AttentionCapabilityStoreTests(unittest.TestCase):
         prior_cursor = prior_agent_request["packet"]["paper_context"][
             "data_evidence"
         ]["data_cursor"]
-        AttentionService(
-            FileAttentionRepository(self.fixture.runtime_root / "attention")
-        ).submit_request(
+        self.fixture.clock.current = "2026-08-13T12:00:25.250000+00:00"
+        checkpoint = self.fixture.runtime.submit_goal_attention_checkpoint(
             AttentionRequest(
                 request_id=f"{self.prior_cycle_id}-attention",
                 logical_agent_id=self.fixture.paper.logical_agent_id,
@@ -531,9 +573,9 @@ class V332AttentionCapabilityStoreTests(unittest.TestCase):
                 hypothesis_or_episode_ref=self.prior_cycle_id,
                 position_and_open_order_ref=self.fixture.paper.account_id,
                 data_cursor=prior_cursor,
-            ),
-            received_at="2026-08-13T12:00:25.250000+00:00",
+            )
         )
+        self.assertEqual("CHECKPOINTED", checkpoint["status"])
         self.cycle_id = self._seal_followup_decision(
             "hype-decision-followup-001"
         )
@@ -664,11 +706,10 @@ class V332AttentionCapabilityStoreTests(unittest.TestCase):
             attention_source["checkpoint_event_sha256"],
             checkpoint_document["event_sha256"],
         )
-        self.fixture.runtime.controller_state.acknowledge_spawn(
-            self.cycle_id,
-            "capability-assessor-v1",
-            str(prepared["dispatch_id"]),
-            _ASSESSOR_TASK,
+        store.acknowledge_assessor_spawn(
+            cycle_id=self.cycle_id,
+            dispatch_id=str(prepared["dispatch_id"]),
+            execution_ref=_ASSESSOR_TASK,
         )
         task = store.preregister(
             cycle_ids=(self.cycle_id,),

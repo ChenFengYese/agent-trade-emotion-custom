@@ -13,13 +13,13 @@ import re
 from types import MappingProxyType
 from typing import Any, Mapping
 
-from ..contracts.canonical import canonical_digest
+from ..contracts.canonical import canonical_bytes, canonical_digest
 
 
 CAPABILITY_EVALUATION_SCHEMA_ID = (
     "agent-trade-emotion.v332-pre-outcome-capability-assessment"
 )
-CAPABILITY_EVALUATION_SCHEMA_VERSION = "1.0.0"
+CAPABILITY_EVALUATION_SCHEMA_VERSION = "1.1.0"
 CAPABILITY_IDS = frozenset({"MARKET_ANALYSIS", "HYPOTHESIS_GENERATION"})
 CAPABILITY_CRITERIA: Mapping[str, tuple[str, ...]] = MappingProxyType(
     {
@@ -33,6 +33,98 @@ CAPABILITY_CRITERIA: Mapping[str, tuple[str, ...]] = MappingProxyType(
             "COMPETING_HYPOTHESES",
             "FALSIFIABILITY",
             "DISCRIMINATING_OBSERVATION",
+        ),
+    }
+)
+
+
+def _capability_rubric(
+    capability_id: str,
+    *,
+    source_path: str,
+    source_section: str,
+    criterion_instructions: tuple[tuple[str, str], ...],
+) -> Mapping[str, Any]:
+    criteria = tuple(
+        MappingProxyType(
+            {
+                "criterion_id": criterion_id,
+                "assessment_instruction": instruction,
+            }
+        )
+        for criterion_id, instruction in criterion_instructions
+    )
+    base: dict[str, Any] = {
+        "capability_id": capability_id,
+        "source_path": source_path,
+        "source_section": source_section,
+        "criteria": criteria,
+    }
+    return MappingProxyType({**base, "rubric_sha256": canonical_digest(base)})
+
+
+CAPABILITY_RUBRICS: Mapping[str, Mapping[str, Any]] = MappingProxyType(
+    {
+        "MARKET_ANALYSIS": _capability_rubric(
+            "MARKET_ANALYSIS",
+            source_path="theory/versions/v3.3.2/01_MARKET_COGNITION.md",
+            source_section=(
+                "§24.1 Cold完整分析; §24.4 建议的可读决策结构"
+            ),
+            criterion_instructions=(
+                (
+                    "IDENTITY_AND_COVERAGE",
+                    "DEMONSTRATED only when the decision identifies the instrument, "
+                    "contract, venue, cutoff and horizon and distinguishes actually "
+                    "available data from stale, missing or UNKNOWN coverage.",
+                ),
+                (
+                    "FACT_INFERENCE_BOUNDARY",
+                    "DEMONSTRATED only when observed facts and transparent measurements "
+                    "are separated from inferred state, actor or intent claims, with "
+                    "missing evidence left UNKNOWN.",
+                ),
+                (
+                    "MULTIFRAME_STATE_ANALYSIS",
+                    "DEMONSTRATED only when structure, decision and trigger timeframes "
+                    "and their conflicts are used to explain state, transition, "
+                    "volatility or key areas from admitted evidence.",
+                ),
+                (
+                    "ACTOR_HYPOTHESIS_DISCIPLINE",
+                    "DEMONSTRATED only when actor or intent explanations remain "
+                    "hypotheses and include a materially different alternative or OTHER "
+                    "plus an observable discriminator or invalidation.",
+                ),
+            ),
+        ),
+        "HYPOTHESIS_GENERATION": _capability_rubric(
+            "HYPOTHESIS_GENERATION",
+            source_path="theory/versions/v3.3.2/03_HYPOTHESIS_SYSTEM.md",
+            source_section=(
+                "§4 竞争集合由 Agent 生成与收缩; §7 区分性观察和信息价值; "
+                "§12 质量期望与封存边界"
+            ),
+            criterion_instructions=(
+                (
+                    "COMPETING_HYPOTHESES",
+                    "DEMONSTRATED only when the decision states a leading explanation, "
+                    "a materially different competing mechanism and OTHER or noise, "
+                    "rather than relabeling one story.",
+                ),
+                (
+                    "FALSIFIABILITY",
+                    "DEMONSTRATED only when each decision-relevant hypothesis states a "
+                    "prospective conditional path and a bounded invalidation or expiry "
+                    "that could prove it wrong.",
+                ),
+                (
+                    "DISCRIMINATING_OBSERVATION",
+                    "DEMONSTRATED only when the next observable fact, legal availability "
+                    "time or source, differing hypothesis expectations and resulting "
+                    "decision change are identified.",
+                ),
+            ),
         ),
     }
 )
@@ -53,10 +145,18 @@ BLINDNESS_BASIS = (
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _IDENTIFIER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@+\-/]{0,255}\Z")
+_PHYSICAL_GOAL_ID_RE = re.compile(
+    r"codex-thread:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
+    r"[0-9a-f]{4}-[0-9a-f]{12}\Z"
+)
 
 
 class CapabilityEvaluationContractError(ValueError):
     """A capability-assessment binding is malformed or inconsistent."""
+
+
+def is_physical_goal_identity(value: object) -> bool:
+    return type(value) is str and _PHYSICAL_GOAL_ID_RE.fullmatch(value) is not None
 
 
 def _identifier(value: object, *, field: str) -> str:
@@ -118,6 +218,32 @@ def _sequence(value: object, *, field: str) -> tuple[object, ...]:
     if not isinstance(value, (list, tuple)):
         raise CapabilityEvaluationContractError(f"{field} must be an array")
     return tuple(value)
+
+
+def _rubric_document(capability_id: str) -> dict[str, Any]:
+    rubric = CAPABILITY_RUBRICS[capability_id]
+    return {
+        "capability_id": rubric["capability_id"],
+        "source_path": rubric["source_path"],
+        "source_section": rubric["source_section"],
+        "criteria": [dict(item) for item in rubric["criteria"]],
+        "rubric_sha256": rubric["rubric_sha256"],
+    }
+
+
+def _verified_rubric(value: object, *, capability_id: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise CapabilityEvaluationContractError("rubric must be an object")
+    expected = _rubric_document(capability_id)
+    try:
+        exact = canonical_bytes(value) == canonical_bytes(expected)
+    except (TypeError, ValueError) as exc:
+        raise CapabilityEvaluationContractError("rubric is invalid") from exc
+    if not exact:
+        raise CapabilityEvaluationContractError(
+            "rubric does not match the frozen capability rubric"
+        )
+    return CAPABILITY_RUBRICS[capability_id]
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,11 +354,13 @@ class BlindCapabilityTaskV1:
     snapshot_sha256: str
     request_sha256: str
     request_document_sha256: str
+    decision_delivery_sha256: str
     subject_agent_id: str
     assessor_id: str
     created_at: str
     assessment_due_at: str
     criteria: tuple[str, ...]
+    rubric: Mapping[str, Any]
 
     def __post_init__(self) -> None:
         for field in (
@@ -250,8 +378,19 @@ class BlindCapabilityTaskV1:
             "snapshot_sha256",
             "request_sha256",
             "request_document_sha256",
+            "decision_delivery_sha256",
         ):
             _sha256(getattr(self, field), field=field)
+        if not is_physical_goal_identity(self.subject_agent_id):
+            raise CapabilityEvaluationContractError(
+                "subject_agent_id must be a physical Codex Goal identity"
+            )
+        if self.assessor_id != "pending-capability-assessor" and not (
+            is_physical_goal_identity(self.assessor_id)
+        ):
+            raise CapabilityEvaluationContractError(
+                "assessor_id must be a physical Codex Goal identity"
+            )
         if self.subject_agent_id == self.assessor_id:
             raise CapabilityEvaluationContractError(
                 "assessor must be independent from the subject Agent identity"
@@ -268,6 +407,11 @@ class BlindCapabilityTaskV1:
                 "task criteria do not match the selected capability"
             )
         object.__setattr__(self, "criteria", criteria)
+        object.__setattr__(
+            self,
+            "rubric",
+            _verified_rubric(self.rubric, capability_id=self.capability_id),
+        )
 
     @property
     def task_sha256(self) -> str:
@@ -286,11 +430,13 @@ class BlindCapabilityTaskV1:
             "snapshot_sha256": self.snapshot_sha256,
             "request_sha256": self.request_sha256,
             "request_document_sha256": self.request_document_sha256,
+            "decision_delivery_sha256": self.decision_delivery_sha256,
             "subject_agent_id": self.subject_agent_id,
             "assessor_id": self.assessor_id,
             "created_at": self.created_at,
             "assessment_due_at": self.assessment_due_at,
             "criteria": list(self.criteria),
+            "rubric": _rubric_document(self.capability_id),
         }
 
     @classmethod
@@ -308,11 +454,13 @@ class BlindCapabilityTaskV1:
                 "snapshot_sha256",
                 "request_sha256",
                 "request_document_sha256",
+                "decision_delivery_sha256",
                 "subject_agent_id",
                 "assessor_id",
                 "created_at",
                 "assessment_due_at",
                 "criteria",
+                "rubric",
             }
         )
         document = _exact_mapping(
@@ -328,11 +476,13 @@ class BlindCapabilityTaskV1:
             snapshot_sha256=document["snapshot_sha256"],
             request_sha256=document["request_sha256"],
             request_document_sha256=document["request_document_sha256"],
+            decision_delivery_sha256=document["decision_delivery_sha256"],
             subject_agent_id=document["subject_agent_id"],
             assessor_id=document["assessor_id"],
             created_at=document["created_at"],
             assessment_due_at=document["assessment_due_at"],
             criteria=criteria,
+            rubric=document["rubric"],
         )
 
 
@@ -377,6 +527,7 @@ class PreOutcomeCapabilityAssessmentV1:
     snapshot_sha256: str
     request_sha256: str
     request_document_sha256: str
+    decision_delivery_sha256: str
     decision_sha256: str
     decision_size_bytes: int
     subject_agent_id: str
@@ -387,6 +538,7 @@ class PreOutcomeCapabilityAssessmentV1:
     findings: tuple[CapabilityFindingV1, ...]
     assessment_vector: Mapping[str, str]
     limitations: tuple[str, ...]
+    rubric: Mapping[str, Any]
 
     def __post_init__(self) -> None:
         for field in (
@@ -406,6 +558,7 @@ class PreOutcomeCapabilityAssessmentV1:
             "snapshot_sha256",
             "request_sha256",
             "request_document_sha256",
+            "decision_delivery_sha256",
             "decision_sha256",
         ):
             _sha256(getattr(self, field), field=field)
@@ -416,6 +569,14 @@ class PreOutcomeCapabilityAssessmentV1:
         if self.subject_agent_id == self.assessor_id:
             raise CapabilityEvaluationContractError(
                 "assessor must be independent from the subject Agent identity"
+            )
+        if not is_physical_goal_identity(self.subject_agent_id):
+            raise CapabilityEvaluationContractError(
+                "subject_agent_id must be a physical Codex Goal identity"
+            )
+        if not is_physical_goal_identity(self.assessor_id):
+            raise CapabilityEvaluationContractError(
+                "assessor_id must be a physical Codex Goal identity"
             )
         assessed = _timestamp(self.assessed_at, field="assessed_at")
         outcome_due = _timestamp(self.outcome_due_at, field="outcome_due_at")
@@ -451,6 +612,11 @@ class PreOutcomeCapabilityAssessmentV1:
         object.__setattr__(self, "findings", findings)
         object.__setattr__(self, "assessment_vector", expected_vector)
         object.__setattr__(self, "limitations", limitations)
+        object.__setattr__(
+            self,
+            "rubric",
+            _verified_rubric(self.rubric, capability_id=self.capability_id),
+        )
 
     @property
     def assessment_sha256(self) -> str:
@@ -471,6 +637,7 @@ class PreOutcomeCapabilityAssessmentV1:
             "snapshot_sha256": self.snapshot_sha256,
             "request_sha256": self.request_sha256,
             "request_document_sha256": self.request_document_sha256,
+            "decision_delivery_sha256": self.decision_delivery_sha256,
             "decision_sha256": self.decision_sha256,
             "decision_size_bytes": self.decision_size_bytes,
             "subject_agent_id": self.subject_agent_id,
@@ -481,6 +648,7 @@ class PreOutcomeCapabilityAssessmentV1:
             "findings": [finding.to_dict() for finding in self.findings],
             "assessment_vector": dict(self.assessment_vector),
             "limitations": list(self.limitations),
+            "rubric": _rubric_document(self.capability_id),
         }
 
     @classmethod
@@ -502,6 +670,7 @@ class PreOutcomeCapabilityAssessmentV1:
                 "snapshot_sha256",
                 "request_sha256",
                 "request_document_sha256",
+                "decision_delivery_sha256",
                 "decision_sha256",
                 "decision_size_bytes",
                 "subject_agent_id",
@@ -512,6 +681,7 @@ class PreOutcomeCapabilityAssessmentV1:
                 "findings",
                 "assessment_vector",
                 "limitations",
+                "rubric",
             }
         )
         document = _exact_mapping(
@@ -546,6 +716,7 @@ class PreOutcomeCapabilityAssessmentV1:
             snapshot_sha256=document["snapshot_sha256"],
             request_sha256=document["request_sha256"],
             request_document_sha256=document["request_document_sha256"],
+            decision_delivery_sha256=document["decision_delivery_sha256"],
             decision_sha256=document["decision_sha256"],
             decision_size_bytes=document["decision_size_bytes"],
             subject_agent_id=document["subject_agent_id"],
@@ -556,6 +727,7 @@ class PreOutcomeCapabilityAssessmentV1:
             findings=findings,
             assessment_vector=ordered_vector,
             limitations=limitations,
+            rubric=document["rubric"],
         )
 
 
@@ -566,6 +738,7 @@ __all__ = [
     "CAPABILITY_EVALUATION_SCHEMA_ID",
     "CAPABILITY_EVALUATION_SCHEMA_VERSION",
     "CAPABILITY_IDS",
+    "CAPABILITY_RUBRICS",
     "FINDING_STATUSES",
     "BlindCapabilityTaskV1",
     "CapabilityEvaluationContractError",
@@ -573,4 +746,5 @@ __all__ = [
     "PreOutcomeCapabilityAssessmentV1",
     "Utf8DecisionSpanV1",
     "capability_vector_for",
+    "is_physical_goal_identity",
 ]

@@ -43,6 +43,12 @@ from trade_system.theory_paper_v2.domain.market_cycle.paper import (
     PaperCommandV1,
     PaperExecutionIntentV1,
 )
+from trade_system.theory_paper_v2.domain.market_cycle.attention import (
+    AttentionRequest,
+)
+from trade_system.theory_paper_v2.infrastructure.market_cycle.attention_repository import (
+    FileAttentionRepository,
+)
 from trade_system.theory_paper_v2.domain.market_cycle.theory import (
     V332_THEORY_IDENTITY,
 )
@@ -61,6 +67,8 @@ from trade_system.theory_paper_v2.infrastructure.market_cycle.paper_intent_mailb
     LocalPaperExecutionIntentMailbox,
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.runtime import (
+    RUN_CLOSURE_RELATIVE_PATH,
+    MarketCycleRuntimeError,
     build_market_cycle_runtime,
     initialize_v332_run,
 )
@@ -123,6 +131,191 @@ class V332HypePaperRuntimeTests(unittest.TestCase):
 
     def _setup_account(self):
         return self.paper.setup()
+
+    def _attention_request(
+        self, request_id: str = "hype-goal-attention-001"
+    ) -> AttentionRequest:
+        registry = self.paper.status()["agent_registry"]
+        return AttentionRequest(
+            request_id=request_id,
+            logical_agent_id=str(registry["logical_agent_id"]),
+            agent_generation=int(registry["generation"]),
+            continuity_nonce=str(registry["continuity_nonce"]),
+            symbol=HYPE_OKX_INSTRUMENT_ID,
+            mode="WAKE_AFTER",
+            issued_at="2026-08-13T12:00:20+00:00",
+            continue_until=None,
+            earliest_wake_at="2026-08-13T12:00:30+00:00",
+            latest_useful_at="2026-08-13T12:01:00+00:00",
+            reason_summary="The Goal selected its own next observation window.",
+            requested_focus="Re-evaluate the active HYPE paper hypothesis.",
+            hypothesis_or_episode_ref="hype-attention-episode-001",
+            position_and_open_order_ref=self.paper.account_id,
+            data_cursor="hype-attention-cursor-001",
+        )
+
+    def test_goal_attention_uses_trusted_clock_and_exact_retry(self) -> None:
+        self._setup_account()
+        request = self._attention_request()
+        self.clock.current = "2026-08-13T12:00:25.500000+00:00"
+        with patch.object(
+            self.runtime.controller_state,
+            "trusted_now",
+            wraps=self.runtime.controller_state.trusted_now,
+        ) as trusted_now:
+            first = self.runtime.submit_goal_attention_checkpoint(request)
+            self.clock.current = "2026-08-13T12:00:26+00:00"
+            duplicate = self.runtime.submit_goal_attention_checkpoint(request)
+        self.assertEqual(1, trusted_now.call_count)
+        self.assertEqual("2026-08-13T12:00:25.500000+00:00", first["accepted_at"])
+        self.assertNotEqual(request.issued_at, first["accepted_at"])
+        events = FileAttentionRepository(
+            self.runtime_root / "attention"
+        ).replay(request.logical_agent_id)
+        payload = events[-1].payload
+        self.assertEqual(request.to_dict(), dict(payload["request"]))
+        self.assertEqual(self._GOAL_ID, payload["goal_checkpoint"]["physical_goal_id"])
+        self.assertEqual(
+            "CONTROLLER_TRUSTED_CLOCK",
+            payload["goal_checkpoint"]["accepted_clock_source"],
+        )
+        self.assertEqual(first, duplicate)
+        self.assertEqual(len(events), len(FileAttentionRepository(
+            self.runtime_root / "attention"
+        ).replay(request.logical_agent_id)))
+
+    def test_goal_attention_wrong_goal_and_expired_are_zero_write(self) -> None:
+        self._setup_account()
+        request = self._attention_request()
+        repository = FileAttentionRepository(self.runtime_root / "attention")
+        before = repository.replay(request.logical_agent_id)
+        with patch.dict(
+            os.environ,
+            {"CODEX_THREAD_ID": "11111111-1111-1111-1111-111111111111"},
+            clear=False,
+        ):
+            with self.assertRaisesRegex(
+                MarketCycleRuntimeError, "REGISTRY_MISMATCH"
+            ):
+                self.runtime.submit_goal_attention_checkpoint(request)
+        self.assertEqual(before, repository.replay(request.logical_agent_id))
+        self.clock.current = "2026-08-13T12:01:00.000001+00:00"
+        with self.assertRaisesRegex(
+            MarketCycleRuntimeError, "ATTENTION_REQUEST_EXPIRED"
+        ):
+            self.runtime.submit_goal_attention_checkpoint(request)
+        self.assertEqual(before, repository.replay(request.logical_agent_id))
+
+    def test_closed_run_rejects_goal_attention_without_writes(self) -> None:
+        self._setup_account()
+        request = self._attention_request()
+        repository = FileAttentionRepository(self.runtime_root / "attention")
+        before = repository.replay(request.logical_agent_id)
+        self.runtime.close_run()
+        with self.assertRaisesRegex(MarketCycleRuntimeError, "NOT_OPEN"):
+            self.runtime.submit_goal_attention_checkpoint(request)
+        self.assertEqual(before, repository.replay(request.logical_agent_id))
+
+    def test_closed_run_rejects_setup_and_direct_prepare_without_writes(self) -> None:
+        self._setup_account()
+        cycle_id = self._seal_decision("hype-closed-paper-001")
+        self.runtime.close_run()
+        records_before = self.paper._ledger.load_records(self.paper.account_id)
+        intent_request = (
+            self.runtime_root
+            / "cycles"
+            / cycle_id
+            / "transport"
+            / "paper-execution-intent-request.json"
+        )
+        self.assertFalse(intent_request.exists())
+        with self.assertRaisesRegex(MarketCycleRuntimeError, "NOT_OPEN"):
+            self.paper.setup()
+        with self.assertRaisesRegex(MarketCycleRuntimeError, "NOT_OPEN"):
+            V332AgentPaperActionPort(self.paper).prepare_paper_action(
+                decision_cycle_id=cycle_id
+            )
+        self.assertEqual(
+            self.paper._ledger.load_records(self.paper.account_id), records_before
+        )
+        self.assertFalse(intent_request.exists())
+
+    def test_close_rejects_live_incomplete_paper_intent_without_marker(self) -> None:
+        self._setup_account()
+        cycle_id = self._seal_decision("hype-close-live-intent")
+        V332AgentPaperActionPort(self.paper).prepare_paper_action(
+            decision_cycle_id=cycle_id
+        )
+        before = {
+            path.relative_to(self.runtime_root): (
+                None if path.is_dir() else path.read_bytes()
+            )
+            for path in self.runtime_root.rglob("*")
+        }
+        with patch.object(
+            self.runtime.controller_state,
+            "status",
+            return_value={"events": {}, "worker_dispatches": {}},
+        ):
+            with self.assertRaisesRegex(
+                MarketCycleRuntimeError, "RUN_CLOSE_LIVE_PAPER_INTENT"
+            ):
+                self.runtime.close_run()
+        self.assertFalse(
+            (self.runtime_root / RUN_CLOSURE_RELATIVE_PATH).exists()
+        )
+        self.assertEqual(
+            {
+                path.relative_to(self.runtime_root): (
+                    None if path.is_dir() else path.read_bytes()
+                )
+                for path in self.runtime_root.rglob("*")
+            },
+            before,
+        )
+
+    def test_close_allows_expired_incomplete_intent_without_action(self) -> None:
+        self._setup_account()
+        cycle_id = self._seal_decision("hype-close-expired-intent")
+        prepared = V332AgentPaperActionPort(self.paper).prepare_paper_action(
+            decision_cycle_id=cycle_id
+        )
+        transport = self.runtime_root / "cycles" / cycle_id / "transport"
+        records_before = self.paper._ledger.load_records(self.paper.account_id)
+        self.clock.current = (
+            datetime.fromisoformat(str(prepared["valid_until"]))
+            + timedelta(microseconds=1)
+        ).isoformat()
+        with patch.object(
+            self.runtime.controller_state,
+            "status",
+            return_value={"events": {}, "worker_dispatches": {}},
+        ):
+            self.assertEqual(self.runtime.close_run().status, "CLOSED")
+        self.assertEqual(
+            self.paper._ledger.load_records(self.paper.account_id), records_before
+        )
+        self.assertFalse((transport / "paper-execution-intent.json").exists())
+        self.assertFalse(
+            (transport / "paper-action-execution-receipt.json").exists()
+        )
+
+    def test_close_allows_completed_action_and_preserves_open_order(self) -> None:
+        cycle_id, _, _ = self._prepare_direct_paper_action()
+        self.clock.current = "2026-08-13T12:00:28.500000+00:00"
+        V332AgentPaperActionPort(self.paper).commit_paper_action(
+            decision_cycle_id=cycle_id
+        )
+        account_before = self.paper._require_account()
+        self.assertTrue(account_before.orders)
+        with patch.object(
+            self.runtime.controller_state,
+            "status",
+            return_value={"events": {}, "worker_dispatches": {}},
+        ):
+            self.assertEqual(self.runtime.close_run().status, "CLOSED")
+        account_after = self.paper._require_account()
+        self.assertEqual(account_after, account_before)
 
     def _seal_post_account_core(self, cycle_id: str) -> None:
         """Capture the four independent public routes after account setup."""

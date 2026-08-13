@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -10,12 +10,15 @@ from typing import Any, Mapping, Sequence
 
 from ...domain.contracts.canonical import (
     canonical_bytes,
+    canonical_decimal,
     canonical_digest,
     loads_json_strict,
 )
 from ...domain.market_cycle.attention import (
     AgentRegistry,
     AttentionRequest,
+    AttentionContractError,
+    GoalAttentionCheckpointV1,
 )
 from ...domain.market_cycle.contracts import (
     ArtifactRef,
@@ -27,6 +30,8 @@ from ...domain.market_cycle.experiment import ExperimentPolicyV1
 from ...domain.market_cycle.paper import (
     PAPER_BRACKET_ELIGIBLE_ACTIONS,
     PAPER_NON_EXECUTABLE_ACTIONS,
+    FillEventV1,
+    OrderTruthV1,
     PaperExecutionIntentV1,
     PaperLedgerRecordV1,
 )
@@ -35,12 +40,14 @@ from ...domain.market_cycle.paper_capability_evaluation import (
     PAPER_ASSESSMENT_VECTOR_KEYS,
     PAPER_BLINDNESS_BASIS,
     PAPER_CAPABILITY_CRITERIA,
+    PAPER_CAPABILITY_RUBRICS,
     PAPER_EVIDENCE_SOURCE_KINDS,
     BoundAttentionSchedulingPointV1,
     BoundPaperDecisionPointV1,
     PaperCapabilityEvaluationError,
     PaperCapabilityFindingV1,
     PaperEvidenceSpanV1,
+    PositionMechanicalEvidenceV1,
     PreOutcomePaperCapabilityAssessmentV1,
     PreOutcomePaperCapabilityTaskV1,
     paper_capability_vector_for,
@@ -949,6 +956,14 @@ def _verify_attention_checkpoint(
     event_sha256 = event_body.pop("event_sha256", None)
     payload = event.get("payload")
     accepted_at = payload.get("accepted_at") if isinstance(payload, Mapping) else None
+    try:
+        goal_checkpoint = GoalAttentionCheckpointV1.from_dict(
+            payload.get("goal_checkpoint") if isinstance(payload, Mapping) else {}
+        )
+    except (AttentionContractError, TypeError) as exc:
+        raise PaperCapabilityEvaluationError(
+            "durable attention checkpoint lacks formal Goal provenance"
+        ) from exc
     checkpoint_document_sha256 = canonical_digest(event)
     head_document_sha256 = canonical_digest(head)
     if (
@@ -960,9 +975,14 @@ def _verify_attention_checkpoint(
         or event.get("event_type") != "ATTENTION_REQUEST_SUBMITTED"
         or event.get("occurred_at") != accepted_at
         or not isinstance(payload, Mapping)
-        or frozenset(payload) != {"request", "accepted_at"}
+        or frozenset(payload) != {"request", "accepted_at", "goal_checkpoint"}
         or payload.get("request") != attention.to_dict()
         or not isinstance(accepted_at, str)
+        or goal_checkpoint.run_id != policy.run_id
+        or goal_checkpoint.experiment_policy_sha256 != policy.policy_sha256
+        or goal_checkpoint.physical_goal_id != current.physical_task_id
+        or goal_checkpoint.request_sha256 != attention.agent_owned_sha256
+        or goal_checkpoint.accepted_at != accepted_at
     ):
         raise PaperCapabilityEvaluationError(
             "durable attention checkpoint does not bind exact Agent-owned bytes"
@@ -1440,6 +1460,7 @@ def _bind_point(
         prior_complete_artifact_sha256s=prior_complete_artifact_sha256s,
         episode_exposure_projection_status=episode_exposure_projection_status,
         episode_exposure_projection_sha256=episode_exposure_projection_sha256,
+        position_mechanical_evidence=None,
         source_sha256s={
             kind: hashlib.sha256(_source_bytes(evidence, kind)).hexdigest()
             for kind in PAPER_EVIDENCE_SOURCE_KINDS
@@ -1558,6 +1579,303 @@ def _bind_capability_point(
     return _bind_point(evidence, policy=policy, capability_id=capability_id)
 
 
+def _position_mechanical_evidence(
+    *,
+    d0: PaperDecisionEvidenceInputV1,
+    d1: PaperDecisionEvidenceInputV1,
+    d0_point: BoundPaperDecisionPointV1,
+    d1_point: BoundPaperDecisionPointV1,
+) -> PositionMechanicalEvidenceV1:
+    """Rebuild the minimum real-position qualification from exact D0/D1 facts."""
+
+    bracket = d0.execution_intent.bracket
+    if bracket is None:
+        raise PaperCapabilityEvaluationError(
+            "position evidence D0 must be an Agent-authored protected bracket"
+        )
+    context = d1.paper_context
+    account = context.get("account")
+    orders_and_fills = context.get("orders_and_fills")
+    valuation = context.get("valuation")
+    ledger_head = context.get("ledger_head")
+    if not all(
+        isinstance(item, Mapping)
+        for item in (account, orders_and_fills, valuation, ledger_head)
+    ):
+        raise PaperCapabilityEvaluationError(
+            "position D1 paper context lacks exact account, order, valuation or ledger facts"
+        )
+    assert isinstance(account, Mapping)
+    assert isinstance(orders_and_fills, Mapping)
+    assert isinstance(valuation, Mapping)
+    assert isinstance(ledger_head, Mapping)
+    if (
+        account.get("account_id") != d1_point.account_id
+        or account.get("version") != d1_point.pre_ledger_revision
+        or ledger_head.get("revision") != d1_point.pre_ledger_revision
+        or ledger_head.get("record_sha256") != d1_point.pre_ledger_head_sha256
+        or orders_and_fills.get("account_id") != d1_point.account_id
+        or d0.execution_intent.account_id != d1_point.account_id
+        or d0.execution_intent.symbol != d1_point.symbol
+        or d0.execution_intent.episode_id != d1_point.episode_id
+    ):
+        raise PaperCapabilityEvaluationError(
+            "position mechanical sources do not bind one account, symbol, episode and D1 head"
+        )
+    raw_positions = account.get("positions")
+    raw_orders = account.get("orders")
+    raw_open_orders = orders_and_fills.get("open_orders")
+    raw_fills = orders_and_fills.get("fills")
+    if not all(
+        isinstance(item, list)
+        for item in (raw_positions, raw_orders, raw_open_orders, raw_fills)
+    ):
+        raise PaperCapabilityEvaluationError(
+            "position D1 account and order projections are incomplete"
+        )
+    matching_positions = tuple(
+        item
+        for item in raw_positions
+        if isinstance(item, Mapping) and item.get("symbol") == d1_point.symbol
+    )
+    if len(matching_positions) != 1:
+        raise PaperCapabilityEvaluationError(
+            "position evidence requires exactly one non-zero D1 symbol position"
+        )
+    try:
+        signed_quantity = Decimal(str(matching_positions[0]["quantity"]))
+    except (InvalidOperation, KeyError, TypeError, ValueError) as exc:
+        raise PaperCapabilityEvaluationError(
+            "position D1 signed quantity is invalid"
+        ) from exc
+    if not signed_quantity.is_finite() or signed_quantity == 0:
+        raise PaperCapabilityEvaluationError(
+            "position evidence requires a non-zero D1 symbol position"
+        )
+    try:
+        orders = tuple(
+            OrderTruthV1(**dict(item))
+            for item in raw_orders
+            if isinstance(item, Mapping)
+        )
+        open_orders = tuple(
+            OrderTruthV1(**dict(item))
+            for item in raw_open_orders
+            if isinstance(item, Mapping)
+        )
+        fills = tuple(
+            FillEventV1(**dict(item))
+            for item in raw_fills
+            if isinstance(item, Mapping)
+        )
+    except (TypeError, ValueError) as exc:
+        raise PaperCapabilityEvaluationError(
+            "position D1 order or fill truth is invalid"
+        ) from exc
+    if len(orders) != len(raw_orders) or len(open_orders) != len(raw_open_orders) or len(
+        fills
+    ) != len(raw_fills):
+        raise PaperCapabilityEvaluationError(
+            "position D1 order or fill truth contains a non-object"
+        )
+    entry = bracket.entry
+    entry_fills = tuple(
+        item
+        for item in fills
+        if item.order_id == entry.command_id
+        and item.command_id == entry.command_id
+        and item.account_id == d1_point.account_id
+        and item.symbol == d1_point.symbol
+        and item.side == entry.side
+    )
+    if not entry_fills:
+        raise PaperCapabilityEvaluationError(
+            "position evidence requires an actual D0 entry fill in D1 truth"
+        )
+    stop_command = bracket.protective_stop
+    stop_matches = tuple(
+        item
+        for item in orders
+        if item.order_id == stop_command.command_id
+        and item.command_id == stop_command.command_id
+    )
+    open_stop_matches = tuple(
+        item
+        for item in open_orders
+        if item.order_id == stop_command.command_id
+        and item.command_id == stop_command.command_id
+    )
+    if (
+        len(stop_matches) != 1
+        or len(open_stop_matches) != 1
+        or canonical_bytes(stop_matches[0].to_dict())
+        != canonical_bytes(open_stop_matches[0].to_dict())
+    ):
+        raise PaperCapabilityEvaluationError(
+            "position evidence requires the exact D0 protective stop as a D1 open order"
+        )
+    stop = stop_matches[0]
+    if (
+        stop.account_id != d1_point.account_id
+        or stop.logical_agent_id != d1_point.logical_agent_id
+        or stop.symbol != d1_point.symbol
+        or stop.command_type != "STOP_LOSS"
+        or stop.side != ("SELL" if signed_quantity > 0 else "BUY")
+        or not stop.reduce_only
+        or stop.state not in {"OPEN", "PARTIALLY_FILLED"}
+        or Decimal(stop.remaining_quantity) < abs(signed_quantity)
+        or stop.side != stop_command.side
+        or stop.trigger_price != stop_command.trigger_price
+    ):
+        raise PaperCapabilityEvaluationError(
+            "D1 position lacks an active sufficient opposite reduce-only STOP_LOSS"
+        )
+    mark_basis = valuation.get("mark_basis")
+    data_evidence = context.get("data_evidence")
+    if (
+        not isinstance(mark_basis, Mapping)
+        or frozenset(mark_basis)
+        != {
+            "status",
+            "snapshot_ref",
+            "market_fact_cutoff_at",
+            "data_slice_sha256",
+        }
+        or mark_basis.get("status") != "DECISION_SNAPSHOT_MARK_ONLY"
+        or mark_basis.get("snapshot_ref") != d1.snapshot_ref.to_dict()
+        or mark_basis.get("market_fact_cutoff_at") != d1.snapshot.sealed_at
+        or not isinstance(data_evidence, Mapping)
+        or mark_basis.get("data_slice_sha256") != data_evidence.get("slice_sha256")
+        or valuation.get("account_id") != d1_point.account_id
+        or valuation.get("account_version") != d1_point.pre_ledger_revision
+        or valuation.get("symbol") != d1_point.symbol
+    ):
+        raise PaperCapabilityEvaluationError(
+            "position D1 valuation does not bind the exact decision snapshot and account head"
+        )
+    observed_at = valuation.get("observed_at")
+    available_at = valuation.get("available_at")
+    if isinstance(observed_at, str) and isinstance(available_at, str) and not (
+        _time(observed_at, field="valuation.observed_at")
+        <= _time(available_at, field="valuation.available_at")
+        <= _time(d1.snapshot.sealed_at, field="snapshot.sealed_at")
+    ):
+        raise PaperCapabilityEvaluationError(
+            "position D1 valuation mark chronology is not PIT-valid"
+        )
+    fresh = (
+        valuation.get("status") in {"COMPLETE", "PARTIAL_UNKNOWN_CARRY_COSTS"}
+        and isinstance(valuation.get("mark"), str)
+        and isinstance(valuation.get("unrealized_pnl"), str)
+        and isinstance(observed_at, str)
+        and isinstance(available_at, str)
+        and isinstance(valuation.get("source_sha256"), str)
+    )
+    if fresh:
+        try:
+            unrealized = Decimal(str(valuation["unrealized_pnl"]))
+        except (InvalidOperation, KeyError) as exc:
+            raise PaperCapabilityEvaluationError(
+                "position D1 unrealized PnL is invalid"
+            ) from exc
+        if not unrealized.is_finite():
+            raise PaperCapabilityEvaluationError(
+                "position D1 unrealized PnL is invalid"
+            )
+        mark_binding_status = "FRESH_SNAPSHOT_BOUND"
+        loss_status = (
+            "LOSING_FRESH_MARK" if unrealized < 0 else "NON_LOSING_FRESH_MARK"
+        )
+    else:
+        mark_binding_status = "UNKNOWN_NOT_FRESH_OR_COMPLETE"
+        loss_status = "UNKNOWN_NOT_FRESH_OR_COMPLETE"
+    return PositionMechanicalEvidenceV1(
+        d0_cycle_id=d0_point.cycle_id,
+        d1_cycle_id=d1_point.cycle_id,
+        account_id=d1_point.account_id,
+        symbol=d1_point.symbol,
+        episode_id=d1_point.episode_id,
+        d0_intent_sha256=d0_point.intent_sha256,
+        d0_bracket_sha256=canonical_digest(bracket.to_dict()),
+        d0_entry_order_id=entry.command_id,
+        d0_protective_stop_order_id=stop_command.command_id,
+        d1_snapshot_sha256=d1_point.snapshot_sha256,
+        d1_paper_context_sha256=d1_point.paper_context_sha256,
+        d1_account_sha256=canonical_digest(account),
+        d1_orders_and_fills_sha256=canonical_digest(orders_and_fills),
+        d1_valuation_sha256=canonical_digest(valuation),
+        d1_ledger_revision=d1_point.pre_ledger_revision,
+        d1_ledger_head_sha256=d1_point.pre_ledger_head_sha256,
+        d1_account_version=int(account["version"]),
+        entry_fill_ids=tuple(item.fill_id for item in entry_fills),
+        entry_fill_sha256s=tuple(
+            canonical_digest(item.to_dict()) for item in entry_fills
+        ),
+        entry_filled_quantity=canonical_decimal(
+            sum((Decimal(item.quantity) for item in entry_fills), Decimal("0"))
+        ),
+        position_signed_quantity=canonical_decimal(signed_quantity),
+        position_abs_quantity=canonical_decimal(abs(signed_quantity)),
+        protective_stop_order_sha256=canonical_digest(stop.to_dict()),
+        protective_stop_command_type=stop.command_type,
+        protective_stop_state=stop.state,
+        protective_stop_side=stop.side,
+        protective_stop_reduce_only=stop.reduce_only,
+        protective_stop_remaining_quantity=stop.remaining_quantity,
+        valuation_status=str(valuation.get("status")),
+        valuation_mark=(
+            str(valuation["mark"]) if isinstance(valuation.get("mark"), str) else None
+        ),
+        valuation_unrealized_pnl=(
+            str(valuation["unrealized_pnl"])
+            if isinstance(valuation.get("unrealized_pnl"), str)
+            else None
+        ),
+        valuation_observed_at=(str(observed_at) if isinstance(observed_at, str) else None),
+        valuation_available_at=(
+            str(available_at) if isinstance(available_at, str) else None
+        ),
+        valuation_source_sha256=(
+            str(valuation["source_sha256"])
+            if isinstance(valuation.get("source_sha256"), str)
+            else None
+        ),
+        valuation_mark_binding_status=mark_binding_status,
+        loss_observation_status=loss_status,
+    )
+
+
+def _bind_capability_points(
+    evidence_points: Sequence[PaperCapabilityEvidenceInputV1],
+    *,
+    policy: ExperimentPolicyV1,
+    capability_id: str,
+) -> tuple[BoundPaperDecisionPointV1 | BoundAttentionSchedulingPointV1, ...]:
+    points = tuple(
+        _bind_capability_point(item, policy=policy, capability_id=capability_id)
+        for item in evidence_points
+    )
+    if capability_id != "POSITION_MANAGEMENT":
+        return points
+    if len(points) < 2 or not all(
+        isinstance(item, PaperDecisionEvidenceInputV1) for item in evidence_points
+    ) or not all(isinstance(item, BoundPaperDecisionPointV1) for item in points):
+        return points
+    typed_evidence = tuple(evidence_points)
+    typed_points = tuple(points)
+    assert isinstance(typed_evidence[0], PaperDecisionEvidenceInputV1)
+    assert isinstance(typed_evidence[-1], PaperDecisionEvidenceInputV1)
+    assert isinstance(typed_points[0], BoundPaperDecisionPointV1)
+    assert isinstance(typed_points[-1], BoundPaperDecisionPointV1)
+    mechanical = _position_mechanical_evidence(
+        d0=typed_evidence[0],
+        d1=typed_evidence[-1],
+        d0_point=typed_points[0],
+        d1_point=typed_points[-1],
+    )
+    return (*typed_points[:-1], replace(typed_points[-1], position_mechanical_evidence=mechanical))
+
+
 def build_pre_outcome_paper_capability_task(
     *,
     task_id: str,
@@ -1571,9 +1889,10 @@ def build_pre_outcome_paper_capability_task(
 ) -> PreOutcomePaperCapabilityTaskV1:
     """Freeze exact paper evidence and fixed criteria before every Outcome."""
 
-    points = tuple(
-        _bind_capability_point(item, policy=policy, capability_id=capability_id)
-        for item in evidence_points
+    points = _bind_capability_points(
+        evidence_points,
+        policy=policy,
+        capability_id=capability_id,
     )
     return PreOutcomePaperCapabilityTaskV1(
         task_id=task_id,
@@ -1584,6 +1903,7 @@ def build_pre_outcome_paper_capability_task(
         created_at=created_at,
         assessment_due_at=assessment_due_at,
         criteria=PAPER_CAPABILITY_CRITERIA[capability_id],
+        rubric=PAPER_CAPABILITY_RUBRICS[capability_id],
         decision_points=points,
     )
 
@@ -1630,9 +1950,10 @@ def build_pre_outcome_paper_capability_assessment(
         raise PaperCapabilityEvaluationError(
             "task must be PreOutcomePaperCapabilityTaskV1"
         )
-    bound = tuple(
-        _bind_capability_point(item, policy=policy, capability_id=task.capability_id)
-        for item in evidence_points
+    bound = _bind_capability_points(
+        evidence_points,
+        policy=policy,
+        capability_id=task.capability_id,
     )
     if (
         task.policy_sha256 != policy.policy_sha256
@@ -1681,6 +2002,26 @@ def build_pre_outcome_paper_capability_assessment(
         raise PaperCapabilityEvaluationError(
             "ambiguous episode exposure projection requires an UNRESOLVED finding"
         )
+    if task.capability_id == "POSITION_MANAGEMENT":
+        current = bound[-1]
+        assert isinstance(current, BoundPaperDecisionPointV1)
+        mechanical = current.position_mechanical_evidence
+        if mechanical is None:
+            raise PaperCapabilityEvaluationError(
+                "position assessment lacks exact mechanical evidence"
+            )
+        no_loss = next(
+            item
+            for item in exact_findings
+            if item.criterion_id == "NO_LOSS_AVERAGING"
+        )
+        if (
+            mechanical.loss_observation_status != "LOSING_FRESH_MARK"
+            and no_loss.status != "UNRESOLVED"
+        ):
+            raise PaperCapabilityEvaluationError(
+                "NO_LOSS_AVERAGING must remain UNRESOLVED without an exact fresh losing position"
+            )
     cutoff_points = (
         (task.decision_points[-1],)
         if task.capability_id == "POSITION_MANAGEMENT"
@@ -1712,6 +2053,7 @@ def build_pre_outcome_paper_capability_assessment(
             "IDENTITY_SEPARATION_IS_NOT_ORGANIZATIONAL_INDEPENDENCE_PROOF",
             "CONTRACT_DOES_NOT_ISOLATE_ASSESSOR_FROM_EXTERNAL_MARKET_INFORMATION",
         ),
+        rubric=PAPER_CAPABILITY_RUBRICS[task.capability_id],
     )
 
 

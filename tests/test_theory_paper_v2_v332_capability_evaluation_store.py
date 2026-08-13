@@ -5,15 +5,14 @@ from datetime import datetime, timedelta
 import hashlib
 import inspect
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 from typing import Mapping
 import unittest
+from unittest import mock
 
-from trade_system.theory_paper_v2.application.market_cycle.capability_evaluation import (
-    sealed_decision_author_reference,
-)
 from trade_system.theory_paper_v2.domain.contracts.canonical import (
     canonical_bytes,
     canonical_digest,
@@ -21,6 +20,7 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import (
 )
 from trade_system.theory_paper_v2.domain.market_cycle.capability_evaluation import (
     CAPABILITY_CRITERIA,
+    CAPABILITY_RUBRICS,
     BlindCapabilityTaskV1,
     CapabilityFindingV1,
     PreOutcomeCapabilityAssessmentV1,
@@ -49,6 +49,7 @@ from trade_system.theory_paper_v2.infrastructure.market_cycle.capability_assesso
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.codex_mailbox import (
     LocalMarketCycleAgentMailbox,
+    MarketCycleAgentMailboxError,
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.repository import (
     FileCycleRepository,
@@ -66,9 +67,13 @@ from trade_system.theory_paper_v2.infrastructure.market_data.okx_profiles import
     HYPE_OKX_DATA_PROFILE,
 )
 from trade_system.theory_paper_v2.v32_durable_json import write_once_json
+from trade_system.theory_paper_v2.presentation import market_cycle as market_cycle_cli
 
 
 _CYCLE = "capability-store-cycle-001"
+_SUBJECT_THREAD_ID = "11111111-1111-1111-1111-111111111111"
+_SUBJECT_GOAL_ID = f"codex-thread:{_SUBJECT_THREAD_ID}"
+_ASSESSOR_GOAL_ID = "codex-thread:22222222-2222-2222-2222-222222222222"
 _V332_PACKAGE = (
     Path(__file__).resolve().parents[1] / "theory" / "versions" / "v3.3.2"
 )
@@ -108,6 +113,7 @@ class _ReadGate:
         if cycle_id != _CYCLE:
             raise AssertionError("unexpected cycle")
         self.calls += 1
+
 
 class _AssessorController:
     def __init__(self) -> None:
@@ -305,6 +311,37 @@ def _hypothesis(
 
 
 class CapabilityEvaluationStoreTests(unittest.TestCase):
+    def _goal_delivery_binding(self, cycle_id: str) -> Mapping[str, str] | None:
+        path = self.repository.root / cycle_id / "transport" / "agent-delivery.json"
+        if not path.exists():
+            return None
+        try:
+            raw = path.read_bytes()
+            delivery = loads_json_strict(raw)
+            decision_raw = delivery["decision_text"].encode("utf-8")
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            raise MarketCycleAgentMailboxError(
+                "MARKET_CYCLE_AGENT_GOAL_DELIVERY_BINDING_INVALID"
+            ) from exc
+        if (
+            canonical_bytes(delivery) + b"\n" != raw
+            or delivery.get("schema_id")
+            != "agent_trade_emotion_market_cycle_agent_decision_delivery"
+            or delivery.get("schema_version") != "1.1.0"
+            or delivery.get("cycle_id") != cycle_id
+            or delivery.get("physical_goal_id") != _SUBJECT_GOAL_ID
+            or delivery.get("decision_size_bytes") != len(decision_raw)
+            or delivery.get("decision_sha256")
+            != hashlib.sha256(decision_raw).hexdigest()
+        ):
+            raise MarketCycleAgentMailboxError(
+                "MARKET_CYCLE_AGENT_GOAL_DELIVERY_BINDING_INVALID"
+            )
+        return {
+            "physical_goal_id": _SUBJECT_GOAL_ID,
+            "delivery_sha256": hashlib.sha256(raw).hexdigest(),
+        }
+
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
@@ -319,6 +356,9 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
         )
         self.mailbox = LocalMarketCycleAgentMailbox(
             self.repository.root, clock=_Clock()
+        )
+        self.mailbox.goal_decision_delivery_binding = (  # type: ignore[method-assign]
+            self._goal_delivery_binding
         )
         write_once_json(
             self.repository.root / _CYCLE / "transport" / "agent-request.json",
@@ -359,7 +399,7 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
             )
         delivery = {
             "schema_id": "agent_trade_emotion_market_cycle_agent_decision_delivery",
-            "schema_version": "1.0.0",
+            "schema_version": "1.1.0",
             "cycle_id": _CYCLE,
             "request_sha256": canonical_digest(_PACKET),
             "theory_identity": V332_THEORY_IDENTITY.to_dict(),
@@ -371,6 +411,7 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
                 _DECISION.encode("utf-8")
             ).hexdigest(),
             "decision_text": _DECISION,
+            "physical_goal_id": _SUBJECT_GOAL_ID,
         }
         delivery_path = (
             self.repository.root
@@ -401,7 +442,7 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
             capability_id=capability_id,
             assessment_due_at="2026-08-13T12:59:00+00:00",
         )
-        self.assessor.acknowledge_spawn("assessor-independent-001")
+        self.assessor.acknowledge_spawn(_ASSESSOR_GOAL_ID)
         return self.store.preregister(
             cycle_id=_CYCLE,
             capability_id=capability_id,
@@ -512,14 +553,22 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
             )
         hypothesis = self._seal_hypothesis()
         task = self._preregister("MARKET_ANALYSIS")
+        self.assertEqual(_SUBJECT_GOAL_ID, task.subject_agent_id)
         self.assertEqual(
-            sealed_decision_author_reference(hypothesis),
-            task.subject_agent_id,
+            hypothesis.agent_delivery_sha256, task.decision_delivery_sha256
+        )
+        self.assertEqual(
+            CAPABILITY_RUBRICS["MARKET_ANALYSIS"]["rubric_sha256"],
+            task.rubric["rubric_sha256"],
         )
         self.assertEqual(self.clock.value, task.created_at)
         assessor_request = LocalCapabilityAssessorMailbox(
             self.root
         ).load_request(_CYCLE)
+        self.assertEqual(
+            task.to_dict()["rubric"],
+            assessor_request["packet"]["task_basis"]["rubric"],
+        )
         self.assertEqual(
             LocalCapabilityAssessorMailbox(self.root).output_contract(
                 cycle_id=_CYCLE,
@@ -637,6 +686,77 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
         ):
             self._preregister("MARKET_ANALYSIS")
 
+    def test_same_goal_assessor_ack_is_rejected_before_controller_write(self) -> None:
+        self._seal_hypothesis()
+        prepared = self.store.prepare_assessor(
+            cycle_id=_CYCLE,
+            task_id=f"{_CYCLE}.market-analysis",
+            capability_id="MARKET_ANALYSIS",
+            assessment_due_at="2026-08-13T12:59:00+00:00",
+        )
+        assert self.assessor.record is not None
+        before = dict(self.assessor.record)
+        with self.assertRaisesRegex(
+            CapabilityEvaluationStoreError, "ASSESSOR_MUST_BE_INDEPENDENT"
+        ):
+            self.store.acknowledge_assessor_spawn(
+                cycle_id=_CYCLE,
+                dispatch_id=str(prepared["dispatch_id"]),
+                execution_ref=_SUBJECT_GOAL_ID,
+            )
+        self.assertEqual(before, self.assessor.record)
+
+    def test_general_capability_cli_has_only_derived_three_step_surface(self) -> None:
+        parsed = (
+            market_cycle_cli._parser()  # noqa: SLF001 - direct CLI contract probe
+            .parse_args(
+                [
+                    "capability-prepare-assessor",
+                    _CYCLE,
+                    "MARKET_ANALYSIS",
+                    f"{_CYCLE}.market-analysis",
+                    "2026-08-13T12:59:00+00:00",
+                ]
+            )
+        )
+        self.assertEqual("capability-prepare-assessor", parsed.command)
+        preregistered = market_cycle_cli._parser().parse_args(  # noqa: SLF001
+            ["capability-preregister", _CYCLE, "MARKET_ANALYSIS"]
+        )
+        sealed = market_cycle_cli._parser().parse_args(  # noqa: SLF001
+            [
+                "capability-seal-assessment",
+                _CYCLE,
+                "MARKET_ANALYSIS",
+                f"{_CYCLE}.assessment",
+            ]
+        )
+        self.assertEqual("capability-preregister", preregistered.command)
+        self.assertEqual("capability-seal-assessment", sealed.command)
+        for namespace in (parsed, preregistered, sealed):
+            for forbidden in ("subject", "assessor", "rubric", "findings"):
+                self.assertNotIn(forbidden, vars(namespace))
+        assessor_ack = market_cycle_cli._parser().parse_args(  # noqa: SLF001
+            [
+                "controller-ack-worker-spawn",
+                _CYCLE,
+                "capability-assessor-v1",
+                "dispatch-001",
+                _ASSESSOR_GOAL_ID,
+            ]
+        )
+        assessor_complete = market_cycle_cli._parser().parse_args(  # noqa: SLF001
+            [
+                "controller-complete-worker",
+                _CYCLE,
+                "capability-assessor-v1",
+                "dispatch-001",
+                "0" * 64,
+            ]
+        )
+        self.assertEqual("capability-assessor-v1", assessor_ack.worker_id)
+        self.assertEqual("capability-assessor-v1", assessor_complete.worker_id)
+
     def test_assessment_round_trips_sealed_author_and_decision_hashes(self) -> None:
         hypothesis = self._seal_hypothesis()
         task = self._preregister("MARKET_ANALYSIS")
@@ -649,6 +769,11 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
         )
         self.assertEqual(self.clock.value, assessment.assessed_at)
         self.assertEqual(task.subject_agent_id, assessment.subject_agent_id)
+        self.assertEqual(task.rubric, assessment.rubric)
+        self.assertEqual(
+            task.decision_delivery_sha256,
+            assessment.decision_delivery_sha256,
+        )
         self.assertEqual(
             hypothesis.agent_decision_sha256, assessment.decision_sha256
         )
@@ -766,7 +891,7 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
                 assessment_id=f"{_CYCLE}.hypothesis.assessment",
             )
 
-    def test_assessment_rejects_delivery_or_sealed_author_tampering(self) -> None:
+    def test_assessment_rejects_delivery_or_physical_goal_tampering(self) -> None:
         task = self._preregister("MARKET_ANALYSIS")
         delivery_path = (
             self.repository.root
@@ -793,14 +918,16 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
         entry = loads_json_strict(task_path.read_bytes())
         assert isinstance(entry, dict)
         document = dict(entry["document"])
-        document["subject_agent_id"] = "sealed-decision-author:" + "0" * 64
+        document["subject_agent_id"] = (
+            "codex-thread:33333333-3333-3333-3333-333333333333"
+        )
         entry["document"] = document
         entry["document_sha256"] = canonical_digest(document)
         task_path.write_bytes(canonical_bytes(entry) + b"\n")
         self.assertNotEqual(task.subject_agent_id, document["subject_agent_id"])
         with self.assertRaisesRegex(
             CapabilityEvaluationStoreError,
-            "SEALED_DECISION_AUTHOR_BINDING_MISMATCH",
+            "PHYSICAL_GOAL_DELIVERY_BINDING_MISMATCH",
         ):
             self.store.seal_assessment(
                 cycle_id=_CYCLE,
@@ -850,17 +977,23 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
             pending = runtime.service.run_next(_CYCLE)
             self.assertEqual("AGENT_DELIVERY_PENDING", pending.pending_reason)
 
-            self.assertEqual(
-                "CREATED",
-                runtime.mailbox.persist_goal_decision(
-                    _CYCLE,
-                    _DECISION.encode("utf-8"),
-                    media_type="text/markdown",
-                ),
-            )
+            with mock.patch.dict(
+                os.environ, {"CODEX_THREAD_ID": _SUBJECT_THREAD_ID}, clear=False
+            ):
+                self.assertEqual(
+                    "CREATED",
+                    runtime.mailbox.persist_goal_decision(
+                        _CYCLE,
+                        _DECISION.encode("utf-8"),
+                        media_type="text/markdown",
+                    ),
+                )
             analyzed = runtime.service.run_next(_CYCLE)
             self.assertTrue(analyzed.changed)
             self.assertEqual("ANALYZED", analyzed.state.stage)
+            delivery_binding = runtime.mailbox.goal_decision_delivery_binding(_CYCLE)
+            assert delivery_binding is not None
+            self.assertEqual(_SUBJECT_GOAL_ID, delivery_binding["physical_goal_id"])
             production_store = FileCapabilityEvaluationStore(
                 runtime, clock=clock
             )
@@ -870,11 +1003,10 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
                 capability_id="HYPOTHESIS_GENERATION",
                 assessment_due_at="2026-08-13T12:58:00+00:00",
             )
-            assessor = runtime.controller_state.acknowledge_spawn(
-                _CYCLE,
-                "capability-assessor-v1",
-                str(assessor["dispatch_id"]),
-                "production-independent-assessor",
+            assessor = production_store.acknowledge_assessor_spawn(
+                cycle_id=_CYCLE,
+                dispatch_id=str(assessor["dispatch_id"]),
+                execution_ref=_ASSESSOR_GOAL_ID,
             )
             task = production_store.preregister(
                 cycle_id=_CYCLE,
@@ -883,9 +1015,10 @@ class CapabilityEvaluationStoreTests(unittest.TestCase):
             hypothesis = HypothesisRecord.from_dict(
                 runtime.repository.load_artifact(_CYCLE, "HypothesisRecord")
             )
+            self.assertEqual(_SUBJECT_GOAL_ID, task.subject_agent_id)
             self.assertEqual(
-                sealed_decision_author_reference(hypothesis),
-                task.subject_agent_id,
+                hypothesis.agent_delivery_sha256,
+                task.decision_delivery_sha256,
             )
 
             clock.value = "2026-08-13T12:00:04+00:00"

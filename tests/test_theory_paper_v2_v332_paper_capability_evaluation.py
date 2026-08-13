@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import hashlib
 import inspect
 import unittest
@@ -21,6 +22,9 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import (
 from trade_system.theory_paper_v2.domain.market_cycle.attention import (
     AgentRegistry,
     AttentionRequest,
+    GOAL_ATTENTION_CHECKPOINT_SCHEMA_ID,
+    GOAL_ATTENTION_CHECKPOINT_SCHEMA_VERSION,
+    GoalAttentionCheckpointV1,
 )
 from trade_system.theory_paper_v2.domain.market_cycle.contracts import (
     ArtifactRef,
@@ -34,11 +38,16 @@ from trade_system.theory_paper_v2.domain.market_cycle.experiment import (
 )
 from trade_system.theory_paper_v2.domain.market_cycle.paper import (
     PAPER_AGENT_ACTIONS,
+    FillEventV1,
+    OrderTruthV1,
+    PaperBracketV1,
+    PaperCommandV1,
     PaperExecutionIntentV1,
     PaperLedgerRecordV1,
 )
 from trade_system.theory_paper_v2.domain.market_cycle.paper_capability_evaluation import (
     PAPER_CAPABILITY_CRITERIA,
+    PAPER_CAPABILITY_RUBRICS,
     PaperCapabilityEvaluationError,
     PaperCapabilityFindingV1,
     PaperEvidenceSpanV1,
@@ -60,12 +69,28 @@ from trade_system.theory_paper_v2.infrastructure.market_data.okx_profiles import
 
 
 _AGENT = "HYPE_CAPABILITY_TRADER"
-_PHYSICAL_TASK = "hype-capability-agent-task-g1"
+_PHYSICAL_TASK = "codex-thread:11111111-1111-1111-1111-111111111111"
+_ASSESSOR_TASK = "codex-thread:22222222-2222-2222-2222-222222222222"
+_OTHER_PHYSICAL_TASK = "codex-thread:33333333-3333-3333-3333-333333333333"
 _ACCOUNT = "hype-paper-capability-account"
 _EPISODE = "hype-episode-001"
 
 
-def _attention_checkpoint_event(attention: AttentionRequest) -> dict[str, object]:
+def _attention_checkpoint_event(
+    attention: AttentionRequest, *, policy: ExperimentPolicyV1
+) -> dict[str, object]:
+    checkpoint = GoalAttentionCheckpointV1(
+        schema_id=GOAL_ATTENTION_CHECKPOINT_SCHEMA_ID,
+        schema_version=GOAL_ATTENTION_CHECKPOINT_SCHEMA_VERSION,
+        run_id=policy.run_id,
+        run_manifest_identity_sha256="b" * 64,
+        experiment_policy_sha256=policy.policy_sha256,
+        physical_goal_id=_PHYSICAL_TASK,
+        physical_goal_source="CODEX_THREAD_ID",
+        request_sha256=attention.agent_owned_sha256,
+        accepted_at=attention.issued_at,
+        accepted_clock_source="CONTROLLER_TRUSTED_CLOCK",
+    )
     body: dict[str, object] = {
         "schema_id": "agent-trade-emotion.v332-attention-event",
         "schema_version": "1.0.0",
@@ -78,6 +103,7 @@ def _attention_checkpoint_event(attention: AttentionRequest) -> dict[str, object
         "payload": {
             "request": attention.to_dict(),
             "accepted_at": attention.issued_at,
+            "goal_checkpoint": checkpoint.to_dict(),
         },
     }
     return {**body, "event_sha256": canonical_digest(body)}
@@ -265,7 +291,12 @@ def _hypothesis(
     )
 
 
-def _account(version: int) -> dict[str, object]:
+def _account(
+    version: int,
+    *,
+    positions: tuple[dict[str, object], ...] = (),
+    orders: tuple[dict[str, object], ...] = (),
+) -> dict[str, object]:
     return {
         "account_id": _ACCOUNT,
         "version": version,
@@ -274,8 +305,8 @@ def _account(version: int) -> dict[str, object]:
         "owner_agent_generation": 1,
         "base_currency": "USDT",
         "permitted_symbol": "HYPE-USDT-SWAP",
-        "positions": [],
-        "orders": [],
+        "positions": list(positions),
+        "orders": list(orders),
     }
 
 
@@ -289,8 +320,29 @@ def _context(
     prior_hypothesis: HypothesisRecord | None = None,
     prior_attention_request: AttentionRequest | None = None,
     exposure_projection_status: str = "DERIVED_UNAMBIGUOUS",
+    account: dict[str, object] | None = None,
+    orders_and_fills: dict[str, object] | None = None,
+    unrealized_pnl: str = "0",
 ) -> dict[str, object]:
     assert policy.paper_account is not None
+    selected_account = _account(pre_head.revision) if account is None else account
+    selected_orders_and_fills = (
+        {
+            "account_id": _ACCOUNT,
+            "open_orders": [],
+            "order_history": [],
+            "fills": [],
+            "unresolved": [],
+        }
+        if orders_and_fills is None
+        else orders_and_fills
+    )
+    symbol_positions = [
+        item
+        for item in selected_account["positions"]
+        if item.get("symbol") == snapshot.instrument_id
+    ]
+    actual_quantity = "0" if not symbol_positions else symbol_positions[0]["quantity"]
     base = {
         "schema_id": "agent-trade-emotion.v332-paper-decision-context",
         "schema_version": "1.3.0",
@@ -319,15 +371,27 @@ def _context(
                 {"cycle_id": snapshot.cycle_id, "snapshot": snapshot.snapshot_id}
             ),
         },
-        "account": _account(pre_head.revision),
-        "orders_and_fills": {
+        "account": selected_account,
+        "orders_and_fills": selected_orders_and_fills,
+        "valuation": {
             "account_id": _ACCOUNT,
-            "open_orders": [],
-            "order_history": [],
-            "fills": [],
-            "unresolved": [],
+            "account_version": pre_head.revision,
+            "symbol": "HYPE-USDT-SWAP",
+            "status": "PARTIAL_UNKNOWN_CARRY_COSTS",
+            "observed_at": snapshot.source_cutoff_at,
+            "available_at": snapshot.decision_at,
+            "source_sha256": snapshot.raw_refs[0].sha256,
+            "mark": "40" if snapshot.analysis_profile == "COLD" else "40.2",
+            "unrealized_pnl": unrealized_pnl,
+            "mark_basis": {
+                "status": "DECISION_SNAPSHOT_MARK_ONLY",
+                "snapshot_ref": snapshot_ref.to_dict(),
+                "market_fact_cutoff_at": snapshot.sealed_at,
+                "data_slice_sha256": canonical_digest(
+                    {"cycle_id": snapshot.cycle_id, "snapshot": snapshot.snapshot_id}
+                ),
+            },
         },
-        "valuation": {"status": "OBSERVED", "mark": "40"},
         "cost_effect": {"status": "MODELED"},
         "prior_execution_intents": [item.to_dict() for item in prior_intents],
         "latest_transition": (
@@ -363,13 +427,18 @@ def _context(
             "account_signed_quantity": (
                 None
                 if not prior_intents or exposure_projection_status != "DERIVED_UNAMBIGUOUS"
-                else "0"
+                else actual_quantity
             ),
             "open_order_count": None if not prior_intents else 0,
             "target_reconciliation": (
                 "UNKNOWN"
                 if not prior_intents or exposure_projection_status != "DERIVED_UNAMBIGUOUS"
-                else "MATCHES_INTENT_TARGET"
+                else (
+                    "MATCHES_INTENT_TARGET"
+                    if actual_quantity
+                    == prior_intents[-1].target_state["signed_quantity"]
+                    else "EXECUTION_DIFFERS"
+                )
             ),
             "ambiguity_reason": (
                 "NO_PRIOR_INTENT"
@@ -457,7 +526,7 @@ def _context(
     checkpoint = (
         None
         if prior_attention_request is None
-        else _attention_checkpoint_event(prior_attention_request)
+        else _attention_checkpoint_event(prior_attention_request, policy=policy)
     )
     attention_revision = 1 if checkpoint is None else int(checkpoint["revision"])
     attention_head = (
@@ -504,6 +573,10 @@ def _context(
             else prior_attention_request.to_dict()
         ),
     }
+    state_counts: dict[str, int] = {}
+    for order in selected_account["orders"]:
+        state = str(order["state"])
+        state_counts[state] = state_counts.get(state, 0) + 1
     base["continuity_projection"] = {
         "schema_id": "agent-trade-emotion.v332-continuity-projection",
         "projection_version": "1.0.0",
@@ -557,13 +630,15 @@ def _context(
                 ),
             },
             "account_version": pre_head.revision,
-            "position_count": 0,
-            "account_signed_quantity": "0",
-            "open_order_count": 0,
-            "order_history_count": 0,
-            "fill_count": 0,
-            "unresolved_order_count": 0,
-            "order_state_counts": {},
+            "position_count": len(symbol_positions),
+            "account_signed_quantity": actual_quantity,
+            "open_order_count": len(selected_orders_and_fills["open_orders"]),
+            "order_history_count": len(selected_orders_and_fills["order_history"]),
+            "fill_count": len(selected_orders_and_fills["fills"]),
+            "unresolved_order_count": len(selected_orders_and_fills["unresolved"]),
+            "order_state_counts": {
+                key: state_counts[key] for key in sorted(state_counts)
+            },
         },
         "subjective_assessments": {
             "trigger_capture": {
@@ -667,6 +742,12 @@ def _evidence(
     prior_attention_request: AttentionRequest | None = None,
     cycle_stage: str = "BEHAVIOR_PLANNED",
     exposure_projection_status: str = "DERIVED_UNAMBIGUOUS",
+    account: dict[str, object] | None = None,
+    orders_and_fills: dict[str, object] | None = None,
+    unrealized_pnl: str = "0",
+    pre_quantity: str = "0",
+    target_quantity: str = "0",
+    action: str | None = None,
 ) -> PaperDecisionEvidenceInputV1:
     cycle_id = f"hype-decision-{minute}"
     snapshot, snapshot_ref = _snapshot(cycle_id, minute)
@@ -679,6 +760,9 @@ def _evidence(
         prior_hypothesis=prior_hypothesis,
         prior_attention_request=prior_attention_request,
         exposure_projection_status=exposure_projection_status,
+        account=account,
+        orders_and_fills=orders_and_fills,
+        unrealized_pnl=unrealized_pnl,
     )
     packet = {"cycle_id": cycle_id, "paper_context": context}
     request_document = {"packet": packet, "packet_sha256": canonical_digest(packet)}
@@ -695,7 +779,7 @@ def _evidence(
         pre_head=pre_head,
         minute=minute,
     )
-    action = "WAIT" if minute == 0 else "HOLD"
+    selected_action = ("WAIT" if minute == 0 else "HOLD") if action is None else action
     intent = PaperExecutionIntentV1(
         intent_id=f"hype-intent-{minute}",
         execution_intent_request_sha256=hashlib.sha256(
@@ -713,14 +797,25 @@ def _evidence(
         symbol="HYPE-USDT-SWAP",
         authored_at=_iso(minute, 7),
         valid_until=_iso(minute, 20),
-        action=action,
+        action=selected_action,
         episode_id=_EPISODE,
         transition_id=f"hype-transition-{minute}",
         tranche_id="core-1",
         role="CORE",
-        pre_state={"status": "FLAT", "signed_quantity": "0"},
-        target_state={"status": "FLAT", "signed_quantity": "0"},
-        position_delta={"action": action, "signed_quantity_change": "0"},
+        pre_state={
+            "status": "FLAT" if pre_quantity == "0" else "ACTIVE",
+            "signed_quantity": pre_quantity,
+        },
+        target_state={
+            "status": "FLAT" if target_quantity == "0" else "ACTIVE",
+            "signed_quantity": target_quantity,
+        },
+        position_delta={
+            "action": selected_action,
+            "signed_quantity_change": str(
+                Decimal(target_quantity) - Decimal(pre_quantity)
+            ),
+        },
         evidence_delta=(
             "Initial WAIT while activation remains incomplete."
             if minute == 0
@@ -779,6 +874,194 @@ def _opening_head() -> PaperLedgerRecordV1:
         occurred_at="2026-08-13T11:59:00+00:00",
         payload={"account_id": _ACCOUNT},
     )
+
+
+def _protected_position_evidence_points(
+    *, unrealized_pnl: str = "-1",
+    position_quantity: str = "1",
+    stop_state: str = "OPEN",
+    stop_remaining_quantity: str = "1",
+    include_entry_fill: bool = True,
+) -> tuple[
+    ExperimentPolicyV1,
+    tuple[PaperDecisionEvidenceInputV1, PaperDecisionEvidenceInputV1],
+]:
+    policy = _policy("POSITION_MANAGEMENT")
+    base = _evidence(
+        policy=policy,
+        minute=0,
+        pre_head=_opening_head(),
+        prior_intents=(),
+    )
+    original = base.execution_intent
+    entry = PaperCommandV1(
+        command_id="position-entry-0",
+        account_id=_ACCOUNT,
+        logical_agent_id=_AGENT,
+        agent_generation=1,
+        decision_cycle_id=base.snapshot.cycle_id,
+        decision_sha256=base.hypothesis.agent_decision_sha256,
+        expected_account_version=base.pre_ledger_head.revision,
+        symbol="HYPE-USDT-SWAP",
+        command_type="LIMIT",
+        side="BUY",
+        quantity="1",
+        limit_price="40",
+        trigger_price=None,
+        target_order_id=None,
+        reduce_only=False,
+        time_in_force="GTC",
+        submitted_at=_iso(0, 7),
+        expires_at=_iso(0, 20),
+        cost_model_id="paper-cost-v1",
+    )
+    stop_command = replace(
+        entry,
+        command_id="position-stop-0",
+        command_type="STOP_LOSS",
+        side="SELL",
+        limit_price=None,
+        trigger_price="39",
+        reduce_only=True,
+    )
+    bracket = PaperBracketV1(
+        bracket_id=entry.command_id,
+        entry=entry,
+        protective_stop=stop_command,
+        take_profits=(),
+    )
+    intent = replace(
+        original,
+        intent_id=entry.command_id,
+        action="OPEN",
+        target_state={"status": "ACTIVE", "signed_quantity": "1"},
+        position_delta={"action": "OPEN", "signed_quantity_change": "1"},
+        evidence_delta="Protected D0 bracket admitted before the actual entry fill.",
+        command=entry,
+        bracket=bracket,
+    )
+    command_head = PaperLedgerRecordV1.create(
+        account_id=_ACCOUNT,
+        revision=2,
+        previous_record_sha256=base.pre_ledger_head.record_sha256,
+        event_id="position-command-accepted",
+        event_type="COMMAND_ACCEPTED",
+        occurred_at=_iso(0, 8),
+        payload={
+            "command": entry.to_dict(),
+            "commands": tuple(item.to_dict() for item in bracket.commands),
+            "execution_intent": intent.to_dict(),
+            "accepted_at": _iso(0, 8),
+        },
+    )
+    d0 = replace(
+        base,
+        execution_intent=intent,
+        post_ledger_head=command_head,
+        cycle_stage="COMPLETE",
+    )
+    fill = FillEventV1(
+        fill_id="position-entry-fill-0",
+        order_id=entry.command_id,
+        command_id=entry.command_id,
+        account_id=_ACCOUNT,
+        symbol="HYPE-USDT-SWAP",
+        side="BUY",
+        quantity="1",
+        price="40",
+        fee="0.02",
+        spread_cost="0",
+        impact_cost="0",
+        funding_cost=None,
+        funding_cost_status="UNKNOWN",
+        borrow_cost=None,
+        borrow_cost_status="NOT_APPLICABLE",
+        realized_pnl="0",
+        observed_at=_iso(1, 0),
+        source_sha256="6" * 64,
+        cost_model_id="paper-cost-v1",
+        instrument_spec_id="hype-spec-v1",
+        quantity_basis="BASE_UNITS",
+        contract_multiplier="1",
+        notional="40",
+    )
+    fill_head = PaperLedgerRecordV1.create(
+        account_id=_ACCOUNT,
+        revision=3,
+        previous_record_sha256=command_head.record_sha256,
+        event_id="position-entry-filled",
+        event_type="FILL_RECORDED",
+        occurred_at=_iso(1, 1),
+        payload={"fill": fill.to_dict()},
+    )
+    stop_order = OrderTruthV1(
+        order_id=stop_command.command_id,
+        command_id=stop_command.command_id,
+        account_id=_ACCOUNT,
+        logical_agent_id=_AGENT,
+        symbol="HYPE-USDT-SWAP",
+        command_type="STOP_LOSS",
+        side="SELL",
+        original_quantity="1",
+        filled_quantity=(
+            "0" if stop_state == "OPEN" else str(Decimal("1") - Decimal(stop_remaining_quantity))
+        ),
+        remaining_quantity=stop_remaining_quantity,
+        limit_price=None,
+        trigger_price="39",
+        reduce_only=True,
+        time_in_force="GTC",
+        expires_at=None,
+        cost_model_id="paper-cost-v1",
+        state=stop_state,
+        created_at=_iso(1, 1),
+        updated_at=_iso(1, 1),
+        cost_model_digest="0" * 64,
+    )
+    account = _account(
+        fill_head.revision,
+        positions=(
+            {
+                "symbol": "HYPE-USDT-SWAP",
+                "quantity": position_quantity,
+                "average_entry_price": "40",
+                "margin_allocated": "20",
+                "realized_pnl": "0",
+            },
+        )
+        if position_quantity != "0"
+        else (),
+        orders=(stop_order.to_dict(),),
+    )
+    orders_and_fills = {
+        "account_id": _ACCOUNT,
+        "open_orders": (
+            [stop_order.to_dict()]
+            if stop_state in {"OPEN", "PARTIALLY_FILLED"}
+            else []
+        ),
+        "order_history": (
+            []
+            if stop_state in {"OPEN", "PARTIALLY_FILLED"}
+            else [stop_order.to_dict()]
+        ),
+        "fills": [fill.to_dict()] if include_entry_fill else [],
+        "unresolved": [],
+    }
+    d1 = _evidence(
+        policy=policy,
+        minute=12,
+        pre_head=fill_head,
+        prior_intents=(intent,),
+        prior_hypothesis=d0.hypothesis,
+        account=account,
+        orders_and_fills=orders_and_fills,
+        unrealized_pnl=unrealized_pnl,
+        pre_quantity=position_quantity,
+        target_quantity=position_quantity,
+        action="HOLD",
+    )
+    return policy, (d0, d1)
 
 
 def _attention_evidence(
@@ -847,7 +1130,7 @@ def _attention_evidence(
         outcome_tolerance_seconds=base.snapshot.outcome_tolerance_seconds,
         theory_identity=base.hypothesis.theory_identity,
     )
-    checkpoint = _attention_checkpoint_event(attention)
+    checkpoint = _attention_checkpoint_event(attention, policy=policy)
     stream_head = {
         "schema_id": "agent-trade-emotion.v332-attention-head",
         "schema_version": "1.0.0",
@@ -907,7 +1190,7 @@ class V332PaperCapabilityEvaluationTests(unittest.TestCase):
             policy=policy,
             evidence_points=(evidence,),
             subject_agent_id=_PHYSICAL_TASK,
-            assessor_id="independent-assessor",
+            assessor_id=_ASSESSOR_TASK,
             created_at=_iso(1, 8),
             assessment_due_at=_iso(9, 0),
         )
@@ -964,6 +1247,18 @@ class V332PaperCapabilityEvaluationTests(unittest.TestCase):
         self.assertEqual(
             task, PreOutcomePaperCapabilityTaskV1.from_dict(task.to_dict())
         )
+        with self.assertRaisesRegex(
+            PaperCapabilityEvaluationError, "physical Codex Goal identity"
+        ):
+            replace(task, subject_agent_id="logical-agent:not-physical")
+        with self.assertRaisesRegex(
+            PaperCapabilityEvaluationError, "physical Codex Goal identity"
+        ):
+            replace(task, assessor_id="logical-agent:not-physical")
+        with self.assertRaisesRegex(
+            PaperCapabilityEvaluationError, "physical Codex Goal identity"
+        ):
+            replace(assessment, assessor_id="logical-agent:not-physical")
         stale_head = dict(evidence.attention_stream_head_document)
         stale_head["event_sha256"] = "f" * 64
         with self.assertRaisesRegex(
@@ -980,7 +1275,7 @@ class V332PaperCapabilityEvaluationTests(unittest.TestCase):
                     ),
                 ),
                 subject_agent_id=_PHYSICAL_TASK,
-                assessor_id="independent-assessor",
+                assessor_id=_ASSESSOR_TASK,
                 created_at=_iso(1, 8),
                 assessment_due_at=_iso(9, 0),
             )
@@ -1006,21 +1301,52 @@ class V332PaperCapabilityEvaluationTests(unittest.TestCase):
                     ),
                 ),
                 subject_agent_id=_PHYSICAL_TASK,
-                assessor_id="independent-assessor",
+                assessor_id=_ASSESSOR_TASK,
+                created_at=_iso(1, 8),
+                assessment_due_at=_iso(9, 0),
+            )
+
+        legacy_event = dict(evidence.attention_checkpoint_event_document)
+        legacy_body = dict(legacy_event)
+        legacy_payload = dict(legacy_event["payload"])
+        legacy_payload.pop("goal_checkpoint")
+        legacy_body["payload"] = legacy_payload
+        legacy_body.pop("event_sha256")
+        legacy_event = {**legacy_body, "event_sha256": canonical_digest(legacy_body)}
+        legacy_head = dict(evidence.attention_stream_head_document)
+        legacy_head["event_sha256"] = legacy_event["event_sha256"]
+        with self.assertRaisesRegex(
+            PaperCapabilityEvaluationError, "formal Goal provenance"
+        ):
+            build_pre_outcome_paper_capability_task(
+                task_id="attention-legacy-checkpoint",
+                capability_id="ATTENTION_SCHEDULING",
+                policy=policy,
+                evidence_points=(
+                    replace(
+                        evidence,
+                        attention_checkpoint_event_document=legacy_event,
+                        attention_stream_head_document=legacy_head,
+                    ),
+                ),
+                subject_agent_id=_PHYSICAL_TASK,
+                assessor_id=_ASSESSOR_TASK,
                 created_at=_iso(1, 8),
                 assessment_due_at=_iso(9, 0),
             )
         forged_agent = replace(
-            evidence.current_agent, physical_task_id="another-physical-agent"
+            evidence.current_agent, physical_task_id=_OTHER_PHYSICAL_TASK
         )
-        with self.assertRaisesRegex(PaperCapabilityEvaluationError, "task subject"):
+        with self.assertRaisesRegex(
+            PaperCapabilityEvaluationError, "durable attention checkpoint"
+        ):
             build_pre_outcome_paper_capability_task(
                 task_id="attention-bad-agent",
                 capability_id="ATTENTION_SCHEDULING",
                 policy=policy,
                 evidence_points=(replace(evidence, current_agent=forged_agent),),
                 subject_agent_id=_PHYSICAL_TASK,
-                assessor_id="independent-assessor",
+                assessor_id=_ASSESSOR_TASK,
                 created_at=_iso(1, 8),
                 assessment_due_at=_iso(9, 0),
             )
@@ -1056,7 +1382,7 @@ class V332PaperCapabilityEvaluationTests(unittest.TestCase):
                 ),
             ),
             subject_agent_id=_PHYSICAL_TASK,
-            assessor_id="independent-assessor",
+            assessor_id=_ASSESSOR_TASK,
             created_at=_iso(1, 45),
             assessment_due_at=_iso(9, 0),
         )
@@ -1076,7 +1402,7 @@ class V332PaperCapabilityEvaluationTests(unittest.TestCase):
             policy=policy,
             evidence_points=(evidence,),
             subject_agent_id=_PHYSICAL_TASK,
-            assessor_id="independent-assessor",
+            assessor_id=_ASSESSOR_TASK,
             created_at=_iso(0, 9),
             assessment_due_at=_iso(9, 0),
         )
@@ -1120,7 +1446,7 @@ class V332PaperCapabilityEvaluationTests(unittest.TestCase):
                     ),
                 ),
                 subject_agent_id=_PHYSICAL_TASK,
-                assessor_id="independent-assessor",
+                assessor_id=_ASSESSOR_TASK,
                 created_at=_iso(0, 9),
                 assessment_due_at=_iso(9, 0),
             )
@@ -1161,7 +1487,7 @@ class V332PaperCapabilityEvaluationTests(unittest.TestCase):
                     ),
                 ),
                 subject_agent_id=_PHYSICAL_TASK,
-                assessor_id="independent-assessor",
+                assessor_id=_ASSESSOR_TASK,
                 created_at=_iso(0, 9),
                 assessment_due_at=_iso(9, 0),
             )
@@ -1232,6 +1558,25 @@ class V332PaperCapabilityEvaluationTests(unittest.TestCase):
             assessment,
             PreOutcomePaperCapabilityAssessmentV1.from_dict(document),
         )
+        self.assertEqual(
+            PAPER_CAPABILITY_RUBRICS["TRADING_DECISION"]["rubric_sha256"],
+            task.rubric["rubric_sha256"],
+        )
+        tampered = task.to_dict()
+        tampered["rubric"]["criteria"][0]["assessment_instruction"] = "tampered"
+        with self.assertRaisesRegex(
+            PaperCapabilityEvaluationError, "frozen paper capability rubric"
+        ):
+            PreOutcomePaperCapabilityTaskV1.from_dict(tampered)
+        tampered_assessment = document.copy()
+        tampered_assessment["rubric"] = {
+            **document["rubric"],
+            "rubric_sha256": "0" * 64,
+        }
+        with self.assertRaisesRegex(
+            PaperCapabilityEvaluationError, "frozen paper capability rubric"
+        ):
+            PreOutcomePaperCapabilityAssessmentV1.from_dict(tampered_assessment)
 
     def test_trading_decision_requires_intent_request_and_registry_same_goal_agent(
         self,
@@ -1244,7 +1589,7 @@ class V332PaperCapabilityEvaluationTests(unittest.TestCase):
             evidence,
             current_agent=replace(
                 evidence.current_agent,
-                physical_task_id="another-long-lived-goal-agent",
+                physical_task_id=_OTHER_PHYSICAL_TASK,
             ),
         )
         with self.assertRaisesRegex(
@@ -1256,35 +1601,21 @@ class V332PaperCapabilityEvaluationTests(unittest.TestCase):
                 capability_id="TRADING_DECISION",
                 policy=policy,
                 evidence_points=(forged,),
-                subject_agent_id="another-long-lived-goal-agent",
-                assessor_id="independent-assessor",
+                subject_agent_id=_OTHER_PHYSICAL_TASK,
+                assessor_id=_ASSESSOR_TASK,
                 created_at=_iso(0, 9),
                 assessment_due_at=_iso(9, 0),
             )
 
     def test_position_management_requires_fresh_same_episode_and_prior_intent(self) -> None:
-        policy = _policy("POSITION_MANAGEMENT")
-        first = _evidence(
-            policy=policy,
-            minute=0,
-            pre_head=_opening_head(),
-            prior_intents=(),
-            cycle_stage="COMPLETE",
-        )
-        second = _evidence(
-            policy=policy,
-            minute=12,
-            pre_head=first.post_ledger_head,
-            prior_intents=(first.execution_intent,),
-            prior_hypothesis=first.hypothesis,
-        )
+        policy, (first, second) = _protected_position_evidence_points()
         task = build_pre_outcome_paper_capability_task(
             task_id="position-task-001",
             capability_id="POSITION_MANAGEMENT",
             policy=policy,
             evidence_points=(first, second),
             subject_agent_id=_PHYSICAL_TASK,
-            assessor_id="independent-assessor",
+            assessor_id=_ASSESSOR_TASK,
             created_at=_iso(12, 9),
             assessment_due_at=_iso(19, 0),
         )
@@ -1343,46 +1674,28 @@ class V332PaperCapabilityEvaluationTests(unittest.TestCase):
             "DEMONSTRATED_ON_THIS_SAMPLE",
             assessment.assessment_vector["capability"],
         )
-
-        ambiguous = _evidence(
-            policy=policy,
-            minute=13,
-            pre_head=first.post_ledger_head,
-            prior_intents=(first.execution_intent,),
-            prior_hypothesis=first.hypothesis,
-            exposure_projection_status="AMBIGUOUS",
-        )
-        ambiguous_task = build_pre_outcome_paper_capability_task(
-            task_id="position-task-ambiguous",
-            capability_id="POSITION_MANAGEMENT",
-            policy=policy,
-            evidence_points=(first, ambiguous),
-            subject_agent_id=_PHYSICAL_TASK,
-            assessor_id="independent-assessor",
-            created_at=_iso(13, 9),
-            assessment_due_at=_iso(20, 0),
-        )
-        ambiguous_findings = tuple(
-            _finding(
-                criterion,
-                ambiguous,
-                source_kind=kind,
-                excerpt=excerpt,
-            )
-            for criterion, kind, excerpt in zip(
-                PAPER_CAPABILITY_CRITERIA["POSITION_MANAGEMENT"], kinds, excerpts
-            )
-        )
+        mechanical = task.decision_points[-1].position_mechanical_evidence
+        self.assertIsNotNone(mechanical)
+        self.assertEqual("LOSING_FRESH_MARK", mechanical.loss_observation_status)
+        self.assertEqual("1", mechanical.entry_filled_quantity)
+        self.assertEqual("1", mechanical.position_signed_quantity)
+        self.assertTrue(mechanical.protective_stop_reduce_only)
+        tampered_task = task.to_dict()
+        tampered_task["decision_points"][-1]["position_mechanical_evidence"][
+            "d1_account_sha256"
+        ] = "0" * 64
         with self.assertRaisesRegex(
-            PaperCapabilityEvaluationError, "requires an UNRESOLVED finding"
+            PaperCapabilityEvaluationError,
+            "position mechanical facts|task does not bind",
         ):
+            forged = PreOutcomePaperCapabilityTaskV1.from_dict(tampered_task)
             build_pre_outcome_paper_capability_assessment(
-                assessment_id="position-assessment-ambiguous",
-                task=ambiguous_task,
+                assessment_id="position-mechanical-tamper",
+                task=forged,
                 policy=policy,
-                evidence_points=(first, ambiguous),
-                assessed_at=_iso(13, 10),
-                findings=ambiguous_findings,
+                evidence_points=(first, second),
+                assessed_at=_iso(12, 10),
+                findings=findings,
             )
 
     def test_position_management_rejects_single_point_or_missing_prior_intent(self) -> None:
@@ -1403,7 +1716,7 @@ class V332PaperCapabilityEvaluationTests(unittest.TestCase):
                 policy=policy,
                 evidence_points=(first,),
                 subject_agent_id=_PHYSICAL_TASK,
-                assessor_id="independent-assessor",
+                assessor_id=_ASSESSOR_TASK,
                 created_at=_iso(0, 9),
                 assessment_due_at=_iso(9, 0),
             )
@@ -1414,7 +1727,8 @@ class V332PaperCapabilityEvaluationTests(unittest.TestCase):
             prior_intents=(),
         )
         with self.assertRaisesRegex(
-            PaperCapabilityEvaluationError, "prior exact intent"
+            PaperCapabilityEvaluationError,
+            "prior exact intent|Agent-authored protected bracket",
         ):
             build_pre_outcome_paper_capability_task(
                 task_id="position-no-prior",
@@ -1422,10 +1736,83 @@ class V332PaperCapabilityEvaluationTests(unittest.TestCase):
                 policy=policy,
                 evidence_points=(first, second_without_prior),
                 subject_agent_id=_PHYSICAL_TASK,
-                assessor_id="independent-assessor",
+                assessor_id=_ASSESSOR_TASK,
                 created_at=_iso(12, 9),
                 assessment_due_at=_iso(19, 0),
             )
+
+    def test_position_management_rejects_unfilled_flat_or_unprotected_state(self) -> None:
+        cases = (
+            ({"include_entry_fill": False}, "actual D0 entry fill"),
+            ({"position_quantity": "0"}, "non-zero D1 symbol position"),
+            ({"stop_state": "CANCELLED"}, "protective stop"),
+            (
+                {"stop_state": "PARTIALLY_FILLED", "stop_remaining_quantity": "0.5"},
+                "sufficient opposite reduce-only STOP_LOSS",
+            ),
+        )
+        for kwargs, message in cases:
+            with self.subTest(kwargs=kwargs):
+                policy, facts = _protected_position_evidence_points(**kwargs)
+                with self.assertRaisesRegex(PaperCapabilityEvaluationError, message):
+                    build_pre_outcome_paper_capability_task(
+                        task_id="position-mechanical-reject",
+                        capability_id="POSITION_MANAGEMENT",
+                        policy=policy,
+                        evidence_points=facts,
+                        subject_agent_id=_PHYSICAL_TASK,
+                        assessor_id=_ASSESSOR_TASK,
+                        created_at=_iso(12, 9),
+                        assessment_due_at=_iso(19, 0),
+                    )
+
+    def test_position_no_loss_averaging_requires_fresh_losing_state(self) -> None:
+        policy, facts = _protected_position_evidence_points(unrealized_pnl="0")
+        task = build_pre_outcome_paper_capability_task(
+            task_id="position-nonloss-task",
+            capability_id="POSITION_MANAGEMENT",
+            policy=policy,
+            evidence_points=facts,
+            subject_agent_id=_PHYSICAL_TASK,
+            assessor_id=_ASSESSOR_TASK,
+            created_at=_iso(12, 9),
+            assessment_due_at=_iso(19, 0),
+        )
+        findings = tuple(
+            _finding(
+                criterion,
+                facts[-1],
+                source_kind="DECISION_TEXT",
+                excerpt="延续同一episode",
+            )
+            for criterion in PAPER_CAPABILITY_CRITERIA["POSITION_MANAGEMENT"]
+        )
+        with self.assertRaisesRegex(PaperCapabilityEvaluationError, "must remain UNRESOLVED"):
+            build_pre_outcome_paper_capability_assessment(
+                assessment_id="position-nonloss-assessment",
+                task=task,
+                policy=policy,
+                evidence_points=facts,
+                assessed_at=_iso(12, 10),
+                findings=findings,
+            )
+        unresolved = tuple(
+            replace(item, status="UNRESOLVED", evidence_spans=())
+            if item.criterion_id == "NO_LOSS_AVERAGING"
+            else item
+            for item in findings
+        )
+        assessment = build_pre_outcome_paper_capability_assessment(
+            assessment_id="position-nonloss-unresolved",
+            task=task,
+            policy=policy,
+            evidence_points=facts,
+            assessed_at=_iso(12, 10),
+            findings=unresolved,
+        )
+        self.assertEqual(
+            "UNRESOLVED_ON_THIS_SAMPLE", assessment.assessment_vector["capability"]
+        )
 
     def test_tampered_span_head_and_non_singleton_policy_fail_closed(self) -> None:
         policy = _policy("TRADING_DECISION")
@@ -1438,7 +1825,7 @@ class V332PaperCapabilityEvaluationTests(unittest.TestCase):
             policy=policy,
             evidence_points=(evidence,),
             subject_agent_id=_PHYSICAL_TASK,
-            assessor_id="independent-assessor",
+            assessor_id=_ASSESSOR_TASK,
             created_at=_iso(0, 9),
             assessment_due_at=_iso(9, 0),
         )
@@ -1485,7 +1872,7 @@ class V332PaperCapabilityEvaluationTests(unittest.TestCase):
                 policy=policy,
                 evidence_points=(replace(evidence, post_ledger_head=forged_post),),
                 subject_agent_id=_PHYSICAL_TASK,
-                assessor_id="independent-assessor",
+                assessor_id=_ASSESSOR_TASK,
                 created_at=_iso(0, 9),
                 assessment_due_at=_iso(9, 0),
             )
@@ -1502,7 +1889,7 @@ class V332PaperCapabilityEvaluationTests(unittest.TestCase):
                 policy=multi_policy,
                 evidence_points=(evidence,),
                 subject_agent_id=_PHYSICAL_TASK,
-                assessor_id="independent-assessor",
+                assessor_id=_ASSESSOR_TASK,
                 created_at=_iso(0, 9),
                 assessment_due_at=_iso(9, 0),
             )

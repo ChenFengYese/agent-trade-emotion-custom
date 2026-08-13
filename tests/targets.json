@@ -617,8 +617,6 @@
         "trade_system/theory_paper_v2/infrastructure/market_cycle/goal_identity.py",
         "trade_system/theory_paper_v2/infrastructure/market_cycle/runtime.py",
         "trade_system/theory_paper_v2/presentation/market_cycle.py",
-        "trade_system/theory_paper_v2/infrastructure/market_cycle/attention_decision_mailbox.py",
-        "tests/test_theory_paper_v2_v332_attention_decision.py",
         "tests/test_theory_paper_v2_v332_goal_delivery.py"
       ],
       "selectors": [
@@ -898,7 +896,11 @@
         "tests.test_theory_paper_v2_v332_experiment_runtime.V332ExperimentPolicyTests.test_continuity_phase_requires_exactly_24_hours",
         "tests.test_theory_paper_v2_v332_experiment_runtime.V332RunInitializationTests.test_fresh_run_binds_policy_and_public_collection_authority",
         "tests.test_theory_paper_v2_v332_experiment_runtime.V332RunInitializationTests.test_policy_without_public_authority_cannot_enable_collector",
-        "tests.test_theory_paper_v2_v332_experiment_runtime.V332RunInitializationTests.test_cli_initializes_only_from_canonical_policy_without_network"
+        "tests.test_theory_paper_v2_v332_experiment_runtime.V332RunInitializationTests.test_cli_initializes_only_from_canonical_policy_without_network",
+        "tests.test_theory_paper_v2_v332_experiment_runtime.V332RunClosureTests.test_capability_close_is_reentrant_and_freezes_without_terminal_cycle",
+        "tests.test_theory_paper_v2_v332_experiment_runtime.V332RunClosureTests.test_only_explicit_close_recovers_marker_written_manifest_open",
+        "tests.test_theory_paper_v2_v332_experiment_runtime.V332RunClosureTests.test_continuity_close_rejects_before_full_86400_seconds",
+        "tests.test_theory_paper_v2_v332_experiment_runtime.V332RunClosureTests.test_capability_close_rejects_active_assessor_without_marker"
       ],
       "budget_seconds": 15,
       "use_when": "修改 V3.3.2 实验政策、运行身份、初始化或公开采集授权门时运行。",
@@ -1043,6 +1045,13 @@
         "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_direct_risk_rejection_does_not_mutate_fact_owners",
         "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_direct_recovers_owner_facts_without_receipt_after_deadline",
         "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_direct_recovery_accepts_later_episode_bracket_linkage",
+        "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_closed_run_rejects_setup_and_direct_prepare_without_writes",
+        "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_close_rejects_live_incomplete_paper_intent_without_marker",
+        "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_close_allows_expired_incomplete_intent_without_action",
+        "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_close_allows_completed_action_and_preserves_open_order",
+        "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_goal_attention_uses_trusted_clock_and_exact_retry",
+        "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_goal_attention_wrong_goal_and_expired_are_zero_write",
+        "tests.test_theory_paper_v2_v332_paper_runtime.V332HypePaperRuntimeTests.test_closed_run_rejects_goal_attention_without_writes",
         "tests.test_theory_paper_v2_v332_paper_agent.V332PaperAgentCliTests.test_parser_exposes_only_run_identity_and_decision_cycle",
         "tests.test_theory_paper_v2_v332_paper_agent.V332PaperAgentCliTests.test_public_entrypoint_has_only_identity_inputs",
         "tests.test_theory_paper_v2_v332_paper_agent.V332PaperAgentCliTests.test_public_entrypoint_uses_replay_policy_and_only_action_port",
@@ -1053,6 +1062,8 @@
         "tests.test_theory_paper_v2_v332_paper_agent.V332PaperAgentCliTests.test_main_prepare_delegates_without_trade_fields",
         "tests.test_theory_paper_v2_v332_paper_agent.V332PaperAgentCliTests.test_main_setup_has_no_identity_or_account_arguments",
         "tests.test_theory_paper_v2_v332_paper_agent.V332PaperAgentCliTests.test_main_process_delegates_without_fill_controls",
+        "tests.test_theory_paper_v2_v332_paper_agent.V332PaperAgentCliTests.test_main_checkpoint_delegates_only_exact_request_path",
+        "tests.test_theory_paper_v2_v332_paper_agent.V332PaperAgentCliTests.test_checkpoint_entrypoint_forwards_exact_canonical_agent_fact",
         "tests.test_theory_paper_v2_v332_paper_agent.V332PaperAgentCliTests.test_commit_rejects_missing_frozen_paper_account"
       ],
       "budget_seconds": 20,
@@ -1073,6 +1084,7 @@
         "trade_system/theory_paper_v2/infrastructure/market_cycle/codex_mailbox.py",
         "trade_system/theory_paper_v2/infrastructure/market_cycle/repository.py",
         "trade_system/theory_paper_v2/infrastructure/market_cycle/runtime.py",
+        "trade_system/theory_paper_v2/presentation/market_cycle.py",
         "tests/test_theory_paper_v2_v332_capability_evaluation.py",
         "tests/test_theory_paper_v2_v332_capability_evaluation_store.py"
       ],
@@ -1081,10 +1093,13 @@
         "tests.test_theory_paper_v2_v332_capability_evaluation.V332CapabilityEvaluationTests.test_missing_quality_is_recorded_not_rejected_or_promoted",
         "tests.test_theory_paper_v2_v332_capability_evaluation.V332CapabilityEvaluationTests.test_identity_chronology_and_utf8_spans_fail_closed",
         "tests.test_theory_paper_v2_v332_capability_evaluation.V332CapabilityEvaluationTests.test_request_binding_and_pre_outcome_deadline_reject_tampering",
+        "tests.test_theory_paper_v2_v332_capability_evaluation.V332CapabilityEvaluationTests.test_frozen_rubric_body_and_digest_reject_tampering",
         "tests.test_theory_paper_v2_v332_capability_evaluation_store.CapabilityEvaluationStoreTests.test_preregister_is_write_once_and_requires_sealed_decision",
+        "tests.test_theory_paper_v2_v332_capability_evaluation_store.CapabilityEvaluationStoreTests.test_same_goal_assessor_ack_is_rejected_before_controller_write",
+        "tests.test_theory_paper_v2_v332_capability_evaluation_store.CapabilityEvaluationStoreTests.test_general_capability_cli_has_only_derived_three_step_surface",
         "tests.test_theory_paper_v2_v332_capability_evaluation_store.CapabilityEvaluationStoreTests.test_assessment_round_trips_sealed_author_and_decision_hashes",
         "tests.test_theory_paper_v2_v332_capability_evaluation_store.CapabilityEvaluationStoreTests.test_assessment_after_outcome_is_rejected_under_same_cycle_lock",
-        "tests.test_theory_paper_v2_v332_capability_evaluation_store.CapabilityEvaluationStoreTests.test_assessment_rejects_delivery_or_sealed_author_tampering"
+        "tests.test_theory_paper_v2_v332_capability_evaluation_store.CapabilityEvaluationStoreTests.test_assessment_rejects_delivery_or_physical_goal_tampering"
       ],
       "budget_seconds": 20,
       "use_when": "修改 MARKET_ANALYSIS/HYPOTHESIS_GENERATION 的事前任务、原文证据或可信评价封存时运行。",
@@ -1111,6 +1126,7 @@
         "trade_system/theory_paper_v2/infrastructure/market_cycle/attention_repository.py",
         "trade_system/theory_paper_v2/infrastructure/market_cycle/controller_state.py",
         "trade_system/theory_paper_v2/infrastructure/market_cycle/runtime.py",
+        "trade_system/theory_paper_v2/presentation/market_cycle.py",
         "tests/test_theory_paper_v2_v332_paper_capability_evaluation.py",
         "tests/test_theory_paper_v2_v332_paper_capability_evaluation_store.py"
       ],
@@ -1122,10 +1138,14 @@
         "tests.test_theory_paper_v2_v332_paper_capability_evaluation.V332PaperCapabilityEvaluationTests.test_trading_decision_requires_intent_request_and_registry_same_goal_agent",
         "tests.test_theory_paper_v2_v332_paper_capability_evaluation.V332PaperCapabilityEvaluationTests.test_position_management_requires_fresh_same_episode_and_prior_intent",
         "tests.test_theory_paper_v2_v332_paper_capability_evaluation.V332PaperCapabilityEvaluationTests.test_position_management_rejects_single_point_or_missing_prior_intent",
+        "tests.test_theory_paper_v2_v332_paper_capability_evaluation.V332PaperCapabilityEvaluationTests.test_position_management_rejects_unfilled_flat_or_unprotected_state",
+        "tests.test_theory_paper_v2_v332_paper_capability_evaluation.V332PaperCapabilityEvaluationTests.test_position_no_loss_averaging_requires_fresh_losing_state",
         "tests.test_theory_paper_v2_v332_paper_capability_evaluation.V332PaperCapabilityEvaluationTests.test_tampered_span_head_and_non_singleton_policy_fail_closed",
         "tests.test_theory_paper_v2_v332_paper_capability_evaluation_store.V332PaperCapabilityStoreTests.test_store_rebuilds_facts_and_write_once_round_trips_same_digests",
         "tests.test_theory_paper_v2_v332_paper_capability_evaluation_store.V332PaperCapabilityStoreTests.test_api_accepts_no_caller_facts_assessor_or_findings",
-        "tests.test_theory_paper_v2_v332_paper_capability_evaluation_store.V332PaperCapabilityStoreTests.test_controller_rejects_subject_agent_as_assessor",
+        "tests.test_theory_paper_v2_v332_paper_capability_evaluation_store.V332PaperCapabilityStoreTests.test_paper_cli_has_repeatable_exact_cycles_and_derived_inputs_only",
+        "tests.test_theory_paper_v2_v332_paper_capability_evaluation_store.V332PaperCapabilityStoreTests.test_store_rejects_nonphysical_or_subject_assessor_before_ack_write",
+        "tests.test_theory_paper_v2_v332_paper_capability_evaluation_store.V332PaperCapabilityStoreTests.test_position_bracket_then_commandless_point_reaches_preregister",
         "tests.test_theory_paper_v2_v332_paper_capability_evaluation_store.V332PositionCapabilityFactRoutingTests.test_position_fact_rebuild_requires_completed_history_and_pre_outcome_tail",
         "tests.test_theory_paper_v2_v332_paper_capability_evaluation_store.V332AttentionCapabilityStoreTests.test_store_seals_self_managed_checkpoint_followed_by_real_decision"
       ],

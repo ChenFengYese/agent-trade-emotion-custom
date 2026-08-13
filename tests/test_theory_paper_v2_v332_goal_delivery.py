@@ -108,7 +108,10 @@ class V332GoalDeliveryRoutingTest(unittest.TestCase):
         application = mock.Mock()
         repository = mock.Mock()
         repository.locked.return_value = nullcontext()
-        gate = SimpleNamespace(expected_theory_identity=V332_THEORY_IDENTITY)
+        gate = SimpleNamespace(
+            expected_theory_identity=V332_THEORY_IDENTITY,
+            mutation_guard=lambda: nullcontext(),
+        )
         goal_gate = mock.Mock()
         service = ManifestBoundCycleService(
             service=application,
@@ -157,7 +160,8 @@ class V332GoalDeliveryRoutingTest(unittest.TestCase):
             service=application,
             repository=repository,
             gate=SimpleNamespace(
-                expected_theory_identity=V332_THEORY_IDENTITY
+                expected_theory_identity=V332_THEORY_IDENTITY,
+                mutation_guard=lambda: nullcontext(),
             ),
             goal_registry_gate=None,
         )
@@ -182,7 +186,8 @@ class V332GoalDeliveryRoutingTest(unittest.TestCase):
             service=application,
             repository=repository,
             gate=SimpleNamespace(
-                expected_theory_identity=V332_THEORY_IDENTITY
+                expected_theory_identity=V332_THEORY_IDENTITY,
+                mutation_guard=lambda: nullcontext(),
             ),
             goal_registry_gate=None,
         )

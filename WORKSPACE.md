@@ -2,7 +2,7 @@
 
 更新日期：2026-08-14
 
-当前状态：V3.3.2 candidate.3 理论保持冻结；当前只开发和验证 V3.3.2。顶层交易 Goal 自主管理市场检查、休息、决策与本地 paper；仓库不实现唤醒或监督审批。统一代码门与同 Goal G1 已通过。两次短 POSITION 均完成 D0/D1 与独立评价；G2b 两轮自主 WAIT，仍为 4/5 且未展示 `NO_LOSS_AVERAGING`，24 小时批次继续阻断。
+当前状态：V3.3.2 candidate.3 理论保持冻结；当前只开发和验证 V3.3.2。顶层交易 Goal 自主管理市场检查、休息、决策与本地 paper；仓库不实现唤醒或监督审批。单项 rubric、POSITION 机械证据门和权威 run close 已通过代码门；等待冻结提交后并行启动 fresh 单项实验，24 小时批次尚未启动。
 
 ## 60 秒启动
 
@@ -23,7 +23,7 @@
 | 并发协作 | `coordination/README.md`、每个 Agent 的独占工作文件 | 仅保存实时范围、路径所有权和待合并结果，不作项目权威 |
 | 当前理论 | `theory/CURRENT.md` | 市场知识、假说、交易/仓位/注意力语义的短入口 |
 | 当前方案 | `design/CURRENT_BLUEPRINT.md` | 顶层 Goal、数据、纸面账户/订单、Outcome/Review、评价、测试和迁移 |
-| COLD 运行入口 | `trade_system/theory_paper_v2/presentation/market_cycle.py` | `market-cycle` 的 create/next/status/agent-request/deliver；公开数据、reference-only |
+| COLD 运行入口 | `trade_system/theory_paper_v2/presentation/market_cycle.py` | `market-cycle` 的 create/next/status/deliver、单项评价与权威 close；公开数据、reference-only |
 | V3.3.2 交易 Goal paper 入口 | `trade_system/theory_paper_v2/presentation/paper_agent.py` | 绑定当前 Goal、开户、准备/提交 intent、机械处理 admitted cycle；除 setup 的 Goal 身份外只接 cycle，不接方向、数量、价格、账户、截止或批准参数；无外部订单 |
 | V3.3.2 系统计划 | `trade_system/theory_paper_v2/v3.3.2/DEVELOPMENT_PLAN.md` | 已实现阶段、数据准入、paper/capability/continuity 门、迁移、回滚与后续实验顺序 |
 | V3.3.2 只读工作台 | `trade_system/theory_paper_v2/presentation/market_workbench.py` | 从 attention/paper 账本及同一主 raw store 重建六类 JSON 视图、MARK 估值与纸面成本归因；无写权限 |
@@ -98,7 +98,7 @@
 
 ## Market-cycle 现有实现与 V3.3.2 系统边界
 
-共享 `market_cycle` 仍是唯一核心。V3.3.2 通过显式 theory/runtime identity 接入同一五工件、Repository 和 raw store，并使用 experiment policy、资产 data-slice、Goal checkpoint、paper ledger、分项评价、funding coverage、被动 continuity 与只读投影。用户已授权 HYPE 公开数据和本地 paper；G1 已完成，停止重复短 POSITION，下一门是同一 Goal 的一次更长但有界、自然机会驱动的 POSITION 资格，24 小时批次尚未启动。
+共享 `market_cycle` 仍是唯一核心。V3.3.2 通过显式 theory/runtime identity 接入同一五工件、Repository 和 raw store，并使用 experiment policy、资产 data-slice、Goal checkpoint、paper ledger、分项评价、funding coverage、被动 continuity 与只读投影。用户已授权 HYPE 公开数据和本地 paper；稳定提交后各能力使用独立 fresh run/account 并行采样，24 小时综合批次尚未启动。
 
 目标主链保持五工件，但决策 owner 正在切换为 Agent：
 
@@ -113,7 +113,7 @@ capture PIT InputSnapshot
 - 默认新运行根为 `~/.local/state/agent-trade-emotion/market-cycle`；每个 cycle 的 `request.json`、state head/history/intents、五工件、raw attempts/bundles 和 Agent sidecar 共同构成恢复边界。
 - `CycleService` 拥有逻辑 `RunState` 与合法转换；`Repository` 是唯一物理 writer。旧 store 不双写、不迁移进新 run。
 - V3.3.2 HYPE 路由为同一 `FileRawCaptureStore` → 强语义 profile → `MarketDataPort/InputSnapshot`；默认只 replay sealed raw，只有显式 CLI/runtime flag 才调用公共 HTTP collector。输入与 Outcome 共用这条授权门；外置 `v3.3.2/external_data_interface` 只作来源合同迁移/诊断，不是第二主路。
-- Attention repository 只保存顶层 Goal 自述的下一检查点；不判断条件、不派发、不唤醒。paper ledger 拥有模拟账户事实；Goal 经 cycle-only paper port 准备/提交 intent 并机械处理 admitted cycle。端口从 registry、冻结 policy/Decision/Plan、trusted clock、PIT 与账本头派生硬门，无监督批准参数，并以 create-once execution receipt 重放事务。已被更新 market event 超越的旧 cycle `process` 会以时间回退零写拒绝；幂等保证是不重复写入，不是回滚账户到历史版本。funding 只有官方 history 前后边界、逐点账本和冻结的 closed-15m MARK proxy 全部成立才完整。
+- Attention repository 只保存顶层 Goal 自述的下一检查点；正式写入从当前 Goal registry 与可信时钟派生 provenance，并受 run 生命周期锁保护，不判断条件、不派发、不唤醒。paper ledger 拥有模拟账户事实；Goal 经 cycle-only paper port 准备/提交 intent 并机械处理 admitted cycle。端口从 registry、冻结 policy/Decision/Plan、trusted clock、PIT 与账本头派生硬门，无监督批准参数，并以 create-once execution receipt 重放事务。已被更新 market event 超越的旧 cycle `process` 会以时间回退零写拒绝；幂等保证是不重复写入，不是回滚账户到历史版本。funding 只有官方 history 前后边界、逐点账本和冻结的 closed-15m MARK proxy 全部成立才完整。
 - outcome 前评价分成市场/假说/交易/仓位/Goal 自管节奏五类语义能力；DATA/SYSTEM/recovery/E0 只使用可重放运行事实。continuity 只记录 Goal checkpoint、后续真实 decision 与 owner heads，不驱动 Agent，也不能权威关闭 run。
 - `infrastructure/market_cycle/operational_evaluation.py` 是 E0 唯一评价计算入口；`operational_evaluation_store.py` 只以可信时钟 create-once 封存其可重建 package。它们验证 runtime/run-binding、读取 COMPLETE 五工件并离线重放 InputSnapshot 与已观察 Outcome 的 raw；`application/domain market_cycle/evaluation.py` 只承载纯 facts 投影，不解析 Agent 原文、不接收 paper/attention 效果，也不成为新事实 owner。
 - `infrastructure/market_cycle/capability_assessor_mailbox.py` 只承载独立 assessor task 的精确 request/findings 边界；general/paper capability stores 必须由事实回执重建 assessor 身份与 findings，不接受调用方代填。

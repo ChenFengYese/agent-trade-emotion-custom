@@ -13,6 +13,8 @@ from ..domain.market_cycle.contracts import (
     MARKET_DATA_PROFILES,
     CycleRequest,
 )
+from ..domain.market_cycle.capability_evaluation import CAPABILITY_IDS
+from ..domain.market_cycle.paper_capability_evaluation import PAPER_CAPABILITY_IDS
 from ..domain.market_cycle.evidence import (
     EvidencePolicy,
     V332_EVIDENCE_POLICY_ID,
@@ -38,6 +40,12 @@ from ..infrastructure.market_cycle.runtime import (
 from ..infrastructure.market_cycle.operational_evaluation_store import (
     FileOperationalEvaluationStore,
 )
+from ..infrastructure.market_cycle.capability_evaluation_store import (
+    FileCapabilityEvaluationStore,
+)
+from ..infrastructure.market_cycle.paper_capability_evaluation_store import (
+    FilePaperCapabilityEvaluationStore,
+)
 
 _DEFAULT_V332_THEORY_PACKAGE = (
     Path(__file__).resolve().parents[3] / "theory" / "versions" / "v3.3.2"
@@ -47,10 +55,23 @@ _V332_CONTROLLER_WORKER_IDS = tuple(
     for worker_id in CONTROLLER_CYCLE_WORKER_IDS
     if worker_id not in {"decision-v1", "review-v1"}
 )
+_V332_COMPLETABLE_WORKER_IDS = (
+    *_V332_CONTROLLER_WORKER_IDS,
+    "capability-assessor-v1",
+)
 
 
 def _write(value: Mapping[str, Any]) -> None:
     sys.stdout.buffer.write(canonical_bytes(value) + b"\n")
+
+
+def _paper_cycle_id(value: str) -> str:
+    if not value or "," in value:
+        raise argparse.ArgumentTypeError(
+            "pass each exact paper cycle with a separate --cycle-id; "
+            "comma-separated lists are not accepted"
+        )
+    return value
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -102,6 +123,14 @@ def _parser() -> argparse.ArgumentParser:
     )
     initialize.add_argument("policy_file", type=Path)
 
+    commands.add_parser(
+        "close-run",
+        help=(
+            "atomically freeze the V3.3.2 run; preserves paper positions and "
+            "orders and performs no market collection or trading action"
+        ),
+    )
+
     create = commands.add_parser("create", help="create a request; performs no network I/O")
     create.add_argument("cycle_id")
     create.add_argument("--instrument")
@@ -138,6 +167,96 @@ def _parser() -> argparse.ArgumentParser:
     )
     evaluate.add_argument("cycle_id")
     evaluate.add_argument("--evaluation-id")
+
+    capability_prepare = commands.add_parser(
+        "capability-prepare-assessor",
+        help=(
+            "freeze one general singleton capability basis and prepare its "
+            "independent assessor; performs no network or trading action"
+        ),
+    )
+    capability_prepare.add_argument("cycle_id")
+    capability_prepare.add_argument(
+        "capability_id", choices=tuple(sorted(CAPABILITY_IDS))
+    )
+    capability_prepare.add_argument("task_id")
+    capability_prepare.add_argument("assessment_due_at")
+
+    capability_preregister = commands.add_parser(
+        "capability-preregister",
+        help="seal the prepared task after an independent assessor ACK",
+    )
+    capability_preregister.add_argument("cycle_id")
+    capability_preregister.add_argument(
+        "capability_id", choices=tuple(sorted(CAPABILITY_IDS))
+    )
+
+    capability_seal = commands.add_parser(
+        "capability-seal-assessment",
+        help="seal receipt-bound pre-outcome assessor findings",
+    )
+    capability_seal.add_argument("cycle_id")
+    capability_seal.add_argument(
+        "capability_id", choices=tuple(sorted(CAPABILITY_IDS))
+    )
+    capability_seal.add_argument("assessment_id")
+
+    paper_capability_prepare = commands.add_parser(
+        "paper-capability-prepare-assessor",
+        help=(
+            "freeze one paper singleton capability basis and prepare its "
+            "independent assessor; performs no market, account or trading action"
+        ),
+    )
+    paper_capability_prepare.add_argument(
+        "capability_id", choices=tuple(sorted(PAPER_CAPABILITY_IDS))
+    )
+    paper_capability_prepare.add_argument("task_id")
+    paper_capability_prepare.add_argument("assessment_due_at")
+    paper_capability_prepare.add_argument(
+        "--cycle-id",
+        dest="cycle_ids",
+        action="append",
+        required=True,
+        type=_paper_cycle_id,
+        help=(
+            "exact evidence cycle; repeat --cycle-id in chronological order "
+            "for multi-cycle evidence (values are never comma-split)"
+        ),
+    )
+
+    paper_capability_preregister = commands.add_parser(
+        "paper-capability-preregister",
+        help="seal a paper capability task after its independent assessor ACK",
+    )
+    paper_capability_preregister.add_argument(
+        "capability_id", choices=tuple(sorted(PAPER_CAPABILITY_IDS))
+    )
+    paper_capability_preregister.add_argument(
+        "--cycle-id",
+        dest="cycle_ids",
+        action="append",
+        required=True,
+        type=_paper_cycle_id,
+        help="repeat once per exact evidence cycle in chronological order",
+    )
+
+    paper_capability_seal = commands.add_parser(
+        "paper-capability-seal-assessment",
+        help="seal receipt-bound pre-outcome paper assessor findings",
+    )
+    paper_capability_seal.add_argument(
+        "capability_id", choices=tuple(sorted(PAPER_CAPABILITY_IDS))
+    )
+    paper_capability_seal.add_argument("assessment_id")
+    paper_capability_seal.add_argument(
+        "--cycle-id",
+        dest="cycle_ids",
+        action="append",
+        required=True,
+        type=_paper_cycle_id,
+        help="repeat once per exact evidence cycle in chronological order",
+    )
 
     request = commands.add_parser("agent-request", help="read the pending Agent sidecar")
     request.add_argument("cycle_id")
@@ -200,7 +319,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     spawn_ack.add_argument("cycle_id")
     spawn_ack.add_argument(
-        "worker_id", choices=_V332_CONTROLLER_WORKER_IDS
+        "worker_id", choices=_V332_COMPLETABLE_WORKER_IDS
     )
     spawn_ack.add_argument("dispatch_id")
     spawn_ack.add_argument("execution_ref")
@@ -211,7 +330,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     complete.add_argument("cycle_id")
     complete.add_argument(
-        "worker_id", choices=_V332_CONTROLLER_WORKER_IDS
+        "worker_id", choices=_V332_COMPLETABLE_WORKER_IDS
     )
     complete.add_argument("dispatch_id")
     complete.add_argument("output_sha256")
@@ -267,12 +386,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             }
         )
         return 0
+    if args.command == "close-run" and args.allow_public_collection:
+        raise ValueError("close-run does not collect public data")
     runtime = build_market_cycle_runtime(
         runtime_root=args.runtime_root,
         theory_package=theory_package,
         expected_theory_identity=expected_identity,
         allow_public_collection=args.allow_public_collection,
+        recover_interrupted_closure=args.command == "close-run",
     )
+    if args.command == "close-run":
+        manifest = runtime.close_run()
+        _write(
+            {
+                "run_manifest": manifest.to_dict(),
+                "run_manifest_identity_sha256": manifest.identity_sha256,
+                "closure_status": "CLOSED",
+            }
+        )
+        return 0
     if args.command == "create":
         requested_at = SystemUTCMonotonicClock()()
         instrument = args.instrument or HYPE_OKX_INSTRUMENT_ID
@@ -325,6 +457,54 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         _write(package)
         return 0
+    if args.command == "capability-prepare-assessor":
+        record = FileCapabilityEvaluationStore(runtime).prepare_assessor(
+            cycle_id=args.cycle_id,
+            task_id=args.task_id,
+            capability_id=args.capability_id,
+            assessment_due_at=args.assessment_due_at,
+        )
+        _write(record)
+        return 0
+    if args.command == "capability-preregister":
+        task = FileCapabilityEvaluationStore(runtime).preregister(
+            cycle_id=args.cycle_id,
+            capability_id=args.capability_id,
+        )
+        _write(task.to_dict())
+        return 0
+    if args.command == "capability-seal-assessment":
+        assessment = FileCapabilityEvaluationStore(runtime).seal_assessment(
+            cycle_id=args.cycle_id,
+            capability_id=args.capability_id,
+            assessment_id=args.assessment_id,
+        )
+        _write(assessment.to_dict())
+        return 0
+    if args.command == "paper-capability-prepare-assessor":
+        record = FilePaperCapabilityEvaluationStore(runtime).prepare_assessor(
+            cycle_ids=tuple(args.cycle_ids),
+            task_id=args.task_id,
+            capability_id=args.capability_id,
+            assessment_due_at=args.assessment_due_at,
+        )
+        _write(record)
+        return 0
+    if args.command == "paper-capability-preregister":
+        task = FilePaperCapabilityEvaluationStore(runtime).preregister(
+            cycle_ids=tuple(args.cycle_ids),
+            capability_id=args.capability_id,
+        )
+        _write(task.to_dict())
+        return 0
+    if args.command == "paper-capability-seal-assessment":
+        assessment = FilePaperCapabilityEvaluationStore(runtime).seal_assessment(
+            cycle_ids=tuple(args.cycle_ids),
+            capability_id=args.capability_id,
+            assessment_id=args.assessment_id,
+        )
+        _write(assessment.to_dict())
+        return 0
     if args.command == "agent-request":
         runtime.service.verify_cycle_read(args.cycle_id)
         request = runtime.mailbox.request(args.cycle_id)
@@ -374,24 +554,65 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
     if args.command == "controller-ack-worker-spawn":
-        _write(
-            runtime.service.controller_acknowledge_worker_spawn(
-                args.cycle_id,
-                args.worker_id,
-                args.dispatch_id,
-                args.execution_ref,
+        if args.worker_id == "capability-assessor-v1":
+            capabilities = runtime.experiment_policy.capability_ids
+            if len(capabilities) != 1:
+                raise ValueError(
+                    "capability assessor ACK requires one singleton capability policy"
+                )
+            capability_id = capabilities[0]
+            if capability_id in CAPABILITY_IDS:
+                record = FileCapabilityEvaluationStore(
+                    runtime
+                ).acknowledge_assessor_spawn(
+                    cycle_id=args.cycle_id,
+                    dispatch_id=args.dispatch_id,
+                    execution_ref=args.execution_ref,
+                )
+            elif capability_id in PAPER_CAPABILITY_IDS:
+                record = FilePaperCapabilityEvaluationStore(
+                    runtime
+                ).acknowledge_assessor_spawn(
+                    cycle_id=args.cycle_id,
+                    dispatch_id=args.dispatch_id,
+                    execution_ref=args.execution_ref,
+                )
+            else:
+                raise ValueError(
+                    "capability assessor ACK is unsupported for this policy"
+                )
+            _write(record)
+        else:
+            _write(
+                runtime.service.controller_acknowledge_worker_spawn(
+                    args.cycle_id,
+                    args.worker_id,
+                    args.dispatch_id,
+                    args.execution_ref,
+                )
             )
-        )
         return 0
     if args.command == "controller-complete-worker":
-        _write(
-            runtime.service.controller_complete_worker(
-                args.cycle_id,
-                args.worker_id,
-                args.dispatch_id,
-                args.output_sha256,
+        if args.worker_id == "capability-assessor-v1":
+            with runtime.mutation_guard():
+                runtime.service.verify_cycle_read(args.cycle_id)
+                _write(
+                    runtime.controller_state.complete_worker(
+                        args.cycle_id,
+                        args.worker_id,
+                        args.dispatch_id,
+                        args.output_sha256,
+                    )
+                )
+        else:
+            _write(
+                runtime.service.controller_complete_worker(
+                    args.cycle_id,
+                    args.worker_id,
+                    args.dispatch_id,
+                    args.output_sha256,
+                )
             )
-        )
         return 0
     if args.command == "controller-recover-worker":
         _write(

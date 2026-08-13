@@ -66,6 +66,21 @@ _PHYSICAL_GOAL_ID = re.compile(
     r"codex-thread:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
     r"[0-9a-f]{4}-[0-9a-f]{12}\Z"
 )
+_DECISION_DELIVERY_BASE_FIELDS = frozenset(
+    {
+        "schema_id",
+        "schema_version",
+        "cycle_id",
+        "request_sha256",
+        "theory_identity",
+        "delivered_at",
+        "media_type",
+        "encoding",
+        "decision_size_bytes",
+        "decision_sha256",
+        "decision_text",
+    }
+)
 
 _DECISION_INSTRUCTIONS = (
     "Use only admitted point-in-time facts and keep unavailable facts UNKNOWN.",
@@ -766,24 +781,9 @@ class LocalMarketCycleAgentMailbox:
         delivery: Mapping[str, Any],
         delivery_raw: bytes,
     ) -> AgentDecision:
-        base_fields = frozenset(
-            {
-                "schema_id",
-                "schema_version",
-                "cycle_id",
-                "request_sha256",
-                "theory_identity",
-                "delivered_at",
-                "media_type",
-                "encoding",
-                "decision_size_bytes",
-                "decision_sha256",
-                "decision_text",
-            }
-        )
         self._delivery_goal_identity(
             delivery,
-            base_fields=base_fields,
+            base_fields=_DECISION_DELIVERY_BASE_FIELDS,
             error_code="MARKET_CYCLE_AGENT_DELIVERY_BINDING_INVALID",
         )
         if (
@@ -1300,6 +1300,49 @@ class LocalMarketCycleAgentMailbox:
             return None
         value, _ = self._read(path)
         return value
+
+    def goal_decision_delivery_binding(
+        self, cycle_id: str
+    ) -> Mapping[str, str] | None:
+        """Read and fully validate one V3.3.2 Goal delivery without advancing."""
+
+        cycle = self._cycle(cycle_id)
+        delivery_path = self._delivery_path(cycle)
+        if not self._path_present(delivery_path):
+            return None
+        request_path = self._request_path(cycle)
+        if not self._path_present(request_path):
+            raise MarketCycleAgentMailboxError(
+                "MARKET_CYCLE_AGENT_REQUEST_MISSING"
+            )
+        request, _ = self._read(request_path)
+        snapshot = self._request_snapshot(request, cycle_id=cycle)
+        delivery, delivery_raw = self._read(delivery_path)
+        decision = self._decision_from_delivery(
+            cycle_id=cycle,
+            request=request,
+            request_snapshot=snapshot,
+            delivery=delivery,
+            delivery_raw=delivery_raw,
+        )
+        physical_goal_id = self._delivery_goal_identity(
+            delivery,
+            base_fields=_DECISION_DELIVERY_BASE_FIELDS,
+            error_code="MARKET_CYCLE_AGENT_GOAL_DELIVERY_BINDING_INVALID",
+        )
+        if physical_goal_id is None:
+            raise MarketCycleAgentMailboxError(
+                "MARKET_CYCLE_AGENT_GOAL_DELIVERY_BINDING_REQUIRED"
+            )
+        delivery_sha256 = hashlib.sha256(delivery_raw).hexdigest()
+        if decision.delivery_sha256 != delivery_sha256:
+            raise MarketCycleAgentMailboxError(
+                "MARKET_CYCLE_AGENT_GOAL_DELIVERY_BINDING_INVALID"
+            )
+        return {
+            "physical_goal_id": physical_goal_id,
+            "delivery_sha256": delivery_sha256,
+        }
 
     def review_request(self, cycle_id: str) -> Mapping[str, Any] | None:
         """Read the canonical Agent-review request sidecar without advancing."""

@@ -860,7 +860,7 @@ actual_next_decision_at and cadence delay
 typed UNKNOWN / data gaps
 ```
 
-每个逻辑资产 Goal同一时间最多一个当前 next-check 声明；新声明通过 supersedes 替换旧声明。它不是批准、系统定时任务或交易前置。Goal恢复时从最新 COMPLETE Review、账本、订单、最新检查点和到期 Outcome 重建状态，而不是从聊天记忆猜测。正式样本内必须保持同一 physical Goal identity；身份丢失即停止该批次并使用新 run/account，不能用 generation+1 拼接前瞻样本。
+每个逻辑资产 Goal同一时间最多一个当前 next-check 声明；新声明通过 supersedes 替换旧声明。正式写入只接受 Agent 原文，由当前 `CODEX_THREAD_ID`、AgentRegistry、可信接收时间和 OPEN run 生命周期派生 provenance；底层兼容写入不构成正式评价证据。它不是批准、系统定时任务或交易前置。Goal恢复时从最新 COMPLETE Review、账本、订单、最新检查点和到期 Outcome 重建状态，而不是从聊天记忆猜测。正式样本内必须保持同一 physical Goal identity；身份丢失即停止该批次并使用新 run/account，不能用 generation+1 拼接前瞻样本。
 
 ### 14.7 Goal、时间等待与持久状态
 
@@ -944,7 +944,9 @@ Goal 是持续目标容器。休息与恢复由 Codex host 的持续任务/心�
 
 日志分别记录市场 raw/slice、Agent 原文、Goal next-check、paper intent/command/order/fill/account、系统故障与 Review。UI 只是投影，账本和冻结原文才是事实 owner。
 
-Operational evaluation 是 create-once、可由事实 owner 重建校验的只读事实包，不是第七个工作台事实 owner。DATA/SYSTEM/recovery/E0 只陈述经 runtime、owner heads 与 raw/ledger 重放确认的运行事实，不接受语义打分。市场/假说/交易/仓位/注意力能力另由 controller 物化的独立 assessor physical task 在 bound Outcome 到期前，按冻结 criteria 和精确原文 span 分项记录 `DEMONSTRATED/NOT_DEMONSTRATED/UNRESOLVED`；其 findings 由精确输出边界和完成回执绑定。这不是组织独立或外部信息技术隔离下的盲评，也不能推导预测、泛化或盈利。没有 ordered path 与 comparator 时，动作效用和仓位政策效果继续不评价。
+Operational evaluation 是 create-once、可由事实 owner 重建校验的只读事实包，不是第七个工作台事实 owner。DATA/SYSTEM/recovery/E0 只陈述经 runtime、owner heads 与 raw/ledger 重放确认的运行事实，不接受语义打分。市场/假说/交易/仓位/注意力能力另由 controller 物化的独立 assessor physical task 在 bound Outcome 到期前，按冻结 rubric 和精确原文 span 分项记录 `DEMONSTRATED/NOT_DEMONSTRATED/UNRESOLVED`；其 findings 由精确输出边界和完成回执绑定。POSITION 还必须先由同一 paper context/ledger 证明 entry fill、非零持仓和足额 active protective stop；没有新鲜负浮盈时 `NO_LOSS_AVERAGING` 只能保持 `UNRESOLVED`。这不是组织独立或外部信息技术隔离下的盲评，也不能推导预测、泛化或盈利。没有 ordered path 与 comparator 时，动作效用和仓位政策效果继续不评价。
+
+`market-cycle close-run` 是 V3.3.2 唯一权威 run 终止入口。它与 cycle、paper、capability、operational evaluation 和 continuity 公共写入口共用 run lifecycle lock；关闭前要求 controller 无 pending event/active Worker，且不存在仍有效而未完成的 paper intent。关闭标记先 create-once、run manifest 再原子切为 `CLOSED`，显式重试可恢复中间崩溃；普通读取不执行恢复。关闭不平仓、不撤单、不补写过期 intent，也不代表实验或能力通过。
 
 ### 14.10 失败模式与责任归因
 
@@ -993,16 +995,16 @@ Operational evaluation 是 create-once、可由事实 owner 重建校验的只�
 |---|---|
 | 两资产 Agent 与请求不串线、账户按准入隔离 | 离线 fixture 已覆盖；只有已准入 HYPE 可开户并产生绑定 paper 命令，SNDK 开户和命令失败关闭 |
 | 同一检查点幂等与 supersede | 本地 append/CAS/replay 已覆盖；host 层同一 Goal 的两种自选恢复间隔尚待短资格 |
-| 进程重启后从日志恢复 | Goal checkpoint、paper 与工作台重放及 recovery probe 已覆盖；continuity 是被动 checkpoint，host 恢复与 run close 尚待实际证明 |
+| 进程重启后从日志恢复 | Goal checkpoint、paper 与工作台重放及 recovery probe 已覆盖；权威 close 的 marker→manifest 崩溃恢复和关闭后零写已覆盖，24 小时真实 close 尚待实验实证 |
 | 余额、仓位、订单、成交和成本对账 | 离线账本覆盖；基于 MARK 的估值与成本归因可重放；funding 只有严格 history 边界、逐点账本和 closed-15m proxy 才完整；真实 fill/funding/borrow 效果仍为 UNKNOWN |
 | 数据与决定 PIT | HYPE sealed HTTP profile 覆盖；SNDK 与连续流未准入 |
 | 工作台从持久事实重建 | attention/paper/估值/成本投影从账本重放；HYPE 数据与合约乘数从同一 sealed raw store 重放；五工件从 CycleRepository 重放；SNDK 数据页仍为空且明确未准入 |
 | 系统不改写 Agent 决策 | Goal paper 入口不接 action/side/qty/price/approve/override 字段；身份/PIT/风险失败关闭 |
 | E0 评价事实可重放 | runtime/run-binding、policy、COMPLETE 五工件与输入/Outcome raw 经权威主路重放；终点缺失不制造零，paper/attention 未评价，actual execution 固定 N/A |
-| 五类 Agent 能力 | outcome 前分项评价合同与部分单样本证据存在；fresh POSITION 与 Goal 自管节奏仍未验收，不能推导预测、收益或泛化 |
+| 五类 Agent 能力 | outcome 前分项 rubric、physical Goal/独立 assessor 和 POSITION 机械资格合同已实现；新实现身份下的 fresh 单项样本尚未运行，不能推导预测、收益或泛化 |
 | 仓位政策、路径与真实成本效果 | ordered path 与 `IDEALIZED_STATIC_REFERENCE` 已实现，但无 matched actual arm，固定 `NOT_COMPARABLE/NOT_EVALUATED`；真实成本仍未知 |
 
-因此当前可声明“V3.3.2 系统代码门已通过，等待同一顶层 Goal 的短资格与首次新架构前向实证”，不能声明 Agent 已具备有效动态交易能力、24 小时连续性、真实可成交性、收益改善或最优交易路径。
+因此当前可声明“V3.3.2 单项评价与权威关闭代码门已通过，等待冻结提交后的并行 fresh 单项实证”，不能声明 Agent 已具备有效动态交易能力、24 小时连续性、真实可成交性、收益改善或最优交易路径。
 
 ### 14.13 最小实验分层与当前门
 
@@ -1011,10 +1013,10 @@ Operational evaluation 是 create-once、可由事实 owner 重建校验的只�
 | 层级 | 最小安排 | 当前状态 | 能回答 / 不能回答 |
 |---|---|---|---|
 | Persistent-Goal qualification | 同一 Goal 自选两种检查间隔，并完成 setup/prepare/commit/process/restart，无仓库 wake 或监督交易许可 | `NOT_RUN` | 回答新架构是否可实际操作；不回答市场能力 |
-| Pre-outcome semantic pilots | 每个 singleton policy 只评 MARKET_ANALYSIS、HYPOTHESIS_GENERATION、TRADING_DECISION、POSITION_MANAGEMENT 或 GOAL_CADENCE；POSITION 至少两个新 cycle、同账户/Goal/episode | `POSITION_NOT_COMPLETE` | 只回答该绑定样本是否展示冻结 criteria；不回答预测、泛化、盈利或政策效果 |
+| Pre-outcome semantic pilots | 每个 singleton policy 只评 MARKET_ANALYSIS、HYPOTHESIS_GENERATION、TRADING_DECISION、POSITION_MANAGEMENT 或 GOAL_CADENCE；POSITION 至少两个新 cycle、同账户/Goal/episode并有真实 protected position | `READY_NOT_RUN_ON_NEW_IDENTITY` | 只回答该绑定样本是否展示冻结 rubric；不回答预测、泛化、盈利或政策效果 |
 | Ordered-path diagnostic gate | 对可评价 paper decision 封存未来有序路径，并事前冻结 `STATIC_NO_TRANSITION` | `IMPLEMENTED_NOT_COMPARABLE` | 只作理想化静态诊断；无 matched actual fill/cost arm 时不得比较政策效果 |
 | 24h integrated continuity | 新 run、单 HYPE 隔离 paper、86,400 秒、base 槽与 Agent attention 槽、污染则重开且不拼接 | `NOT_STARTED` | 只能在完整批次后评价连续运行事实与本批次 paper 路径；仍不证明真实成交或长期盈利 |
 
 共同停止线：身份/PIT/未来泄漏、raw/五工件/ledger hash 不一致、未授权外部副作用、重复 Goal/command 或 continuity owner head 破坏。Goal 未按自述窗口行动是能力证据，不是系统强制重启理由。网络或可选数据缺失按 policy 写 `UNKNOWN/TYPED_MISSING`；不得临时换来源、补写结果或强迫 Agent 开仓。
 
-执行顺序固定为：提交稳定实现 → persistent-Goal 短资格 → fresh POSITION → 收尾门 → 新 24 小时批次。任何前门失败先在同 owner 修复并复测，不能用正式前向样本调试或用后门结果掩盖。
+执行顺序固定为：提交稳定实现 → 并行 fresh 单项能力与系统事实门 → 权威关闭实证 → 新 24 小时批次。任何前门失败先在同 owner 修复并复测，不能用正式前向样本调试或用后门结果掩盖。

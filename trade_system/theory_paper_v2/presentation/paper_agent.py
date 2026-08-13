@@ -7,7 +7,12 @@ from pathlib import Path
 import sys
 from typing import Any, Mapping, Sequence
 
-from ..domain.contracts.canonical import canonical_bytes
+from ..domain.contracts.canonical import (
+    CanonicalContractError,
+    canonical_bytes,
+    loads_json_strict,
+)
+from ..domain.market_cycle.attention import AttentionRequest
 from ..domain.market_cycle.theory import V332_THEORY_IDENTITY
 from ..infrastructure.market_cycle.paper_runtime import (
     V332AgentPaperActionPort,
@@ -36,8 +41,8 @@ def _parser() -> argparse.ArgumentParser:
         prog="v332-paper-agent",
         allow_abbrev=False,
         description=(
-            "Prepare or commit one Agent-owned paper action through the "
-            "frozen V3.3.2 replay-only runtime."
+            "Submit one Agent-owned attention checkpoint or paper action "
+            "through the frozen V3.3.2 replay-only runtime."
         ),
     )
     parser.add_argument(
@@ -70,6 +75,12 @@ def _parser() -> argparse.ArgumentParser:
         help="apply one admitted market cycle to the local-paper ledger",
     )
     process.add_argument("cycle_id")
+    checkpoint = commands.add_parser(
+        "checkpoint",
+        allow_abbrev=False,
+        help="seal one exact Agent-authored AttentionRequest fact",
+    )
+    checkpoint.add_argument("attention_request_path", type=Path)
     commit = commands.add_parser(
         "commit",
         allow_abbrev=False,
@@ -213,6 +224,34 @@ def process_market_cycle(
     return result
 
 
+def submit_attention_checkpoint(
+    *,
+    runtime_root: Path,
+    theory_package: Path,
+    attention_request_path: Path,
+) -> Mapping[str, Any]:
+    """Seal one canonical Agent-authored request with runtime-owned provenance."""
+
+    try:
+        raw = attention_request_path.read_bytes()
+        document = loads_json_strict(raw)
+        if canonical_bytes(document) + b"\n" != raw:
+            raise ValueError("V332_ATTENTION_REQUEST_NONCANONICAL")
+        request = AttentionRequest.from_dict(document)
+    except (CanonicalContractError, OSError, TypeError, ValueError) as exc:
+        raise ValueError("V332_ATTENTION_REQUEST_FILE_INVALID") from exc
+    runtime = build_market_cycle_runtime(
+        runtime_root=runtime_root,
+        theory_package=theory_package,
+        expected_theory_identity=V332_THEORY_IDENTITY,
+        allow_public_collection=False,
+    )
+    result = runtime.submit_goal_attention_checkpoint(request)
+    if not isinstance(result, Mapping):
+        raise TypeError("V332_ATTENTION_CHECKPOINT_RESULT_INVALID")
+    return result
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = _parser().parse_args(argv)
     common = {
@@ -221,6 +260,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
     if arguments.command == "setup":
         result = setup_paper_account(**common)
+    elif arguments.command == "checkpoint":
+        result = submit_attention_checkpoint(
+            **common,
+            attention_request_path=arguments.attention_request_path,
+        )
     elif arguments.command == "prepare":
         result = prepare_paper_action(
             **common, decision_cycle_id=arguments.decision_cycle_id

@@ -24,6 +24,16 @@ AGENT_REGISTRY_STATUSES = frozenset(
     {"ACTIVE", "IDLE", "UNAVAILABLE", "RECOVERING", "RELEASED"}
 )
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+\-/]{0,255}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_PHYSICAL_GOAL_RE = re.compile(
+    r"^codex-thread:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
+    r"[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+
+GOAL_ATTENTION_CHECKPOINT_SCHEMA_ID = (
+    "agent-trade-emotion.v332-goal-attention-checkpoint"
+)
+GOAL_ATTENTION_CHECKPOINT_SCHEMA_VERSION = "1.0.0"
 
 
 def _identifier(value: object, *, field_name: str) -> str:
@@ -293,10 +303,96 @@ class AttentionRequest:
         return cls(**{field: value[field] for field in fields})
 
 
+@dataclass(frozen=True, slots=True)
+class GoalAttentionCheckpointV1:
+    """Controller-authored provenance for one exact Agent attention fact."""
+
+    schema_id: str
+    schema_version: str
+    run_id: str
+    run_manifest_identity_sha256: str
+    experiment_policy_sha256: str
+    physical_goal_id: str
+    physical_goal_source: str
+    request_sha256: str
+    accepted_at: str
+    accepted_clock_source: str
+
+    def __post_init__(self) -> None:
+        if (
+            self.schema_id != GOAL_ATTENTION_CHECKPOINT_SCHEMA_ID
+            or self.schema_version != GOAL_ATTENTION_CHECKPOINT_SCHEMA_VERSION
+        ):
+            raise AttentionContractError("ATTENTION_GOAL_CHECKPOINT_SCHEMA_INVALID")
+        _identifier(self.run_id, field_name="run_id")
+        for field_name in (
+            "run_manifest_identity_sha256",
+            "experiment_policy_sha256",
+            "request_sha256",
+        ):
+            value = getattr(self, field_name)
+            if type(value) is not str or _SHA256_RE.fullmatch(value) is None:
+                raise AttentionContractError(
+                    f"ATTENTION_{field_name.upper()}_INVALID"
+                )
+        if (
+            type(self.physical_goal_id) is not str
+            or _PHYSICAL_GOAL_RE.fullmatch(self.physical_goal_id) is None
+        ):
+            raise AttentionContractError(
+                "ATTENTION_GOAL_CHECKPOINT_PHYSICAL_GOAL_INVALID"
+            )
+        if self.physical_goal_source != "CODEX_THREAD_ID":
+            raise AttentionContractError(
+                "ATTENTION_GOAL_CHECKPOINT_IDENTITY_SOURCE_INVALID"
+            )
+        if self.accepted_clock_source != "CONTROLLER_TRUSTED_CLOCK":
+            raise AttentionContractError(
+                "ATTENTION_GOAL_CHECKPOINT_CLOCK_SOURCE_INVALID"
+            )
+        _timestamp(self.accepted_at, field_name="accepted_at")
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_id": self.schema_id,
+            "schema_version": self.schema_version,
+            "run_id": self.run_id,
+            "run_manifest_identity_sha256": self.run_manifest_identity_sha256,
+            "experiment_policy_sha256": self.experiment_policy_sha256,
+            "physical_goal_id": self.physical_goal_id,
+            "physical_goal_source": self.physical_goal_source,
+            "request_sha256": self.request_sha256,
+            "accepted_at": self.accepted_at,
+            "accepted_clock_source": self.accepted_clock_source,
+        }
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> "GoalAttentionCheckpointV1":
+        fields = frozenset(
+            {
+                "schema_id",
+                "schema_version",
+                "run_id",
+                "run_manifest_identity_sha256",
+                "experiment_policy_sha256",
+                "physical_goal_id",
+                "physical_goal_source",
+                "request_sha256",
+                "accepted_at",
+                "accepted_clock_source",
+            }
+        )
+        _exact_keys(value, required=fields, context="goal_attention_checkpoint")
+        return cls(**{field: value[field] for field in fields})
+
+
 __all__ = [
     "AGENT_REGISTRY_STATUSES",
     "ATTENTION_MODES",
     "AgentRegistry",
     "AttentionContractError",
     "AttentionRequest",
+    "GOAL_ATTENTION_CHECKPOINT_SCHEMA_ID",
+    "GOAL_ATTENTION_CHECKPOINT_SCHEMA_VERSION",
+    "GoalAttentionCheckpointV1",
 ]

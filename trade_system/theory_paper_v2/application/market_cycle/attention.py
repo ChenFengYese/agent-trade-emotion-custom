@@ -13,7 +13,11 @@ from datetime import datetime
 from types import MappingProxyType
 from typing import Any, Mapping, Protocol
 
-from ...domain.market_cycle.attention import AgentRegistry, AttentionRequest
+from ...domain.market_cycle.attention import (
+    AgentRegistry,
+    AttentionRequest,
+    GoalAttentionCheckpointV1,
+)
 
 
 class AttentionApplicationError(RuntimeError):
@@ -23,6 +27,10 @@ class AttentionApplicationError(RuntimeError):
 _EVENT_AGENT_REGISTERED = "AGENT_REGISTERED"
 _EVENT_AGENT_RECOVERED = "AGENT_GENERATION_RECOVERED"
 _EVENT_REQUEST_SUBMITTED = "ATTENTION_REQUEST_SUBMITTED"
+_LEGACY_REQUEST_PAYLOAD_FIELDS = frozenset({"request", "accepted_at"})
+_GOAL_REQUEST_PAYLOAD_FIELDS = frozenset(
+    {"request", "accepted_at", "goal_checkpoint"}
+)
 
 
 class AttentionEvent(Protocol):
@@ -69,6 +77,7 @@ class AttentionProjection:
     registry: AgentRegistry | None
     requests: Mapping[str, AttentionRequest]
     request_accepted_ats: Mapping[str, str]
+    request_goal_checkpoints: Mapping[str, GoalAttentionCheckpointV1 | None]
     request_statuses: Mapping[str, str]
     active_request_id: str | None
 
@@ -87,6 +96,7 @@ def _empty_projection(logical_agent_id: str) -> AttentionProjection:
         registry=None,
         requests=empty,
         request_accepted_ats=empty,
+        request_goal_checkpoints=empty,
         request_statuses=empty,
         active_request_id=None,
     )
@@ -104,6 +114,7 @@ def _replay_attention_projection(
     registry: AgentRegistry | None = None
     requests: dict[str, AttentionRequest] = {}
     request_accepted_ats: dict[str, str] = {}
+    request_goal_checkpoints: dict[str, GoalAttentionCheckpointV1 | None] = {}
     statuses: dict[str, str] = {}
     active_request_id: str | None = None
     revision = 0
@@ -153,9 +164,10 @@ def _replay_attention_projection(
         if registry is None:
             raise AttentionApplicationError("ATTENTION_AGENT_REGISTRY_REQUIRED")
 
-        if event.event_type != _EVENT_REQUEST_SUBMITTED or frozenset(payload) != {
-            "request",
-            "accepted_at",
+        payload_fields = frozenset(payload)
+        if event.event_type != _EVENT_REQUEST_SUBMITTED or payload_fields not in {
+            _LEGACY_REQUEST_PAYLOAD_FIELDS,
+            _GOAL_REQUEST_PAYLOAD_FIELDS,
         }:
             raise AttentionApplicationError(
                 f"ATTENTION_EVENT_TYPE_UNKNOWN:{event.event_type}"
@@ -163,6 +175,11 @@ def _replay_attention_projection(
 
         request = AttentionRequest.from_dict(payload["request"])
         accepted_at = payload["accepted_at"]
+        goal_checkpoint = (
+            None
+            if payload_fields == _LEGACY_REQUEST_PAYLOAD_FIELDS
+            else GoalAttentionCheckpointV1.from_dict(payload["goal_checkpoint"])
+        )
         accepted = _timestamp(
             accepted_at, code="ATTENTION_REQUEST_ACCEPTED_AT_INVALID"
         )
@@ -174,6 +191,14 @@ def _replay_attention_projection(
             or accepted > latest
         ):
             raise AttentionApplicationError("ATTENTION_REQUEST_RECEIPT_TIME_INVALID")
+        if goal_checkpoint is not None and (
+            goal_checkpoint.request_sha256 != request.agent_owned_sha256
+            or goal_checkpoint.accepted_at != accepted_at
+            or goal_checkpoint.physical_goal_id != registry.physical_task_id
+        ):
+            raise AttentionApplicationError(
+                "ATTENTION_GOAL_CHECKPOINT_BINDING_INVALID"
+            )
         if (
             request.logical_agent_id != logical_agent_id
             or request.symbol != registry.symbol
@@ -197,6 +222,7 @@ def _replay_attention_projection(
             statuses[active_request_id] = "SUPERSEDED"
         requests[request.request_id] = request
         request_accepted_ats[request.request_id] = accepted_at
+        request_goal_checkpoints[request.request_id] = goal_checkpoint
         statuses[request.request_id] = "PENDING"
         active_request_id = request.request_id
 
@@ -206,6 +232,7 @@ def _replay_attention_projection(
         registry=registry,
         requests=MappingProxyType(dict(requests)),
         request_accepted_ats=MappingProxyType(dict(request_accepted_ats)),
+        request_goal_checkpoints=MappingProxyType(dict(request_goal_checkpoints)),
         request_statuses=MappingProxyType(dict(statuses)),
         active_request_id=active_request_id,
     )
@@ -300,7 +327,6 @@ class AttentionService:
             },
         )
         return request
-
 
 __all__ = [
     "AttentionApplicationError",

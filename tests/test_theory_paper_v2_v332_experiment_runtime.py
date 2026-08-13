@@ -5,7 +5,14 @@ from pathlib import Path
 import unittest
 from unittest import mock
 
-from trade_system.theory_paper_v2.domain.contracts.canonical import canonical_bytes
+from trade_system.theory_paper_v2.domain.contracts.canonical import (
+    canonical_bytes,
+    loads_json_strict,
+)
+from trade_system.theory_paper_v2.domain.market_cycle.contracts import (
+    LAWFUL_REFERENCE_ACTIONS,
+    CycleRequest,
+)
 from trade_system.theory_paper_v2.domain.market_cycle.experiment import (
     EXPERIMENT_MISSING_DATA_POLICY,
     ExperimentPolicyError,
@@ -20,14 +27,41 @@ from trade_system.theory_paper_v2.infrastructure.market_data.okx_profiles import
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.runtime import (
     EXPERIMENT_POLICY_RELATIVE_PATH,
+    RUN_CLOSURE_RELATIVE_PATH,
+    RUN_MANIFEST_RELATIVE_PATH,
     MarketCycleRuntimeError,
     build_market_cycle_runtime,
     initialize_v332_run,
+)
+from trade_system.theory_paper_v2.infrastructure.market_cycle.capability_evaluation_store import (
+    FileCapabilityEvaluationStore,
+)
+from trade_system.theory_paper_v2.infrastructure.market_cycle.operational_evaluation_store import (
+    FileOperationalEvaluationStore,
+)
+from trade_system.theory_paper_v2.infrastructure.market_cycle.paper_capability_evaluation_store import (
+    FilePaperCapabilityEvaluationStore,
+)
+from trade_system.theory_paper_v2.infrastructure.market_cycle.continuity_checkpoint import (
+    FileContinuityCheckpointStore,
 )
 from trade_system.theory_paper_v2.presentation import market_cycle as market_cycle_cli
 
 
 _V332_PACKAGE = Path(__file__).resolve().parents[1] / "theory" / "versions" / "v3.3.2"
+
+
+class _Clock:
+    def __init__(self, current: str) -> None:
+        self.current = current
+        self._monotonic = 0
+
+    def __call__(self) -> str:
+        return self.current
+
+    def monotonic_ns(self) -> int:
+        self._monotonic += 1
+        return self._monotonic
 
 
 def _policy(
@@ -230,6 +264,217 @@ class V332RunInitializationTests(unittest.TestCase):
             payload = write.call_args.args[0]
             self.assertEqual(payload["experiment_policy_sha256"], policy.policy_sha256)
             self.assertTrue((runtime_root / "controller" / "run.json").is_file())
+
+
+class V332RunClosureTests(unittest.TestCase):
+    def _runtime(self, root: Path):
+        policy = _policy(root.name)
+        initialize_v332_run(
+            root,
+            theory_package=_V332_PACKAGE,
+            experiment_policy=policy,
+        )
+        return build_market_cycle_runtime(
+            runtime_root=root,
+            theory_package=_V332_PACKAGE,
+            expected_theory_identity=V332_THEORY_IDENTITY,
+        )
+
+    def test_capability_close_is_reentrant_and_freezes_without_terminal_cycle(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "v332-close-capability"
+            runtime = self._runtime(root)
+            with runtime.mutation_guard():
+                with runtime.mutation_guard():
+                    self.assertEqual(runtime.run_manifest.status, "OPEN")
+
+            closed = runtime.close_run()
+            self.assertEqual(closed.status, "CLOSED")
+            self.assertEqual(runtime.close_run().status, "CLOSED")
+            self.assertTrue((root / RUN_CLOSURE_RELATIVE_PATH).is_file())
+            self.assertEqual(
+                loads_json_strict((root / RUN_MANIFEST_RELATIVE_PATH).read_bytes())[
+                    "status"
+                ],
+                "CLOSED",
+            )
+            before = {
+                path.relative_to(root): None if path.is_dir() else path.read_bytes()
+                for path in root.rglob("*")
+            }
+            request = CycleRequest(
+                request_id="closed-cycle.request",
+                cycle_id="closed-cycle",
+                requested_at="2026-08-13T08:01:00Z",
+                venue_id="OKX",
+                instrument_id="HYPE-USDT-SWAP",
+                contract_identity=HYPE_OKX_CONTRACT_IDENTITY,
+                analysis_profile="COLD",
+                data_profile=HYPE_OKX_DATA_PROFILE.market_data_profile,
+                outcome_horizon_seconds=1200,
+                outcome_tolerance_seconds=60,
+                lawful_actions=LAWFUL_REFERENCE_ACTIONS,
+                theory_identity=V332_THEORY_IDENTITY,
+            )
+            with self.assertRaisesRegex(MarketCycleRuntimeError, "NOT_OPEN"):
+                runtime.service.create(request)
+            with self.assertRaisesRegex(MarketCycleRuntimeError, "NOT_OPEN"):
+                runtime.service.controller_recover_worker(
+                    "closed-ghost-cycle", "daily-deep-v1"
+                )
+            with self.assertRaisesRegex(MarketCycleRuntimeError, "NOT_OPEN"):
+                runtime.service.controller_admit_worker_result_for_delivery(
+                    "closed-ghost-cycle", "daily-deep-v1"
+                )
+            with self.assertRaisesRegex(MarketCycleRuntimeError, "NOT_OPEN"):
+                FileCapabilityEvaluationStore(runtime).prepare_assessor(
+                    cycle_id="closed-cycle",
+                    task_id="closed-capability-task",
+                    capability_id="DATA_ADMISSION",
+                    assessment_due_at="2026-08-13T08:10:00Z",
+                )
+            with self.assertRaisesRegex(MarketCycleRuntimeError, "NOT_OPEN"):
+                FileOperationalEvaluationStore(runtime).evaluate_and_seal(
+                    cycle_id="closed-cycle",
+                    evaluation_id="closed-evaluation",
+                    evidence_policy=mock.Mock(),
+                )
+            with self.assertRaisesRegex(MarketCycleRuntimeError, "NOT_OPEN"):
+                FilePaperCapabilityEvaluationStore(runtime).prepare_assessor(
+                    cycle_ids=("closed-cycle",),
+                    task_id="closed-paper-capability-task",
+                    capability_id="TRADING_DECISION",
+                    assessment_due_at="2026-08-13T08:10:00Z",
+                )
+            with self.assertRaisesRegex(MarketCycleRuntimeError, "NOT_OPEN"):
+                FileContinuityCheckpointStore(
+                    runtime, clock=runtime.controller_state.trusted_now
+                ).open()
+            self.assertEqual(
+                {
+                    path.relative_to(root): (
+                        None if path.is_dir() else path.read_bytes()
+                    )
+                    for path in root.rglob("*")
+                },
+                before,
+            )
+
+    def test_only_explicit_close_recovers_marker_written_manifest_open(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "v332-close-recovery"
+            runtime = self._runtime(root)
+            with mock.patch(
+                "trade_system.theory_paper_v2.infrastructure.market_cycle.runtime.atomic_replace_json",
+                side_effect=OSError("simulated manifest publication crash"),
+            ):
+                with self.assertRaisesRegex(
+                    MarketCycleRuntimeError, "RUN_CLOSE_PUBLICATION_FAILED"
+                ):
+                    runtime.close_run()
+            self.assertEqual(
+                loads_json_strict((root / RUN_MANIFEST_RELATIVE_PATH).read_bytes())[
+                    "status"
+                ],
+                "OPEN",
+            )
+            read_snapshot = {
+                path.relative_to(root): path.read_bytes()
+                for path in root.rglob("*")
+                if path.is_file()
+            }
+            with self.assertRaisesRegex(
+                MarketCycleRuntimeError, "RUN_CLOSURE_RECOVERY_REQUIRED"
+            ):
+                build_market_cycle_runtime(
+                    runtime_root=root,
+                    theory_package=_V332_PACKAGE,
+                    expected_theory_identity=V332_THEORY_IDENTITY,
+                )
+            self.assertEqual(
+                {
+                    path.relative_to(root): path.read_bytes()
+                    for path in root.rglob("*")
+                    if path.is_file()
+                },
+                read_snapshot,
+            )
+            self.assertEqual(
+                loads_json_strict((root / RUN_MANIFEST_RELATIVE_PATH).read_bytes())[
+                    "status"
+                ],
+                "OPEN",
+            )
+            with mock.patch.object(market_cycle_cli, "_write") as write:
+                self.assertEqual(
+                    market_cycle_cli.main(
+                        ["--runtime-root", str(root), "close-run"]
+                    ),
+                    0,
+                )
+            self.assertEqual(write.call_args.args[0]["closure_status"], "CLOSED")
+            self.assertEqual(
+                loads_json_strict((root / RUN_MANIFEST_RELATIVE_PATH).read_bytes())[
+                    "status"
+                ],
+                "CLOSED",
+            )
+
+    def test_continuity_close_rejects_before_full_86400_seconds(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "v332-continuity-close-early"
+            policy = _policy(
+                root.name, phase="CONTINUITY_24H", duration_seconds=86_400
+            )
+            initialize_v332_run(
+                root,
+                theory_package=_V332_PACKAGE,
+                experiment_policy=policy,
+            )
+            runtime = build_market_cycle_runtime(
+                runtime_root=root,
+                theory_package=_V332_PACKAGE,
+                expected_theory_identity=V332_THEORY_IDENTITY,
+                clock=_Clock("2026-08-14T07:59:59Z"),
+            )
+            with self.assertRaisesRegex(
+                MarketCycleRuntimeError, "RUN_CLOSE_CONTINUITY_ELAPSED_REQUIRED"
+            ):
+                runtime.close_run()
+            self.assertFalse((root / RUN_CLOSURE_RELATIVE_PATH).exists())
+
+    def test_capability_close_rejects_active_assessor_without_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "v332-close-active-assessor"
+            runtime = self._runtime(root)
+            controller = dict(runtime.controller_state.status())
+            controller["events"] = {}
+            controller["worker_dispatches"] = {
+                "cycle::capability-assessor-v1": {
+                    "status": "DISPATCHED"
+                }
+            }
+            before = {
+                path.relative_to(root): None if path.is_dir() else path.read_bytes()
+                for path in root.rglob("*")
+            }
+            with mock.patch.object(
+                runtime.controller_state, "status", return_value=controller
+            ):
+                with self.assertRaisesRegex(
+                    MarketCycleRuntimeError, "RUN_CLOSE_ACTIVE_WORKER"
+                ):
+                    runtime.close_run()
+            self.assertFalse((root / RUN_CLOSURE_RELATIVE_PATH).exists())
+            self.assertEqual(
+                {
+                    path.relative_to(root): (
+                        None if path.is_dir() else path.read_bytes()
+                    )
+                    for path in root.rglob("*")
+                },
+                before,
+            )
 
 
 if __name__ == "__main__":

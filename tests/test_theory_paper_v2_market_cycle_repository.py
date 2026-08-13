@@ -1781,7 +1781,7 @@ class MarketCycleRuntimeBoundaryTests(unittest.TestCase):
 
             self._write_manifest(runtime_root, self._manifest_document(runtime_root))
             with self.assertRaisesRegex(
-                MarketCycleRuntimeError, "RUN_CLOSURE_REOPEN_FORBIDDEN"
+                MarketCycleRuntimeError, "RUN_CLOSURE_RECOVERY_REQUIRED"
             ):
                 service.status(request.cycle_id)
             self._write_manifest(runtime_root, closed)

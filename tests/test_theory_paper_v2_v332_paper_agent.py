@@ -14,6 +14,9 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import (
 from trade_system.theory_paper_v2.domain.market_cycle.theory import (
     V332_THEORY_IDENTITY,
 )
+from trade_system.theory_paper_v2.domain.market_cycle.attention import (
+    AttentionRequest,
+)
 from trade_system.theory_paper_v2.presentation import paper_agent
 
 
@@ -67,6 +70,23 @@ class V332PaperAgentCliTests(unittest.TestCase):
         self.assertEqual("setup", setup.command)
         self.assertNotIn("physical_task_id", vars(setup))
         self.assertNotIn("continuity_nonce", vars(setup))
+        checkpoint = paper_agent._parser().parse_args(
+            [
+                "--runtime-root",
+                "/tmp/v332-run",
+                "checkpoint",
+                "/tmp/attention-request.json",
+            ]
+        )
+        self.assertEqual(
+            {
+                "runtime_root": Path("/tmp/v332-run"),
+                "theory_package": paper_agent._DEFAULT_V332_THEORY_PACKAGE,
+                "command": "checkpoint",
+                "attention_request_path": Path("/tmp/attention-request.json"),
+            },
+            vars(checkpoint),
+        )
         forbidden = (
             "action",
             "side",
@@ -82,25 +102,34 @@ class V332PaperAgentCliTests(unittest.TestCase):
             "registered-at",
             "opened-at",
             "account-id",
+            "accepted-at",
+            "issued-at",
+            "schedule",
+            "wake",
         )
-        for option in forbidden:
-            with self.subTest(option=option):
-                with (
-                    mock.patch.object(
-                        paper_agent.sys, "stderr", io.StringIO()
-                    ),
-                    self.assertRaises(SystemExit),
-                ):
-                    paper_agent._parser().parse_args(
-                        [
-                            "--runtime-root",
-                            "/tmp/v332-run",
-                            "commit",
-                            "decision-1",
-                            f"--{option}",
-                            "caller-value",
-                        ]
-                    )
+        routes = (
+            ("commit", "decision-1"),
+            ("checkpoint", "/tmp/attention-request.json"),
+        )
+        for route, positional in routes:
+            for option in forbidden:
+                with self.subTest(route=route, option=option):
+                    with (
+                        mock.patch.object(
+                            paper_agent.sys, "stderr", io.StringIO()
+                        ),
+                        self.assertRaises(SystemExit),
+                    ):
+                        paper_agent._parser().parse_args(
+                            [
+                                "--runtime-root",
+                                "/tmp/v332-run",
+                                route,
+                                positional,
+                                f"--{option}",
+                                "caller-value",
+                            ]
+                        )
 
     def test_public_entrypoint_has_only_identity_inputs(self) -> None:
         setup_signature = inspect.signature(paper_agent.setup_paper_account)
@@ -140,6 +169,19 @@ class V332PaperAgentCliTests(unittest.TestCase):
             all(
                 parameter.kind is inspect.Parameter.KEYWORD_ONLY
                 for parameter in process_signature.parameters.values()
+            )
+        )
+        checkpoint_signature = inspect.signature(
+            paper_agent.submit_attention_checkpoint
+        )
+        self.assertEqual(
+            ["runtime_root", "theory_package", "attention_request_path"],
+            list(checkpoint_signature.parameters),
+        )
+        self.assertTrue(
+            all(
+                parameter.kind is inspect.Parameter.KEYWORD_ONLY
+                for parameter in checkpoint_signature.parameters.values()
             )
         )
         with self.assertRaises(TypeError):
@@ -407,6 +449,88 @@ class V332PaperAgentCliTests(unittest.TestCase):
         self.assertEqual(
             canonical_bytes(result) + b"\n", output.buffer.getvalue()
         )
+
+    def test_main_checkpoint_delegates_only_exact_request_path(self) -> None:
+        result = {
+            "status": "CHECKPOINTED",
+            "request_sha256": "a" * 64,
+        }
+        output = SimpleNamespace(buffer=io.BytesIO())
+        with (
+            mock.patch.object(
+                paper_agent,
+                "submit_attention_checkpoint",
+                return_value=result,
+            ) as checkpoint,
+            mock.patch.object(paper_agent.sys, "stdout", output),
+        ):
+            returned = paper_agent.main(
+                [
+                    "--runtime-root",
+                    "/tmp/v332-run",
+                    "checkpoint",
+                    "/tmp/attention-request.json",
+                ]
+            )
+        self.assertEqual(0, returned)
+        checkpoint.assert_called_once_with(
+            runtime_root=Path("/tmp/v332-run"),
+            theory_package=paper_agent._DEFAULT_V332_THEORY_PACKAGE,
+            attention_request_path=Path("/tmp/attention-request.json"),
+        )
+        self.assertEqual(
+            canonical_bytes(result) + b"\n", output.buffer.getvalue()
+        )
+
+    def test_checkpoint_entrypoint_forwards_exact_canonical_agent_fact(self) -> None:
+        request = AttentionRequest(
+            request_id="attention-001",
+            logical_agent_id="HYPE_CAPABILITY_TRADER",
+            agent_generation=1,
+            continuity_nonce="hype-continuity-g1",
+            symbol="HYPE-USDT-SWAP",
+            mode="WAKE_AFTER",
+            issued_at="2026-08-13T12:00:20+00:00",
+            continue_until=None,
+            earliest_wake_at="2026-08-13T12:00:30+00:00",
+            latest_useful_at="2026-08-13T12:01:00+00:00",
+            reason_summary="The Goal selected its next observation window.",
+            requested_focus="Re-evaluate the current hypothesis.",
+            hypothesis_or_episode_ref="episode-001",
+            position_and_open_order_ref="paper-account-001",
+            data_cursor="cursor-001",
+        )
+        result = {
+            "status": "CHECKPOINTED",
+            "request_sha256": request.agent_owned_sha256,
+        }
+        runtime = mock.Mock()
+        runtime.submit_goal_attention_checkpoint.return_value = result
+        with (
+            mock.patch.object(
+                Path,
+                "read_bytes",
+                return_value=canonical_bytes(request.to_dict()) + b"\n",
+            ),
+            mock.patch.object(
+                paper_agent,
+                "build_market_cycle_runtime",
+                return_value=runtime,
+            ) as build,
+        ):
+            returned = paper_agent.submit_attention_checkpoint(
+                runtime_root=Path("/tmp/v332-run"),
+                theory_package=Path("/tmp/v332-theory"),
+                attention_request_path=Path("/tmp/attention-request.json"),
+            )
+        self.assertEqual(result, returned)
+        build.assert_called_once_with(
+            runtime_root=Path("/tmp/v332-run"),
+            theory_package=Path("/tmp/v332-theory"),
+            expected_theory_identity=V332_THEORY_IDENTITY,
+            allow_public_collection=False,
+        )
+        runtime.submit_goal_attention_checkpoint.assert_called_once_with(request)
 
     def test_commit_rejects_missing_frozen_paper_account(self) -> None:
         runtime = SimpleNamespace(

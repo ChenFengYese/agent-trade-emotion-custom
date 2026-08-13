@@ -2,7 +2,7 @@
 
 更新日期：2026-08-14
 
-状态：部分完成 / V3.3.2 代码门与同 Goal G1 已通过；两个 fresh POSITION 短样本均未覆盖实际持仓管理，24 小时实验未启动
+状态：部分完成 / V3.3.2 单项评价与权威关闭代码门已通过；等待冻结提交后并行启动 fresh 单项实验，24 小时实验未启动
 
 ## 结论
 
@@ -21,23 +21,26 @@
 7. 下一 Decision 自动取得最新 earlier COMPLETE cycle 的完整 Review 原文及其不可变 artifact ref/SHA，即使上一轮没有 paper intent；同 episode 的 intent、账户、订单、fill 与检查点连续可读。系统不生成或替 Agent解释语义摘要。
 8. `STATIC_NO_TRANSITION` 只作为事前冻结的 `IDEALIZED_STATIC_REFERENCE`；没有同 fill、成本与路径的 actual 配对臂时必须是 `NOT_COMPARABLE`，不得声称动态仓位优于静态基线。
 9. 市场分析、假说、交易、仓位、Goal 自管节奏分别做 outcome 前单项能力评价；assessor 必须绑定独立 physical task、精确事实和原文 span。单样本不证明预测、收益、泛化或组织独立性。
-10. changed-path owning tests 与直接消费者通过后，先做同一 Goal 的短资格：两种自选检查间隔、一次 direct paper commit、一次 process、重启幂等且无监督交易入口。
-11. 资格通过后才开 fresh POSITION：同一 Goal、账户、episode 的 D0→Outcome→Review→D1，并在 D1 Outcome 前封存独立评价。
-12. 只有 POSITION 与运行收尾门成立后才启动新的 86,400 秒综合批次；污染身份/PIT/哈希/账本或产生未授权副作用时保留旧批次并新开，不拼接结果。
+10. 每项评价冻结可操作 rubric 正文及摘要；POSITION 只有在实际 entry fill、非零持仓和足额 active protective stop 已由账本事实证明时才准入，`NO_LOSS_AVERAGING` 只有新鲜负浮盈状态才允许判为展示。
+11. 各单项使用独立 fresh run/policy/account 并行采样；语义能力由持续 Goal 自主完成，监督端只管理事实、时限和独立评价。
+12. 单项门通过后才启动新的 86,400 秒综合批次；污染身份/PIT/哈希/账本或产生未授权副作用时保留旧批次并新开，不拼接结果。
+13. `close-run` 是唯一权威终止入口：关闭前无 pending event、active Worker 或仍有效的未完成 paper intent；关闭后所有公开写入口零写失败，关闭不平仓、不撤单、不代表能力 PASS。
 
 ## 当前状态
 
 | 状态 | 事项 |
 |---|---|
 | 已完成 | 顶层 Goal 的直达 Decision/Review 与 cycle-only direct-paper 端口、execution receipt、崩溃恢复、风险复算和 bracket 原子提交；监督交易 mutation 与逐周期交易 Worker 已退出 V3.3.2 主路。 |
-| 已完成 | 检查点核心仅保留 Goal registry、append/CAS/supersede/replay；wake approval、dispatch、ACK、trigger monitor/runner 已删除。 |
+| 已完成 | 检查点核心仅保留 Goal registry、append/CAS/supersede/replay；正式写入由当前 Goal 身份与可信接收时间绑定，并受 run 生命周期锁保护；wake approval、dispatch、ACK、trigger monitor/runner 已删除。 |
 | 已完成 | ordered Outcome path、PIT 时间硬化、Review→下一 Decision、same-cycle Review paper facts、严格 funding 与诚实 idealized static diagnostic。 |
 | 已完成 | HYPE public profile、provider clock 归一化、paper ledger/valuation/workbench、E0 与独立 capability assessor transport；发布门的 283 个去重检查通过。 |
 | 已完成 | G1 使用同一 physical Goal 完成两种自选 cadence、direct WAIT commit、fresh process 与 Outcome/Review/COMPLETE；重复或倒序 process 保持零写，无实际 wake/approval/交易 Worker 或外部副作用。 |
 | 已完成 | 两个 fresh POSITION 短样本均完成 D0→Outcome→Review→D1 与独立 pre-Outcome 评价；G2b 的 D0/D1 均为 Agent 自主 `WAIT`，两次都因零持仓使 `NO_LOSS_AVERAGING` 未展示，总体保持 `NOT_DEMONSTRATED_ON_THIS_SAMPLE`。 |
 | 已完成 | G2 暴露的过期 exact prepare 重放顺序和历史订单误计 open orders 两个系统缺陷已修复；冻结 G2 工件不回填、不改判。 |
 | 已完成 | G2b 的 prepare/commit/status 重放无双写；较新 market event 已入账后重放旧 cycle `process`，按市场时间单调性以 `PAPER_MARKET_TIME_REGRESSION` 零写拒绝，不是新缺陷。 |
-| 未完成 | 能覆盖真实持仓管理场景的 fresh POSITION 证据、matched actual/static 效果比较、权威 run close、24 小时综合批次与最终复盘。 |
+| 已完成 | general/paper capability rubric、physical Goal subject 与独立 assessor 门；POSITION 必须有实际 fill、非零持仓、足额 active stop，亏损加仓标准只在新鲜负浮盈时可判展示。 |
+| 已完成 | 权威 `close-run`、可重入生命周期锁、崩溃恢复和关闭后零写门；在途 Worker/事件/有效 paper intent 会阻止关闭，过期未完成 intent 可诚实关闭且不补写、不交易。 |
+| 未完成 | 新实现身份下的并行 fresh 单项样本、能覆盖真实持仓管理的 POSITION 证据、matched actual/static 效果比较、24 小时综合批次与最终复盘。 |
 
 ## 权限与声明边界
 
@@ -54,4 +57,4 @@
 
 ## 下一步
 
-停止碰运气式重复短样本。下一门只做一次更长但有界、由同一顶层 Goal 等待自然机会的 fresh POSITION 资格；不得强迫入场或改判，只有形成真实受保护持仓的 D0→D1 证据并通过独立评价后，才启动 24 小时批次。
+冻结并提交当前实现后，以独立 run/account 并行启动市场分析、假说、交易、Goal 自管节奏与较长 POSITION 单项实验；不得强迫入场或改判。全部必要单项和权威关闭实证通过后，再启动 24 小时综合批次。

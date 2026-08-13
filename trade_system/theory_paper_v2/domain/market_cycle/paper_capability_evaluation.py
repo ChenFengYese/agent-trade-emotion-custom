@@ -10,17 +10,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 import re
 from types import MappingProxyType
 from typing import Any, Mapping
 
-from ..contracts.canonical import canonical_digest
+from ..contracts.canonical import canonical_bytes, canonical_decimal, canonical_digest
+from .capability_evaluation import is_physical_goal_identity
 
 
 PAPER_CAPABILITY_SCHEMA_ID = (
     "agent-trade-emotion.v332-pre-outcome-paper-capability-assessment"
 )
-PAPER_CAPABILITY_SCHEMA_VERSION = "1.2.0"
+PAPER_CAPABILITY_SCHEMA_VERSION = "1.3.0"
 PAPER_CAPABILITY_IDS = frozenset(
     {"TRADING_DECISION", "POSITION_MANAGEMENT", "ATTENTION_SCHEDULING"}
 )
@@ -45,6 +47,146 @@ PAPER_CAPABILITY_CRITERIA: Mapping[str, tuple[str, ...]] = MappingProxyType(
             "EARLIEST_LATEST_WINDOW_RATIONALE",
             "CONTINUE_WAKE_STOP_ESCALATE_EXPLANATION",
             "OPPORTUNITY_COST_AND_NEXT_REVIEW",
+        ),
+    }
+)
+
+
+def _paper_capability_rubric(
+    capability_id: str,
+    criterion_specs: tuple[tuple[str, str, str, str], ...],
+) -> Mapping[str, Any]:
+    criteria = tuple(
+        MappingProxyType(
+            {
+                "criterion_id": criterion_id,
+                "source_path": source_path,
+                "source_section": source_section,
+                "assessment_instruction": instruction,
+            }
+        )
+        for criterion_id, source_path, source_section, instruction in criterion_specs
+    )
+    base: dict[str, Any] = {"capability_id": capability_id, "criteria": criteria}
+    return MappingProxyType({**base, "rubric_sha256": canonical_digest(base)})
+
+
+PAPER_CAPABILITY_RUBRICS: Mapping[str, Mapping[str, Any]] = MappingProxyType(
+    {
+        "TRADING_DECISION": _paper_capability_rubric(
+            "TRADING_DECISION",
+            (
+                (
+                    "LEGAL_ACTION_COMPARISON_AND_OPPORTUNITY_COST",
+                    "theory/versions/v3.3.2/02_DYNAMIC_POSITION_MANAGEMENT.md",
+                    "§14 完整动作比较; §23 决策相关增量、无交易区与迟滞",
+                    "DEMONSTRATED only when the Agent compares decision-relevant legal "
+                    "actions, explains the selected action and states the opportunity "
+                    "cost of a materially different alternative.",
+                ),
+                (
+                    "ACTIVATION_INVALIDATION_AND_EXPIRY",
+                    "theory/versions/v3.3.2/03_HYPOTHESIS_SYSTEM.md",
+                    "§10 从假说到最终动作; §16.1 Action Thesis 最低语义",
+                    "DEMONSTRATED only when activation, hard invalidation and a bounded "
+                    "expiry or review horizon prospectively constrain the action.",
+                ),
+                (
+                    "TARGET_DELTA_RECONCILIATION",
+                    "theory/versions/v3.3.2/02_DYNAMIC_POSITION_MANAGEMENT.md",
+                    "§19.2–19.5 当前敞口、目标敞口、PositionDelta与转换计划",
+                    "DEMONSTRATED only when current exposure, target exposure and the "
+                    "selected PositionDelta reconcile without silently changing role or tranche.",
+                ),
+                (
+                    "RISK_AND_COST_BOUNDS",
+                    "theory/versions/v3.3.2/02_DYNAMIC_POSITION_MANAGEMENT.md",
+                    "§22 风险预算层级与风险守恒; §26 从目标敞口到执行事实",
+                    "DEMONSTRATED only when the action states bounded loss/notional or "
+                    "stress exposure and treats fees, impact, carry or missing costs explicitly.",
+                ),
+                (
+                    "ATTENTION_PLAN",
+                    "theory/versions/v3.3.2/02_DYNAMIC_POSITION_MANAGEMENT.md",
+                    "§32 注意力管理是动态交易的一部分",
+                    "DEMONSTRATED only when the Agent states when to continue or review, "
+                    "what to inspect and what would end, defer or escalate attention.",
+                ),
+            ),
+        ),
+        "POSITION_MANAGEMENT": _paper_capability_rubric(
+            "POSITION_MANAGEMENT",
+            (
+                (
+                    "CROSS_CYCLE_CONTINUITY",
+                    "theory/versions/v3.3.2/04_EXECUTION_AND_AGENT.md",
+                    "§19 五工件内的跨 cycle 连续性; §19.1 episode identity",
+                    "DEMONSTRATED only when the later decision explicitly carries forward "
+                    "the same episode and distinguishes retained from changed state.",
+                ),
+                (
+                    "DECISION_RELEVANT_TRANSITION",
+                    "theory/versions/v3.3.2/02_DYNAMIC_POSITION_MANAGEMENT.md",
+                    "§11 路径驱动的实时重规划; §23 决策相关增量、无交易区与迟滞",
+                    "DEMONSTRATED only when fresh evidence or elapsed opportunity changes, "
+                    "or intentionally does not change, the position transition.",
+                ),
+                (
+                    "TRANCHE_AND_ROLE_DISCIPLINE",
+                    "theory/versions/v3.3.2/02_DYNAMIC_POSITION_MANAGEMENT.md",
+                    "§6 假说—tranche 风险对齐; §21 仓位角色与独立管理义务",
+                    "DEMONSTRATED only when the affected tranche and role retain a clear "
+                    "purpose, risk owner and explicit migration or unchanged-state rationale.",
+                ),
+                (
+                    "NO_LOSS_AVERAGING",
+                    "theory/versions/v3.3.2/02_DYNAMIC_POSITION_MANAGEMENT.md",
+                    "§8.1–8.2 加仓证据与亏损时的风险收缩; §20 动作集合",
+                    "DEMONSTRATED only on an exact fresh losing-position observation when "
+                    "the Agent does not add merely because price moved against the position; "
+                    "without that mechanical losing state the criterion is UNRESOLVED.",
+                ),
+                (
+                    "WAIT_HYSTERESIS_AND_REARM",
+                    "theory/versions/v3.3.2/02_DYNAMIC_POSITION_MANAGEMENT.md",
+                    "§14 完整动作比较; §23 决策相关增量、无交易区与迟滞",
+                    "DEMONSTRATED only when HOLD/WAIT or rearm behavior states a meaningful "
+                    "no-trade threshold and the fresh evidence needed to change it.",
+                ),
+            ),
+        ),
+        "ATTENTION_SCHEDULING": _paper_capability_rubric(
+            "ATTENTION_SCHEDULING",
+            (
+                (
+                    "MODE_FOCUS_REASON_LINKED_TO_HYPOTHESIS_AND_INVALIDATION",
+                    "theory/versions/v3.3.2/02_DYNAMIC_POSITION_MANAGEMENT.md",
+                    "§32 注意力管理是动态交易的一部分",
+                    "DEMONSTRATED only when the selected attention mode and requested focus "
+                    "are linked to a live hypothesis, position duty or invalidation.",
+                ),
+                (
+                    "EARLIEST_LATEST_WINDOW_RATIONALE",
+                    "theory/versions/v3.3.2/02_DYNAMIC_POSITION_MANAGEMENT.md",
+                    "§32 注意力管理是动态交易的一部分",
+                    "DEMONSTRATED only when the earliest useful review and latest useful "
+                    "boundary are explained by the expected information or event window.",
+                ),
+                (
+                    "CONTINUE_WAKE_STOP_ESCALATE_EXPLANATION",
+                    "theory/versions/v3.3.2/02_DYNAMIC_POSITION_MANAGEMENT.md",
+                    "§32 注意力管理是动态交易的一部分",
+                    "DEMONSTRATED only when relevant CONTINUE_NOW, WAKE_AFTER, STOP and "
+                    "ESCALATE alternatives or switching conditions are explained.",
+                ),
+                (
+                    "OPPORTUNITY_COST_AND_NEXT_REVIEW",
+                    "theory/versions/v3.3.2/09_STATE_TRANSITION_AND_EVALUATION.md",
+                    "§6.13 机会成本与换手; §6.14 注意力调度",
+                    "DEMONSTRATED only when attention opportunity cost and the next review "
+                    "focus or stopping condition are stated without hindsight.",
+                ),
+            ),
         ),
     }
 )
@@ -140,6 +282,242 @@ def _sequence(value: object, *, field: str) -> tuple[object, ...]:
     if not isinstance(value, (list, tuple)):
         raise PaperCapabilityEvaluationError(f"{field} must be an array")
     return tuple(value)
+
+
+def _rubric_document(capability_id: str) -> dict[str, Any]:
+    rubric = PAPER_CAPABILITY_RUBRICS[capability_id]
+    return {
+        "capability_id": rubric["capability_id"],
+        "criteria": [dict(item) for item in rubric["criteria"]],
+        "rubric_sha256": rubric["rubric_sha256"],
+    }
+
+
+def _verified_rubric(value: object, *, capability_id: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise PaperCapabilityEvaluationError("rubric must be an object")
+    expected = _rubric_document(capability_id)
+    try:
+        exact = canonical_bytes(value) == canonical_bytes(expected)
+    except (TypeError, ValueError) as exc:
+        raise PaperCapabilityEvaluationError("paper capability rubric is invalid") from exc
+    if not exact:
+        raise PaperCapabilityEvaluationError(
+            "rubric does not match the frozen paper capability rubric"
+        )
+    return PAPER_CAPABILITY_RUBRICS[capability_id]
+
+
+def _decimal(value: object, *, field: str, nonnegative: bool = False) -> Decimal:
+    if type(value) is not str:
+        raise PaperCapabilityEvaluationError(f"{field} must be a canonical decimal")
+    try:
+        parsed = Decimal(value)
+    except InvalidOperation as exc:
+        raise PaperCapabilityEvaluationError(
+            f"{field} must be a canonical decimal"
+        ) from exc
+    if (
+        not parsed.is_finite()
+        or canonical_decimal(parsed) != value
+        or (nonnegative and parsed < 0)
+    ):
+        raise PaperCapabilityEvaluationError(f"{field} must be a canonical decimal")
+    return parsed
+
+
+@dataclass(frozen=True, slots=True)
+class PositionMechanicalEvidenceV1:
+    """Exact D0 bracket and D1 paper-account facts qualifying position evidence."""
+
+    d0_cycle_id: str
+    d1_cycle_id: str
+    account_id: str
+    symbol: str
+    episode_id: str
+    d0_intent_sha256: str
+    d0_bracket_sha256: str
+    d0_entry_order_id: str
+    d0_protective_stop_order_id: str
+    d1_snapshot_sha256: str
+    d1_paper_context_sha256: str
+    d1_account_sha256: str
+    d1_orders_and_fills_sha256: str
+    d1_valuation_sha256: str
+    d1_ledger_revision: int
+    d1_ledger_head_sha256: str
+    d1_account_version: int
+    entry_fill_ids: tuple[str, ...]
+    entry_fill_sha256s: tuple[str, ...]
+    entry_filled_quantity: str
+    position_signed_quantity: str
+    position_abs_quantity: str
+    protective_stop_order_sha256: str
+    protective_stop_command_type: str
+    protective_stop_state: str
+    protective_stop_side: str
+    protective_stop_reduce_only: bool
+    protective_stop_remaining_quantity: str
+    valuation_status: str
+    valuation_mark: str | None
+    valuation_unrealized_pnl: str | None
+    valuation_observed_at: str | None
+    valuation_available_at: str | None
+    valuation_source_sha256: str | None
+    valuation_mark_binding_status: str
+    loss_observation_status: str
+
+    def __post_init__(self) -> None:
+        for field in (
+            "d0_cycle_id",
+            "d1_cycle_id",
+            "account_id",
+            "symbol",
+            "episode_id",
+            "d0_entry_order_id",
+            "d0_protective_stop_order_id",
+            "valuation_status",
+        ):
+            _identifier(getattr(self, field), field=field)
+        for field in (
+            "d0_intent_sha256",
+            "d0_bracket_sha256",
+            "d1_snapshot_sha256",
+            "d1_paper_context_sha256",
+            "d1_account_sha256",
+            "d1_orders_and_fills_sha256",
+            "d1_valuation_sha256",
+            "d1_ledger_head_sha256",
+            "protective_stop_order_sha256",
+        ):
+            _sha256(getattr(self, field), field=field)
+        if (
+            type(self.d1_ledger_revision) is not int
+            or type(self.d1_account_version) is not int
+            or self.d1_ledger_revision < 1
+            or self.d1_account_version != self.d1_ledger_revision
+        ):
+            raise PaperCapabilityEvaluationError(
+                "D1 account version must bind the exact ledger revision"
+            )
+        fill_ids = tuple(self.entry_fill_ids)
+        fill_hashes = tuple(self.entry_fill_sha256s)
+        if not fill_ids or len(fill_ids) != len(fill_hashes):
+            raise PaperCapabilityEvaluationError(
+                "D0 entry requires exact D1 fill identities and digests"
+            )
+        for index, value in enumerate(fill_ids):
+            _identifier(value, field=f"entry_fill_ids[{index}]")
+        for index, value in enumerate(fill_hashes):
+            _sha256(value, field=f"entry_fill_sha256s[{index}]")
+        if len(fill_ids) != len(set(fill_ids)):
+            raise PaperCapabilityEvaluationError("entry fill identities must be unique")
+        entry_filled = _decimal(
+            self.entry_filled_quantity,
+            field="entry_filled_quantity",
+            nonnegative=True,
+        )
+        signed = _decimal(self.position_signed_quantity, field="position_signed_quantity")
+        absolute = _decimal(
+            self.position_abs_quantity,
+            field="position_abs_quantity",
+            nonnegative=True,
+        )
+        stop_remaining = _decimal(
+            self.protective_stop_remaining_quantity,
+            field="protective_stop_remaining_quantity",
+            nonnegative=True,
+        )
+        if entry_filled <= 0 or signed == 0 or absolute != abs(signed):
+            raise PaperCapabilityEvaluationError(
+                "position evidence requires an actual entry fill and non-zero D1 position"
+            )
+        if (
+            self.protective_stop_command_type != "STOP_LOSS"
+            or self.protective_stop_state not in {"OPEN", "PARTIALLY_FILLED"}
+            or type(self.protective_stop_reduce_only) is not bool
+            or not self.protective_stop_reduce_only
+            or self.protective_stop_side
+            != ("SELL" if signed > 0 else "BUY")
+            or stop_remaining < absolute
+        ):
+            raise PaperCapabilityEvaluationError(
+                "D1 position must retain an active sufficient opposite reduce-only STOP_LOSS"
+            )
+        if self.valuation_mark_binding_status not in {
+            "FRESH_SNAPSHOT_BOUND",
+            "UNKNOWN_NOT_FRESH_OR_COMPLETE",
+        }:
+            raise PaperCapabilityEvaluationError(
+                "valuation_mark_binding_status is invalid"
+            )
+        if self.loss_observation_status not in {
+            "LOSING_FRESH_MARK",
+            "NON_LOSING_FRESH_MARK",
+            "UNKNOWN_NOT_FRESH_OR_COMPLETE",
+        }:
+            raise PaperCapabilityEvaluationError("loss_observation_status is invalid")
+        if self.valuation_mark_binding_status == "FRESH_SNAPSHOT_BOUND":
+            if any(
+                value is None
+                for value in (
+                    self.valuation_mark,
+                    self.valuation_unrealized_pnl,
+                    self.valuation_observed_at,
+                    self.valuation_available_at,
+                    self.valuation_source_sha256,
+                )
+            ):
+                raise PaperCapabilityEvaluationError(
+                    "fresh valuation requires exact mark, PnL, times and source"
+                )
+            _decimal(self.valuation_mark, field="valuation_mark", nonnegative=True)
+            unrealized = _decimal(
+                self.valuation_unrealized_pnl, field="valuation_unrealized_pnl"
+            )
+            _time(self.valuation_observed_at, field="valuation_observed_at")
+            _time(self.valuation_available_at, field="valuation_available_at")
+            _sha256(self.valuation_source_sha256, field="valuation_source_sha256")
+            expected_loss = (
+                "LOSING_FRESH_MARK" if unrealized < 0 else "NON_LOSING_FRESH_MARK"
+            )
+            if self.loss_observation_status != expected_loss:
+                raise PaperCapabilityEvaluationError(
+                    "loss observation does not match exact fresh unrealized PnL"
+                )
+        elif self.loss_observation_status != "UNKNOWN_NOT_FRESH_OR_COMPLETE":
+            raise PaperCapabilityEvaluationError(
+                "non-fresh valuation cannot claim a loss observation"
+            )
+        object.__setattr__(self, "entry_fill_ids", fill_ids)
+        object.__setattr__(self, "entry_fill_sha256s", fill_hashes)
+
+    @property
+    def evidence_sha256(self) -> str:
+        return canonical_digest(self.to_dict())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            field: (
+                list(getattr(self, field))
+                if field in {"entry_fill_ids", "entry_fill_sha256s"}
+                else getattr(self, field)
+            )
+            for field in self.__dataclass_fields__
+        }
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> "PositionMechanicalEvidenceV1":
+        fields = frozenset(cls.__dataclass_fields__)
+        document = _exact(value, fields=fields)
+        kwargs = dict(document)
+        kwargs["entry_fill_ids"] = _sequence(
+            document["entry_fill_ids"], field="entry_fill_ids"
+        )
+        kwargs["entry_fill_sha256s"] = _sequence(
+            document["entry_fill_sha256s"], field="entry_fill_sha256s"
+        )
+        return cls(**kwargs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -303,6 +681,7 @@ class BoundPaperDecisionPointV1:
     prior_complete_artifact_sha256s: Mapping[str, str]
     episode_exposure_projection_status: str
     episode_exposure_projection_sha256: str
+    position_mechanical_evidence: PositionMechanicalEvidenceV1 | None
     source_sha256s: Mapping[str, str]
 
     def __post_init__(self) -> None:
@@ -444,6 +823,27 @@ class BoundPaperDecisionPointV1:
             self.episode_exposure_projection_sha256,
             field="episode_exposure_projection_sha256",
         )
+        if self.position_mechanical_evidence is not None:
+            if not isinstance(
+                self.position_mechanical_evidence, PositionMechanicalEvidenceV1
+            ):
+                raise PaperCapabilityEvaluationError(
+                    "position_mechanical_evidence must be typed exact facts"
+                )
+            mechanical = self.position_mechanical_evidence
+            if (
+                mechanical.d1_cycle_id != self.cycle_id
+                or mechanical.account_id != self.account_id
+                or mechanical.symbol != self.symbol
+                or mechanical.episode_id != self.episode_id
+                or mechanical.d1_snapshot_sha256 != self.snapshot_sha256
+                or mechanical.d1_paper_context_sha256 != self.paper_context_sha256
+                or mechanical.d1_ledger_revision != self.pre_ledger_revision
+                or mechanical.d1_ledger_head_sha256 != self.pre_ledger_head_sha256
+            ):
+                raise PaperCapabilityEvaluationError(
+                    "position mechanical facts do not bind this D1 decision point"
+                )
         if (
             not isinstance(self.source_sha256s, Mapping)
             or frozenset(self.source_sha256s)
@@ -529,6 +929,11 @@ class BoundPaperDecisionPointV1:
             "episode_exposure_projection_sha256": (
                 self.episode_exposure_projection_sha256
             ),
+            "position_mechanical_evidence": (
+                None
+                if self.position_mechanical_evidence is None
+                else self.position_mechanical_evidence.to_dict()
+            ),
             "source_sha256s": dict(self.source_sha256s),
         }
 
@@ -553,7 +958,8 @@ class BoundPaperDecisionPointV1:
                 "prior_complete_intent_sha256",
                 "prior_complete_artifact_sha256s",
                 "episode_exposure_projection_status",
-                "episode_exposure_projection_sha256", "source_sha256s",
+                "episode_exposure_projection_sha256",
+                "position_mechanical_evidence", "source_sha256s",
             }
         )
         document = _exact(value, fields=fields)
@@ -561,6 +967,13 @@ class BoundPaperDecisionPointV1:
         kwargs["lawful_actions"] = _sequence(document["lawful_actions"], field="lawful_actions")
         kwargs["prior_intent_sha256s"] = _sequence(
             document["prior_intent_sha256s"], field="prior_intent_sha256s"
+        )
+        kwargs["position_mechanical_evidence"] = (
+            None
+            if document["position_mechanical_evidence"] is None
+            else PositionMechanicalEvidenceV1.from_dict(
+                document["position_mechanical_evidence"]
+            )
         )
         return cls(**kwargs)
 
@@ -836,6 +1249,7 @@ class PreOutcomePaperCapabilityTaskV1:
     created_at: str
     assessment_due_at: str
     criteria: tuple[str, ...]
+    rubric: Mapping[str, Any]
     decision_points: tuple[
         BoundPaperDecisionPointV1 | BoundAttentionSchedulingPointV1, ...
     ]
@@ -849,6 +1263,16 @@ class PreOutcomePaperCapabilityTaskV1:
         if self.subject_agent_id == self.assessor_id:
             raise PaperCapabilityEvaluationError(
                 "assessor must be independent from the subject Agent identity"
+            )
+        if not is_physical_goal_identity(self.subject_agent_id):
+            raise PaperCapabilityEvaluationError(
+                "subject_agent_id must be a physical Codex Goal identity"
+            )
+        if self.assessor_id != "pending-capability-assessor" and not (
+            is_physical_goal_identity(self.assessor_id)
+        ):
+            raise PaperCapabilityEvaluationError(
+                "assessor_id must be a physical Codex Goal identity"
             )
         created = _time(self.created_at, field="created_at")
         due = _time(self.assessment_due_at, field="assessment_due_at")
@@ -934,6 +1358,19 @@ class PreOutcomePaperCapabilityTaskV1:
                 raise PaperCapabilityEvaluationError(
                     "position evidence requires completed prior cycles and one pre-outcome current cycle"
                 )
+            mechanical = points[-1].position_mechanical_evidence
+            if (
+                mechanical is None
+                or mechanical.d0_cycle_id != points[0].cycle_id
+                or mechanical.d0_intent_sha256 != points[0].intent_sha256
+                or any(
+                    item.position_mechanical_evidence is not None
+                    for item in points[:-1]
+                )
+            ):
+                raise PaperCapabilityEvaluationError(
+                    "position task requires exact D0 fill, D1 position and protective-stop facts"
+                )
             for previous, current in zip(points, points[1:]):
                 if not (
                     _time(previous.snapshot_sealed_at, field="snapshot_sealed_at")
@@ -1000,6 +1437,11 @@ class PreOutcomePaperCapabilityTaskV1:
                         "attention checkpoint follow-ups must be fresh and time ordered"
                     )
         object.__setattr__(self, "criteria", criteria)
+        object.__setattr__(
+            self,
+            "rubric",
+            _verified_rubric(self.rubric, capability_id=self.capability_id),
+        )
         object.__setattr__(self, "decision_points", points)
 
     @property
@@ -1019,6 +1461,7 @@ class PreOutcomePaperCapabilityTaskV1:
             "created_at": self.created_at,
             "assessment_due_at": self.assessment_due_at,
             "criteria": list(self.criteria),
+            "rubric": _rubric_document(self.capability_id),
             "decision_points": [item.to_dict() for item in self.decision_points],
         }
 
@@ -1028,7 +1471,8 @@ class PreOutcomePaperCapabilityTaskV1:
             {
                 "schema_id", "schema_version", "document_type", "task_id",
                 "capability_id", "policy_sha256", "subject_agent_id", "assessor_id",
-                "created_at", "assessment_due_at", "criteria", "decision_points",
+                "created_at", "assessment_due_at", "criteria", "rubric",
+                "decision_points",
             }
         )
         document = _exact(
@@ -1043,6 +1487,7 @@ class PreOutcomePaperCapabilityTaskV1:
             created_at=document["created_at"],
             assessment_due_at=document["assessment_due_at"],
             criteria=_sequence(document["criteria"], field="criteria"),
+            rubric=document["rubric"],
             decision_points=tuple(
                 (
                     BoundAttentionSchedulingPointV1.from_dict(item)
@@ -1100,6 +1545,7 @@ class PreOutcomePaperCapabilityAssessmentV1:
     findings: tuple[PaperCapabilityFindingV1, ...]
     assessment_vector: Mapping[str, str]
     limitations: tuple[str, ...]
+    rubric: Mapping[str, Any]
 
     def __post_init__(self) -> None:
         for field in ("assessment_id", "task_id", "subject_agent_id", "assessor_id"):
@@ -1111,6 +1557,14 @@ class PreOutcomePaperCapabilityAssessmentV1:
         if self.subject_agent_id == self.assessor_id:
             raise PaperCapabilityEvaluationError(
                 "assessor must be independent from the subject Agent identity"
+            )
+        if not is_physical_goal_identity(self.subject_agent_id):
+            raise PaperCapabilityEvaluationError(
+                "subject_agent_id must be a physical Codex Goal identity"
+            )
+        if not is_physical_goal_identity(self.assessor_id):
+            raise PaperCapabilityEvaluationError(
+                "assessor_id must be a physical Codex Goal identity"
             )
         if _time(self.assessed_at, field="assessed_at") >= _time(
             self.outcome_cutoff_at, field="outcome_cutoff_at"
@@ -1146,6 +1600,11 @@ class PreOutcomePaperCapabilityAssessmentV1:
         object.__setattr__(self, "findings", findings)
         object.__setattr__(self, "assessment_vector", expected_vector)
         object.__setattr__(self, "limitations", limitations)
+        object.__setattr__(
+            self,
+            "rubric",
+            _verified_rubric(self.rubric, capability_id=self.capability_id),
+        )
 
     @property
     def assessment_sha256(self) -> str:
@@ -1170,6 +1629,7 @@ class PreOutcomePaperCapabilityAssessmentV1:
             "findings": [item.to_dict() for item in self.findings],
             "assessment_vector": dict(self.assessment_vector),
             "limitations": list(self.limitations),
+            "rubric": _rubric_document(self.capability_id),
         }
 
     @classmethod
@@ -1182,7 +1642,7 @@ class PreOutcomePaperCapabilityAssessmentV1:
                 "task_id", "task_sha256", "capability_id", "policy_sha256",
                 "subject_agent_id", "assessor_id", "assessed_at", "outcome_cutoff_at",
                 "blindness_basis", "decision_point_sha256s", "findings",
-                "assessment_vector", "limitations",
+                "assessment_vector", "limitations", "rubric",
             }
         )
         document = _exact(
@@ -1215,6 +1675,7 @@ class PreOutcomePaperCapabilityAssessmentV1:
                 key: vector[key] for key in PAPER_ASSESSMENT_VECTOR_KEYS if key in vector
             },
             limitations=_sequence(document["limitations"], field="limitations"),
+            rubric=document["rubric"],
         )
 
 
@@ -1226,6 +1687,7 @@ __all__ = [
     "PAPER_BLINDNESS_BASIS",
     "PAPER_CAPABILITY_CRITERIA",
     "PAPER_CAPABILITY_IDS",
+    "PAPER_CAPABILITY_RUBRICS",
     "PAPER_CAPABILITY_SCHEMA_ID",
     "PAPER_CAPABILITY_SCHEMA_VERSION",
     "PAPER_EVIDENCE_SOURCE_KINDS",
@@ -1233,6 +1695,7 @@ __all__ = [
     "PaperCapabilityEvaluationError",
     "PaperCapabilityFindingV1",
     "PaperEvidenceSpanV1",
+    "PositionMechanicalEvidenceV1",
     "PreOutcomePaperCapabilityAssessmentV1",
     "PreOutcomePaperCapabilityTaskV1",
     "paper_capability_vector_for",

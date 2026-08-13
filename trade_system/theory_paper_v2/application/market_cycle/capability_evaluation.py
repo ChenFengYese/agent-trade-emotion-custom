@@ -14,6 +14,7 @@ from ...domain.contracts.canonical import canonical_bytes, canonical_digest
 from ...domain.market_cycle.capability_evaluation import (
     BLINDNESS_BASIS,
     CAPABILITY_CRITERIA,
+    CAPABILITY_RUBRICS,
     BlindCapabilityTaskV1,
     CapabilityEvaluationContractError,
     CapabilityFindingV1,
@@ -143,22 +144,6 @@ def bind_utf8_decision_span(
     )
 
 
-def sealed_decision_author_reference(hypothesis: HypothesisRecord) -> str:
-    """Name the immutable author slot without claiming an unavailable identity.
-
-    The current decision envelope does not contain a physical Goal identity.
-    Its create-once transport digest is nevertheless an exact reference to the
-    author of that sealed decision, and is safer than retaining a controller
-    Worker execution reference that no longer owns V3.3.2 decisions.
-    """
-
-    if not isinstance(hypothesis, HypothesisRecord):
-        raise CapabilityEvaluationContractError(
-            "hypothesis must be a sealed HypothesisRecord"
-        )
-    return f"sealed-decision-author:{hypothesis.agent_delivery_sha256}"
-
-
 def build_blind_capability_task(
     *,
     task_id: str,
@@ -168,6 +153,7 @@ def build_blind_capability_task(
     snapshot_ref: ArtifactRef,
     request_document: Mapping[str, Any],
     subject_agent_id: str,
+    decision_delivery_sha256: str,
     assessor_id: str,
     created_at: str,
     assessment_due_at: str,
@@ -202,11 +188,13 @@ def build_blind_capability_task(
         snapshot_sha256=snapshot_ref.sha256,
         request_sha256=request_sha256,
         request_document_sha256=request_document_sha256,
+        decision_delivery_sha256=decision_delivery_sha256,
         subject_agent_id=subject_agent_id,
         assessor_id=assessor_id,
         created_at=created_at,
         assessment_due_at=assessment_due_at,
         criteria=CAPABILITY_CRITERIA[capability_id],
+        rubric=CAPABILITY_RUBRICS[capability_id],
     )
 
 
@@ -237,6 +225,8 @@ def build_pre_outcome_capability_assessment(
     snapshot: InputSnapshot,
     snapshot_ref: ArtifactRef,
     hypothesis: HypothesisRecord,
+    subject_physical_goal_id: str,
+    decision_delivery_sha256: str,
     assessed_at: str,
     findings: Sequence[CapabilityFindingV1],
 ) -> PreOutcomeCapabilityAssessmentV1:
@@ -270,12 +260,13 @@ def build_pre_outcome_capability_assessment(
         hypothesis.cycle_id != snapshot.cycle_id
         or hypothesis.input_snapshot_ref != snapshot_ref
         or hypothesis.agent_request_sha256 != request_sha256
-        or task.subject_agent_id
-        != sealed_decision_author_reference(hypothesis)
+        or task.subject_agent_id != subject_physical_goal_id
+        or task.decision_delivery_sha256 != decision_delivery_sha256
+        or hypothesis.agent_delivery_sha256 != decision_delivery_sha256
     ):
         raise CapabilityEvaluationContractError(
             "HypothesisRecord does not bind the task request, snapshot, or "
-            "sealed decision author"
+            "physical Goal delivery"
         )
     decision_raw = hypothesis.agent_decision_text.encode("utf-8", errors="strict")
     if (
@@ -333,6 +324,7 @@ def build_pre_outcome_capability_assessment(
         snapshot_sha256=snapshot_ref.sha256,
         request_sha256=request_sha256,
         request_document_sha256=request_document_sha256,
+        decision_delivery_sha256=decision_delivery_sha256,
         decision_sha256=hypothesis.agent_decision_sha256,
         decision_size_bytes=hypothesis.agent_decision_size_bytes,
         subject_agent_id=task.subject_agent_id,
@@ -344,12 +336,12 @@ def build_pre_outcome_capability_assessment(
         assessment_vector=capability_vector_for(exact_findings),
         limitations=(
             "QUALITY_ASSESSMENT_IS_NOT_PREDICTIVE_ACCURACY",
-            "SUBJECT_REFERENCE_IS_SEALED_DELIVERY_NOT_PHYSICAL_GOAL_IDENTITY",
             "IDENTITY_SEPARATION_IS_NOT_ORGANIZATIONAL_INDEPENDENCE_PROOF",
             "ASSESSOR_EXTERNAL_INFORMATION_ACCESS_IS_NOT_TECHNICALLY_BLOCKED",
             "SINGLE_SAMPLE_IS_NOT_GENERALIZATION",
             "NO_COSTED_FORWARD_TRADING_EVIDENCE",
         ),
+        rubric=task.rubric,
     )
 
 
@@ -357,5 +349,4 @@ __all__ = [
     "bind_utf8_decision_span",
     "build_blind_capability_task",
     "build_pre_outcome_capability_assessment",
-    "sealed_decision_author_reference",
 ]

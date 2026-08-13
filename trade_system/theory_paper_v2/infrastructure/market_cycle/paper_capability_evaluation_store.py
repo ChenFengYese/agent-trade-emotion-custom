@@ -18,7 +18,11 @@ from ...application.market_cycle.paper_capability_evaluation import (
     build_pre_outcome_paper_capability_task,
 )
 from ...domain.contracts.canonical import canonical_bytes, canonical_digest, loads_json_strict
-from ...domain.market_cycle.attention import AttentionRequest
+from ...domain.market_cycle.attention import (
+    AttentionContractError,
+    AttentionRequest,
+    GoalAttentionCheckpointV1,
+)
 from ...domain.market_cycle.contracts import (
     ArtifactRef,
     BehaviorPlan,
@@ -33,6 +37,7 @@ from ...domain.market_cycle.paper_capability_evaluation import (
     PreOutcomePaperCapabilityAssessmentV1,
     PreOutcomePaperCapabilityTaskV1,
 )
+from ...domain.market_cycle.capability_evaluation import is_physical_goal_identity
 from ...v32_durable_json import write_once_json
 from .attention_repository import FileAttentionRepository
 from .capability_assessor_mailbox import (
@@ -334,11 +339,21 @@ class FilePaperCapabilityEvaluationStore:
             events = self._attention_repository.replay(request.logical_agent_id)
             event = events[head_revision - 1]
             event_document = event.to_dict()
+            goal_checkpoint = GoalAttentionCheckpointV1.from_dict(
+                event.payload["goal_checkpoint"]
+            )
             if (
                 event.event_sha256 != head_event_sha256
                 or event.event_type != "ATTENTION_REQUEST_SUBMITTED"
                 or event.payload.get("request") != request.to_dict()
                 or event.payload.get("accepted_at") != latest.get("accepted_at")
+                or goal_checkpoint.run_id != self._runtime.run_manifest.run_id
+                or goal_checkpoint.run_manifest_identity_sha256
+                != self._runtime.run_manifest.identity_sha256
+                or goal_checkpoint.experiment_policy_sha256
+                != policy.policy_sha256
+                or goal_checkpoint.request_sha256 != request.agent_owned_sha256
+                or goal_checkpoint.accepted_at != latest.get("accepted_at")
                 or latest.get("active_request_id") != request.request_id
                 or latest.get("request_status") != "PENDING"
                 or latest.get("request_sha256") != request.agent_owned_sha256
@@ -352,7 +367,14 @@ class FilePaperCapabilityEvaluationStore:
                 "event_sha256": head_event_sha256,
             }
             registry = self._sessions.current(request.logical_agent_id)
-        except (IndexError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+        except (
+            AttentionContractError,
+            IndexError,
+            KeyError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+        ) as exc:
             raise PaperCapabilityEvaluationStoreError(
                 "PAPER_CAPABILITY_ATTENTION_CHECKPOINT_INVALID"
             ) from exc
@@ -506,6 +528,23 @@ class FilePaperCapabilityEvaluationStore:
     ) -> Mapping[str, Any]:
         """Freeze paper evidence and request one physical assessor spawn."""
 
+        with self._runtime.mutation_guard():
+            return self._prepare_assessor(
+                cycle_ids=cycle_ids,
+                task_id=task_id,
+                capability_id=capability_id,
+                assessment_due_at=assessment_due_at,
+            )
+
+    def _prepare_assessor(
+        self,
+        *,
+        cycle_ids: Sequence[str],
+        task_id: str,
+        capability_id: str,
+        assessment_due_at: str,
+    ) -> Mapping[str, Any]:
+
         policy = self._policy(capability_id)
         cycles = tuple(cycle_ids)
         anchor = cycles[-1] if cycles else ""
@@ -606,6 +645,83 @@ class FilePaperCapabilityEvaluationStore:
                     "PAPER_CAPABILITY_ASSESSOR_PREPARE_FAILED"
                 ) from exc
 
+    def acknowledge_assessor_spawn(
+        self,
+        *,
+        cycle_id: str,
+        dispatch_id: str,
+        execution_ref: str,
+    ) -> Mapping[str, Any]:
+        """Reject a non-physical or subject Goal before controller ACK writes."""
+
+        with self._runtime.mutation_guard():
+            return self._acknowledge_assessor_spawn(
+                cycle_id=cycle_id,
+                dispatch_id=dispatch_id,
+                execution_ref=execution_ref,
+            )
+
+    def _acknowledge_assessor_spawn(
+        self,
+        *,
+        cycle_id: str,
+        dispatch_id: str,
+        execution_ref: str,
+    ) -> Mapping[str, Any]:
+
+        self._runtime.service.verify_cycle_read(cycle_id)
+        try:
+            request = self._assessor_mailbox.load_request(cycle_id)
+        except CapabilityAssessorMailboxError as exc:
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_ASSESSOR_REQUEST_INVALID"
+            ) from exc
+        packet = request.get("packet")
+        capability_id = (
+            packet.get("capability_id")
+            if isinstance(packet, Mapping)
+            else None
+        )
+        if not isinstance(capability_id, str):
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_ASSESSOR_REQUEST_BINDING_MISMATCH"
+            )
+        policy = self._policy(capability_id)
+        task_basis = packet.get("task_basis") if isinstance(packet, Mapping) else None
+        subject = (
+            packet.get("subject_agent_id")
+            if isinstance(packet, Mapping)
+            else None
+        )
+        if (
+            not isinstance(task_basis, Mapping)
+            or packet.get("cycle_id") != cycle_id
+            or packet.get("capability_id") != capability_id
+            or packet.get("policy_sha256") != policy.policy_sha256
+            or packet.get("evidence_kind") != "PAPER"
+            or task_basis.get("subject_agent_id") != subject
+            or task_basis.get("capability_id") != capability_id
+            or task_basis.get("policy_sha256") != policy.policy_sha256
+            or not is_physical_goal_identity(subject)
+        ):
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_ASSESSOR_REQUEST_BINDING_MISMATCH"
+            )
+        if not is_physical_goal_identity(execution_ref):
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_ASSESSOR_PHYSICAL_GOAL_REQUIRED"
+            )
+        if execution_ref == subject:
+            raise PaperCapabilityEvaluationStoreError(
+                "PAPER_CAPABILITY_ASSESSOR_MUST_BE_INDEPENDENT"
+            )
+        return self._runtime.controller_state.acknowledge_spawn(
+            cycle_id,
+            "capability-assessor-v1",
+            dispatch_id,
+            execution_ref,
+        )
+
     def preregister(
         self,
         *,
@@ -613,6 +729,18 @@ class FilePaperCapabilityEvaluationStore:
         capability_id: str,
     ) -> PreOutcomePaperCapabilityTaskV1:
         """Bind the task to the controller-acknowledged assessor identity."""
+
+        with self._runtime.mutation_guard():
+            return self._preregister(
+                cycle_ids=cycle_ids, capability_id=capability_id
+            )
+
+    def _preregister(
+        self,
+        *,
+        cycle_ids: Sequence[str],
+        capability_id: str,
+    ) -> PreOutcomePaperCapabilityTaskV1:
 
         policy = self._policy(capability_id)
         cycles = tuple(cycle_ids)
@@ -682,6 +810,20 @@ class FilePaperCapabilityEvaluationStore:
             return persisted
 
     def seal_assessment(
+        self,
+        *,
+        cycle_ids: Sequence[str],
+        capability_id: str,
+        assessment_id: str,
+    ) -> PreOutcomePaperCapabilityAssessmentV1:
+        with self._runtime.mutation_guard():
+            return self._seal_assessment(
+                cycle_ids=cycle_ids,
+                capability_id=capability_id,
+                assessment_id=assessment_id,
+            )
+
+    def _seal_assessment(
         self,
         *,
         cycle_ids: Sequence[str],

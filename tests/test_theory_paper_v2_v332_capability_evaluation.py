@@ -9,7 +9,6 @@ from trade_system.theory_paper_v2.application.market_cycle.capability_evaluation
     bind_utf8_decision_span,
     build_blind_capability_task,
     build_pre_outcome_capability_assessment,
-    sealed_decision_author_reference,
 )
 from trade_system.theory_paper_v2.domain.contracts.canonical import (
     canonical_bytes,
@@ -17,6 +16,8 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import (
 )
 from trade_system.theory_paper_v2.domain.market_cycle.capability_evaluation import (
     CAPABILITY_CRITERIA,
+    CAPABILITY_RUBRICS,
+    BlindCapabilityTaskV1,
     CapabilityEvaluationContractError,
     CapabilityFindingV1,
     Utf8DecisionSpanV1,
@@ -40,6 +41,9 @@ from trade_system.theory_paper_v2.infrastructure.market_data.okx_profiles import
 
 
 _CYCLE_ID = "v332-capability-cycle-001"
+_PHYSICAL_GOAL_ID = "codex-thread:11111111-1111-1111-1111-111111111111"
+_OTHER_PHYSICAL_GOAL_ID = "codex-thread:22222222-2222-2222-2222-222222222222"
+_THIRD_PHYSICAL_GOAL_ID = "codex-thread:33333333-3333-3333-3333-333333333333"
 _REQUEST_PACKET = {"cycle_id": _CYCLE_ID, "bounded": True}
 _REQUEST = {
     "packet": _REQUEST_PACKET,
@@ -199,8 +203,9 @@ def _task(capability_id: str):  # noqa: ANN202
         snapshot=snapshot,
         snapshot_ref=snapshot_ref,
         request_document=_REQUEST,
-        subject_agent_id=sealed_decision_author_reference(hypothesis),
-        assessor_id="assessor-independent-001",
+        subject_agent_id=_PHYSICAL_GOAL_ID,
+        decision_delivery_sha256=hypothesis.agent_delivery_sha256,
+        assessor_id=_OTHER_PHYSICAL_GOAL_ID,
         created_at="2026-08-13T12:00:11+00:00",
         assessment_due_at="2026-08-13T12:59:00+00:00",
     )
@@ -233,6 +238,8 @@ class V332CapabilityEvaluationTests(unittest.TestCase):
             snapshot=snapshot,
             snapshot_ref=snapshot_ref,
             hypothesis=hypothesis,
+            subject_physical_goal_id=_PHYSICAL_GOAL_ID,
+            decision_delivery_sha256=hypothesis.agent_delivery_sha256,
             assessed_at="2026-08-13T12:00:12+00:00",
             findings=findings,
         )
@@ -254,7 +261,15 @@ class V332CapabilityEvaluationTests(unittest.TestCase):
         )
         self.assertEqual(
             document["subject_agent_id"],
-            f"sealed-decision-author:{hypothesis.agent_delivery_sha256}",
+            _PHYSICAL_GOAL_ID,
+        )
+        self.assertEqual(
+            document["decision_delivery_sha256"],
+            hypothesis.agent_delivery_sha256,
+        )
+        self.assertEqual(
+            document["rubric"]["rubric_sha256"],
+            CAPABILITY_RUBRICS["MARKET_ANALYSIS"]["rubric_sha256"],
         )
         self.assertEqual(
             document["assessment_vector"],
@@ -268,7 +283,7 @@ class V332CapabilityEvaluationTests(unittest.TestCase):
         )
         self.assertNotIn("score", document)
         self.assertNotIn("total_score", document)
-        self.assertIn(
+        self.assertNotIn(
             "SUBJECT_REFERENCE_IS_SEALED_DELIVERY_NOT_PHYSICAL_GOAL_IDENTITY",
             document["limitations"],
         )
@@ -304,6 +319,8 @@ class V332CapabilityEvaluationTests(unittest.TestCase):
             snapshot=snapshot,
             snapshot_ref=snapshot_ref,
             hypothesis=hypothesis,
+            subject_physical_goal_id=_PHYSICAL_GOAL_ID,
+            decision_delivery_sha256=hypothesis.agent_delivery_sha256,
             assessed_at="2026-08-13T12:00:12+00:00",
             findings=findings,
         )
@@ -325,8 +342,9 @@ class V332CapabilityEvaluationTests(unittest.TestCase):
                 snapshot=snapshot,
                 snapshot_ref=snapshot_ref,
                 request_document=_REQUEST,
-                subject_agent_id="same-agent",
-                assessor_id="same-agent",
+                subject_agent_id=_PHYSICAL_GOAL_ID,
+                decision_delivery_sha256="d" * 64,
+                assessor_id=_PHYSICAL_GOAL_ID,
                 created_at="2026-08-13T12:00:03+00:00",
                 assessment_due_at="2026-08-13T12:59:00+00:00",
             )
@@ -360,6 +378,8 @@ class V332CapabilityEvaluationTests(unittest.TestCase):
                 snapshot=snapshot,
                 snapshot_ref=snapshot_ref,
                 hypothesis=hypothesis,
+                subject_physical_goal_id=_PHYSICAL_GOAL_ID,
+                decision_delivery_sha256=hypothesis.agent_delivery_sha256,
                 assessed_at="2026-08-13T12:00:12+00:00",
                 findings=findings,
             )
@@ -390,20 +410,24 @@ class V332CapabilityEvaluationTests(unittest.TestCase):
                 snapshot=snapshot,
                 snapshot_ref=snapshot_ref,
                 hypothesis=hypothesis,
+                subject_physical_goal_id=_PHYSICAL_GOAL_ID,
+                decision_delivery_sha256=hypothesis.agent_delivery_sha256,
                 assessed_at="2026-08-13T12:00:12+00:00",
                 findings=findings,
             )
         with self.assertRaisesRegex(
-            CapabilityEvaluationContractError, "sealed decision author"
+            CapabilityEvaluationContractError, "physical Goal delivery"
         ):
             build_pre_outcome_capability_assessment(
                 assessment_id=f"{task.task_id}.author-tamper",
-                task=replace(task, subject_agent_id="sealed-decision-author:" + "0" * 64),
+                task=replace(task, subject_agent_id=_THIRD_PHYSICAL_GOAL_ID),
                 policy=_policy("HYPOTHESIS_GENERATION"),
                 request_document=_REQUEST,
                 snapshot=snapshot,
                 snapshot_ref=snapshot_ref,
                 hypothesis=hypothesis,
+                subject_physical_goal_id=_PHYSICAL_GOAL_ID,
+                decision_delivery_sha256=hypothesis.agent_delivery_sha256,
                 assessed_at="2026-08-13T12:00:12+00:00",
                 findings=findings,
             )
@@ -419,9 +443,29 @@ class V332CapabilityEvaluationTests(unittest.TestCase):
                 snapshot=snapshot,
                 snapshot_ref=snapshot_ref,
                 hypothesis=hypothesis,
+                subject_physical_goal_id=_PHYSICAL_GOAL_ID,
+                decision_delivery_sha256=hypothesis.agent_delivery_sha256,
                 assessed_at=snapshot.outcome_due_at,
                 findings=findings,
             )
+
+    def test_frozen_rubric_body_and_digest_reject_tampering(self) -> None:
+        task, _, _, _ = _task("MARKET_ANALYSIS")
+        changed_body = task.to_dict()
+        changed_body["rubric"]["criteria"][0]["assessment_instruction"] = (
+            "accept any readable statement"
+        )
+        with self.assertRaisesRegex(
+            CapabilityEvaluationContractError, "frozen capability rubric"
+        ):
+            BlindCapabilityTaskV1.from_dict(changed_body)
+
+        changed_digest = task.to_dict()
+        changed_digest["rubric"]["rubric_sha256"] = "0" * 64
+        with self.assertRaisesRegex(
+            CapabilityEvaluationContractError, "frozen capability rubric"
+        ):
+            BlindCapabilityTaskV1.from_dict(changed_digest)
 
 
 if __name__ == "__main__":

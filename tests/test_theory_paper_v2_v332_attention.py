@@ -111,6 +111,8 @@ class V332AttentionCheckpointTests(unittest.TestCase):
             list(range(1, state.revision + 1)),
             [event.revision for event in self.repository.replay("HYPE_TRADER")],
         )
+        raw_event = self.repository.replay("HYPE_TRADER")[-1]
+        self.assertNotIn("goal_checkpoint", raw_event.payload)
 
     def test_new_checkpoint_explicitly_supersedes_previous(self) -> None:
         self.sessions.register(self._registry())
@@ -257,6 +259,7 @@ class V332AttentionCheckpointTests(unittest.TestCase):
     def test_supervisor_wake_surface_and_events_are_absent(self) -> None:
         self.sessions.register(self._registry())
         self.assertFalse(hasattr(self.sessions, "build_wake_packet"))
+        self.assertFalse(hasattr(self.attention, "submit_goal_checkpoint"))
         for name in (
             "admit_request",
             "expire_request",

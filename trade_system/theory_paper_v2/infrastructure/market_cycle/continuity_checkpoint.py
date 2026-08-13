@@ -42,6 +42,7 @@ from ...v32_durable_json import (
 )
 from .attention_repository import FileAttentionRepository
 from .paper_ledger import FilePaperLedger
+from .runtime import run_lifecycle_lock
 
 
 OWNER_HEAD_DIVERGENCE = "OWNER_HEAD_DIVERGENCE"
@@ -178,6 +179,12 @@ class FileContinuityCheckpointStore:
         self._records_root = self._root / "records"
         self._probes_root = self._root / "recovery-probes"
         self._lock_path = self._root / "checkpoint.lock"
+
+    def _mutation_guard(self):  # noqa: ANN201 - context manager proxy
+        guard = getattr(self._runtime, "mutation_guard", None)
+        return guard() if callable(guard) else run_lifecycle_lock(
+            self._runtime.runtime_root
+        )
 
     def _now(self) -> str:
         value = self._clock()
@@ -670,7 +677,7 @@ class FileContinuityCheckpointStore:
         self._require_recovery_policy()
         root = self._probe_root(probe_id)
         path = root / "probe.json"
-        with exclusive_lock_file(self._lock_path):
+        with self._mutation_guard(), exclusive_lock_file(self._lock_path):
             try:
                 path.lstat()
             except FileNotFoundError:
@@ -719,7 +726,7 @@ class FileContinuityCheckpointStore:
         root = self._probe_root(probe_id)
         probe_path = root / "probe.json"
         observation_path = root / "observation.json"
-        with exclusive_lock_file(self._lock_path):
+        with self._mutation_guard(), exclusive_lock_file(self._lock_path):
             probe = _read_probe(probe_path)
             if (
                 probe.run_id != self._policy.run_id
@@ -786,7 +793,7 @@ class FileContinuityCheckpointStore:
     def open(self) -> ContinuityCheckpointV1:
         """Open the chain in absolute slot zero; repeated calls are idempotent."""
 
-        with exclusive_lock_file(self._lock_path):
+        with self._mutation_guard(), exclusive_lock_file(self._lock_path):
             records = self._replay_locked()
             if records:
                 return records[0]
@@ -828,7 +835,7 @@ class FileContinuityCheckpointStore:
     def record(self, *, issue_code: str | None = None) -> ContinuityCheckpointV1:
         """Record one heartbeat/change observation without advancing the system."""
 
-        with exclusive_lock_file(self._lock_path):
+        with self._mutation_guard(), exclusive_lock_file(self._lock_path):
             records = self._replay_locked()
             if not records:
                 raise ContinuityCheckpointError("CONTINUITY_NOT_OPEN")
@@ -908,7 +915,7 @@ class FileContinuityCheckpointStore:
         repository = FileAttentionRepository(
             self._runtime.runtime_root / "attention"
         )
-        with exclusive_lock_file(self._lock_path):
+        with self._mutation_guard(), exclusive_lock_file(self._lock_path):
             records = self._replay_locked()
             if not records:
                 raise ContinuityCheckpointError("CONTINUITY_NOT_OPEN")
@@ -1064,7 +1071,7 @@ class FileContinuityCheckpointStore:
     def finalize(self) -> ContinuityCheckpointV1:
         """Finalize checkpoint coverage; run closure remains explicitly UNKNOWN."""
 
-        with exclusive_lock_file(self._lock_path):
+        with self._mutation_guard(), exclusive_lock_file(self._lock_path):
             records = self._replay_locked()
             if not records:
                 raise ContinuityCheckpointError("CONTINUITY_NOT_OPEN")
@@ -1120,6 +1127,17 @@ class FileContinuityCheckpointStore:
                     finalization_status=FINALIZATION_UNKNOWN,
                 )
             )
+
+    def load_final(self) -> ContinuityCheckpointV1:
+        """Return FINAL only while its frozen fact-owner heads remain current."""
+
+        with exclusive_lock_file(self._lock_path):
+            records = self._replay_locked()
+            if not records or records[-1].record_kind != "FINAL":
+                raise ContinuityCheckpointError("CONTINUITY_FINAL_RECORD_REQUIRED")
+            final = records[-1]
+            self._compare_owner_heads(final.owner_heads, self._owner_heads())
+            return final
 
 
 __all__ = [
