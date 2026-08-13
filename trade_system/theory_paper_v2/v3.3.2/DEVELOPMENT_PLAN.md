@@ -2,9 +2,9 @@
 
 版本：`v3.3.2-system-foundation-review-candidate.3`
 
-更新日期：2026-08-13
+更新日期：2026-08-14
 
-状态：`G0_CODE_GATE_PASSED / G1_NOT_RUN / POSITION_NOT_COMPLETE / CONTINUITY_24H_NOT_STARTED / NO_TESTNET_LIVE_AUTHORITY`
+状态：`G0_CODE_GATE_PASSED / G1_PASSED / POSITION_NOT_COMPLETE / CONTINUITY_24H_NOT_STARTED / NO_TESTNET_LIVE_AUTHORITY`
 
 ## 1. 结论
 
@@ -62,7 +62,7 @@ public capture → sealed raw/PIT → InputSnapshot
 | 范围 | 当前事实 | 尚不能声明 |
 |---|---|---|
 | HYPE data | shared raw owner、strong profile、provider-ahead normalization、optional typed UNKNOWN 已实现 | 连续 L2、完整历史、长期稳定性 |
-| Goal/paper | direct cycle-only port、isolated account、execution receipt、风险复算、原子 bracket、crash replay 已通过统一代码门 | 新架构真实资格已通过 |
+| Goal/paper | direct cycle-only port、isolated account、execution receipt、风险复算、原子 bracket、crash replay 与 G1 同 Goal 资格已通过 | POSITION、长期连续性与收益能力 |
 | Goal cadence | registry/checkpoint append/CAS/supersede 已实现；host Goal/计划任务是恢复 owner | 仓库自动唤醒、精确定时、长期无人值守 |
 | Outcome | 纯决策后 ordered 15m path、exact grid、endpoint/path 独立、合法 censored 已通过统一代码门 | 分钟内顺序或真实成交路径 |
 | Review continuity | latest earlier COMPLETE Review 原文/ref/SHA 自动进入下一 Decision；intent 只是可选交叉绑定 | Review 一定改善后续交易 |
@@ -150,4 +150,4 @@ optional 数据失败、合法 WAIT、无 fill、path censored 或真实成本�
 
 ## 10. 唯一下一步
 
-提交已通过 283 个去重检查的 persistent-Goal 架构；随后只运行一次 G1。G1 通过立即进入 fresh POSITION，未通过只修对应 owner，不用 POSITION 或 24 小时样本发现集成问题。
+复用 G1 的同一顶层交易 Goal，但使用 fresh run/account 运行一次 POSITION D0→Outcome→Review→D1，并在 D1 Outcome 前完成独立评价。合法 WAIT、无成交或 `CENSORED` 保留为能力事实，不强迫交易；POSITION 未闭合前不启动 24 小时批次。

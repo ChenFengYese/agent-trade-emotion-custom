@@ -2,7 +2,7 @@
 
 更新日期：2026-08-13
 
-当前状态：V3.3.2 candidate.3 理论保持冻结；当前只开发和验证 V3.3.2。顶层交易 Goal 自主管理市场检查、休息、决策与本地 paper；仓库不实现唤醒或监督审批。公开 HYPE 数据、纸面账本、独立 assessor、ordered Outcome、Review 连续性、funding 与被动 checkpoint 已通过统一代码门；同 Goal 短资格、fresh POSITION 与 24 小时批次尚未启动。
+当前状态：V3.3.2 candidate.3 理论保持冻结；当前只开发和验证 V3.3.2。顶层交易 Goal 自主管理市场检查、休息、决策与本地 paper；仓库不实现唤醒或监督审批。公开 HYPE 数据、纸面账本、独立 assessor、ordered Outcome、Review 连续性、funding 与被动 checkpoint 已通过统一代码门；同 Goal G1 短资格已通过，fresh POSITION 与 24 小时批次尚未启动。
 
 ## 60 秒启动
 

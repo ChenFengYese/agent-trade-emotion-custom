@@ -1,8 +1,8 @@
 # 当前需求：V3.3.2 顶层交易 Goal 与前向 paper 实验
 
-更新日期：2026-08-13
+更新日期：2026-08-14
 
-状态：部分完成 / V3.3.2 代码门已通过；尚未完成同 Goal 短资格、fresh POSITION 或 24 小时实验
+状态：部分完成 / V3.3.2 代码门与同 Goal G1 短资格已通过；尚未完成 fresh POSITION 或 24 小时实验
 
 ## 结论
 
@@ -33,7 +33,7 @@
 | 已完成 | 检查点核心仅保留 Goal registry、append/CAS/supersede/replay；wake approval、dispatch、ACK、trigger monitor/runner 已删除。 |
 | 已完成 | ordered Outcome path、PIT 时间硬化、Review→下一 Decision、same-cycle Review paper facts、严格 funding 与诚实 idealized static diagnostic。 |
 | 已完成 | HYPE public profile、provider clock 归一化、paper ledger/valuation/workbench、E0 与独立 capability assessor transport；发布门的 283 个去重检查通过。 |
-| 待验证 | 生产 `setup`、同 Goal 自选两种 cadence、direct commit/process 与 restart 的唯一短资格。 |
+| 已完成 | G1 使用同一 physical Goal 完成两种自选 cadence、direct WAIT commit、fresh process、Outcome/Review/COMPLETE 与 fresh-process 幂等重放；无实际 wake/approval/Worker 或外部副作用。 |
 | 未完成 | fresh POSITION 正式样本、matched actual/static 效果比较、权威 run close、24 小时综合批次与最终复盘。 |
 
 ## 权限与声明边界
@@ -51,4 +51,4 @@
 
 ## 下一步
 
-运行独立顶层交易 Goal 的同一身份自选 cadence + direct-paper 短资格。资格通过即运行 fresh POSITION；否则只修阻塞 owner，不用正式前向样本调试。
+复用已通过 G1 的同一顶层交易 Goal，另开 fresh run/account 完成 POSITION D0→Outcome→Review→D1 与 D1 Outcome 前独立评价；不得强迫 Agent 入场，也不得启动 24 小时批次。
