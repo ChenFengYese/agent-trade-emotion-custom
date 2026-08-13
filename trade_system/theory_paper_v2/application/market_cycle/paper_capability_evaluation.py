@@ -837,13 +837,19 @@ def _verify_intent_and_heads(
             "pre and post ledger heads must be PaperLedgerRecordV1"
         )
     expected_event = "INTENT_RECORDED" if intent.command is None else "COMMAND_ACCEPTED"
+    try:
+        ledger_intent_matches = canonical_bytes(
+            post.payload.get("execution_intent")
+        ) == canonical_bytes(intent.to_dict())
+    except (TypeError, ValueError):
+        ledger_intent_matches = False
     if (
         pre.account_id != intent.account_id
         or post.account_id != intent.account_id
         or post.revision != pre.revision + 1
         or post.previous_record_sha256 != pre.record_sha256
         or post.event_type != expected_event
-        or post.payload.get("execution_intent") != intent.to_dict()
+        or not ledger_intent_matches
         or post.occurred_at < pre.occurred_at
     ):
         raise PaperCapabilityEvaluationError(

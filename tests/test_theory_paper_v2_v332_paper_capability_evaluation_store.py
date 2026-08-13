@@ -6,10 +6,13 @@ import inspect
 import unittest
 from unittest.mock import patch
 
+from tests import test_theory_paper_v2_v332_paper_capability_evaluation as capability_fixture
+from tests import test_theory_paper_v2_v332_execution_intent as intent_fixture
 from tests import test_theory_paper_v2_v332_paper_runtime as paper_fixture
 from tests.test_theory_paper_v2_v332_experiment_runtime import _policy as base_policy
 from trade_system.theory_paper_v2.domain.contracts.canonical import (
     canonical_bytes,
+    canonical_digest,
     loads_json_strict,
 )
 from trade_system.theory_paper_v2.domain.market_cycle.attention import AttentionRequest
@@ -17,6 +20,10 @@ from trade_system.theory_paper_v2.domain.market_cycle.paper_capability_evaluatio
     PAPER_CAPABILITY_CRITERIA,
     PaperCapabilityFindingV1,
     PaperEvidenceSpanV1,
+)
+from trade_system.theory_paper_v2.domain.market_cycle.paper import (
+    PaperBracketV1,
+    PaperLedgerRecordV1,
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.paper_capability_evaluation_store import (
     FilePaperCapabilityEvaluationStore,
@@ -50,6 +57,94 @@ def _attention_policy(run_id: str, **kwargs: object):  # noqa: ANN201
         _singleton_policy(run_id, **kwargs),
         capability_ids=("ATTENTION_SCHEDULING",),
     )
+
+
+def _position_evidence_points():  # noqa: ANN201
+    policy = capability_fixture._policy("POSITION_MANAGEMENT")
+    base = capability_fixture._evidence(
+        policy=policy,
+        minute=0,
+        pre_head=capability_fixture._opening_head(),
+        prior_intents=(),
+    )
+    request = {
+        **base.execution_intent_request_document,
+        "output_schema_version": "1.3.0",
+        "output_contract": {
+            "schema_id": (
+                "agent-trade-emotion.paper-execution-intent-output-contract"
+            ),
+            "schema_version": "1.1.0",
+        },
+    }
+    original = base.execution_intent
+    template = intent_fixture.V332PaperExecutionIntentTests._bracket_intent()
+    assert template.bracket is not None
+    commands = tuple(
+        replace(
+            command,
+            account_id=original.account_id,
+            logical_agent_id=original.logical_agent_id,
+            agent_generation=original.agent_generation,
+            decision_cycle_id=original.decision_cycle_id,
+            decision_sha256=original.decision_sha256,
+            expected_account_version=original.expected_account_version,
+            symbol=original.symbol,
+            submitted_at=original.authored_at,
+            cost_model_id="paper-cost-v1",
+        )
+        for command in template.bracket.commands
+    )
+    entry, stop, *targets = commands
+    bracket = PaperBracketV1(
+        bracket_id=entry.command_id,
+        entry=entry,
+        protective_stop=stop,
+        take_profits=tuple(targets),
+    )
+    intent = replace(
+        original,
+        intent_id=entry.command_id,
+        execution_intent_request_sha256=hashlib.sha256(
+            canonical_bytes(request) + b"\n"
+        ).hexdigest(),
+        action="OPEN",
+        target_state={"status": "ACTIVE", "signed_quantity": "1"},
+        position_delta={"action": "OPEN", "signed_quantity_change": "1"},
+        evidence_delta="Bounded bracket for position transition evidence.",
+        command=entry,
+        bracket=bracket,
+        wire_schema_version="1.3.0",
+    )
+    post = PaperLedgerRecordV1.create(
+        account_id=intent.account_id,
+        revision=base.pre_ledger_head.revision + 1,
+        previous_record_sha256=base.pre_ledger_head.record_sha256,
+        event_id="position-d0-command-accepted",
+        event_type="COMMAND_ACCEPTED",
+        occurred_at=capability_fixture._iso(0, 8),
+        payload={
+            "command": entry.to_dict(),
+            "commands": tuple(item.to_dict() for item in bracket.commands),
+            "execution_intent": intent.to_dict(),
+            "accepted_at": capability_fixture._iso(0, 8),
+        },
+    )
+    d0 = replace(
+        base,
+        execution_intent_request_document=request,
+        execution_intent=intent,
+        post_ledger_head=post,
+        cycle_stage="COMPLETE",
+    )
+    d1 = capability_fixture._evidence(
+        policy=policy,
+        minute=1,
+        pre_head=post,
+        prior_intents=(intent,),
+        prior_hypothesis_sha256=canonical_digest(d0.hypothesis.to_dict()),
+    )
+    return policy, (d0, d1), intent
 
 
 def _write_and_complete_assessor(
@@ -132,7 +227,7 @@ class V332PaperCapabilityStoreTests(unittest.TestCase):
         )
         self.cycle_id = self.fixture._seal_decision()
         mailbox, issued = self.fixture._issue_intent_request(self.cycle_id)
-        self.intent = self.fixture._intent(
+        self.intent = self.fixture._short_bracket_intent(
             self.cycle_id, intent_request_sha256=issued.request_sha256
         )
         self.fixture._write_intent(mailbox, self.intent)
@@ -173,6 +268,13 @@ class V332PaperCapabilityStoreTests(unittest.TestCase):
         self.fixture.clock.current = "2026-08-13T12:00:28+00:00"
         store = FilePaperCapabilityEvaluationStore(
             self.fixture.runtime, clock=lambda: next(times)
+        )
+        ledger_intent = store._ledger.load_records(  # noqa: SLF001
+            self.fixture.paper.account_id
+        )[self.intent.expected_account_version].payload["execution_intent"]
+        self.assertNotEqual(ledger_intent, self.intent.to_dict())
+        self.assertEqual(
+            canonical_bytes(ledger_intent), canonical_bytes(self.intent.to_dict())
         )
         prepared = store.prepare_assessor(
             cycle_ids=(self.cycle_id,),
@@ -256,6 +358,69 @@ class V332PaperCapabilityStoreTests(unittest.TestCase):
         }
         self.assertTrue(forbidden.isdisjoint(preregister_parameters))
         self.assertTrue(forbidden.isdisjoint(seal_parameters))
+
+    def test_position_bracket_then_commandless_point_reaches_preregister(self) -> None:
+        policy, facts, d0_intent = _position_evidence_points()
+        self.assertIsNotNone(facts[0].execution_intent.bracket)
+        self.assertIsNone(facts[1].execution_intent.command)
+        times = iter(
+            (
+                "2026-08-13T12:01:10+00:00",
+                "2026-08-13T12:01:11+00:00",
+            )
+        )
+
+        def trusted_clock() -> str:
+            value = next(times)
+            self.fixture.clock.current = value
+            return value
+
+        store = FilePaperCapabilityEvaluationStore(
+            self.fixture.runtime, clock=trusted_clock
+        )
+        for fact in facts:
+            (
+                self.fixture.runtime_root
+                / "cycles"
+                / fact.snapshot.cycle_id
+                / "transport"
+            ).mkdir(parents=True)
+        with (
+            patch.object(store, "_policy", return_value=policy),
+            patch.object(store, "_facts", return_value=facts),
+            patch.object(
+                store,
+                "_worker_ref",
+                return_value=capability_fixture._PHYSICAL_TASK,
+            ),
+        ):
+            prepared = store.prepare_assessor(
+                cycle_ids=(facts[0].snapshot.cycle_id, self.cycle_id),
+                task_id="position-canonical-two-point",
+                capability_id="POSITION_MANAGEMENT",
+                assessment_due_at="2026-08-13T12:05:00+00:00",
+            )
+            self.assertEqual("SPAWN_REQUESTED", prepared["status"])
+            self.fixture.runtime.controller_state.acknowledge_spawn(
+                self.cycle_id,
+                "capability-assessor-v1",
+                str(prepared["dispatch_id"]),
+                _ASSESSOR_TASK,
+            )
+            task = store.preregister(
+                cycle_ids=(facts[0].snapshot.cycle_id, self.cycle_id),
+                capability_id="POSITION_MANAGEMENT",
+            )
+        self.assertEqual(2, len(task.decision_points))
+        self.assertEqual(
+            d0_intent.intent_id, task.decision_points[0].intent_id
+        )
+        self.assertEqual("COMPLETE", task.decision_points[0].cycle_completion_status)
+        self.assertEqual("HOLD", task.decision_points[1].action)
+        self.assertEqual(
+            "PRIOR_COMPLETE_OBSERVED",
+            task.decision_points[1].prior_decision_status,
+        )
 
     def test_controller_rejects_subject_agent_as_assessor(self) -> None:
         self.fixture.clock.current = "2026-08-13T12:00:28+00:00"

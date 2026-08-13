@@ -290,7 +290,13 @@ class FilePaperCapabilityEvaluationStore:
                 "PAPER_CAPABILITY_LEDGER_TRANSITION_MISSING"
             )
         pre, post = records[pre_index], records[post_index]
-        if post.payload.get("execution_intent") != intent.to_dict():
+        try:
+            ledger_intent_matches = canonical_bytes(
+                post.payload.get("execution_intent")
+            ) == canonical_bytes(intent.to_dict())
+        except (TypeError, ValueError):
+            ledger_intent_matches = False
+        if not ledger_intent_matches:
             raise PaperCapabilityEvaluationStoreError(
                 "PAPER_CAPABILITY_LEDGER_INTENT_MISMATCH"
             )
