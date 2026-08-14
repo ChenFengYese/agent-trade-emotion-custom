@@ -28,6 +28,7 @@ from trade_system.theory_paper_v2.domain.market_cycle.contracts import (
 )
 from trade_system.theory_paper_v2.domain.market_cycle.theory import (
     CURRENT_THEORY_IDENTITY,
+    V332_THEORY_IDENTITY,
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.repository import (
     FileCycleRepository,
@@ -39,6 +40,7 @@ from trade_system.theory_paper_v2.infrastructure.market_cycle.controller_state i
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.runtime import (
     AGENT_FIRST_CONTRACT_IDENTITY,
+    V332_RUNTIME_CONTRACT_IDENTITY,
     CYCLE_RUN_BINDING_RELATIVE_PATH,
     FrozenRunManifest,
     MEMORY_CONTEXT_RELATIVE_PATH,
@@ -54,6 +56,7 @@ from trade_system.theory_paper_v2.infrastructure.market_cycle.runtime import (
     MarketCycleRuntimeError,
     RunManifestGate,
     _read_run_manifest,
+    build_market_cycle_runtime,
     current_implementation_identity,
     initialize_run_identity_seal,
     load_verified_memory_context,
@@ -66,10 +69,14 @@ from trade_system.theory_paper_v2.infrastructure.market_cycle.theory_package imp
 from trade_system.theory_paper_v2.infrastructure.market_data.raw_capture import (
     FileRawCaptureStore,
 )
+from trade_system.theory_paper_v2.infrastructure.market_data.okx_profiles import (
+    HYPE_OKX_CONTRACT_IDENTITY,
+)
 
 
 _ROOT = Path(__file__).resolve().parents[1]
 _THEORY_PACKAGE = _ROOT / "theory" / "versions" / "v3.3.1"
+_V332_THEORY_PACKAGE = _ROOT / "theory" / "versions" / "v3.3.2"
 
 
 class _MutableControllerClock:
@@ -378,6 +385,47 @@ class TheoryPackageLoaderTests(unittest.TestCase):
         )
         self.assertIn("V3.3.1", package.readme)
         self.assertIn("01_MARKET_COGNITION.md", package.fragments)
+
+        v332_package = FileTheoryPackageLoader(_V332_THEORY_PACKAGE).load(
+            V332_THEORY_IDENTITY
+        )
+        self.assertEqual(v332_package.identity, V332_THEORY_IDENTITY)
+        self.assertEqual(len(v332_package.ordered_paths), 9)
+        self.assertEqual(
+            tuple(v332_package.fragments), v332_package.ordered_paths[1:]
+        )
+        self.assertEqual(
+            v332_package.ordered_paths,
+            (
+                "README.md",
+                "00_USER_DIRECTED_EXPERIMENTAL_SCOPE.md",
+                "01_MARKET_COGNITION.md",
+                "02_DYNAMIC_POSITION_MANAGEMENT.md",
+                "03_HYPOTHESIS_SYSTEM.md",
+                "04_EXECUTION_AND_AGENT.md",
+                "05_RISK_AND_BOUNDARIES.md",
+                "08_SANDISK_USDT_TEACHING_CASE.md",
+                "09_STATE_TRANSITION_AND_EVALUATION.md",
+            ),
+        )
+        self.assertEqual(
+            tuple(v332_package.hot_path_fragments),
+            v332_package.ordered_paths,
+        )
+        self.assertEqual(
+            hashlib.sha256(v332_package.manifest_raw_bytes).hexdigest(),
+            V332_THEORY_IDENTITY.manifest_digest,
+        )
+        with self.assertRaisesRegex(
+            TheoryPackageError, "THEORY_MANIFEST_SIZE_MISMATCH"
+        ):
+            FileTheoryPackageLoader(_THEORY_PACKAGE).load(V332_THEORY_IDENTITY)
+        with self.assertRaisesRegex(
+            TheoryPackageError, "THEORY_MANIFEST_SIZE_MISMATCH"
+        ):
+            FileTheoryPackageLoader(_V332_THEORY_PACKAGE).load(
+                CURRENT_THEORY_IDENTITY
+            )
 
     def test_rejects_manifest_raw_byte_drift_before_document_loading(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1201,6 +1249,42 @@ class ControllerStateTests(unittest.TestCase):
 
 
 class MarketCycleRuntimeBoundaryTests(unittest.TestCase):
+    def test_implementation_identity_includes_durable_and_canonical_safety_dependencies(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            project_root = Path(temporary)
+            implementation_directories = (
+                "trade_system/theory_paper_v2/application/market_cycle",
+                "trade_system/theory_paper_v2/domain/market_cycle",
+                "trade_system/theory_paper_v2/infrastructure/market_cycle",
+                "trade_system/theory_paper_v2/infrastructure/market_data",
+            )
+            for relative in implementation_directories:
+                directory = project_root / relative
+                directory.mkdir(parents=True)
+                (directory / "owner.py").write_text("OWNER = 1\n", encoding="utf-8")
+            safety_files = (
+                "trade_system/theory_paper_v2/presentation/market_cycle.py",
+                "trade_system/theory_paper_v2/presentation/paper_agent.py",
+                "trade_system/theory_paper_v2/domain/contracts/canonical.py",
+                "trade_system/theory_paper_v2/v32_durable_json.py",
+            )
+            for relative in safety_files:
+                path = project_root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("VALUE = 1\n", encoding="utf-8")
+
+            baseline = current_implementation_identity(project_root)
+            for relative in safety_files[1:]:
+                with self.subTest(relative=relative):
+                    path = project_root / relative
+                    path.write_text("VALUE = 2\n", encoding="utf-8")
+                    self.assertNotEqual(
+                        current_implementation_identity(project_root), baseline
+                    )
+                    path.write_text("VALUE = 1\n", encoding="utf-8")
+
     market_contract_identity = "OKX:BTC-USDT-SWAP:SWAP"
 
     @staticmethod
@@ -1366,6 +1450,53 @@ class MarketCycleRuntimeBoundaryTests(unittest.TestCase):
                 manifest.market_contract_identity, self.market_contract_identity
             )
             self.assertEqual(manifest.experiment_identity, valid["experiment_identity"])
+            default_runtime = build_market_cycle_runtime(runtime_root=runtime_root)
+            self.assertEqual(default_runtime.identity, CURRENT_THEORY_IDENTITY)
+            self.assertEqual(
+                default_runtime.run_manifest.theory_manifest_sha256,
+                CURRENT_THEORY_IDENTITY.manifest_digest,
+            )
+
+            v332_root = Path(temporary) / "run-manifest-v332"
+            v332_root.mkdir()
+            v332_document = self._manifest_document(
+                v332_root,
+                theory_manifest_sha256=V332_THEORY_IDENTITY.manifest_digest,
+                contract_identity=V332_RUNTIME_CONTRACT_IDENTITY,
+                market_contract_identity=HYPE_OKX_CONTRACT_IDENTITY,
+                experiment_identity="V332_GATE0_IDENTITY_COMPOSITION",
+            )
+            self._write_manifest(v332_root, v332_document)
+            self._write_identity_seal(v332_root, v332_document)
+            v332_runtime = build_market_cycle_runtime(
+                runtime_root=v332_root,
+                theory_package=_V332_THEORY_PACKAGE,
+                expected_theory_identity=V332_THEORY_IDENTITY,
+            )
+            self.assertEqual(v332_runtime.identity, V332_THEORY_IDENTITY)
+            self.assertEqual(
+                v332_runtime.run_manifest.theory_manifest_sha256,
+                V332_THEORY_IDENTITY.manifest_digest,
+            )
+            v332_request = replace(
+                _request(cycle_id="v332-bound-cycle"),
+                instrument_id="HYPE-USDT-SWAP",
+                contract_identity=HYPE_OKX_CONTRACT_IDENTITY,
+                data_profile="BASELINE_PRICE_PLUS_OKX_PUBLIC_OPTIONAL_V1",
+                theory_identity=V332_THEORY_IDENTITY,
+            )
+            self.assertEqual(v332_runtime.service.create(v332_request).stage, "REQUESTED")
+            with self.assertRaisesRegex(
+                MarketCycleRuntimeError, "RUN_MANIFEST_CREATE_THEORY_MISMATCH"
+            ):
+                v332_runtime.service.create(
+                    replace(
+                        _request(cycle_id="v331-request-on-v332-runtime"),
+                        instrument_id="HYPE-USDT-SWAP",
+                        contract_identity=HYPE_OKX_CONTRACT_IDENTITY,
+                        data_profile="BASELINE_PRICE_PLUS_OKX_PUBLIC_OPTIONAL_V1",
+                    )
+                )
 
     def test_open_binding_blocks_identity_drift_missing_binding_and_copied_cycle(
         self,
@@ -1650,7 +1781,7 @@ class MarketCycleRuntimeBoundaryTests(unittest.TestCase):
 
             self._write_manifest(runtime_root, self._manifest_document(runtime_root))
             with self.assertRaisesRegex(
-                MarketCycleRuntimeError, "RUN_CLOSURE_REOPEN_FORBIDDEN"
+                MarketCycleRuntimeError, "RUN_CLOSURE_RECOVERY_REQUIRED"
             ):
                 service.status(request.cycle_id)
             self._write_manifest(runtime_root, closed)
@@ -1663,7 +1794,6 @@ class MarketCycleRuntimeBoundaryTests(unittest.TestCase):
                 lambda: service.controller_prepare_worker(
                     request.cycle_id,
                     "decision-v1",
-                    runtime_root / "agents" / "task.md",
                 ),
                 lambda: service.controller_expire_worker(
                     request.cycle_id, "decision-v1"

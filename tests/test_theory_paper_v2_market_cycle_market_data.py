@@ -17,6 +17,13 @@ from trade_system.theory_paper_v2.application.market_cycle.source import (
     capture_input_snapshot,
 )
 from trade_system.theory_paper_v2.domain.market_cycle.contracts import CycleRequest
+from trade_system.theory_paper_v2.domain.market_cycle.contracts import (
+    ArtifactRef,
+    Outcome,
+)
+from trade_system.theory_paper_v2.domain.market_cycle.theory import (
+    V332_THEORY_IDENTITY,
+)
 from trade_system.theory_paper_v2.infrastructure.market_cycle.okx_outcome import (
     OkxMarkOutcome,
     OkxOutcomeError,
@@ -724,6 +731,316 @@ class MarketCycleOutcomeTests(unittest.TestCase):
             tolerance_seconds=tolerance_seconds,
         )
 
+    def test_v332_outcome_seals_ordered_closed_15m_path_without_intrabar_guess(self) -> None:
+        due = datetime(2026, 8, 11, 1, 0, tzinfo=UTC)
+        sink = _MemoryRawSink()
+        opener = _Opener(
+            [
+                _Response(
+                    _body(
+                        [{
+                            "instType": "SWAP",
+                            "instId": "ETH-USDT-SWAP",
+                            "markPx": "4200.5",
+                            "ts": str(_milliseconds(due)),
+                        }]
+                    )
+                ),
+                _Response(_body(_candle_rows(_milliseconds(due), count=20))),
+            ],
+            sink=sink,
+        )
+        outcome = OkxMarkOutcome(
+            transport=OkxPublicTransport(
+                raw_sink=sink,
+                clock=_StepClock(due, step_ms=100),
+                opener=opener,
+            ),
+            clock=lambda: _time_text(due),
+        ).observe(
+            OutcomeRequest(
+                cycle_id="cycle-outcome-path-1",
+                venue_id="OKX",
+                instrument_id="ETH-USDT-SWAP",
+                price_field="MARK_PRICE",
+                due_at=_time_text(due),
+                tolerance_seconds=60,
+                path_start_at=_time_text(due - timedelta(minutes=30)),
+            )
+        )
+        self.assertEqual("OBSERVED", outcome.terminal_status)
+        self.assertEqual("ORDERED", outcome.path_observations["status"])
+        self.assertEqual(2, len(outcome.path_observations["points"]))
+        self.assertEqual(
+            [
+                _time_text(due - timedelta(minutes=15)),
+                _time_text(due),
+            ],
+            [point["closed_at"] for point in outcome.path_observations["points"]],
+        )
+        self.assertEqual(
+            "UNRESOLVED_WITHIN_BAR",
+            outcome.path_observations["intrabar_order"],
+        )
+        self.assertEqual(1, len(outcome.additional_raw_refs))
+        self.assertEqual(2, len(sink.rows))
+        mark_ref = ArtifactRef.from_dict(outcome.raw_ref)
+        path_ref = ArtifactRef.from_dict(outcome.additional_raw_refs[0])
+        sealed = Outcome(
+            outcome_id="cycle-outcome-path-1.outcome",
+            cycle_id="cycle-outcome-path-1",
+            behavior_plan_ref=ArtifactRef(
+                artifact_type="BehaviorPlan",
+                artifact_id="cycle-outcome-path-1.plan",
+                path="artifacts/BehaviorPlan.json",
+                size_bytes=1,
+                sha256="a" * 64,
+            ),
+            due_at=_time_text(due),
+            tolerance_seconds=60,
+            observed_at=outcome.observed_at,
+            sealed_at=outcome.observed_at,
+            terminal_status="OBSERVED",
+            endpoint_observation={
+                "value": outcome.value,
+                "unit": outcome.unit,
+                "price_field": "MARK_PRICE",
+                "effective_at": outcome.effective_at,
+                "available_at": outcome.available_at,
+                "raw_sha256": mark_ref.sha256,
+            },
+            typed_missing=None,
+            path_observations={
+                **dict(outcome.path_observations),
+                "source_health": list(outcome.source_health),
+            },
+            raw_refs=(mark_ref, path_ref),
+            theory_identity=V332_THEORY_IDENTITY,
+        )
+        tampered = sealed.to_dict()
+        tampered["path_observations"]["points"][0]["close"] = "999"
+        with self.assertRaisesRegex(ValueError, "path geometry"):
+            Outcome.from_dict(tampered)
+
+        missing_path = sealed.to_dict()
+        missing_path["path_observations"] = {"source_health": []}
+        with self.assertRaisesRegex(ValueError, "requires the ordered path"):
+            Outcome.from_dict(missing_path)
+
+        downgraded = sealed.to_dict()
+        downgraded["path_observations"]["schema_version"] = "0.9.0"
+        with self.assertRaisesRegex(ValueError, "path contract is invalid"):
+            Outcome.from_dict(downgraded)
+
+        shifted = sealed.to_dict()
+        for point in shifted["path_observations"]["points"]:
+            for field in ("opened_at", "closed_at"):
+                point[field] = _time_text(
+                    datetime.fromisoformat(point[field].replace("Z", "+00:00"))
+                    - timedelta(minutes=15)
+                )
+        with self.assertRaisesRegex(ValueError, "path chronology"):
+            Outcome.from_dict(shifted)
+
+        premature_availability = sealed.to_dict()
+        premature_availability["path_observations"]["points"][0][
+            "available_at"
+        ] = premature_availability["path_observations"]["points"][0][
+            "opened_at"
+        ]
+        with self.assertRaisesRegex(ValueError, "path chronology"):
+            Outcome.from_dict(premature_availability)
+
+        censored = sealed.to_dict()
+        censored["path_observations"].update(
+            {
+                "status": "CENSORED",
+                "points": [],
+                "coverage": {
+                    "expected_point_count": 2,
+                    "observed_point_count": 0,
+                    "gap_count": 2,
+                    "covers_all_closed_intervals": False,
+                },
+                "missing_reason": "ORDERED_PATH_CAPTURE_UNAVAILABLE",
+            }
+        )
+        self.assertEqual(
+            "CENSORED",
+            Outcome.from_dict(censored).path_observations["status"],
+        )
+
+    def test_v332_path_excludes_bar_opened_before_agent_decision(self) -> None:
+        due = datetime(2026, 8, 11, 1, 0, tzinfo=UTC)
+        sink = _MemoryRawSink()
+        opener = _Opener(
+            [
+                _Response(
+                    _body(
+                        [{
+                            "instType": "SWAP",
+                            "instId": "ETH-USDT-SWAP",
+                            "markPx": "4200.5",
+                            "ts": str(_milliseconds(due)),
+                        }]
+                    )
+                ),
+                _Response(_body(_candle_rows(_milliseconds(due), count=20))),
+            ],
+            sink=sink,
+        )
+        outcome = OkxMarkOutcome(
+            transport=OkxPublicTransport(
+                raw_sink=sink,
+                clock=_StepClock(due, step_ms=100),
+                opener=opener,
+            ),
+            clock=lambda: _time_text(due),
+        ).observe(
+            OutcomeRequest(
+                cycle_id="cycle-outcome-path-post-decision",
+                venue_id="OKX",
+                instrument_id="ETH-USDT-SWAP",
+                price_field="MARK_PRICE",
+                due_at=_time_text(due),
+                tolerance_seconds=60,
+                path_start_at=_time_text(
+                    due - timedelta(minutes=30) + timedelta(seconds=1)
+                ),
+            )
+        )
+        self.assertEqual("ORDERED", outcome.path_observations["status"])
+        self.assertEqual(1, len(outcome.path_observations["points"]))
+        self.assertEqual(
+            _time_text(due - timedelta(minutes=15)),
+            outcome.path_observations["points"][0]["opened_at"],
+        )
+
+    def test_v332_outcome_path_semantic_tamper_fails_after_raw_seal(self) -> None:
+        due = datetime(2026, 8, 11, 1, 0, tzinfo=UTC)
+        malformed = _candle_rows(_milliseconds(due), count=20)
+        malformed[0][8] = "0"
+        sink = _MemoryRawSink()
+        opener = _Opener(
+            [
+                _Response(
+                    _body(
+                        [{
+                            "instType": "SWAP",
+                            "instId": "ETH-USDT-SWAP",
+                            "markPx": "4200.5",
+                            "ts": str(_milliseconds(due)),
+                        }]
+                    )
+                ),
+                _Response(_body(malformed)),
+            ],
+            sink=sink,
+        )
+        outcome = OkxMarkOutcome(
+            transport=OkxPublicTransport(
+                raw_sink=sink,
+                clock=_StepClock(due, step_ms=100),
+                opener=opener,
+            ),
+            clock=lambda: _time_text(due),
+        ).observe(
+            OutcomeRequest(
+                cycle_id="cycle-outcome-path-invalid",
+                venue_id="OKX",
+                instrument_id="ETH-USDT-SWAP",
+                price_field="MARK_PRICE",
+                due_at=_time_text(due),
+                tolerance_seconds=60,
+                path_start_at=_time_text(due - timedelta(minutes=30)),
+            )
+        )
+        self.assertEqual("OBSERVED", outcome.terminal_status)
+        self.assertEqual("4200.5", outcome.value)
+        self.assertEqual("CENSORED", outcome.path_observations["status"])
+        self.assertEqual(
+            "OUTCOME_PATH_RESPONSE_INVALID",
+            outcome.path_observations["missing_reason"],
+        )
+        self.assertEqual(2, len(sink.rows))
+
+    def test_v332_path_transport_failure_does_not_erase_observed_endpoint(self) -> None:
+        due = datetime(2026, 8, 11, 1, 0, tzinfo=UTC)
+        sink = _MemoryRawSink()
+        opener = _Opener(
+            [
+                _Response(
+                    _body(
+                        [{
+                            "instType": "SWAP",
+                            "instId": "ETH-USDT-SWAP",
+                            "markPx": "4200.5",
+                            "ts": str(_milliseconds(due)),
+                        }]
+                    )
+                ),
+                TimeoutError("path provider timeout"),
+            ],
+            sink=sink,
+        )
+        outcome = OkxMarkOutcome(
+            transport=OkxPublicTransport(
+                raw_sink=sink,
+                clock=_StepClock(due, step_ms=100),
+                opener=opener,
+            ),
+            clock=lambda: _time_text(due),
+        ).observe(
+            OutcomeRequest(
+                cycle_id="cycle-outcome-path-provider-failure",
+                venue_id="OKX",
+                instrument_id="ETH-USDT-SWAP",
+                price_field="MARK_PRICE",
+                due_at=_time_text(due),
+                tolerance_seconds=60,
+                path_start_at=_time_text(due - timedelta(minutes=30)),
+            )
+        )
+        self.assertEqual("OBSERVED", outcome.terminal_status)
+        self.assertEqual("4200.5", outcome.value)
+        self.assertEqual("CENSORED", outcome.path_observations["status"])
+        self.assertEqual(2, len(opener.requests))
+
+    def test_v332_mark_missing_still_captures_ordered_path(self) -> None:
+        due = datetime(2026, 8, 11, 1, 0, tzinfo=UTC)
+        sink = _MemoryRawSink()
+        opener = _Opener(
+            [
+                _Response(_body([])),
+                _Response(_body(_candle_rows(_milliseconds(due), count=20))),
+            ],
+            sink=sink,
+        )
+        outcome = OkxMarkOutcome(
+            transport=OkxPublicTransport(
+                raw_sink=sink,
+                clock=_StepClock(due, step_ms=100),
+                opener=opener,
+            ),
+            clock=lambda: _time_text(due),
+        ).observe(
+            OutcomeRequest(
+                cycle_id="cycle-outcome-mark-missing-path-observed",
+                venue_id="OKX",
+                instrument_id="ETH-USDT-SWAP",
+                price_field="MARK_PRICE",
+                due_at=_time_text(due),
+                tolerance_seconds=60,
+                path_start_at=_time_text(due - timedelta(minutes=30)),
+            )
+        )
+        self.assertEqual("MISSING", outcome.terminal_status)
+        self.assertEqual("PUBLIC_DATA_EMPTY", outcome.missing_reason)
+        self.assertEqual("ORDERED", outcome.path_observations["status"])
+        self.assertEqual(2, len(outcome.path_observations["points"]))
+        self.assertEqual(1, len(outcome.additional_raw_refs))
+        self.assertEqual(2, len(sink.rows))
+
     def test_before_and_after_window_make_no_request_or_substitution(self) -> None:
         class NoCallTransport:
             def __init__(self) -> None:
@@ -748,6 +1065,28 @@ class MarketCycleOutcomeTests(unittest.TestCase):
         ).observe(self._request())
         self.assertEqual("MISSING", missing.terminal_status)
         self.assertEqual("OUTCOME_WINDOW_EXPIRED", missing.missing_reason)
+        self.assertIsNone(missing.raw_ref)
+        self.assertEqual(0, transport.calls)
+
+    def test_replay_only_outcome_never_opens_public_network(self) -> None:
+        class NoCallTransport:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def get_once(self, **kwargs):
+                self.calls += 1
+                raise AssertionError("replay-only outcome must not request")
+
+        transport = NoCallTransport()
+        missing = OkxMarkOutcome(
+            transport=transport,
+            clock=lambda: "2026-08-11T01:00:00Z",
+            allow_public_collection=False,
+        ).observe(self._request())
+        self.assertEqual("MISSING", missing.terminal_status)
+        self.assertEqual(
+            "OUTCOME_PUBLIC_COLLECTION_NOT_AUTHORIZED", missing.missing_reason
+        )
         self.assertIsNone(missing.raw_ref)
         self.assertEqual(0, transport.calls)
 

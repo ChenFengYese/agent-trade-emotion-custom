@@ -14,6 +14,8 @@ setup(
         "console_scripts": [
             "trade-system=trade_system.cli:main",
             "market-cycle=trade_system.theory_paper_v2.presentation.market_cycle:main",
+            "v332-market-workbench=trade_system.theory_paper_v2.presentation.market_workbench:main",
+            "v332-paper-agent=trade_system.theory_paper_v2.presentation.paper_agent:main",
         ]
     },
 )

@@ -2,12 +2,53 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 from ...domain.market_cycle.contracts import ArtifactRef, BehaviorPlan, Outcome
+from ...domain.market_cycle.theory import V332_THEORY_IDENTITY
 from .ports import ClockPort, OutcomeObservation, OutcomePort, OutcomeRequest
 
 
 class MarketCycleOutcomeError(ValueError):
     """An outcome adapter returned a structurally unsafe observation."""
+
+
+def _v332_censored_path(
+    plan: BehaviorPlan,
+    observation: OutcomeObservation,
+) -> dict[str, object]:
+    """Keep the preregistered V3.3.2 path explicit when capture is absent."""
+
+    start = datetime.fromisoformat(plan.agent_delivered_at.replace("Z", "+00:00"))
+    end = datetime.fromisoformat(plan.outcome_due_at.replace("Z", "+00:00"))
+    interval = timedelta(minutes=15)
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    start = start.astimezone(UTC)
+    end = end.astimezone(UTC)
+    first_open = epoch + (
+        ((start - epoch) + interval - timedelta(microseconds=1)) // interval
+    ) * interval
+    expected_count = max(0, (end - first_open) // interval)
+    return {
+        "schema_id": "agent_trade_emotion_v332_ordered_outcome_path",
+        "schema_version": "1.0.0",
+        "status": "CENSORED",
+        "path_start_at": plan.agent_delivered_at,
+        "path_end_at": plan.outcome_due_at,
+        "interval": "15m",
+        "intrabar_order": "UNRESOLVED_WITHIN_BAR",
+        "points": [],
+        "coverage": {
+            "expected_point_count": expected_count,
+            "observed_point_count": 0,
+            "gap_count": expected_count,
+            "covers_all_closed_intervals": False,
+        },
+        "missing_reason": (
+            observation.missing_reason or "ORDERED_PATH_CAPTURE_UNAVAILABLE"
+        ),
+        "source_health": list(observation.source_health),
+    }
 
 
 def _terminal_outcome(
@@ -21,11 +62,18 @@ def _terminal_outcome(
     status = observation.terminal_status
     if status not in {"OBSERVED", "MISSING"}:
         raise MarketCycleOutcomeError(f"unsupported terminal outcome status: {status}")
-    raw_refs = (
-        ()
-        if observation.raw_ref is None
-        else (ArtifactRef.from_dict(observation.raw_ref),)
-    )
+    raw_ref_values = []
+    if observation.raw_ref is not None:
+        raw_ref_values.append(observation.raw_ref)
+    raw_ref_values.extend(observation.additional_raw_refs)
+    raw_refs_list: list[ArtifactRef] = []
+    raw_hashes: set[str] = set()
+    for raw_ref_value in raw_ref_values:
+        reference = ArtifactRef.from_dict(raw_ref_value)
+        if reference.sha256 not in raw_hashes:
+            raw_refs_list.append(reference)
+            raw_hashes.add(reference.sha256)
+    raw_refs = tuple(raw_refs_list)
     if status == "OBSERVED":
         if (
             observation.value is None
@@ -62,7 +110,17 @@ def _terminal_outcome(
         terminal_status=terminal_status,
         endpoint_observation=endpoint,
         typed_missing=typed_missing,
-        path_observations={"source_health": list(observation.source_health)},
+        path_observations=(
+            _v332_censored_path(plan, observation)
+            if observation.path_observations is None
+            and plan.theory_identity == V332_THEORY_IDENTITY
+            else {"source_health": list(observation.source_health)}
+            if observation.path_observations is None
+            else {
+                **dict(observation.path_observations),
+                "source_health": list(observation.source_health),
+            }
+        ),
         raw_refs=raw_refs,
         theory_identity=plan.theory_identity,
     )
@@ -87,6 +145,11 @@ def capture_outcome(
             price_field="MARK_PRICE",
             due_at=plan.outcome_due_at,
             tolerance_seconds=plan.outcome_tolerance_seconds,
+            path_start_at=(
+                plan.agent_delivered_at
+                if plan.theory_identity == V332_THEORY_IDENTITY
+                else None
+            ),
         )
     )
     if observation.terminal_status == "PENDING":

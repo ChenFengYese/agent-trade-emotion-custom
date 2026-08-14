@@ -61,6 +61,7 @@ def review_cycle(
     clock: ClockPort,
     theory_fragments: Mapping[str, str],
     analysis_profile: str,
+    decision_context: object | None = None,
     verified_memory: Sequence[VerifiedMemoryItem | Mapping[str, Any]] = (),
     token_budget: int = 8_000,
 ) -> Review:
@@ -115,11 +116,25 @@ def review_cycle(
         delivery_path=hypothesis_record.agent_delivery_path,
         delivery_sha256=hypothesis_record.agent_delivery_sha256,
     )
+    paper_review_context = None
+    if decision_context is not None:
+        builder = getattr(decision_context, "review_context", None)
+        if not callable(builder):
+            raise MarketCycleContractError(
+                "AgentReview paper context provider is invalid"
+            )
+        paper_review_context = builder(
+            input_snapshot,
+            input_snapshot_ref,
+            review_cutoff_at=outcome.sealed_at,
+        )
     packet = AgentReviewPacket(
         cycle_id=plan.cycle_id,
         theory_identity=plan.theory_identity.to_dict(),
         theory_fragments=select_analysis_theory_fragments(
-            theory_fragments, analysis_profile=analysis_profile
+            theory_fragments,
+            analysis_profile=analysis_profile,
+            theory_identity=plan.theory_identity,
         ),
         input_snapshot_ref=input_snapshot_ref.to_dict(),
         input_snapshot=input_snapshot.to_dict(),
@@ -141,6 +156,7 @@ def review_cycle(
         deterministic_calculations=calculate_multitimeframe_context(
             input_snapshot, input_snapshot_ref
         ).to_dict(),
+        paper_review_context=paper_review_context,
         token_budget=token_budget,
         time_budget_seconds=_REVIEW_TIME_BUDGET_SECONDS,
     )

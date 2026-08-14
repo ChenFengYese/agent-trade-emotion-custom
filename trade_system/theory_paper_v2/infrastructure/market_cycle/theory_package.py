@@ -1,7 +1,7 @@
-"""Strict file-system loader for the frozen V3.3.1 theory package.
+"""Strict file-system loader for an explicitly selected frozen theory package.
 
 The loader verifies raw bytes before it returns any content.  It deliberately
-returns the README and seven individually named fragments; building an Agent
+returns the README and every individually named fragment; building an Agent
 packet belongs to the application layer.
 """
 
@@ -17,15 +17,18 @@ from typing import Any, Mapping
 
 from ...domain.contracts.canonical import CanonicalContractError, loads_json_strict
 from ...domain.market_cycle.theory import (
+    CURRENT_THEORY_IDENTITY,
     TheoryIdentity,
     TheoryIdentityError,
-    require_current_theory_identity,
+    V332_THEORY_IDENTITY,
+    require_supported_theory_identity,
     validate_manifest_contract,
 )
 
 
 _MANIFEST_NAME = "MANIFEST.json"
 _README_NAME = "README.md"
+_NON_HOT_PATH_ROLES = frozenset({"maintenance_only"})
 
 
 class TheoryPackageError(ValueError):
@@ -120,8 +123,16 @@ def _decode_document(raw: bytes, *, relative_path: str) -> str:
         ) from exc
 
 
-def _validate_manifest_policy(manifest: Mapping[str, Any]) -> None:
-    if manifest.get("status") != "FROZEN_VERSION_CANDIDATE":
+def _validate_manifest_policy(
+    manifest: Mapping[str, Any], *, expected: TheoryIdentity
+) -> None:
+    expected_status = {
+        CURRENT_THEORY_IDENTITY: "FROZEN_VERSION_CANDIDATE",
+        V332_THEORY_IDENTITY: (
+            "FROZEN_THEORY_REVIEW_CANDIDATE_USER_REVIEW_REQUIRED_NON_EXECUTABLE"
+        ),
+    }[expected]
+    if manifest.get("status") != expected_status:
         raise TheoryPackageError("THEORY_MANIFEST_STATUS_INVALID")
     if manifest.get("entrypoint") != _README_NAME:
         raise TheoryPackageError("THEORY_MANIFEST_ENTRYPOINT_INVALID")
@@ -152,9 +163,9 @@ def load_theory_package(
     """Load one exact frozen package without consulting mutable current pointers."""
 
     try:
-        identity = require_current_theory_identity(expected)
+        identity = require_supported_theory_identity(expected)
     except TheoryIdentityError as exc:
-        raise TheoryPackageError("THEORY_IDENTITY_NOT_CURRENT") from exc
+        raise TheoryPackageError("THEORY_IDENTITY_UNSUPPORTED") from exc
 
     package_path = Path(package_directory)
     if package_path.is_symlink() or not package_path.is_dir():
@@ -181,10 +192,11 @@ def load_theory_package(
             manifest,
             raw_size_bytes=len(manifest_raw),
             raw_sha256=manifest_digest,
+            expected=identity,
         )
     except (CanonicalContractError, TheoryIdentityError) as exc:
         raise TheoryPackageError("THEORY_MANIFEST_CONTRACT_INVALID") from exc
-    _validate_manifest_policy(manifest)
+    _validate_manifest_policy(manifest, expected=identity)
 
     documents = manifest["documents"]
     if not isinstance(documents, list):
@@ -212,7 +224,10 @@ def load_theory_package(
             raw, relative_path=relative_path
         )
 
-    if tuple(ordered_paths[:1]) != (_README_NAME,) or len(ordered_paths) != 8:
+    if (
+        tuple(ordered_paths[:1]) != (_README_NAME,)
+        or len(ordered_paths) != manifest["document_count"]
+    ):
         raise TheoryPackageError("THEORY_DOCUMENT_SET_INVALID")
     markdown_paths = _markdown_paths_and_reject_symlinks(package_path)
     if markdown_paths != seen_paths:
@@ -223,10 +238,14 @@ def load_theory_package(
         )
 
     fragments = {path: verified_text[path] for path in ordered_paths[1:]}
-    hot_path_fragments = {
-        path: verified_text[path]
-        for path in (_README_NAME, *ordered_paths[1:6])
-    }
+    hot_path_fragments: dict[str, str] = {}
+    for index, binding in enumerate(documents):
+        role = binding.get("role")
+        if not isinstance(role, str) or not role:
+            raise TheoryPackageError(f"THEORY_DOCUMENT_ROLE_INVALID:{index}")
+        path = ordered_paths[index]
+        if role not in _NON_HOT_PATH_ROLES:
+            hot_path_fragments[path] = verified_text[path]
     return VerifiedTheoryPackage(
         identity=identity,
         manifest_raw_bytes=manifest_raw,

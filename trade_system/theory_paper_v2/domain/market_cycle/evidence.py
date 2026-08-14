@@ -14,7 +14,7 @@ import hashlib
 from typing import Any, Iterable, Mapping, Sequence
 
 from ..contracts.canonical import canonical_bytes
-from .theory import THEORY_REVISION
+from .theory import THEORY_REVISION, V332_THEORY_REVISION
 from .contracts import (
     ArtifactRef,
     InputSnapshot,
@@ -110,6 +110,11 @@ SOURCE_CLASSIFICATIONS = frozenset(
 
 _PLAN_SEALED = "PLAN_SEALED"
 _SEVEN_DAYS_SECONDS = 7 * 24 * 60 * 60
+V332_EVIDENCE_POLICY_ID = "v332-market-cycle-evidence-v1"
+_POLICY_ID_BY_THEORY_REVISION = {
+    THEORY_REVISION: "market-cycle-evidence-v1",
+    V332_THEORY_REVISION: V332_EVIDENCE_POLICY_ID,
+}
 
 MULTITIMEFRAME_CALCULATION_TOOL_ID = "CLOSED_15M_MULTITIMEFRAME_CONTEXT"
 MULTITIMEFRAME_CALCULATION_ALGORITHM_VERSION = "1.0.0"
@@ -470,8 +475,13 @@ class EvidencePolicy:
 
     def __post_init__(self) -> None:
         _nonempty(self.policy_id, field_name="policy_id")
-        if self.theory_revision != THEORY_REVISION:
-            raise EvidenceContractError("EvidencePolicy must bind the frozen V3.3 revision")
+        expected_policy_id = _POLICY_ID_BY_THEORY_REVISION.get(
+            self.theory_revision
+        )
+        if expected_policy_id is None or self.policy_id != expected_policy_id:
+            raise EvidenceContractError(
+                "EvidencePolicy identity must bind one supported frozen theory revision"
+            )
         if self.cold_budget_seconds != 900 or self.delta_budget_seconds != 120:
             raise EvidenceContractError("COLD/DELTA budgets are frozen at 900/120 seconds")
         if self.event_fast_budget_seconds is not None:
@@ -1622,6 +1632,7 @@ __all__ = [
     "U_COVERAGE",
     "U_POSITION",
     "U_PREDICTION",
+    "V332_EVIDENCE_POLICY_ID",
     "U_SPEED",
     "CoverageComponentSummary",
     "CoverageCycleSummary",

@@ -34,6 +34,7 @@ from trade_system.theory_paper_v2.domain.market_cycle.theory import (
 )
 from trade_system.theory_paper_v2.domain.market_cycle.contracts import (
     CycleRequest,
+    LAWFUL_REFERENCE_ACTIONS,
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.codex_mailbox import (
     LocalMarketCycleAgentMailbox,
@@ -44,6 +45,9 @@ from trade_system.theory_paper_v2.infrastructure.market_cycle.controller_state i
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.repository import (
     FileCycleRepository,
+)
+from trade_system.theory_paper_v2.infrastructure.market_cycle.runtime import (
+    ManifestBoundCycleService,
 )
 from trade_system.theory_paper_v2.presentation import market_cycle as market_cycle_cli
 from trade_system.theory_paper_v2.presentation.market_cycle import _parser
@@ -199,8 +203,13 @@ class MarketCycleCoreTest(unittest.TestCase):
             lawful_actions=(
                 "LONG_REFERENCE",
                 "SHORT_REFERENCE",
+                "WATCH_REFERENCE",
                 "WAIT",
                 "CONDITIONAL_TRIGGER",
+                "OPEN_REFERENCE",
+                "ADD_REFERENCE",
+                "HARVEST_REFERENCE",
+                "HEDGE_REFERENCE",
                 "OTHER_INFORMATION_ACTION",
             ),
         )
@@ -309,6 +318,16 @@ class MarketCycleCoreTest(unittest.TestCase):
         )
         self.assertEqual(service.run_next(cycle_id).state.stage, "ANALYZED")
         self.assertEqual(service.run_next(cycle_id).state.stage, "PLAN_SEALED")
+        pending = service.run_next(cycle_id)
+        self.assertFalse(pending.changed)
+        self.assertEqual(pending.state.stage, "PLAN_SEALED")
+        self.assertEqual(pending.pending_reason, "OUTCOME_WINDOW_NOT_OPEN")
+        self.assertFalse(
+            any(
+                str(event_id).startswith("outcome-due:")
+                for event_id in service.controller_status()["events"]
+            )
+        )
 
     def _to_outcome_sealed(
         self,
@@ -602,12 +621,58 @@ class MarketCycleCoreTest(unittest.TestCase):
         self,
     ) -> None:
         parsed = _parser().parse_args(
-            ["controller-expire-worker", "deadline-expired", "decision-v1"]
+            ["controller-expire-worker", "deadline-expired", "daily-deep-v1"]
         )
         self.assertEqual(parsed.command, "controller-expire-worker")
         self.assertEqual(parsed.cycle_id, "deadline-expired")
-        self.assertEqual(parsed.worker_id, "decision-v1")
+        self.assertEqual(parsed.worker_id, "daily-deep-v1")
         self.assertFalse(hasattr(parsed, "reason_code"))
+        for worker_id in ("decision-v1", "review-v1"):
+            with self.subTest(worker_id=worker_id), self.assertRaises(SystemExit):
+                _parser().parse_args(
+                    ["controller-expire-worker", "deadline-expired", worker_id]
+                )
+        with self.assertRaises(SystemExit):
+            _parser().parse_args(["controller-resolve-event", "obsolete-event"])
+        with self.assertRaises(SystemExit):
+            _parser().parse_args(
+                [
+                    "controller-prepare-worker",
+                    "cycle",
+                    "daily-deep-v1",
+                    "--next-slot-at",
+                    "2026-08-11T00:30:00+00:00",
+                ]
+            )
+        for service_type in (CycleService, ManifestBoundCycleService):
+            for method_name in (
+                "controller_schedule_event",
+                "controller_acknowledge_wake",
+                "controller_resolve_event",
+            ):
+                with self.subTest(
+                    service_type=service_type.__name__, method_name=method_name
+                ):
+                    self.assertFalse(hasattr(service_type, method_name))
+        for command in (
+            "controller-prepare-worker",
+            "controller-mark-worker-spawn-requested",
+            "controller-ack-worker-spawn",
+            "controller-complete-worker",
+            "controller-recover-worker",
+            "controller-expire-worker",
+        ):
+            arguments = [command, "paper-action-cycle", "paper-action-v1"]
+            if command == "controller-mark-worker-spawn-requested":
+                arguments.append("dispatch-paper-action")
+            elif command == "controller-ack-worker-spawn":
+                arguments.extend(
+                    ["dispatch-paper-action", "codex:/root/paper-agent"]
+                )
+            elif command == "controller-complete-worker":
+                arguments.extend(["dispatch-paper-action", "a" * 64])
+            with self.subTest(command=command), self.assertRaises(SystemExit):
+                _parser().parse_args(arguments)
 
         with tempfile.TemporaryDirectory() as temporary:
             runtime_root = Path(temporary)
@@ -859,16 +924,25 @@ class MarketCycleCoreTest(unittest.TestCase):
                             str(runtime_root),
                             "controller-expire-worker",
                             request_only_cycle,
-                            "decision-v1",
+                            "daily-deep-v1",
                         ]
                     ),
                     0,
                 )
             cli_runtime.service.controller_expire_worker.assert_called_once_with(
-                request_only_cycle, "decision-v1"
+                request_only_cycle, "daily-deep-v1"
             )
             write.assert_called_once_with(expired)
     def test_three_readable_agent_text_formats_round_trip_verbatim(self) -> None:
+        v332_cli = _parser().parse_args(
+            [
+                "--theory-version",
+                "3.3.2",
+                "--allow-public-collection",
+                "create",
+                "hype-forward-pilot",
+            ]
+        )
         create_cli = _parser().parse_args(
             [
                 "create",
@@ -895,12 +969,28 @@ class MarketCycleCoreTest(unittest.TestCase):
                 "application/json",
             ]
         )
+        evaluation_cli = _parser().parse_args(
+            [
+                "--theory-version",
+                "3.3.2",
+                "evaluate-operational",
+                "hype-forward-pilot",
+            ]
+        )
         self.assertEqual(
             create_cli.data_profile,
             "BASELINE_PRICE_PLUS_OKX_PUBLIC_OPTIONAL_V1",
         )
+        self.assertEqual("3.3.2", v332_cli.theory_version)
+        self.assertTrue(v332_cli.allow_public_collection)
+        self.assertIsNone(v332_cli.instrument)
+        self.assertTrue(
+            (market_cycle_cli._DEFAULT_V332_THEORY_PACKAGE / "MANIFEST.json").is_file()
+        )
         self.assertEqual(decision_cli.media_type, "application/json")
         self.assertEqual(review_cli.media_type, "application/json")
+        self.assertEqual(evaluation_cli.command, "evaluate-operational")
+        self.assertFalse(hasattr(evaluation_cli, "evaluated_at"))
         cases = (
             (
                 "markdown-long",
@@ -940,6 +1030,28 @@ class MarketCycleCoreTest(unittest.TestCase):
                     )
                     self.assertTrue(
                         any("262144" in line for line in request["instructions"])
+                    )
+                    self.assertTrue(
+                        {
+                            "WATCH_REFERENCE",
+                            "OPEN_REFERENCE",
+                            "ADD_REFERENCE",
+                            "HARVEST_REFERENCE",
+                            "HEDGE_REFERENCE",
+                        }.issubset(LAWFUL_REFERENCE_ACTIONS)
+                    )
+                    self.assertTrue(
+                        any(
+                            "reference navigation" in line
+                            and "OTHER_INFORMATION_ACTION" in line
+                            for line in request["instructions"]
+                        )
+                    )
+                    self.assertTrue(
+                        any(
+                            "does not choose, normalize, or execute" in line
+                            for line in request["instructions"]
+                        )
                     )
                     packet = request["packet"]
                     self.assertIsInstance(packet, dict)
@@ -1630,7 +1742,6 @@ class MarketCycleCoreTest(unittest.TestCase):
                 cycle_id,
                 "decision-v1",
                 task_path,
-                next_slot_at="2026-08-11T00:30:00+00:00",
             )
             self.assertEqual(prepared["status"], "PREPARED")
             self.assertEqual(

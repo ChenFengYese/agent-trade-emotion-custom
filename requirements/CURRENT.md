@@ -1,53 +1,49 @@
-# 当前需求：V3.3.2 设计审查与 V3.3.1 冻结基线
+# 当前需求：V3.3.2 自主交易行为验证
 
-更新日期：2026-08-12
-状态：部分完成 / V3.3.2 等待用户审查 / V3.3.1 基线运行中
+更新日期：2026-08-14
+
+状态：部分完成 / 首轮综合实验已冻结，下一阶段是短期自主交易行为资格，不是再次直接运行 24 小时
 
 ## 结论
 
-V3.3.2 candidate.3 理论与系统蓝图已经完成，等待用户审查。与它身份隔离的 V3.3.1 Agent-first R4 仍按既有 active Goal 运行唯一公开数据、不可执行前瞻基线；它不扩充 V3.3.1 理论，也不能冒充 V3.3.2 或纸面系统证据。
+当前目标是让一个持续存在的顶层 Trading Goal 使用真实、合法、严格前瞻的公开市场数据，依照 V3.3.2 完成市场认知、竞争假说、交易与仓位决策、复查、Outcome、复盘和学习。V3.3.2 是思考与实验框架，不是交易技巧白名单；系统只提供数据、PIT 隔离、本地 paper 执行、事实记录与安全边界，不替 Agent 选择方向、动作、仓位或检查时机。
 
-本轮只允许无市场、无账户、无文件副作用的最小运行探针和文档更新；不开发纸面系统，不运行市场实验，不启用 testnet/live。
+用户授权 `HYPE-USDT-SWAP` 的公开数据采集和隔离本地 paper；不授权 testnet、live、私有账户、凭据、外部订单或资金操作。
 
-## 当前验收标准
+## 当前验收
 
-1. V3.3.2 使用新的 candidate.3 身份；candidate.2 精确备份，V3.3.1 原字节与旧 run 不变。
-2. 交易 Agent 独占市场、动作、仓位和注意力判断；可选择 CONTINUE_NOW、WAKE_AFTER、RELEASE 或 OTHER。
-3. 监控 Agent只做请求登记、运行准入、到期派发、恢复和汇总，不评价市场或改写交易决定。
-4. 每个资产由独立逻辑交易 Agent负责；初期系统设计只覆盖 HYPEUSDT 与 SNDKUSDT。
-5. 初期采用隔离虚拟子账户和只读组合视图；共享资本分配是后续独立实验。
-6. 系统只承载数据/PIT、时间、耐久状态、纸面账户/订单/成交、机械 TP/SL、日志和展示，不建设市场信号 selector。
-7. 系统架构只写入 design/CURRENT_BLUEPRINT.md；市场知识与决策语义只写入 theory/versions/v3.3.2/，不复制或混写。
-8. 最小 Goal→子 Agent延迟请求→同一子 Agent恢复闭环通过，并明确其秒级、同一活跃任务树边界。
-9. 文档结构、链接、manifest、冻结摘要和 V3.3.1 不变性通过最小静态验证。
-10. 完成后只提交用户审查；没有新的实现、paper/testnet/live 或账户权限。
+1. Agent 独占市场状态、假说、LONG/SHORT/WAIT、入场方式、仓位、风险、退出和复查时机的最终判断；监督端不得批准或代做交易。
+2. Decision 只使用当时可得事实，Outcome 在到期后采集；不得倒灌未来数据、改写 Decision 或用事后 K 线补成交。
+3. 机械 paper observer 只处理前向公开报价、可见量、订单、保护单、成本和仓位，不分析市场或触发交易判断。
+4. 普通亏损、错过、零成交、WAIT、注意力错过和策略惯性都是实验结果，不是整场污染；身份/PIT 错误、Decision 篡改、账本损坏、未授权外部副作用或实现身份漂移才是真实性硬失败。
+5. 每轮必须从当前市场重新比较合法动作及机会成本；系统不得把历史的 `PROBE`、固定数量/风险、被动限价或“不追价”变成默认策略。
+6. Review 分开评价预测、执行、仓位管理、注意力和费用后 paper 结果；方向后来正确不等于订单可成交或策略有收益。
+7. 先做 fresh Trading Behavior Qualification；只有自然出现并可评价 `认知 → 动作 → execution → exposure → 管理 → Review` 后，才冻结规则并启动新的 86,400 秒 confirmatory run。
 
-## 当前状态
+## 当前事实
 
 | 状态 | 事项 |
 |---|---|
-| 已完成 | 子 Agent等待约 3 秒后提交唯一 WakeRequest；首轮结束后被 follow-up 恢复，并准确返回未在批准消息中复述的 request_id 与 continuity_nonce。 |
-| 已完成 | V3.3.2 candidate.3 增加 Agent 自主注意力判断与独立评价。 |
-| 已完成 | 系统架构从理论包移出，当前唯一 owner 为 design/CURRENT_BLUEPRINT.md。 |
-| 已完成 | 系统候选采用一个监控 Goal、HYPE/SNDK 两个逻辑交易 Agent、隔离纸面子账户和只读组合视图。 |
-| 运行中 | V3.3.1 R4 冻结基线按 30 分钟 cadence 前瞻推进；不回填失败样本，不访问账户或执行交易。 |
-| 未实现 | 长期 Goal 定时、跨重启恢复、耐久请求账本、纸面账户/订单/成交、数据工作台和 UI。 |
-| 未评价 | 市场预测、动作、仓位、执行、注意力时机、收益、回撤、成本后结果和路径利用率。 |
+| 已完成 | 顶层 Trading Goal 的 Decision/Review、公开 HYPE 数据、PIT Outcome、本地 paper 账本、受保护订单、成本、仓位和只读复盘主路径。 |
+| 已完成 | MARKET_ANALYSIS、HYPOTHESIS_GENERATION、TRADING_DECISION、POSITION_MANAGEMENT、ATTENTION_SCHEDULING 的独立 fresh 样本，以及一个真实受保护 POSITION 样本；这些只证明局部能力，不证明综合交易或盈利。 |
+| 已冻结 | 首轮综合 run 运行约 11 小时 41 分钟后因过期 attention window 仍创建 D43 而停止。此前 40 个 decision cycle 完整；D40–D42 未终结，D43 仅有空白 REQUESTED 事实。旧 run 不恢复、不回填、不与新 run 拼接，也不能冒充完整 24 小时。 |
+| 未通过 | 11 个获准入场意图全部采用受保护 LIMIT bracket，全部 0-fill 后到期；综合实验没有自然进入持仓，因此尚未验证从自身判断入场后进行 ADD/REDUCE/EXIT 等完整管理闭环。 |
+| 已修正 | 新 identity 在 cycle 创建前用当前 Goal、正式 attention 和可信时间拒绝已过期窗口；attention 尝试按 cycle 启动时间归因；Review 回溯同 cycle 的历史 attention，而不是误取当前其他 cycle。 |
+| 已修正 | Agent 空仓且无活动或未决订单时不再接收全部旧 execution intent 正文和固定参数；存在仓位或订单时仍保留完整管理历史，最新已封存 Review、账本与旧工件保持可读。 |
 
-## 证据边界
+## 当前执行能力边界
 
-- 秒级探针只证明同一活跃任务树内的消息与原 Agent上下文恢复；不证明完全 idle 后外部唤醒、小时/天级运行、崩溃恢复或恰好一次派发。
-- 文档完成、manifest 一致和本地探针不能证明 Agent会做出正确交易。
-- 数据族只有实际 raw/PIT 工件产生后才算已获取；其余保持 UNKNOWN。
-- 纸面 fill、真实 fill 和真实账户结果必须分开；当前三者均无新证据。
+- 可用：WAIT/WATCH/CONDITIONAL 记录、双向受保护 LIMIT（包括在价格上可成交的 bounded marketable limit）、standalone MARKET、HOLD、CANCEL、REDUCE/LIMIT_REDUCE/CLOSE、保护 stop 和 targets。
+- 当前不应假装可用：原生受保护 STOP_ENTRY、同一 intent 多段入场、原子 cancel-replace、方向对称的受保护 ADD/REENTER、独立 hedge leg。
+- 缓解原则：先由 Agent 表达理想交易动作，再映射到现有合法工具；无法合理表达时记为 `UNSUPPORTED_ACTION_SPACE`，不得悄悄改成 WAIT，也不得立即扩建交易系统。
 
 ## 当前不做
 
-- 不恢复 R4 之前的失败 run；不把 R4 工件写入或解释为 V3.3.2 结果。
-- 不访问市场、私有账户、凭据、订单或资金。
-- 不实现纸面 runtime、testnet/live、组合资本分配或更多资产。
-- 不用一次闭环探针冒充长期自主调度或动态交易能力。
+- 不再为普通 cycle/heartbeat/attention miss 新建终态、协议、调度器、selector、证据层或通用 runtime。
+- 不把成交率、交易次数或使用更多订单类型作为资格 KPI，不为通过测试而强制开仓。
+- 不加载旧 run 的全部 Decision/Review/intent 正文给 fresh Agent；只提供抽象失败模式和不可变证据引用。
+- 不访问私有账户、key、testnet/live，不发送外部订单或操作资金。
 
 ## 下一步
 
-V3.3.2 继续等待用户审查；只有用户确认后才制定其最小开发计划。同时 Primary Controller 依据 R4 的耐久 checkpoint 与真实到期事件完成已冻结 V3.3.1 基线，两条身份不混用。
+提交并合并当前最小改动后，从主工作树新建一个 fresh Trading Goal，进行有明确时间/样本停止线的 Trading Behavior Qualification。重点观察 Agent 是否依据市场状态自主比较即时、被动、确认和不交易，并在自然取得 exposure 后完成管理与复盘；得到 `VALID_POSITIVE / VALID_NEGATIVE / MEASUREMENT_INSUFFICIENT / INVALID` 之一即停止，不自动进入 24 小时实验。

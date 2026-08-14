@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Callable, Mapping
 
 from ...application.market_cycle.ports import (
@@ -137,6 +137,50 @@ def _later(left: str, right: str) -> str:
     return right if _moment(right, code="OPTIONAL_CAPTURE_TIME_INVALID") > _moment(
         left, code="OPTIONAL_CAPTURE_TIME_INVALID"
     ) else left
+
+
+def _time_text(value: datetime) -> str:
+    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _epoch_milliseconds(value: datetime) -> int:
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    return (value - epoch) // timedelta(milliseconds=1)
+
+
+def _optional_timing(
+    value: object, *, response_received_at: str
+) -> dict[str, object]:
+    """Separate a provider event time from the local knowledge timestamp."""
+
+    provider_values: list[object]
+    if isinstance(value, Mapping):
+        provider_values = [value.get("provider_as_of")]
+    elif isinstance(value, (list, tuple)) and value:
+        provider_values = [
+            item.get("provider_as_of") if isinstance(item, Mapping) else None
+            for item in value
+        ]
+    else:
+        raise OkxOptionalContextError("OPTIONAL_PROVIDER_TIME_INVALID")
+    provider_times = [
+        _moment(item, code="OPTIONAL_PROVIDER_TIME_INVALID")
+        for item in provider_values
+    ]
+    latest_provider = max(provider_times)
+    received = _moment(
+        response_received_at, code="OPTIONAL_RESPONSE_TIME_INVALID"
+    )
+    observed = min(latest_provider, received)
+    ahead = max(
+        0,
+        _epoch_milliseconds(latest_provider)
+        - _epoch_milliseconds(received),
+    )
+    return {
+        "observed_at": _time_text(observed),
+        "provider_clock_ahead_milliseconds": ahead,
+    }
 
 
 def _unknown(component_id: str, reason: str) -> dict[str, object]:
@@ -293,6 +337,10 @@ class OkxOptionalContextMarketData:
 
             optional[spec.observation_name] = {
                 "value": value,
+                **_optional_timing(
+                    value,
+                    response_received_at=response.response_received_at,
+                ),
                 "available_at": response.capture_completed_at,
                 "raw_sha256": response.raw_ref["sha256"],
             }

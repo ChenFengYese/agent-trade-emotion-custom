@@ -58,7 +58,7 @@ def _terminal_without_capture(
 
 
 def _provider_failure(source_id: str, summary: Mapping[str, Any]) -> str | None:
-    if source_id.startswith("okx."):
+    if source_id.startswith("okx.") and summary.get("format") != "v332_websocket_message_container":
         code = summary.get("provider_code")
         if code not in {0, "0"}:
             return f"OKX_PROVIDER_CODE:{code}"

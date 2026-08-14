@@ -20,6 +20,7 @@ from ...domain.market_cycle.contracts import (
     VerifiedMemoryItem,
     normalize_verified_memory_items,
 )
+from ...domain.market_cycle.theory import V332_THEORY_IDENTITY
 from ...domain.market_cycle.analysis import copy_agent_decision_to_behavior_plan
 from .analysis import analyze_snapshot
 from .outcomes import capture_outcome
@@ -32,6 +33,7 @@ from .ports import (
     ClockPort,
     ControllerDispatchPort,
     CycleRepository,
+    DecisionContextPort,
     MarketCyclePortError,
     MarketDataPort,
     OutcomePort,
@@ -64,6 +66,7 @@ _CONTROLLER_WORKER_EXPIRY_REASONS = {
     "decision-v1": CONTROLLER_DECISION_DEADLINE_EXPIRED,
     "review-v1": CONTROLLER_REVIEW_DEADLINE_EXPIRED,
 }
+CONTROLLER_CYCLE_WORKER_IDS = tuple(_CONTROLLER_WORKER_STAGES)
 
 
 def _timestamp(value: str) -> datetime:
@@ -90,6 +93,7 @@ class CycleService:
         outcome: OutcomePort,
         theory_fragments: Mapping[str, str],
         controller_dispatch: ControllerDispatchPort | None = None,
+        decision_context: DecisionContextPort | None = None,
         verified_memory: Iterable[
             VerifiedMemoryItem | Mapping[str, Any]
         ] = (),
@@ -108,6 +112,7 @@ class CycleService:
         self._repository = repository
         self._outcome = outcome
         self._controller_dispatch = controller_dispatch
+        self._decision_context = decision_context
         self._theory_fragments = dict(theory_fragments)
         self._verified_memory = normalize_verified_memory_items(verified_memory)
 
@@ -143,21 +148,6 @@ class CycleService:
                 "MARKET_CYCLE_AGENT_REVIEW_TRANSPORT_INVALID"
             )
         return observed
-
-    def _schedule_outcome_due(self, plan: BehaviorPlan) -> None:
-        if self._controller_dispatch is None:
-            return
-        self._controller_method("schedule_event")(
-            f"outcome-due:{plan.cycle_id}",
-            "OUTCOME_DUE",
-            plan.outcome_due_at,
-            plan.cycle_id,
-        )
-
-    def _resolve_outcome_due(self, cycle_id: str) -> None:
-        if self._controller_dispatch is None:
-            return
-        self._controller_method("resolve_event")(f"outcome-due:{cycle_id}")
 
     def _current_state(self, cycle_id: str) -> RunState:
         recovered = self._repository.recover_pending(cycle_id)
@@ -237,41 +227,33 @@ class CycleService:
     def controller_status(self) -> Mapping[str, Any]:
         return self._controller_method("status")()
 
-    def controller_schedule_event(
-        self,
-        event_id: str,
-        event_type: str,
-        due_at: str,
-        cycle_id: str | None = None,
-    ) -> Mapping[str, Any]:
-        return self._controller_method("schedule_event")(
-            event_id, event_type, due_at, cycle_id
-        )
-
-    def controller_acknowledge_wake(
-        self, event_id: str, scheduler_ref: str, scheduled_for: str
-    ) -> Mapping[str, Any]:
-        return self._controller_method("acknowledge_wake")(
-            event_id, scheduler_ref, scheduled_for
-        )
-
-    def controller_resolve_event(self, event_id: str) -> Mapping[str, Any]:
-        return self._controller_method("resolve_event")(event_id)
-
     def controller_prepare_worker(
         self,
         cycle_id: str,
         worker_id: str,
         task_path: str | Path,
-        *,
-        next_slot_at: str | None = None,
     ) -> Mapping[str, Any]:
         with self._repository.locked(cycle_id):
             self._require_worker_stage(cycle_id, worker_id)
             self._require_worker_output_absent(cycle_id, worker_id)
             return self._controller_method("prepare_worker")(
-                cycle_id, worker_id, task_path, next_slot_at=next_slot_at
+                cycle_id, worker_id, task_path
             )
+
+    def controller_materialize_worker_task(
+        self, cycle_id: str, worker_id: str
+    ) -> Path:
+        with self._repository.locked(cycle_id):
+            self._require_worker_stage(cycle_id, worker_id)
+            self._require_worker_output_absent(cycle_id, worker_id)
+            value = self._controller_method("materialize_worker_task")(
+                cycle_id, worker_id
+            )
+            if not isinstance(value, Path):
+                raise MarketCyclePortError(
+                    "MARKET_CYCLE_CONTROLLER_WORKER_TASK_INVALID"
+                )
+            return value
 
     def controller_mark_worker_spawn_requested(
         self, cycle_id: str, worker_id: str, dispatch_id: str
@@ -295,6 +277,23 @@ class CycleService:
             return self._controller_method("acknowledge_spawn")(
                 cycle_id, worker_id, dispatch_id, execution_ref
             )
+
+    def controller_admit_worker_result_for_delivery(
+        self, cycle_id: str, worker_id: str
+    ) -> Mapping[str, Any]:
+        """Validate a Worker result without creating a delivery artifact."""
+
+        with self._repository.locked(cycle_id):
+            self._require_worker_stage(cycle_id, worker_id)
+            self._require_worker_output_absent(cycle_id, worker_id)
+            value = self._controller_method(
+                "admit_worker_result_for_delivery"
+            )(cycle_id, worker_id)
+            if not isinstance(value, Mapping):
+                raise MarketCyclePortError(
+                    "MARKET_CYCLE_CONTROLLER_RESULT_ADMISSION_INVALID"
+                )
+            return dict(value)
 
     def controller_complete_worker(
         self,
@@ -334,14 +333,10 @@ class CycleService:
         self,
         cycle_id: str,
         task_path: str | Path,
-        *,
-        next_slot_at: str | None = None,
     ) -> Mapping[str, Any]:
         """Deprecated name; delegates to the single generic Worker owner."""
 
-        return self.controller_prepare_worker(
-            cycle_id, "decision-v1", task_path, next_slot_at=next_slot_at
-        )
+        return self.controller_prepare_worker(cycle_id, "decision-v1", task_path)
 
     def controller_mark_spawn_requested(
         self, cycle_id: str, dispatch_id: str
@@ -579,6 +574,143 @@ class CycleService:
                 )
                 return str(result.pending_reason)
 
+    def deliver_goal_decision(
+        self,
+        cycle_id: str,
+        decision_bytes: bytes,
+        *,
+        media_type: str = "text/markdown",
+    ) -> str:
+        """Seal the current Goal's verbatim decision without a Worker permit."""
+
+        with self._repository.locked(cycle_id):
+            state = self._current_state(cycle_id)
+            if state.terminal or state.stage != "INPUT_SEALED":
+                terminal = "TERMINAL" if state.terminal else "NONTERMINAL"
+                raise MarketCyclePortError(
+                    "MARKET_CYCLE_GOAL_DECISION_STAGE_INVALID:"
+                    f"{state.stage}:{terminal}"
+                )
+            persist = getattr(self._agent, "persist_goal_decision", None)
+            if not callable(persist):
+                raise MarketCyclePortError(
+                    "MARKET_CYCLE_GOAL_DECISION_TRANSPORT_UNAVAILABLE"
+                )
+            return persist(
+                cycle_id,
+                decision_bytes,
+                media_type=media_type,
+            )
+
+    def deliver_worker_result(
+        self,
+        cycle_id: str,
+        worker_id: str,
+        *,
+        media_type: str = "text/markdown",
+        expected_body_bytes: bytes | None = None,
+    ) -> Mapping[str, Any]:
+        """Admit one V3.3.2 result, then persist exactly its validated body."""
+
+        if worker_id not in {"decision-v1", "review-v1"}:
+            raise MarketCyclePortError(
+                "MARKET_CYCLE_WORKER_RESULT_DELIVERY_NOT_APPLICABLE"
+            )
+        if expected_body_bytes is not None and not isinstance(
+            expected_body_bytes, bytes
+        ):
+            raise MarketCyclePortError(
+                "MARKET_CYCLE_WORKER_RESULT_EXPECTED_BODY_INVALID"
+            )
+        with self._repository.locked(cycle_id):
+            state = self._current_state(cycle_id)
+            expected_stage = (
+                "INPUT_SEALED"
+                if worker_id == "decision-v1"
+                else "OUTCOME_SEALED"
+            )
+            if state.terminal or state.stage != expected_stage:
+                terminal = "TERMINAL" if state.terminal else "NONTERMINAL"
+                raise MarketCyclePortError(
+                    "MARKET_CYCLE_WORKER_RESULT_DELIVERY_STAGE_INVALID:"
+                    f"{worker_id}:{state.stage}:{terminal}"
+                )
+            self._require_worker_output_absent(cycle_id, worker_id)
+            admitted = self._controller_method(
+                "admit_worker_result_for_delivery"
+            )(cycle_id, worker_id)
+            if not isinstance(admitted, Mapping):
+                raise MarketCyclePortError(
+                    "MARKET_CYCLE_CONTROLLER_RESULT_ADMISSION_INVALID"
+                )
+            body = admitted.get("body_markdown")
+            if not isinstance(body, str) or not body.strip():
+                raise MarketCyclePortError(
+                    "MARKET_CYCLE_CONTROLLER_RESULT_ADMISSION_INVALID"
+                )
+            try:
+                body_bytes = body.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise MarketCyclePortError(
+                    "MARKET_CYCLE_CONTROLLER_RESULT_ADMISSION_INVALID"
+                ) from exc
+            if (
+                expected_body_bytes is not None
+                and expected_body_bytes != body_bytes
+            ):
+                raise MarketCyclePortError(
+                    "MARKET_CYCLE_WORKER_RESULT_BODY_MISMATCH"
+                )
+            deadline_at = admitted.get("hard_stop_at")
+            if type(deadline_at) is not str or not deadline_at:
+                raise MarketCyclePortError(
+                    "MARKET_CYCLE_CONTROLLER_RESULT_ADMISSION_INVALID"
+                )
+            if worker_id == "decision-v1":
+                persist = getattr(self._agent, "persist_decision", None)
+                deadline_error = AgentDecisionDeadlineExpired
+            else:
+                persist = getattr(self._agent, "persist_review", None)
+                deadline_error = AgentReviewDeadlineExpired
+            if not callable(persist):
+                raise MarketCyclePortError(
+                    "MARKET_CYCLE_AGENT_RESULT_TRANSPORT_UNAVAILABLE"
+                )
+            try:
+                delivery_status = persist(
+                    cycle_id,
+                    body_bytes,
+                    media_type=media_type,
+                    deadline_at=deadline_at,
+                )
+            except deadline_error:
+                if worker_id == "decision-v1":
+                    expired = self._expire_agent_decision_locked(
+                        state, CONTROLLER_DECISION_DEADLINE_EXPIRED
+                    )
+                else:
+                    expired = self._expire_agent_review_locked(state)
+                return {
+                    "cycle_id": cycle_id,
+                    "worker_id": worker_id,
+                    "delivery_status": str(expired.pending_reason),
+                    "result_admission": {
+                        key: value
+                        for key, value in admitted.items()
+                        if key != "body_markdown"
+                    },
+                }
+            return {
+                "cycle_id": cycle_id,
+                "worker_id": worker_id,
+                "delivery_status": str(delivery_status),
+                "result_admission": {
+                    key: value
+                    for key, value in admitted.items()
+                    if key != "body_markdown"
+                },
+            }
+
     def deliver_agent_review(
         self,
         cycle_id: str,
@@ -613,6 +745,34 @@ class CycleService:
             except AgentReviewDeadlineExpired:
                 result = self._expire_agent_review_locked(state)
                 return str(result.pending_reason)
+
+    def deliver_goal_review(
+        self,
+        cycle_id: str,
+        review_bytes: bytes,
+        *,
+        media_type: str = "text/markdown",
+    ) -> str:
+        """Seal the current Goal's verbatim review without a Worker permit."""
+
+        with self._repository.locked(cycle_id):
+            state = self._current_state(cycle_id)
+            if state.terminal or state.stage != "OUTCOME_SEALED":
+                terminal = "TERMINAL" if state.terminal else "NONTERMINAL"
+                raise MarketCyclePortError(
+                    "MARKET_CYCLE_GOAL_REVIEW_STAGE_INVALID:"
+                    f"{state.stage}:{terminal}"
+                )
+            persist = getattr(self._agent, "persist_goal_review", None)
+            if not callable(persist):
+                raise MarketCyclePortError(
+                    "MARKET_CYCLE_GOAL_REVIEW_TRANSPORT_UNAVAILABLE"
+                )
+            return persist(
+                cycle_id,
+                review_bytes,
+                media_type=media_type,
+            )
 
     def _load(self, state: RunState, cls: type[ArtifactT]) -> tuple[ArtifactT, ArtifactRef]:
         ref = _reference(state, cls.__name__)
@@ -689,7 +849,10 @@ class CycleService:
 
             if state.stage == "INPUT_SEALED":
                 snapshot, snapshot_ref = self._load(state, InputSnapshot)
-                if self._decision_delivery_present(cycle_id):
+                if (
+                    self._decision_delivery_present(cycle_id)
+                    and snapshot.theory_identity != V332_THEORY_IDENTITY
+                ):
                     self._require_worker_completed(cycle_id, "decision-v1")
                 try:
                     record = analyze_snapshot(
@@ -699,6 +862,7 @@ class CycleService:
                         clock=self._clock,
                         theory_fragments=self._theory_fragments,
                         verified_memory=self._verified_memory,
+                        decision_context=self._decision_context,
                     )
                 except AgentAnalysisPending as exc:
                     return AdvanceResult(
@@ -730,12 +894,10 @@ class CycleService:
                 advanced = self._advance(
                     state, artifacts=(plan,), next_stage="PLAN_SEALED"
                 )
-                self._schedule_outcome_due(plan)
                 return AdvanceResult(advanced, True)
 
             if state.stage == "PLAN_SEALED":
                 plan, _ = self._load(state, BehaviorPlan)
-                self._schedule_outcome_due(plan)
                 if _timestamp(self._clock()) < _timestamp(plan.outcome_due_at):
                     return AdvanceResult(
                         state,
@@ -746,13 +908,11 @@ class CycleService:
                 advanced = self._advance(
                     state, artifacts=(), next_stage="OUTCOME_DUE"
                 )
-                self._resolve_outcome_due(cycle_id)
                 return AdvanceResult(advanced, True)
 
             if state.stage == "OUTCOME_DUE":
                 request = self._repository.load_request(cycle_id)
                 plan, plan_ref = self._load(state, BehaviorPlan)
-                self._resolve_outcome_due(cycle_id)
                 try:
                     outcome = capture_outcome(
                         plan,
@@ -781,7 +941,10 @@ class CycleService:
                 record, record_ref = self._load(state, HypothesisRecord)
                 plan, plan_ref = self._load(state, BehaviorPlan)
                 outcome, outcome_ref = self._load(state, Outcome)
-                if self._review_delivery_present(cycle_id):
+                if (
+                    self._review_delivery_present(cycle_id)
+                    and plan.theory_identity != V332_THEORY_IDENTITY
+                ):
                     self._require_worker_completed(cycle_id, "review-v1")
                 try:
                     review = review_cycle(
@@ -797,6 +960,7 @@ class CycleService:
                         clock=self._clock,
                         theory_fragments=self._theory_fragments,
                         analysis_profile=snapshot.analysis_profile,
+                        decision_context=self._decision_context,
                         verified_memory=self._verified_memory,
                     )
                 except AgentReviewPending as exc:

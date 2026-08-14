@@ -8,16 +8,19 @@ projection over their references; it is not a sixth business artifact.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 import hashlib
 import re
 from types import MappingProxyType
 from typing import Any, Iterable, Mapping, Sequence
 
+from ..contracts.canonical import canonical_decimal
 from .theory import (
     CURRENT_THEORY_IDENTITY,
     TheoryIdentity,
-    require_current_theory_identity,
+    V332_THEORY_IDENTITY,
+    require_supported_theory_identity,
 )
 
 
@@ -36,12 +39,17 @@ BUSINESS_ARTIFACT_TYPES = (
 LAWFUL_REFERENCE_ACTIONS = (
     "LONG_REFERENCE",
     "SHORT_REFERENCE",
+    "WATCH_REFERENCE",
     "WAIT",
     "CONDITIONAL_TRIGGER",
     "PROBE_REFERENCE",
+    "OPEN_REFERENCE",
     "HOLD_REFERENCE",
+    "ADD_REFERENCE",
     "REDUCE_REFERENCE",
+    "HARVEST_REFERENCE",
     "CLOSE_REFERENCE",
+    "HEDGE_REFERENCE",
     "REVERSE_AS_TWO_EPISODES",
     "REENTER_AS_NEW_EPISODE",
     "OTHER_INFORMATION_ACTION",
@@ -157,6 +165,192 @@ _REVIEW_SYSTEM_FACT_FIELDS = frozenset(
         "outcome_raw_refs",
     }
 )
+_V332_ORDERED_PATH_SCHEMA_ID = (
+    "agent_trade_emotion_v332_ordered_outcome_path"
+)
+
+
+def _ordered_path_decimal(value: object, *, field_name: str) -> Decimal:
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise MarketCycleContractError(f"{field_name} must be a canonical decimal")
+    try:
+        parsed = Decimal(value)
+    except InvalidOperation as exc:
+        raise MarketCycleContractError(
+            f"{field_name} must be a canonical decimal"
+        ) from exc
+    if (
+        not parsed.is_finite()
+        or parsed <= 0
+        or canonical_decimal(parsed) != value
+    ):
+        raise MarketCycleContractError(f"{field_name} must be a canonical decimal")
+    return parsed
+
+
+def _validate_v332_ordered_path(
+    value: Mapping[str, Any],
+    *,
+    due_at: datetime,
+    observed_at: datetime,
+    raw_hashes: frozenset[str],
+    required: bool,
+) -> None:
+    if value.get("schema_id") != _V332_ORDERED_PATH_SCHEMA_ID:
+        if required:
+            raise MarketCycleContractError(
+                "V3.3.2 Outcome requires the ordered path contract"
+            )
+        return
+    expected_fields = frozenset(
+        {
+            "schema_id",
+            "schema_version",
+            "status",
+            "path_start_at",
+            "path_end_at",
+            "interval",
+            "intrabar_order",
+            "points",
+            "coverage",
+            "missing_reason",
+            "source_health",
+        }
+    )
+    if frozenset(value) != expected_fields:
+        raise MarketCycleContractError("ordered Outcome path fields mismatch")
+    if (
+        value.get("schema_version") != "1.0.0"
+        or value.get("status") not in {"ORDERED", "PARTIAL", "CENSORED"}
+        or value.get("interval") != "15m"
+        or value.get("intrabar_order") != "UNRESOLVED_WITHIN_BAR"
+    ):
+        raise MarketCycleContractError("ordered Outcome path contract is invalid")
+    start = _parse_timestamp(
+        value.get("path_start_at"), field_name="path_observations.path_start_at"
+    )
+    end = _parse_timestamp(
+        value.get("path_end_at"), field_name="path_observations.path_end_at"
+    )
+    if start >= end or end != due_at:
+        raise MarketCycleContractError("ordered Outcome path window is invalid")
+    points = value.get("points")
+    coverage = value.get("coverage")
+    if not isinstance(points, Sequence) or isinstance(points, (str, bytes)):
+        raise MarketCycleContractError("ordered Outcome path points are invalid")
+    if not isinstance(coverage, Mapping) or frozenset(coverage) != frozenset(
+        {
+            "expected_point_count",
+            "observed_point_count",
+            "gap_count",
+            "covers_all_closed_intervals",
+        }
+    ):
+        raise MarketCycleContractError("ordered Outcome path coverage is invalid")
+    interval = timedelta(minutes=15)
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    start_utc = start.astimezone(UTC)
+    end_utc = end.astimezone(UTC)
+    start_since_epoch = start_utc - epoch
+    first_open = epoch + (
+        (start_since_epoch + interval - timedelta(microseconds=1)) // interval
+    ) * interval
+    expected_opened: tuple[datetime, ...] = tuple(
+        first_open + index * interval
+        for index in range(max(0, (end_utc - first_open) // interval))
+    )
+    expected_opened_set = frozenset(expected_opened)
+    observed_opened: list[datetime] = []
+    previous: datetime | None = None
+    for index, point in enumerate(points):
+        if not isinstance(point, Mapping) or frozenset(point) != frozenset(
+            {
+                "sequence_index",
+                "opened_at",
+                "closed_at",
+                "open",
+                "high",
+                "low",
+                "close",
+                "confirmed_closed",
+                "available_at",
+                "raw_sha256",
+            }
+        ):
+            raise MarketCycleContractError("ordered Outcome path point is invalid")
+        opened = _parse_timestamp(
+            point.get("opened_at"), field_name="path_observations.points.opened_at"
+        )
+        closed = _parse_timestamp(
+            point.get("closed_at"), field_name="path_observations.points.closed_at"
+        )
+        available = _parse_timestamp(
+            point.get("available_at"),
+            field_name="path_observations.points.available_at",
+        )
+        if (
+            point.get("sequence_index") != index
+            or point.get("confirmed_closed") is not True
+            or opened.utcoffset() != timedelta(0)
+            or closed.utcoffset() != timedelta(0)
+            or (opened - epoch) % interval != timedelta(0)
+            or closed - opened != interval
+            or opened not in expected_opened_set
+            or not start <= opened < closed <= end
+            or available < closed
+            or available > observed_at
+            or (previous is not None and opened <= previous)
+        ):
+            raise MarketCycleContractError("ordered Outcome path chronology is invalid")
+        open_price = _ordered_path_decimal(
+            point.get("open"), field_name="path_observations.points.open"
+        )
+        high = _ordered_path_decimal(
+            point.get("high"), field_name="path_observations.points.high"
+        )
+        low = _ordered_path_decimal(
+            point.get("low"), field_name="path_observations.points.low"
+        )
+        close_price = _ordered_path_decimal(
+            point.get("close"), field_name="path_observations.points.close"
+        )
+        if high < max(open_price, close_price) or low > min(open_price, close_price):
+            raise MarketCycleContractError("ordered Outcome path geometry is invalid")
+        raw_sha = _require_sha256(
+            point.get("raw_sha256"),
+            field_name="path_observations.points.raw_sha256",
+        )
+        if raw_sha not in raw_hashes:
+            raise MarketCycleContractError("ordered Outcome path raw digest is not sealed")
+        observed_opened.append(opened)
+        previous = opened
+    expected_count = len(expected_opened)
+    observed_count = len(points)
+    gap_count = expected_count - observed_count
+    covers = (
+        expected_count > 0
+        and tuple(observed_opened) == expected_opened
+    )
+    if (
+        coverage.get("expected_point_count") != expected_count
+        or coverage.get("observed_point_count") != observed_count
+        or coverage.get("gap_count") != gap_count
+        or coverage.get("covers_all_closed_intervals") is not covers
+    ):
+        raise MarketCycleContractError("ordered Outcome path coverage does not match points")
+    missing_reason = value.get("missing_reason")
+    if value.get("status") == "ORDERED":
+        if not covers or missing_reason is not None:
+            raise MarketCycleContractError("ORDERED Outcome path is incomplete")
+    else:
+        if not isinstance(missing_reason, str) or not missing_reason:
+            raise MarketCycleContractError("incomplete Outcome path requires a reason")
+        if value.get("status") == "CENSORED" and observed_count != 0:
+            raise MarketCycleContractError("CENSORED Outcome path cannot contain points")
+        if value.get("status") == "PARTIAL" and (
+            observed_count == 0 or covers
+        ):
+            raise MarketCycleContractError("PARTIAL Outcome path must be incomplete")
 
 
 def _parse_timestamp(value: object, *, field_name: str) -> datetime:
@@ -416,7 +610,7 @@ def _theory_from_dict(value: object) -> TheoryIdentity:
         raise MarketCycleContractError("theory_identity must be an object")
     try:
         identity = TheoryIdentity.from_dict(value)
-        return require_current_theory_identity(identity)
+        return require_supported_theory_identity(identity)
     except ValueError as exc:
         raise MarketCycleContractError(str(exc)) from exc
 
@@ -711,7 +905,7 @@ class CycleRequest:
             invalid = sorted(set(lawful_actions) - set(LAWFUL_REFERENCE_ACTIONS))
             raise MarketCycleContractError(f"unsupported lawful actions: {invalid!r}")
         object.__setattr__(self, "lawful_actions", lawful_actions)
-        require_current_theory_identity(self.theory_identity)
+        require_supported_theory_identity(self.theory_identity)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -922,7 +1116,7 @@ class InputSnapshot:
         object.__setattr__(self, "unknowns", unknowns)
         object.__setattr__(self, "raw_refs", raw_refs)
         object.__setattr__(self, "source_health", source_health)
-        require_current_theory_identity(self.theory_identity)
+        require_supported_theory_identity(self.theory_identity)
 
     @property
     def outcome_due_at(self) -> str:
@@ -1442,7 +1636,7 @@ class HypothesisRecord:
         object.__setattr__(self, "agent_position_text", position_text)
         object.__setattr__(self, "lawful_actions", lawful_actions)
         object.__setattr__(self, "unresolved_unknowns", unknowns)
-        require_current_theory_identity(self.theory_identity)
+        require_supported_theory_identity(self.theory_identity)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -1634,7 +1828,7 @@ class BehaviorPlan:
         object.__setattr__(self, "hypothesis_index", hypothesis_index)
         object.__setattr__(self, "agent_action_text", action_text)
         object.__setattr__(self, "agent_position_text", position_text)
-        require_current_theory_identity(self.theory_identity)
+        require_supported_theory_identity(self.theory_identity)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -1801,10 +1995,17 @@ class Outcome:
             if endpoint is not None:
                 raise MarketCycleContractError("TYPED_MISSING outcome cannot contain endpoint")
             _require_nonempty_string(self.typed_missing, field_name="typed_missing")
+        _validate_v332_ordered_path(
+            path_observations,
+            due_at=due_at,
+            observed_at=observed_at,
+            raw_hashes=raw_hashes,
+            required=self.theory_identity == V332_THEORY_IDENTITY,
+        )
         object.__setattr__(self, "endpoint_observation", endpoint)
         object.__setattr__(self, "path_observations", path_observations)
         object.__setattr__(self, "raw_refs", raw_refs)
-        require_current_theory_identity(self.theory_identity)
+        require_supported_theory_identity(self.theory_identity)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -2001,7 +2202,7 @@ class Review:
             raise MarketCycleContractError("Review cannot write back into frozen theory")
         object.__setattr__(self, "system_facts", facts)
         object.__setattr__(self, "agent_review_delivery_path", review_delivery_path)
-        require_current_theory_identity(self.theory_identity)
+        require_supported_theory_identity(self.theory_identity)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -2121,7 +2322,7 @@ class RunState:
                 raise MarketCycleContractError("failure RunState must be terminal with no next action")
             _require_nonempty_string(self.failure_reason, field_name="failure_reason")
         object.__setattr__(self, "artifact_refs", references)
-        require_current_theory_identity(self.theory_identity)
+        require_supported_theory_identity(self.theory_identity)
 
     def to_dict(self) -> dict[str, object]:
         return {

@@ -9,6 +9,7 @@ from typing import Any, Mapping, Protocol, Sequence, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ...domain.market_cycle.contracts import (
+        ArtifactRef,
         BehaviorPlan,
         CycleRequest,
         HypothesisRecord,
@@ -134,9 +135,10 @@ class AgentPacket:
     decision_deadline_at: str
     token_budget: int
     time_budget_seconds: int
+    paper_context: Mapping[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        value = {
             "cycle_id": self.cycle_id,
             "request_id": self.request_id,
             "theory_identity": dict(self.theory_identity),
@@ -152,6 +154,41 @@ class AgentPacket:
             "token_budget": self.token_budget,
             "time_budget_seconds": self.time_budget_seconds,
         }
+        if self.paper_context is not None:
+            value["paper_context"] = dict(self.paper_context)
+        return value
+
+
+class DecisionContextPort(Protocol):
+    """Build a read-only, decision-time context from existing fact owners."""
+
+    def context(
+        self, snapshot: InputSnapshot, snapshot_ref: ArtifactRef
+    ) -> Mapping[str, Any] | None: ...
+
+    def verifies_context(
+        self,
+        snapshot: InputSnapshot,
+        snapshot_ref: ArtifactRef,
+        context: Mapping[str, Any],
+    ) -> bool: ...
+
+    def review_context(
+        self,
+        snapshot: InputSnapshot,
+        snapshot_ref: ArtifactRef,
+        *,
+        review_cutoff_at: str,
+    ) -> Mapping[str, Any] | None: ...
+
+    def verifies_review_context(
+        self,
+        snapshot: InputSnapshot,
+        snapshot_ref: ArtifactRef,
+        context: Mapping[str, Any],
+        *,
+        review_cutoff_at: str,
+    ) -> bool: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,9 +210,10 @@ class AgentReviewPacket:
     deterministic_calculations: Mapping[str, Any]
     token_budget: int
     time_budget_seconds: int
+    paper_review_context: Mapping[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        value = {
             "cycle_id": self.cycle_id,
             "theory_identity": dict(self.theory_identity),
             "theory_fragments": dict(self.theory_fragments),
@@ -196,6 +234,9 @@ class AgentReviewPacket:
             "token_budget": self.token_budget,
             "time_budget_seconds": self.time_budget_seconds,
         }
+        if self.paper_review_context is not None:
+            value["paper_review_context"] = dict(self.paper_review_context)
+        return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,6 +247,7 @@ class OutcomeRequest:
     price_field: str
     due_at: str
     tolerance_seconds: int
+    path_start_at: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,6 +261,8 @@ class OutcomeObservation:
     missing_reason: str | None
     raw_ref: Mapping[str, Any] | None
     source_health: tuple[Mapping[str, Any], ...]
+    path_observations: Mapping[str, Any] | None = None
+    additional_raw_refs: tuple[Mapping[str, Any], ...] = ()
 
 
 class MarketDataPort(Protocol):
@@ -248,6 +292,22 @@ class AgentPort(Protocol):
         deadline_at: str,
     ) -> str: ...
 
+    def persist_goal_decision(
+        self,
+        cycle_id: str,
+        decision_bytes: bytes,
+        *,
+        media_type: str,
+    ) -> str: ...
+
+    def persist_goal_review(
+        self,
+        cycle_id: str,
+        review_bytes: bytes,
+        *,
+        media_type: str,
+    ) -> str: ...
+
     def delivery_present(self, cycle_id: str) -> bool: ...
 
     def review_delivery_present(self, cycle_id: str) -> bool: ...
@@ -257,6 +317,8 @@ class ControllerDispatchPort(Protocol):
     """Durable Controller scheduling and Agent-dispatch state."""
 
     def status(self) -> Mapping[str, Any]: ...
+
+    def trusted_now(self) -> str: ...
 
     def schedule_event(
         self,
@@ -271,6 +333,10 @@ class ControllerDispatchPort(Protocol):
     ) -> Mapping[str, Any]: ...
 
     def resolve_event(self, event_id: str) -> Mapping[str, Any]: ...
+
+    def materialize_worker_task(
+        self, cycle_id: str, worker_id: str
+    ) -> Path: ...
 
     def prepare_worker(
         self,
@@ -291,6 +357,10 @@ class ControllerDispatchPort(Protocol):
         worker_id: str,
         dispatch_id: str,
         execution_ref: str,
+    ) -> Mapping[str, Any]: ...
+
+    def admit_worker_result_for_delivery(
+        self, cycle_id: str, worker_id: str
     ) -> Mapping[str, Any]: ...
 
     def complete_worker(
@@ -369,6 +439,7 @@ __all__ = [
     "AgentReviewPending",
     "ClockPort",
     "ControllerDispatchPort",
+    "DecisionContextPort",
     "CycleRepository",
     "MarketCaptureRequest",
     "MarketCyclePortError",

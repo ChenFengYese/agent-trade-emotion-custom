@@ -310,7 +310,10 @@ def _parse_instrument(
 
 
 def _parse_closed_candles(
-    response: CapturedPublicResponse, *, cutoff_ms: int
+    response: CapturedPublicResponse,
+    *,
+    cutoff_ms: int,
+    include_volume: bool = False,
 ) -> dict[str, Any]:
     rows = _okx_rows(response.body, code="OKX_CLOSED_CANDLES_RESPONSE_INVALID")
     if not MIN_BASELINE_CANDLES <= len(rows) <= BASELINE_CANDLE_LIMIT:
@@ -339,13 +342,13 @@ def _parse_closed_candles(
         close = _decimal(
             row[4], code="OKX_CLOSED_CANDLE_DECIMAL_INVALID", positive=True
         )
-        _decimal(
+        volume_contracts = _decimal(
             row[5], code="OKX_CLOSED_CANDLE_DECIMAL_INVALID", nonnegative=True
         )
-        _decimal(
+        volume_base = _decimal(
             row[6], code="OKX_CLOSED_CANDLE_DECIMAL_INVALID", nonnegative=True
         )
-        _decimal(
+        volume_quote = _decimal(
             row[7], code="OKX_CLOSED_CANDLE_DECIMAL_INVALID", nonnegative=True
         )
         if (
@@ -356,8 +359,7 @@ def _parse_closed_candles(
             or Decimal(low) > min(Decimal(opened), Decimal(close))
         ):
             raise OkxSnapshotError("OKX_CLOSED_CANDLE_GEOMETRY_INVALID")
-        parsed.append(
-            {
+        item = {
                 "opened_at": _milliseconds_text(opened_ms),
                 "closed_at": _milliseconds_text(
                     opened_ms + BAR_INTERVAL_MILLISECONDS
@@ -368,8 +370,16 @@ def _parse_closed_candles(
                 "close": close,
                 "confirmed_closed": True,
                 "_opened_ms": opened_ms,
-            }
-        )
+        }
+        if include_volume:
+            item.update(
+                {
+                    "volume_contracts": volume_contracts,
+                    "volume_base": volume_base,
+                    "volume_quote": volume_quote,
+                }
+            )
+        parsed.append(item)
     parsed.sort(key=lambda item: item["_opened_ms"])
     opened_values = [int(item["_opened_ms"]) for item in parsed]
     latest_boundary = (
@@ -397,6 +407,24 @@ def _parse_closed_candles(
     }
 
 
+def parse_okx_closed_candles_response(
+    response: CapturedPublicResponse,
+    *,
+    cutoff_at: str,
+    include_volume: bool = False,
+) -> dict[str, Any]:
+    """Parse one sealed OKX 15m history response at a frozen PIT cutoff."""
+
+    cutoff_ms = _epoch_milliseconds(
+        _moment(cutoff_at, code="OKX_CLOSED_CANDLE_TIME_INVALID")
+    )
+    return _parse_closed_candles(
+        response,
+        cutoff_ms=cutoff_ms,
+        include_volume=include_volume,
+    )
+
+
 def _source_health(response: CapturedPublicResponse) -> dict[str, Any]:
     return {
         "component_id": response.component_id,
@@ -418,8 +446,13 @@ def _source_health(response: CapturedPublicResponse) -> dict[str, Any]:
 class OkxBaselineMarketData:
     """Implement ``MarketDataPort`` with exactly the four CORE_4 requests."""
 
-    def __init__(self, *, transport: OkxPublicTransport) -> None:
+    def __init__(
+        self, *, transport: OkxPublicTransport, include_candle_volume: bool = False
+    ) -> None:
+        if type(include_candle_volume) is not bool:
+            raise OkxSnapshotError("OKX_CANDLE_VOLUME_MODE_INVALID")
         self._transport = transport
+        self._include_candle_volume = include_candle_volume
 
     @staticmethod
     def _validate_request(request: MarketCaptureRequest) -> str | None:
@@ -517,7 +550,11 @@ class OkxBaselineMarketData:
             },
         )
         responses.append(candles_response)
-        candles = _parse_closed_candles(candles_response, cutoff_ms=cutoff_ms)
+        candles = _parse_closed_candles(
+            candles_response,
+            cutoff_ms=cutoff_ms,
+            include_volume=self._include_candle_volume,
+        )
 
         requested = _moment(
             request.requested_at, code="MARKET_CAPTURE_REQUEST_TIME_INVALID"
@@ -627,6 +664,7 @@ __all__ = [
     "MAX_CLOSED_BAR_AGE_MILLISECONDS",
     "MAX_REALTIME_STALENESS_MILLISECONDS",
     "MIN_BASELINE_CANDLES",
+    "parse_okx_closed_candles_response",
     "OKX_SWAP_CONTRACT_TYPE",
     "OKX_VENUE_ID",
     "OkxBaselineMarketData",
