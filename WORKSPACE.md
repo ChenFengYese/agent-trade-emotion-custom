@@ -23,6 +23,7 @@
 | 并发协作 | `coordination/README.md`、每个 Agent 的独占工作文件 | 仅保存实时范围、路径所有权和待合并结果，不作项目权威 |
 | 当前理论 | `theory/CURRENT.md` | 市场知识、假说、交易/仓位/注意力语义的短入口 |
 | 自主交易工作法 | `.agents/skills/v332-autonomous-trader/SKILL.md` | 新 Trading Agent 的状态驱动主流程；数据、历史和 paper 能力通过 references 按需读取，不是强制清单 |
+| 金融交易知识 skill | `.agents/skills/route-financial-trading/SKILL.md` | 按问题路由到市场分析、执行规划、仓位、研究可信度或安全 skill；默认公开研究，不授予账户、订单或资金权限 |
 | 当前方案 | `design/CURRENT_BLUEPRINT.md` | 顶层 Goal、数据、纸面账户/订单、Outcome/Review、评价、测试和迁移 |
 | COLD 运行入口 | `trade_system/theory_paper_v2/presentation/market_cycle.py` | `market-cycle` 的 create/next/status/deliver、单项评价与权威 close；公开数据、reference-only |
 | V3.3.2 交易 Goal paper 入口 | `trade_system/theory_paper_v2/presentation/paper_agent.py` | 绑定当前 Goal、开户、准备/提交 intent、机械处理 admitted cycle；除 setup 的 Goal 身份外只接 cycle，不接方向、数量、价格、账户、截止或批准参数；无外部订单 |
