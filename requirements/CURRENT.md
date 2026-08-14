@@ -1,49 +1,53 @@
-# 当前需求：V3.3.2 自主交易行为验证
+# 当前需求：状态驱动的自主 Trading Agent
 
-更新日期：2026-08-14
+更新日期：2026-08-15
 
-状态：部分完成 / 首轮综合实验已冻结，下一阶段是短期自主交易行为资格，不是再次直接运行 24 小时
+状态：部分完成 / 交易认知已证明可自然运行，持续 paper exposure 与动态仓位闭环仍待前瞻验证
 
 ## 结论
 
-当前目标是让一个持续存在的顶层 Trading Goal 使用真实、合法、严格前瞻的公开市场数据，依照 V3.3.2 完成市场认知、竞争假说、交易与仓位决策、复查、Outcome、复盘和学习。V3.3.2 是思考与实验框架，不是交易技巧白名单；系统只提供数据、PIT 隔离、本地 paper 执行、事实记录与安全边界，不替 Agent 选择方向、动作、仓位或检查时机。
+当前唯一主线是一个持续存在的顶层 Trading Agent：它按市场、假说、订单和仓位状态自主选择看什么、何时再看、是否交易、如何取得 exposure、如何管理与退出，并在新事实后复盘和改善。V3.3.2 是思考与实验框架，不是策略白名单、固定节奏或系统决策器。
 
-用户授权 `HYPE-USDT-SWAP` 的公开数据采集和隔离本地 paper；不授权 testnet、live、私有账户、凭据、外部订单或资金操作。
+现有代码降级为可选工具：需要严格前瞻证据时保存 PIT 输入和 Agent 原文；需要实际本地 paper exposure 时提供订单、成交、成本和账本事实。它不得决定市场观点、假说存续、交易动作、仓位或复查节奏，也不得要求 Agent 为适配 runtime 而工作。
 
-## 当前验收
+用户授权 `HYPE-USDT-SWAP` 的公开数据和隔离本地 paper；不授权 testnet、live、私有账户、凭据、外部订单或资金操作。
 
-1. Agent 独占市场状态、假说、LONG/SHORT/WAIT、入场方式、仓位、风险、退出和复查时机的最终判断；监督端不得批准或代做交易。
-2. Decision 只使用当时可得事实，Outcome 在到期后采集；不得倒灌未来数据、改写 Decision 或用事后 K 线补成交。
-3. 机械 paper observer 只处理前向公开报价、可见量、订单、保护单、成本和仓位，不分析市场或触发交易判断。
-4. 普通亏损、错过、零成交、WAIT、注意力错过和策略惯性都是实验结果，不是整场污染；身份/PIT 错误、Decision 篡改、账本损坏、未授权外部副作用或实现身份漂移才是真实性硬失败。
-5. 每轮必须从当前市场重新比较合法动作及机会成本；系统不得把历史的 `PROBE`、固定数量/风险、被动限价或“不追价”变成默认策略。
-6. Review 分开评价预测、执行、仓位管理、注意力和费用后 paper 结果；方向后来正确不等于订单可成交或策略有收益。
-7. 先做 fresh Trading Behavior Qualification；只有自然出现并可评价 `认知 → 动作 → execution → exposure → 管理 → Review` 后，才冻结规则并启动新的 86,400 秒 confirmatory run。
+## 核心工作方式
+
+1. **按状态工作，不按频率工作。** `FLAT/WATCHING`、条件接近、未决订单、持仓、失效/退出和 Review 是不同状态。Agent 根据状态选择检查事件或大致时机；机械轮询不得等同于重新分析市场。
+2. **假说没有系统到期。** 路径预测、样本窗口和订单可以有 horizon/expiry；到时未发生只是新证据。假说是否保留、削弱、暂停、替换、合并、退休或重新启用，只由 Agent 根据事实决定。
+3. **历史完整保留但不强制注入。** Agent 原始分析、Decision、Hypothesis、Outcome、Review 和 paper 事实保持原文可读；默认只给当前位置/订单所需事实与可检索引用。Agent 可按需读取任意旧报告，不把旧措辞、数量、风险或 entry 模板自动塞入每轮判断。
+4. **数据与方法按需选择。** 价格结构、微观流动性、订单流、衍生品、波动率、跨资产、宏观事件、新闻、链上、基本面、统计和历史材料都是可选能力，不是每轮 checklist。Agent 先判断当前最有区分力的信息，再决定读取什么。
+5. **动作空间不设默认答案。** Agent 自主比较 no trade、被动、可成交/主动、确认型 exposure，以及 `HOLD/ADD/REDUCE/EXIT/REENTER`；不得默认 WAIT，也不得为提高成交率强行交易。
+6. **交易结果与真实性错误分开。** 亏损、0-fill、错过、attention miss、判断错误和单次 cycle 失败是研究结果。只有未来泄漏、PIT/因果顺序无法证明、Agent 原文被改写、paper 账本损坏或未授权外部副作用才影响证据有效性。
+7. **学习不是系统规则。** Review 可形成候选经验；其适用范围、反例、保留或放弃仍由 Agent 判断，不能自动升级成“不追价”、固定 PROBE、固定数量或其他永久策略。
+
+## 系统只保留的最小职责
+
+- 保存实际使用的公开数据及可用时间，供需要时核对 PIT；
+- 原样保存 Agent 的完整分析、假说、决定和 Review，不覆盖旧内容；
+- 在实际使用本地 paper 时记录订单、严格前向成交、成本和仓位；
+- 执行 public/local-paper-only 权限边界，不读取账户、不发送外部订单；
+- 缺失或无法证明的事实诚实记录为 `UNKNOWN/MEASUREMENT_INSUFFICIENT`。
 
 ## 当前事实
 
-| 状态 | 事项 |
-|---|---|
-| 已完成 | 顶层 Trading Goal 的 Decision/Review、公开 HYPE 数据、PIT Outcome、本地 paper 账本、受保护订单、成本、仓位和只读复盘主路径。 |
-| 已完成 | MARKET_ANALYSIS、HYPOTHESIS_GENERATION、TRADING_DECISION、POSITION_MANAGEMENT、ATTENTION_SCHEDULING 的独立 fresh 样本，以及一个真实受保护 POSITION 样本；这些只证明局部能力，不证明综合交易或盈利。 |
-| 已冻结 | 首轮综合 run 运行约 11 小时 41 分钟后因过期 attention window 仍创建 D43 而停止。此前 40 个 decision cycle 完整；D40–D42 未终结，D43 仅有空白 REQUESTED 事实。旧 run 不恢复、不回填、不与新 run 拼接，也不能冒充完整 24 小时。 |
-| 未通过 | 11 个获准入场意图全部采用受保护 LIMIT bracket，全部 0-fill 后到期；综合实验没有自然进入持仓，因此尚未验证从自身判断入场后进行 ADD/REDUCE/EXIT 等完整管理闭环。 |
-| 已修正 | 新 identity 在 cycle 创建前用当前 Goal、正式 attention 和可信时间拒绝已过期窗口；attention 尝试按 cycle 启动时间归因；Review 回溯同 cycle 的历史 attention，而不是误取当前其他 cycle。 |
-| 已修正 | Agent 空仓且无活动或未决订单时不再接收全部旧 execution intent 正文和固定参数；存在仓位或订单时仍保留完整管理历史，最新已封存 Review、账本与旧工件保持可读。 |
-
-## 当前执行能力边界
-
-- 可用：WAIT/WATCH/CONDITIONAL 记录、双向受保护 LIMIT（包括在价格上可成交的 bounded marketable limit）、standalone MARKET、HOLD、CANCEL、REDUCE/LIMIT_REDUCE/CLOSE、保护 stop 和 targets。
-- 当前不应假装可用：原生受保护 STOP_ENTRY、同一 intent 多段入场、原子 cancel-replace、方向对称的受保护 ADD/REENTER、独立 hedge leg。
-- 缓解原则：先由 Agent 表达理想交易动作，再映射到现有合法工具；无法合理表达时记为 `UNSUPPORTED_ACTION_SPACE`，不得悄悄改成 WAIT，也不得立即扩建交易系统。
+- 首轮综合 run 的 11 个受保护 LIMIT 入场全部 0-fill，证明旧路径存在模板惯性和 exposure 获取失败；旧 run 保持冻结，不恢复、不拼接。
+- 新 Trading Agent 的无 run 实时演示已自然完成 `竞争假说 → CONDITIONAL → TACTICAL SHORT → REDUCE → HOLD → CLOSE → Review`，没有复用固定 PROBE/被动回撤模板。这证明交易认知和动态管理推理可以脱离重系统运行，但没有实际 paper fill、成本或仓位，因此只是前瞻推演证据。
+- 当前最重要的未验证项不是更多 runtime，而是 Agent 在真实、不可回写、带成本的本地 paper 中能否持续完成 `认知 → 动作 → exposure → 管理 → 退出 → 复盘`。
 
 ## 当前不做
 
-- 不再为普通 cycle/heartbeat/attention miss 新建终态、协议、调度器、selector、证据层或通用 runtime。
-- 不把成交率、交易次数或使用更多订单类型作为资格 KPI，不为通过测试而强制开仓。
-- 不加载旧 run 的全部 Decision/Review/intent 正文给 fresh Agent；只提供抽象失败模式和不可变证据引用。
-- 不访问私有账户、key、testnet/live，不发送外部订单或操作资金。
+- 不设置固定分析频率、固定 cycle 数、固定 24 小时完成门或假说自动 expiry；
+- 不强制读取完整理论、全部历史、全部市场维度或每份旧 Review；
+- 不新建 scheduler、selector、策略 DSL、多 Agent 审批委员会、通用交易所模拟器、事件总线或新的证据平台；
+- 不因暂时缺少某种订单类型而先扩建系统；只有真实交易意图无法用现有能力合理表达且持续扭曲实验时，才做一个最小修复；
+- 不用测试数量、hash 数量或无错误运行时长代替交易闭环结果。
+
+## 当前验收
+
+Agent 在授权边界内无需逐笔请示，能够依据不同市场与仓位状态自主选择信息、竞争假说、动作、具体 exposure、复查与管理；完整历史可按需回读但不形成模板强制；真实 paper 结果不被回填或美化。样本不足时继续状态驱动研究或报告 `MEASUREMENT_INSUFFICIENT`，不为了验收强制成交。
 
 ## 下一步
 
-提交并合并当前最小改动后，从主工作树新建一个 fresh Trading Goal，进行有明确时间/样本停止线的 Trading Behavior Qualification。重点观察 Agent 是否依据市场状态自主比较即时、被动、确认和不交易，并在自然取得 exposure 后完成管理与复盘；得到 `VALID_POSITIVE / VALID_NEGATIVE / MEASUREMENT_INSUFFICIENT / INVALID` 之一即停止，不自动进入 24 小时实验。
+在新 Codex 任务中调用项目 skill `$v332-autonomous-trader`，启动一个长期存在、按状态推进的 public-data/local-paper Trading Goal。先让 Agent 自主运行；只有它自然选择使用 paper execution 时才调用现有纸面工具，只有现实阻塞被明确观察到时才考虑最小代码修改。

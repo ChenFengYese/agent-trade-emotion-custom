@@ -346,7 +346,7 @@ def _context(
     actual_quantity = "0" if not symbol_positions else symbol_positions[0]["quantity"]
     base = {
         "schema_id": "agent-trade-emotion.v332-paper-decision-context",
-        "schema_version": "1.3.0",
+        "schema_version": "1.4.0",
         "status": "OBSERVED",
         "cycle_id": snapshot.cycle_id,
         "snapshot_ref": snapshot_ref.to_dict(),
@@ -468,6 +468,7 @@ def _context(
             "decision_sha256": latest.decision_sha256,
             "execution_intent_sha256": latest.intent_sha256,
             "cycle_stage": "COMPLETE",
+            "retrieval_policy": "ON_DEMAND_AGENT_CHOICE",
             "artifact_refs": {
                 artifact_type: ArtifactRef(
                     artifact_type=artifact_type,
@@ -479,14 +480,14 @@ def _context(
                 for artifact_type, sha256 in artifact_hashes.items()
             },
             "agent_decision_body": {
-                "text": prior_hypothesis.agent_decision_text,
+                "included_in_context": False,
                 "size_bytes": prior_hypothesis.agent_decision_size_bytes,
                 "sha256": prior_hypothesis.agent_decision_sha256,
                 "artifact_ref": None,
                 "source_json_pointer": "/agent_decision_text",
             },
             "agent_review_body": {
-                "text": review_text,
+                "included_in_context": False,
                 "size_bytes": len(review_raw),
                 "sha256": hashlib.sha256(review_raw).hexdigest(),
                 "artifact_ref": None,

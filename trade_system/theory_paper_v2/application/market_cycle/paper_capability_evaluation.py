@@ -246,7 +246,7 @@ def _verify_request_and_context(
     if (
         context.get("schema_id")
         != "agent-trade-emotion.v332-paper-decision-context"
-        or context.get("schema_version") != "1.3.0"
+        or context.get("schema_version") != "1.4.0"
         or context.get("status") != "OBSERVED"
         or context.get("cycle_id") != evidence.snapshot.cycle_id
         or context.get("snapshot_ref") != evidence.snapshot_ref.to_dict()
@@ -699,6 +699,7 @@ def _context_continuity_binding(
             "decision_sha256",
             "execution_intent_sha256",
             "cycle_stage",
+            "retrieval_policy",
             "artifact_refs",
             "agent_decision_body",
             "agent_review_body",
@@ -719,6 +720,7 @@ def _context_continuity_binding(
         if (
             latest.get("execution_intent_sha256") != expected_intent_sha256
             or latest.get("cycle_stage") != "COMPLETE"
+            or latest.get("retrieval_policy") != "ON_DEMAND_AGENT_CHOICE"
         ):
             raise PaperCapabilityEvaluationError(
                 "completed prior decision does not bind its optional exact intent"
@@ -761,7 +763,7 @@ def _context_continuity_binding(
         for field, reference, pointer, expected_sha256 in body_specs:
             body = latest.get(field)
             if not isinstance(body, Mapping) or frozenset(body) != {
-                "text",
+                "included_in_context",
                 "size_bytes",
                 "sha256",
                 "artifact_ref",
@@ -770,8 +772,6 @@ def _context_continuity_binding(
                 raise PaperCapabilityEvaluationError(
                     "completed prior Agent text body is incomplete"
                 )
-            text = body.get("text")
-            raw = text.encode("utf-8") if isinstance(text, str) else b""
             try:
                 body_ref = ArtifactRef.from_dict(body.get("artifact_ref"))
             except (TypeError, ValueError) as exc:
@@ -779,9 +779,15 @@ def _context_continuity_binding(
                     "completed prior Agent text body ref is invalid"
                 ) from exc
             if (
-                not raw
-                or body.get("size_bytes") != len(raw)
-                or body.get("sha256") != hashlib.sha256(raw).hexdigest()
+                body.get("included_in_context") is not False
+                or not isinstance(body.get("size_bytes"), int)
+                or body.get("size_bytes") <= 0
+                or not isinstance(body.get("sha256"), str)
+                or len(body.get("sha256")) != 64
+                or any(
+                    character not in "0123456789abcdef"
+                    for character in body.get("sha256")
+                )
                 or body_ref != reference
                 or body.get("source_json_pointer") != pointer
                 or (

@@ -64,7 +64,7 @@ from .repository import FileCycleRepository, MarketCycleRepositoryError
 PAPER_DECISION_CONTEXT_SCHEMA_ID = (
     "agent-trade-emotion.v332-paper-decision-context"
 )
-PAPER_DECISION_CONTEXT_SCHEMA_VERSION = "1.3.0"
+PAPER_DECISION_CONTEXT_SCHEMA_VERSION = "1.4.0"
 PAPER_REVIEW_CONTEXT_SCHEMA_ID = (
     "agent-trade-emotion.v332-paper-review-context"
 )
@@ -328,16 +328,17 @@ class PaperDecisionContextProvider:
                     None if matching_intent is None else matching_intent.intent_sha256
                 ),
                 "cycle_stage": state.stage,
+                "retrieval_policy": "ON_DEMAND_AGENT_CHOICE",
                 "artifact_refs": refs,
                 "agent_decision_body": {
-                    "text": hypothesis.agent_decision_text,
+                    "included_in_context": False,
                     "size_bytes": hypothesis.agent_decision_size_bytes,
                     "sha256": hypothesis.agent_decision_sha256,
                     "artifact_ref": refs["HypothesisRecord"],
                     "source_json_pointer": "/agent_decision_text",
                 },
                 "agent_review_body": {
-                    "text": review.agent_review_text,
+                    "included_in_context": False,
                     "size_bytes": review.agent_review_size_bytes,
                     "sha256": review.agent_review_sha256,
                     "artifact_ref": refs["Review"],

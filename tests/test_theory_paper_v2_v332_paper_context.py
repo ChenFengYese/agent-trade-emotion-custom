@@ -1043,7 +1043,7 @@ class V332PaperDecisionContextTests(unittest.TestCase):
             censored["static_no_transition_evaluation"]["status"],
         )
 
-    def test_latest_complete_review_is_inlined_without_paper_intent(self) -> None:
+    def test_latest_complete_review_is_available_without_text_injection(self) -> None:
         self._open_paper_account()
         complete_artifacts, _ = _prior_artifacts(complete=True)
         provider = PaperDecisionContextProvider(
@@ -1070,10 +1070,9 @@ class V332PaperDecisionContextTests(unittest.TestCase):
         prior = context["latest_prior_decision"]
         self.assertEqual("prior-wait-cycle", prior["decision_cycle_id"])
         self.assertIsNone(prior["execution_intent_sha256"])
-        self.assertIn(
-            "D0_REVIEW_SENTINEL_EXACT_TEXT",
-            prior["agent_review_body"]["text"],
-        )
+        self.assertEqual("ON_DEMAND_AGENT_CHOICE", prior["retrieval_policy"])
+        self.assertNotIn("text", prior["agent_review_body"])
+        self.assertFalse(prior["agent_review_body"]["included_in_context"])
         self.assertEqual(
             complete_artifacts["Review"]["agent_review_sha256"],
             prior["agent_review_body"]["sha256"],
@@ -1086,7 +1085,7 @@ class V332PaperDecisionContextTests(unittest.TestCase):
             provider.verifies_context(self.snapshot, self.snapshot_ref, context)
         )
 
-    def test_newer_complete_review_is_not_hidden_by_older_intent(self) -> None:
+    def test_newer_complete_review_reference_is_not_hidden_by_older_intent(self) -> None:
         head = self._open_paper_account()
         older_artifacts, older_decision_sha256 = _prior_artifacts(
             complete=True,
@@ -1164,12 +1163,11 @@ class V332PaperDecisionContextTests(unittest.TestCase):
         prior = context["latest_prior_decision"]
         self.assertEqual("newer-complete-cycle", prior["decision_cycle_id"])
         self.assertIsNone(prior["execution_intent_sha256"])
-        self.assertIn(
-            "NEWER_REVIEW_MUST_WIN", prior["agent_review_body"]["text"]
+        self.assertEqual(
+            newer_artifacts["Review"]["agent_review_sha256"],
+            prior["agent_review_body"]["sha256"],
         )
-        self.assertNotIn(
-            "OLDER_REVIEW_MUST_NOT_WIN", prior["agent_review_body"]["text"]
-        )
+        self.assertNotIn("text", prior["agent_review_body"])
 
     def test_flat_account_does_not_replay_terminal_intent_text(self) -> None:
         pending_artifacts, prior_decision_sha256 = _prior_artifacts(complete=False)
@@ -1367,15 +1365,12 @@ class V332PaperDecisionContextTests(unittest.TestCase):
             {"HypothesisRecord", "BehaviorPlan", "Outcome", "Review"},
             set(prior["artifact_refs"]),
         )
-        self.assertEqual("1.3.0", complete["schema_version"])
-        self.assertEqual(
-            complete_artifacts["HypothesisRecord"]["agent_decision_text"],
-            prior["agent_decision_body"]["text"],
-        )
-        self.assertIn(
-            "D0_REVIEW_SENTINEL_EXACT_TEXT",
-            prior["agent_review_body"]["text"],
-        )
+        self.assertEqual("1.4.0", complete["schema_version"])
+        self.assertEqual("ON_DEMAND_AGENT_CHOICE", prior["retrieval_policy"])
+        self.assertNotIn("text", prior["agent_decision_body"])
+        self.assertNotIn("text", prior["agent_review_body"])
+        self.assertFalse(prior["agent_decision_body"]["included_in_context"])
+        self.assertFalse(prior["agent_review_body"]["included_in_context"])
         self.assertEqual(
             complete_artifacts["Review"]["agent_review_sha256"],
             prior["agent_review_body"]["sha256"],

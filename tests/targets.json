@@ -958,8 +958,8 @@
         "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_flat_account_does_not_replay_terminal_intent_text",
         "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_review_context_uses_outcome_fact_cutoff_and_decision_snapshot_mark",
         "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_episode_projection_counts_only_current_open_orders",
-        "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_latest_complete_review_is_inlined_without_paper_intent",
-        "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_newer_complete_review_is_not_hidden_by_older_intent"
+        "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_latest_complete_review_is_available_without_text_injection",
+        "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_newer_complete_review_reference_is_not_hidden_by_older_intent"
       ],
       "budget_seconds": 15,
       "use_when": "修改 Agent 决策包中的纸面账户、仓位、历史意图或前缀重放时运行。",

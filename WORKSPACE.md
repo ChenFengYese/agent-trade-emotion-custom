@@ -1,8 +1,8 @@
 # 工作区地图
 
-更新日期：2026-08-14
+更新日期：2026-08-15
 
-当前状态：V3.3.2 理论保持冻结；首轮综合前瞻 run 已作为 11 小时 41 分钟的有效但未完成样本冻结，11 个受保护 LIMIT 入场均 0-fill，尚未自然验证完整持仓管理闭环。当前只收敛最小真实性与归因修复，下一阶段是 fresh Trading Behavior Qualification，不直接重跑 24 小时。
+当前状态：V3.3.2 冻结正文保持原字节；主线已改为一个长期存在、按市场/订单/仓位状态自主工作的 Trading Agent。历史、数据和本地 paper 均为按需工具，不再用固定频率、固定 cycle 数或 24 小时 runtime 完成门组织交易判断。
 
 ## 60 秒启动
 
@@ -22,6 +22,7 @@
 | 当前需求 | `requirements/CURRENT.md` | 当前交付、范围、状态和最新变更 |
 | 并发协作 | `coordination/README.md`、每个 Agent 的独占工作文件 | 仅保存实时范围、路径所有权和待合并结果，不作项目权威 |
 | 当前理论 | `theory/CURRENT.md` | 市场知识、假说、交易/仓位/注意力语义的短入口 |
+| 自主交易工作法 | `.agents/skills/v332-autonomous-trader/SKILL.md` | 新 Trading Agent 的状态驱动主流程；数据、历史和 paper 能力通过 references 按需读取，不是强制清单 |
 | 当前方案 | `design/CURRENT_BLUEPRINT.md` | 顶层 Goal、数据、纸面账户/订单、Outcome/Review、评价、测试和迁移 |
 | COLD 运行入口 | `trade_system/theory_paper_v2/presentation/market_cycle.py` | `market-cycle` 的 create/next/status/deliver、单项评价与权威 close；公开数据、reference-only |
 | V3.3.2 交易 Goal paper 入口 | `trade_system/theory_paper_v2/presentation/paper_agent.py` | 绑定当前 Goal、开户、准备/提交 intent、机械处理 admitted cycle；除 setup 的 Goal 身份外只接 cycle，不接方向、数量、价格、账户、截止或批准参数；无外部订单 |
@@ -98,7 +99,7 @@
 
 ## Market-cycle 现有实现与 V3.3.2 系统边界
 
-共享 `market_cycle` 仍是唯一核心。V3.3.2 通过显式 theory/runtime identity 接入同一五工件、Repository 和 raw store，并使用 experiment policy、资产 data-slice、Goal checkpoint、paper ledger、funding coverage、被动 continuity 与只读投影。用户已授权 HYPE 公开数据和本地 paper；必要单项已有独立 fresh 证据，但首轮综合 run 暴露了 11 次同型限价全部 0-fill、历史模板回灌与 attention 归因问题。修正后的下一步是短期自主交易行为资格；只有闭环自然运行后才启动新的 24 小时确认实验。
+共享 `market_cycle` 保留为可选的 PIT/paper 取证与执行工具，不再是 Trading Agent 的认知中心。用户已授权 HYPE 公开数据和本地 paper；首轮综合 run 暴露了 11 次同型限价全部 0-fill、历史模板回灌与 attention 归因问题。新的主流程由 `$v332-autonomous-trader` 按状态推进；只有 Agent 自主选择需要严格 paper 事实时才调用现有 runtime，不用 runtime 决定假说、动作或注意力。
 
 目标主链保持五工件，但决策 owner 正在切换为 Agent：
 
