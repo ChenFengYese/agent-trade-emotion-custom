@@ -32,7 +32,7 @@
 
 ## 当前事实
 
-- 首轮综合 run 的 11 个受保护 LIMIT 入场全部 0-fill，证明旧路径存在模板惯性和 exposure 获取失败；旧 run 保持冻结，不恢复、不拼接。
+- 首轮综合 run 的 11 个受保护 LIMIT 入场全部 0-fill，证明旧路径存在模板惯性和 exposure 获取失败；旧 run 保持冻结，不恢复、不拼接。六个遗留 `OPEN` manifest 已在各自原身份上单向改为 `CLOSED` 并发布 closure marker；这只是历史只读冻结，不代表 run 完成或资格通过。
 - 新 Trading Agent 的无 run 实时演示已自然完成 `竞争假说 → CONDITIONAL → TACTICAL SHORT → REDUCE → HOLD → CLOSE → Review`，没有复用固定 PROBE/被动回撤模板。这证明交易认知和动态管理推理可以脱离重系统运行，但没有实际 paper fill、成本或仓位，因此只是前瞻推演证据。
 - 当前最重要的未验证项不是更多 runtime，而是 Agent 在真实、不可回写、带成本的本地 paper 中能否持续完成 `认知 → 动作 → exposure → 管理 → 退出 → 复盘`。
 
