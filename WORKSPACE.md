@@ -2,7 +2,7 @@
 
 更新日期：2026-08-14
 
-当前状态：V3.3.2 candidate.3 理论保持冻结；当前只开发和验证 V3.3.2。顶层交易 Goal 自主管理市场检查、休息、决策与本地 paper；仓库不实现唤醒或监督审批。五项语义 singleton 与真实受保护 POSITION 样本已完成；正在冻结最终 funding/continuity 实现并做受影响短资格，24 小时批次尚未启动。
+当前状态：V3.3.2 理论保持冻结；首轮综合前瞻 run 已作为 11 小时 41 分钟的有效但未完成样本冻结，11 个受保护 LIMIT 入场均 0-fill，尚未自然验证完整持仓管理闭环。当前只收敛最小真实性与归因修复，下一阶段是 fresh Trading Behavior Qualification，不直接重跑 24 小时。
 
 ## 60 秒启动
 
@@ -98,7 +98,7 @@
 
 ## Market-cycle 现有实现与 V3.3.2 系统边界
 
-共享 `market_cycle` 仍是唯一核心。V3.3.2 通过显式 theory/runtime identity 接入同一五工件、Repository 和 raw store，并使用 experiment policy、资产 data-slice、Goal checkpoint、paper ledger、分项评价、funding coverage、被动 continuity 与只读投影。用户已授权 HYPE 公开数据和本地 paper；必要单项已在独立 fresh run/account 完成，最终实现只需重跑受影响的系统/恢复短资格，24 小时综合批次尚未启动。
+共享 `market_cycle` 仍是唯一核心。V3.3.2 通过显式 theory/runtime identity 接入同一五工件、Repository 和 raw store，并使用 experiment policy、资产 data-slice、Goal checkpoint、paper ledger、funding coverage、被动 continuity 与只读投影。用户已授权 HYPE 公开数据和本地 paper；必要单项已有独立 fresh 证据，但首轮综合 run 暴露了 11 次同型限价全部 0-fill、历史模板回灌与 attention 归因问题。修正后的下一步是短期自主交易行为资格；只有闭环自然运行后才启动新的 24 小时确认实验。
 
 目标主链保持五工件，但决策 owner 正在切换为 Agent：
 

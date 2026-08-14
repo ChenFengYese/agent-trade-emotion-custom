@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tempfile
+import os
 from pathlib import Path
 import unittest
 from unittest import mock
@@ -12,6 +13,13 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import (
 from trade_system.theory_paper_v2.domain.market_cycle.contracts import (
     LAWFUL_REFERENCE_ACTIONS,
     CycleRequest,
+)
+from trade_system.theory_paper_v2.application.market_cycle.agent_session import (
+    AgentSessionService,
+)
+from trade_system.theory_paper_v2.domain.market_cycle.attention import (
+    AgentRegistry,
+    AttentionRequest,
 )
 from trade_system.theory_paper_v2.domain.market_cycle.experiment import (
     EXPERIMENT_MISSING_DATA_POLICY,
@@ -32,6 +40,9 @@ from trade_system.theory_paper_v2.infrastructure.market_cycle.runtime import (
     MarketCycleRuntimeError,
     build_market_cycle_runtime,
     initialize_v332_run,
+)
+from trade_system.theory_paper_v2.infrastructure.market_cycle.attention_repository import (
+    FileAttentionRepository,
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.capability_evaluation_store import (
     FileCapabilityEvaluationStore,
@@ -265,6 +276,140 @@ class V332RunInitializationTests(unittest.TestCase):
             self.assertEqual(payload["experiment_policy_sha256"], policy.policy_sha256)
             self.assertTrue((runtime_root / "controller" / "run.json").is_file())
 
+
+class V332GoalCycleAdmissionTests(unittest.TestCase):
+    _THREAD_ID = "019ffb95-4195-7292-8a44-9870151a97f5"
+    _GOAL_ID = f"codex-thread:{_THREAD_ID}"
+
+    def setUp(self) -> None:
+        host = mock.patch.dict(
+            os.environ, {"CODEX_THREAD_ID": self._THREAD_ID}, clear=False
+        )
+        host.start()
+        self.addCleanup(host.stop)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name) / "v332-goal-cycle"
+        self.policy = _policy(
+            self.root.name,
+            phase="CONTINUITY_24H",
+            duration_seconds=86_400,
+        )
+        initialize_v332_run(
+            self.root,
+            theory_package=_V332_PACKAGE,
+            experiment_policy=self.policy,
+        )
+        self.clock = _Clock("2026-08-13T08:00:01+00:00")
+        self.runtime = build_market_cycle_runtime(
+            runtime_root=self.root,
+            theory_package=_V332_PACKAGE,
+            expected_theory_identity=V332_THEORY_IDENTITY,
+            clock=self.clock,
+        )
+        self.attention_repository = FileAttentionRepository(
+            self.root / "attention"
+        )
+        self.registry = AgentRegistry(
+            logical_agent_id=str(self.policy.paper_account["logical_agent_id"]),
+            symbol=self.policy.instrument_id,
+            generation=int(self.policy.paper_account["agent_generation"]),
+            continuity_nonce="v332-goal-cycle-continuity",
+            physical_task_id=self._GOAL_ID,
+            status="ACTIVE",
+            registered_at="2026-08-13T08:00:00+00:00",
+        )
+        AgentSessionService(self.attention_repository).register(self.registry)
+
+    def _checkpoint(self) -> AttentionRequest:
+        request = AttentionRequest(
+            request_id="goal-cycle-attention-1",
+            logical_agent_id=self.registry.logical_agent_id,
+            agent_generation=self.registry.generation,
+            continuity_nonce=self.registry.continuity_nonce,
+            symbol=self.registry.symbol,
+            mode="WAKE_AFTER",
+            issued_at="2026-08-13T08:00:02+00:00",
+            continue_until=None,
+            earliest_wake_at="2026-08-13T08:00:05+00:00",
+            latest_useful_at="2026-08-13T08:00:10+00:00",
+            reason_summary="The Goal chose a bounded follow-up window.",
+            requested_focus="Re-evaluate the sealed HYPE hypothesis.",
+            hypothesis_or_episode_ref="goal-cycle-bootstrap.plan",
+            position_and_open_order_ref=str(
+                self.policy.paper_account["account_id"]
+            ),
+            data_cursor="goal-cycle-bootstrap.input",
+        )
+        self.clock.current = "2026-08-13T08:00:03+00:00"
+        self.runtime.submit_goal_attention_checkpoint(request)
+        return request
+
+    def test_goal_cycle_rechecks_trusted_latest_and_exact_retry_skips_clock(self) -> None:
+        bypass = CycleRequest(
+            request_id="goal-cycle-bypass.request",
+            cycle_id="goal-cycle-bypass",
+            requested_at="2026-08-13T08:00:01+00:00",
+            venue_id=self.policy.venue_id,
+            instrument_id=self.policy.instrument_id,
+            contract_identity=self.policy.market_contract_identity,
+            analysis_profile="COLD",
+            data_profile=self.policy.data_profile,
+            outcome_horizon_seconds=self.policy.decision_horizon_seconds,
+            outcome_tolerance_seconds=self.policy.outcome_tolerance_seconds,
+            lawful_actions=LAWFUL_REFERENCE_ACTIONS,
+            theory_identity=self.runtime.identity,
+        )
+        with self.assertRaisesRegex(
+            MarketCycleRuntimeError, "GOAL_WINDOW_CREATE_REQUIRED"
+        ):
+            self.runtime.service.create(bypass)
+        self.assertFalse((self.root / "cycles" / bypass.cycle_id).exists())
+
+        bootstrap = self.runtime.create_goal_cycle("goal-cycle-bootstrap")
+        self.assertEqual(bootstrap.stage, "REQUESTED")
+        self._checkpoint()
+
+        before = {
+            path.relative_to(self.root): None if path.is_dir() else path.read_bytes()
+            for path in self.root.rglob("*")
+        }
+        self.clock.current = "2026-08-13T08:00:10.000001+00:00"
+        with mock.patch.object(
+            self.runtime.controller_state,
+            "trusted_now",
+            wraps=self.runtime.controller_state.trusted_now,
+        ) as trusted_now:
+            with self.assertRaisesRegex(
+                MarketCycleRuntimeError, "ATTENTION_WINDOW_EXPIRED"
+            ):
+                self.runtime.create_goal_cycle("goal-cycle-late")
+        self.assertEqual(trusted_now.call_count, 1)
+        self.assertFalse((self.root / "cycles" / "goal-cycle-late").exists())
+        self.assertEqual(
+            {
+                path.relative_to(self.root): (
+                    None if path.is_dir() else path.read_bytes()
+                )
+                for path in self.root.rglob("*")
+            },
+            before,
+        )
+
+        self.clock.current = "2026-08-13T08:00:10+00:00"
+        created = self.runtime.create_goal_cycle("goal-cycle-followup")
+        persisted = self.runtime.repository.load_request("goal-cycle-followup")
+        self.assertEqual(created.stage, "REQUESTED")
+        self.assertEqual(persisted.requested_at, self.clock.current)
+        self.clock.current = "2026-08-13T08:01:00+00:00"
+        with mock.patch.object(
+            self.runtime.controller_state,
+            "trusted_now",
+            wraps=self.runtime.controller_state.trusted_now,
+        ) as trusted_now:
+            duplicate = self.runtime.create_goal_cycle("goal-cycle-followup")
+        self.assertEqual(duplicate, created)
+        trusted_now.assert_not_called()
 
 class V332RunClosureTests(unittest.TestCase):
     def _runtime(self, root: Path):

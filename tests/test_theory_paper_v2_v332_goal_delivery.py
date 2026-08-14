@@ -29,6 +29,7 @@ from trade_system.theory_paper_v2.infrastructure.market_cycle.runtime import (
     V332GoalRegistryGate,
 )
 from trade_system.theory_paper_v2.presentation.market_cycle import _parser
+from trade_system.theory_paper_v2.presentation import market_cycle as market_cycle_cli
 
 
 _THREAD_ID = "019ff5a3-529a-77d2-a3e4-595710406637"
@@ -63,6 +64,64 @@ class V332GoalIdentityTest(unittest.TestCase):
                 self.assertRaises(CodexGoalIdentityError),
             ):
                 current_codex_goal_identity()
+
+    def test_continuity_cli_routes_create_without_caller_time(self) -> None:
+        state = SimpleNamespace(to_dict=lambda: {"stage": "REQUESTED"})
+        runtime = SimpleNamespace(
+            experiment_policy=SimpleNamespace(
+                phase="CONTINUITY_24H",
+                decision_horizon_seconds=3600,
+                outcome_tolerance_seconds=300,
+            ),
+            run_manifest=SimpleNamespace(
+                market_contract_identity="OKX:HYPE-USDT-SWAP:linear"
+            ),
+            create_goal_cycle=mock.Mock(return_value=state),
+        )
+        with (
+            mock.patch.object(
+                market_cycle_cli,
+                "build_market_cycle_runtime",
+                return_value=runtime,
+            ),
+            mock.patch.object(market_cycle_cli, "_write"),
+        ):
+            self.assertEqual(market_cycle_cli.main(["create", "cycle-1"]), 0)
+        runtime.create_goal_cycle.assert_called_once_with("cycle-1")
+
+    def test_capability_cli_preserves_legacy_create_defaults(self) -> None:
+        state = SimpleNamespace(to_dict=lambda: {"stage": "REQUESTED"})
+        service = SimpleNamespace(create=mock.Mock(return_value=state))
+        runtime = SimpleNamespace(
+            identity=V332_THEORY_IDENTITY,
+            experiment_policy=SimpleNamespace(
+                phase="CAPABILITY_PILOT",
+                decision_horizon_seconds=1200,
+                outcome_tolerance_seconds=300,
+            ),
+            run_manifest=SimpleNamespace(
+                market_contract_identity="OKX:HYPE-USDT-SWAP:linear"
+            ),
+            service=service,
+        )
+        with (
+            mock.patch.object(
+                market_cycle_cli,
+                "build_market_cycle_runtime",
+                return_value=runtime,
+            ),
+            mock.patch.object(market_cycle_cli, "_write"),
+            mock.patch.object(
+                market_cycle_cli.SystemUTCMonotonicClock,
+                "__call__",
+                return_value="2026-08-13T08:00:01+00:00",
+            ),
+        ):
+            self.assertEqual(market_cycle_cli.main(["create", "cycle-1"]), 0)
+
+        request = service.create.call_args.args[0]
+        self.assertEqual(request.outcome_horizon_seconds, 3600)
+        self.assertEqual(request.outcome_tolerance_seconds, 60)
 
     def test_registry_gate_requires_the_exact_current_goal(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

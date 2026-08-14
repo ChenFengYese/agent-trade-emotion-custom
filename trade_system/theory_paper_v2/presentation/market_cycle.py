@@ -146,8 +146,8 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="frozen public-data profile for this cycle; performs no account access",
     )
-    create.add_argument("--horizon-seconds", type=int, default=3600)
-    create.add_argument("--tolerance-seconds", type=int, default=60)
+    create.add_argument("--horizon-seconds", type=int, default=None)
+    create.add_argument("--tolerance-seconds", type=int, default=None)
 
     next_step = commands.add_parser(
         "next",
@@ -406,28 +406,57 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
     if args.command == "create":
-        requested_at = SystemUTCMonotonicClock()()
-        instrument = args.instrument or HYPE_OKX_INSTRUMENT_ID
-        data_profile = args.data_profile or HYPE_OKX_DATA_PROFILE.market_data_profile
-        contract_identity = (
-            args.contract_identity or runtime.run_manifest.market_contract_identity
-        )
-        state = runtime.service.create(
-            CycleRequest(
-                request_id=f"{args.cycle_id}.request",
-                cycle_id=args.cycle_id,
-                requested_at=requested_at,
-                venue_id="OKX",
-                instrument_id=instrument,
-                contract_identity=contract_identity,
-                analysis_profile=args.analysis_profile,
-                data_profile=data_profile,
-                outcome_horizon_seconds=args.horizon_seconds,
-                outcome_tolerance_seconds=args.tolerance_seconds,
-                lawful_actions=LAWFUL_REFERENCE_ACTIONS,
-                theory_identity=runtime.identity,
+        policy = runtime.experiment_policy
+        if policy.phase == "CONTINUITY_24H":
+            if any(
+                value is not None
+                for value in (
+                    args.instrument,
+                    args.contract_identity,
+                    args.data_profile,
+                    args.horizon_seconds,
+                    args.tolerance_seconds,
+                )
+            ) or args.analysis_profile != "COLD":
+                raise ValueError(
+                    "CONTINUITY_CREATE_USES_FROZEN_POLICY_WITHOUT_OVERRIDES"
+                )
+            state = runtime.create_goal_cycle(args.cycle_id)
+        else:
+            instrument = args.instrument or HYPE_OKX_INSTRUMENT_ID
+            data_profile = (
+                args.data_profile or HYPE_OKX_DATA_PROFILE.market_data_profile
             )
-        )
+            contract_identity = (
+                args.contract_identity
+                or runtime.run_manifest.market_contract_identity
+            )
+            horizon_seconds = (
+                args.horizon_seconds
+                if args.horizon_seconds is not None
+                else 3600
+            )
+            tolerance_seconds = (
+                args.tolerance_seconds
+                if args.tolerance_seconds is not None
+                else 60
+            )
+            state = runtime.service.create(
+                CycleRequest(
+                    request_id=f"{args.cycle_id}.request",
+                    cycle_id=args.cycle_id,
+                    requested_at=SystemUTCMonotonicClock()(),
+                    venue_id="OKX",
+                    instrument_id=instrument,
+                    contract_identity=contract_identity,
+                    analysis_profile=args.analysis_profile,
+                    data_profile=data_profile,
+                    outcome_horizon_seconds=horizon_seconds,
+                    outcome_tolerance_seconds=tolerance_seconds,
+                    lawful_actions=LAWFUL_REFERENCE_ACTIONS,
+                    theory_identity=runtime.identity,
+                )
+            )
         _write(state.to_dict())
         return 0
     if args.command == "next":

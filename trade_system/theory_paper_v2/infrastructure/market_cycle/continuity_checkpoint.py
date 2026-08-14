@@ -478,42 +478,56 @@ class FileContinuityCheckpointStore:
     def _followup_decision(
         self, request: object, heads: Mapping[str, Any]
     ) -> Mapping[str, Any] | None:
-        """Return the first actual Agent decision in or after the check window.
+        """Return the first terminal Agent decision started for this window.
 
         A requested or input-only cycle is not evidence that the trading Agent
-        looked at the market.  The immutable HypothesisRecord delivery is.
+        looked at the market.  The immutable cycle request binds the attempt to
+        the AttentionRequest window; HypothesisRecord delivery proves that the
+        selected attempt later reached an Agent decision.
         """
 
         earliest = _moment(
             getattr(request, "earliest"),
             code="CONTINUITY_ATTENTION_SCHEDULE_INVALID",
         )
-        candidates: list[tuple[datetime, Mapping[str, Any]]] = []
+        candidates: list[tuple[datetime, datetime, Mapping[str, Any]]] = []
         for cycle in heads.get("cycles", ()):  # type: ignore[union-attr]
             if not isinstance(cycle, Mapping):
                 raise ContinuityCheckpointError("CONTINUITY_CYCLE_HEAD_INVALID")
             delivered_text = cycle.get("agent_decision_delivered_at")
             if delivered_text is None:
                 continue
+            requested = _moment(
+                cycle.get("requested_at"),
+                code="CONTINUITY_CYCLE_REQUEST_TIME_INVALID",
+            )
             delivered = _moment(
                 delivered_text,
                 code="CONTINUITY_CYCLE_AGENT_DELIVERY_TIME_INVALID",
             )
+            if delivered < requested:
+                raise ContinuityCheckpointError(
+                    "CONTINUITY_CYCLE_AGENT_DELIVERY_BEFORE_REQUEST"
+                )
             # The run policy already fixes venue and instrument.  Recheck the
             # exact instrument here so an unrelated cycle cannot satisfy the
             # Agent's checkpoint.  ``venue_id`` is retained in owner heads for
             # audit, while symbol identity is exact at the instrument level.
+            # A cycle already in progress before this request is not its
+            # follow-up, even if its Agent decision is delivered in the window.
             if (
                 cycle.get("instrument_id") != getattr(request, "symbol")
                 or cycle.get("venue_id") != self._policy.venue_id
-                or delivered < earliest
+                or requested < earliest
             ):
                 continue
-            candidates.append((delivered, cycle))
+            candidates.append((requested, delivered, cycle))
         if not candidates:
             return None
-        candidates.sort(key=lambda item: (item[0], str(item[1].get("cycle_id"))))
-        return candidates[0][1]
+        candidates.sort(
+            key=lambda item: (item[0], item[1], str(item[2].get("cycle_id")))
+        )
+        return candidates[0][2]
 
     @staticmethod
     def _compare_owner_heads(
@@ -958,12 +972,16 @@ class FileContinuityCheckpointStore:
                 followup.get("agent_decision_delivered_at"),
                 code="CONTINUITY_CYCLE_AGENT_DELIVERY_TIME_INVALID",
             )
-            if delivered > observed:
+            requested = _moment(
+                followup.get("requested_at"),
+                code="CONTINUITY_CYCLE_REQUEST_TIME_INVALID",
+            )
+            if requested > observed or delivered > observed:
                 raise ContinuityCheckpointError(
                     "CONTINUITY_ATTENTION_FOLLOWUP_DECISION_FROM_FUTURE"
                 )
             issue_code: str | None = None
-            if delivered <= latest:
+            if requested <= latest:
                 attempt_status = "ATTEMPTED_TERMINAL"
             else:
                 # This is an observed cadence fact, not a supervisor verdict.

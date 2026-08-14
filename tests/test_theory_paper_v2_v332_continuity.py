@@ -377,7 +377,11 @@ class ContinuityCheckpointTests(unittest.TestCase):
 
     @staticmethod
     def _add_agent_decision_cycle(
-        runtime: object, *, cycle_id: str, delivered_at: str
+        runtime: object,
+        *,
+        cycle_id: str,
+        delivered_at: str,
+        requested_at: str | None = None,
     ) -> None:
         repository = runtime.repository
         service = runtime.service
@@ -394,7 +398,7 @@ class ContinuityCheckpointTests(unittest.TestCase):
             ),
         )
         repository.requests[cycle_id] = SimpleNamespace(
-            requested_at=delivered_at,
+            requested_at=requested_at or delivered_at,
             venue_id="OKX",
             instrument_id="HYPE-USDT-SWAP",
         )
@@ -420,6 +424,51 @@ class ContinuityCheckpointTests(unittest.TestCase):
         self.assertEqual(record.latest_useful_at, request.latest_useful_at)
         with self.assertRaisesRegex(
             ContinuityCheckpointError, "CONTINUITY_ATTENTION_REQUEST_REUSED"
+        ):
+            store.record_agent_attention(request_id=request.request_id)
+
+    def test_agent_attention_attempt_uses_cycle_request_time_not_late_delivery(
+        self,
+    ) -> None:
+        store, runtime, clock, _attention, request = self._paper_store(
+            "late-delivery"
+        )
+        self._add_agent_decision_cycle(
+            runtime,
+            cycle_id="cycle-requested-on-time-delivered-late",
+            requested_at="2026-08-13T00:06:00+00:00",
+            delivered_at="2026-08-13T00:11:00+00:00",
+        )
+        clock.value = "2026-08-13T00:20:00+00:00"
+        record = store.record_agent_attention(request_id=request.request_id)
+        self.assertEqual(record.attempt_status, "ATTEMPTED_TERMINAL")
+        cycle_head = next(
+            cycle
+            for cycle in record.owner_heads["cycles"]
+            if cycle["cycle_id"] == "cycle-requested-on-time-delivered-late"
+        )
+        self.assertEqual(
+            cycle_head["requested_at"], "2026-08-13T00:06:00+00:00"
+        )
+        self.assertEqual(
+            cycle_head["agent_decision_delivered_at"],
+            "2026-08-13T00:11:00+00:00",
+        )
+
+    def test_agent_attention_ignores_cycle_started_before_exact_window(self) -> None:
+        store, runtime, clock, _attention, request = self._paper_store(
+            "pre-window"
+        )
+        self._add_agent_decision_cycle(
+            runtime,
+            cycle_id="cycle-requested-before-window",
+            requested_at="2026-08-13T00:04:00+00:00",
+            delivered_at="2026-08-13T00:06:00+00:00",
+        )
+        clock.value = "2026-08-13T00:06:00+00:00"
+        with self.assertRaisesRegex(
+            ContinuityCheckpointError,
+            "CONTINUITY_ATTENTION_FOLLOWUP_DECISION_NOT_OBSERVED",
         ):
             store.record_agent_attention(request_id=request.request_id)
 

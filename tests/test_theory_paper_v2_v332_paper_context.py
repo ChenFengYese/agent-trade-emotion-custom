@@ -789,6 +789,16 @@ class V332PaperDecisionContextTests(unittest.TestCase):
         )
         submitted = service.submit_intent(intent, received_at=_time(22))
 
+        behavior_plan_ref = ArtifactRef(
+            artifact_type="BehaviorPlan",
+            artifact_id=f"{self.cycle_id}.plan",
+            path="artifacts/BehaviorPlan.json",
+            size_bytes=1,
+            sha256="6" * 64,
+        )
+        behavior_plan_binding = (
+            f"{behavior_plan_ref.artifact_id}:{behavior_plan_ref.sha256}"
+        )
         attention = AttentionRequest(
             request_id="review-same-cycle-attention",
             logical_agent_id=self.policy["logical_agent_id"],
@@ -802,13 +812,26 @@ class V332PaperDecisionContextTests(unittest.TestCase):
             latest_useful_at=_time(40),
             reason_summary="Review the same-cycle fill and modeled costs.",
             requested_focus="Compare exact order, fill, position, and cost facts.",
-            hypothesis_or_episode_ref=self.cycle_id,
+            hypothesis_or_episode_ref=behavior_plan_binding,
             position_and_open_order_ref=self.policy["account_id"],
             data_cursor=decision_context["data_evidence"]["data_cursor"],
             supersedes=None,
         )
         self.attention_service.submit_request(
             attention, received_at=_time(23), expected_revision=1
+        )
+        later_attention = replace(
+            attention,
+            request_id="review-later-cycle-attention",
+            issued_at=_time(26),
+            earliest_wake_at=_time(31),
+            latest_useful_at=_time(50),
+            hypothesis_or_episode_ref=f"later-cycle.plan:{'7' * 64}",
+            data_cursor="later-cycle-data-cursor",
+            supersedes=attention.request_id,
+        )
+        self.attention_service.submit_request(
+            later_attention, received_at=_time(26), expected_revision=2
         )
         filled = service.observe(
             account_id=self.policy["account_id"],
@@ -882,13 +905,7 @@ class V332PaperDecisionContextTests(unittest.TestCase):
         outcome = Outcome(
             outcome_id=f"{self.cycle_id}.outcome",
             cycle_id=self.cycle_id,
-            behavior_plan_ref=ArtifactRef(
-                artifact_type="BehaviorPlan",
-                artifact_id=f"{self.cycle_id}.plan",
-                path="artifacts/BehaviorPlan.json",
-                size_bytes=1,
-                sha256="6" * 64,
-            ),
+            behavior_plan_ref=behavior_plan_ref,
             due_at=_time(2700),
             tolerance_seconds=60,
             observed_at=_time(2701),
@@ -949,6 +966,21 @@ class V332PaperDecisionContextTests(unittest.TestCase):
         self.assertEqual(head_at_review.revision, review["ledger_head"]["revision"])
         self.assertEqual([intent.to_dict()], review["same_cycle_execution_intents"])
         self.assertEqual(attention.to_dict(), review["same_cycle_attention"]["request"])
+        self.assertEqual(
+            "SUPERSEDED", review["same_cycle_attention"]["request_status"]
+        )
+        self.assertEqual(
+            later_attention.request_id,
+            review["same_cycle_attention"]["active_request_id"],
+        )
+        self.assertEqual(
+            3,
+            len(
+                self.attention_repository.replay(
+                    self.policy["logical_agent_id"]
+                )
+            ),
+        )
         self.assertIn(
             command.command_id,
             {
@@ -1128,9 +1160,7 @@ class V332PaperDecisionContextTests(unittest.TestCase):
 
         context = provider.context(self.snapshot, self.snapshot_ref)
 
-        self.assertEqual(
-            older_intent.to_dict(), context["latest_transition"]
-        )
+        self.assertIsNone(context["latest_transition"])
         prior = context["latest_prior_decision"]
         self.assertEqual("newer-complete-cycle", prior["decision_cycle_id"])
         self.assertIsNone(prior["execution_intent_sha256"])
@@ -1141,7 +1171,7 @@ class V332PaperDecisionContextTests(unittest.TestCase):
             "OLDER_REVIEW_MUST_NOT_WIN", prior["agent_review_body"]["text"]
         )
 
-    def test_context_carries_forward_commandless_wait_intent(self) -> None:
+    def test_flat_account_does_not_replay_terminal_intent_text(self) -> None:
         pending_artifacts, prior_decision_sha256 = _prior_artifacts(complete=False)
         evidence = AdmittedAssetSlicePaperMarketEvidence(
             profiles=self.profiles,
@@ -1207,6 +1237,46 @@ class V332PaperDecisionContextTests(unittest.TestCase):
             },
             command=None,
         )
+        later_episode = replace(
+            wait,
+            intent_id="paper-context-later-episode",
+            decision_cycle_id="paper-context-later-cycle",
+            episode_id="paper-context-later-episode",
+            transition_id="paper-context-later-transition",
+        )
+        intent_history = [wait.to_dict(), later_episode.to_dict()]
+        no_active_orders = {"open_orders": [], "unresolved": []}
+        self.assertEqual(
+            [],
+            self.provider._agent_facing_prior_intents(
+                account=SimpleNamespace(
+                    positions=(SimpleNamespace(quantity="0"),)
+                ),
+                intents=intent_history,
+                orders_and_fills=no_active_orders,
+            ),
+        )
+        self.assertEqual(
+            intent_history,
+            self.provider._agent_facing_prior_intents(
+                account=SimpleNamespace(
+                    positions=(SimpleNamespace(quantity="1"),)
+                ),
+                intents=intent_history,
+                orders_and_fills=no_active_orders,
+            ),
+        )
+        self.assertEqual(
+            intent_history,
+            self.provider._agent_facing_prior_intents(
+                account=SimpleNamespace(positions=()),
+                intents=intent_history,
+                orders_and_fills={
+                    "open_orders": [{"order_id": "still-open"}],
+                    "unresolved": [],
+                },
+            ),
+        )
         self.ledger.append(
             account_id=self.policy["account_id"],
             expected_revision=1,
@@ -1218,22 +1288,17 @@ class V332PaperDecisionContextTests(unittest.TestCase):
 
         context = self.provider.context(self.snapshot, self.snapshot_ref)
 
-        self.assertEqual([wait.to_dict()], context["prior_execution_intents"])
-        self.assertEqual(wait.to_dict(), context["latest_transition"])
+        self.assertEqual([], context["prior_execution_intents"])
+        self.assertIsNone(context["latest_transition"])
         self.assertEqual(
             "UNAVAILABLE_CYCLE_REPOSITORY", context["prior_decision_status"]
         )
         self.assertIsNone(context["latest_prior_decision"])
         self.assertEqual(
-            "DERIVED_UNAMBIGUOUS",
+            "NO_PRIOR_INTENT",
             context["episode_exposure_projection"]["status"],
         )
-        self.assertEqual(
-            wait.intent_sha256,
-            context["episode_exposure_projection"]["source_refs"][
-                "execution_intent_sha256"
-            ],
-        )
+        self.assertEqual({}, context["episode_exposure_projection"]["source_refs"])
         self.assertEqual((), tuple(context["account"]["orders"]))
 
         pending_provider = PaperDecisionContextProvider(
@@ -1317,7 +1382,7 @@ class V332PaperDecisionContextTests(unittest.TestCase):
         )
         continuity = complete["continuity_projection"]
         self.assertEqual(
-            ["WAIT"],
+            [],
             continuity["terminal_non_execution_suffix"]["actions"],
         )
         self.assertEqual(
@@ -1387,7 +1452,7 @@ class V332PaperDecisionContextTests(unittest.TestCase):
         suffix = self.provider.context(self.snapshot, self.snapshot_ref)[
             "continuity_projection"
         ]["terminal_non_execution_suffix"]
-        self.assertEqual(["WAIT", "HOLD"], suffix["actions"])
+        self.assertEqual([], suffix["actions"])
         conditional = append_non_execution(
             hold,
             intent_id="paper-context-conditional",
@@ -1409,8 +1474,8 @@ class V332PaperDecisionContextTests(unittest.TestCase):
         suffix = self.provider.context(self.snapshot, self.snapshot_ref)[
             "continuity_projection"
         ]["terminal_non_execution_suffix"]
-        self.assertEqual(["WATCH"], suffix["actions"])
-        self.assertEqual("paper-context-episode-2", suffix["episode_id"])
+        self.assertEqual([], suffix["actions"])
+        self.assertIsNone(suffix["episode_id"])
 
 
 if __name__ == "__main__":

@@ -39,6 +39,7 @@ from ...domain.market_cycle.attention import (
     GoalAttentionCheckpointV1,
 )
 from ...domain.market_cycle.contracts import (
+    LAWFUL_REFERENCE_ACTIONS,
     MEMORY_ITEM_MAX_UTF8_BYTES,
     ArtifactRef,
     CycleRequest,
@@ -1047,11 +1048,13 @@ class ManifestBoundCycleService:
         repository: FileCycleRepository,
         gate: RunManifestGate,
         goal_registry_gate: V332GoalRegistryGate | None = None,
+        goal_window_create_required: bool = False,
     ) -> None:
         self._service = service
         self._repository = repository
         self._gate = gate
         self._goal_registry_gate = goal_registry_gate
+        self._goal_window_create_required = goal_window_create_required
 
     def mutation_guard(self):  # noqa: ANN201 - context manager proxy
         return self._gate.mutation_guard()
@@ -1162,7 +1165,21 @@ class ManifestBoundCycleService:
         return manifest
 
     def create(self, request: CycleRequest) -> RunState:
+        return self._create(request, goal_window_verified=False)
+
+    def _create_goal_cycle(self, request: CycleRequest) -> RunState:
+        """Runtime-only continuation after current Goal/window verification."""
+
+        return self._create(request, goal_window_verified=True)
+
+    def _create(
+        self, request: CycleRequest, *, goal_window_verified: bool
+    ) -> RunState:
         with self.mutation_guard() as manifest:
+            if self._goal_window_create_required and not goal_window_verified:
+                raise MarketCycleRuntimeError(
+                    "RUN_V332_GOAL_WINDOW_CREATE_REQUIRED"
+                )
             if request.contract_identity != manifest.market_contract_identity:
                 raise MarketCycleRuntimeError("RUN_MANIFEST_CREATE_CONTRACT_MISMATCH")
             if (
@@ -1763,6 +1780,140 @@ class MarketCycleRuntime:
             return guard()
         return run_lifecycle_lock(self.runtime_root)
 
+    def create_goal_cycle(self, cycle_id: str) -> RunState:
+        """Create one continuity cycle before the Goal's own window expires."""
+
+        policy = self.experiment_policy
+        if (
+            self.identity != V332_THEORY_IDENTITY
+            or policy is None
+            or policy.phase != "CONTINUITY_24H"
+            or not policy.local_paper_authorized
+            or not isinstance(policy.paper_account, Mapping)
+        ):
+            raise MarketCycleRuntimeError(
+                "V332_GOAL_CYCLE_CREATE_NOT_AUTHORIZED"
+            )
+        setup_cycle_id = str(policy.paper_account["setup_cycle_id"])
+        with self.mutation_guard():
+            try:
+                persisted = self.repository.load_request(cycle_id)
+            except MarketCycleRepositoryError as exc:
+                if str(exc) != "MARKET_CYCLE_REQUEST_MISSING":
+                    raise
+                persisted = None
+            if persisted is not None:
+                if cycle_id == setup_cycle_id:
+                    try:
+                        current_codex_goal_identity()
+                    except ValueError as exc:
+                        raise MarketCycleRuntimeError(
+                            "RUN_V332_GOAL_IDENTITY_REQUIRED"
+                        ) from exc
+                else:
+                    self.service.current_v332_goal_registry()
+                return self.service.status(cycle_id)
+
+            require_registered_goal = cycle_id != setup_cycle_id
+            if require_registered_goal:
+                registry = self.service.current_v332_goal_registry()
+                try:
+                    attention_repository = FileAttentionRepository(
+                        self.runtime_root / "attention"
+                    )
+                    attention = AttentionService(attention_repository).status(
+                        registry.logical_agent_id
+                    )
+                except (
+                    AttentionApplicationError,
+                    AttentionContractError,
+                    AttentionRepositoryError,
+                ) as exc:
+                    raise MarketCycleRuntimeError(
+                        "V332_GOAL_CYCLE_ATTENTION_INVALID"
+                    ) from exc
+                active_request_id = attention.active_request_id
+                if active_request_id is None:
+                    # The Goal's first market decision has no prior decision from
+                    # which to author a durable next-check checkpoint.
+                    prior_non_setup = tuple(
+                        item
+                        for item in self.repository.list_cycle_ids()
+                        if item != setup_cycle_id
+                    )
+                    if prior_non_setup:
+                        raise MarketCycleRuntimeError(
+                            "V332_GOAL_CYCLE_ATTENTION_REQUIRED"
+                        )
+                    active_request = None
+                    checkpoint = None
+                else:
+                    active_request = attention.requests.get(active_request_id)
+                    checkpoint = attention.request_goal_checkpoints.get(
+                        active_request_id
+                    )
+                    if (
+                        attention.registry != registry
+                        or attention.request_statuses.get(active_request_id)
+                        != "PENDING"
+                        or active_request is None
+                        or checkpoint is None
+                    ):
+                        raise MarketCycleRuntimeError(
+                            "V332_GOAL_CYCLE_ATTENTION_INVALID"
+                        )
+            else:
+                try:
+                    current_codex_goal_identity()
+                except ValueError as exc:
+                    raise MarketCycleRuntimeError(
+                        "RUN_V332_GOAL_IDENTITY_REQUIRED"
+                    ) from exc
+                if self.repository.list_cycle_ids():
+                    raise MarketCycleRuntimeError(
+                        "V332_GOAL_CYCLE_SETUP_CONFLICT"
+                    )
+                active_request = None
+                checkpoint = None
+
+            trusted_now = self.controller_state.trusted_now()
+            if active_request is not None and checkpoint is not None:
+                observed = _runtime_moment(
+                    trusted_now, code="V332_GOAL_CYCLE_TRUSTED_TIME_INVALID"
+                )
+                accepted = _runtime_moment(
+                    checkpoint.accepted_at,
+                    code="V332_GOAL_CYCLE_ATTENTION_INVALID",
+                )
+                latest = _runtime_moment(
+                    active_request.latest_useful_at,
+                    code="V332_GOAL_CYCLE_ATTENTION_INVALID",
+                )
+                if observed < accepted:
+                    raise MarketCycleRuntimeError(
+                        "V332_GOAL_CYCLE_TRUSTED_TIME_REGRESSION"
+                    )
+                if observed > latest:
+                    raise MarketCycleRuntimeError(
+                        "V332_GOAL_CYCLE_ATTENTION_WINDOW_EXPIRED"
+                    )
+
+            request = CycleRequest(
+                request_id=f"{cycle_id}.request",
+                cycle_id=cycle_id,
+                requested_at=trusted_now,
+                venue_id=policy.venue_id,
+                instrument_id=policy.instrument_id,
+                contract_identity=policy.market_contract_identity,
+                analysis_profile="COLD",
+                data_profile=policy.data_profile,
+                outcome_horizon_seconds=policy.decision_horizon_seconds,
+                outcome_tolerance_seconds=policy.outcome_tolerance_seconds,
+                lawful_actions=LAWFUL_REFERENCE_ACTIONS,
+                theory_identity=self.identity,
+            )
+            return self.service._create_goal_cycle(request)
+
     def close_run(self) -> FrozenRunManifest:
         """Freeze this run without flattening paper positions or orders."""
 
@@ -2046,6 +2197,11 @@ def _build_market_cycle_runtime_locked(
         repository=repository,
         gate=gate,
         goal_registry_gate=goal_registry_gate,
+        goal_window_create_required=bool(
+            identity == V332_THEORY_IDENTITY
+            and experiment_policy is not None
+            and experiment_policy.phase == "CONTINUITY_24H"
+        ),
     )
     return MarketCycleRuntime(
         service=service,

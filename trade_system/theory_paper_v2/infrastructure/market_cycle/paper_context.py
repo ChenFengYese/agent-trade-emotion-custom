@@ -389,8 +389,9 @@ class PaperDecisionContextProvider:
         self,
         events: Sequence[DurableAttentionEvent],
         *,
-        decision_cycle_id: str | None = None,
+        behavior_plan_binding: str | None = None,
         data_cursor: str | None = None,
+        same_cycle: bool = False,
     ) -> Mapping[str, Any]:
         projection = self._attention_projection(events)
         source_refs: dict[str, Any] = {
@@ -403,9 +404,9 @@ class PaperDecisionContextProvider:
             request_id
             for request_id, request in projection.requests.items()
             if (
-                decision_cycle_id is None
+                not same_cycle
                 or (
-                    request.hypothesis_or_episode_ref == decision_cycle_id
+                    request.hypothesis_or_episode_ref == behavior_plan_binding
                     and request.data_cursor == data_cursor
                 )
             )
@@ -414,7 +415,7 @@ class PaperDecisionContextProvider:
             return {
                 "status": (
                     "NO_ATTENTION_REQUEST"
-                    if decision_cycle_id is None
+                    if not same_cycle
                     else "NO_SAME_CYCLE_ATTENTION_REQUEST"
                 ),
                 "source_refs": source_refs,
@@ -436,6 +437,33 @@ class PaperDecisionContextProvider:
             "request_sha256": request.agent_owned_sha256,
             "request": request.to_dict(),
         }
+
+    def _review_behavior_plan_binding(self, cycle_id: str) -> str | None:
+        if self._cycle_repository is None:
+            return None
+        try:
+            outcome = Outcome.from_dict(
+                self._cycle_repository.load_artifact(cycle_id, "Outcome")
+            )
+            plan_ref = outcome.behavior_plan_ref
+        except (MarketCycleRepositoryError, TypeError, ValueError):
+            return None
+        return f"{plan_ref.artifact_id}:{plan_ref.sha256}"
+
+    @staticmethod
+    def _agent_facing_prior_intents(
+        *,
+        account: object,
+        intents: Sequence[dict[str, Any]],
+        orders_and_fills: Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        has_exposure = any(
+            position.quantity != "0" for position in account.positions
+        )
+        has_active_orders = bool(
+            orders_and_fills["open_orders"] or orders_and_fills["unresolved"]
+        )
+        return list(intents) if has_exposure or has_active_orders else []
 
     @staticmethod
     def _terminal_non_execution_suffix(
@@ -1024,7 +1052,7 @@ class PaperDecisionContextProvider:
                 replay_paper_account(prefix[:revision])
                 for revision in range(1, len(prefix) + 1)
             )
-            prior_intents: list[dict[str, Any]] = []
+            all_intents: list[dict[str, Any]] = []
             for record in prefix:
                 if record.event_type not in {
                     "INTENT_RECORDED",
@@ -1045,7 +1073,7 @@ class PaperDecisionContextProvider:
                     raise PaperDecisionContextError(
                         "PAPER_CONTEXT_EXECUTION_INTENT_IDENTITY_MISMATCH"
                     )
-                prior_intents.append(intent.to_dict())
+                all_intents.append(intent.to_dict())
             current_marks = tuple(
                 item
                 for item in current_evidence.derive_slices(snapshot.instrument_id)
@@ -1072,9 +1100,18 @@ class PaperDecisionContextProvider:
                 "data_slice_sha256": canonical_digest(data_slice.to_dict()),
             }
             prior_decision_status, latest_prior_decision = (
-                self._latest_prior_decision(snapshot, prior_intents)
+                self._latest_prior_decision(snapshot, all_intents)
             )
             orders_and_fills = project_orders_and_fills(account, prefix).to_dict()
+            # While exposure or an order is live, preserve the complete
+            # Agent-authored transition history needed to manage it.  Once
+            # mechanically flat, remove terminal order parameters and prose
+            # from the next packet instead of replaying a trading template.
+            prior_intents = self._agent_facing_prior_intents(
+                account=account,
+                intents=all_intents,
+                orders_and_fills=orders_and_fills,
+            )
             base.update(
                 {
                     "account": account.to_dict(),
@@ -1149,15 +1186,24 @@ class PaperDecisionContextProvider:
             attention_events,
             fact_cutoff_at=review_cutoff_at,
         )
-        same_cycle_intents = [
-            item
-            for item in decision_context["prior_execution_intents"]
-            if item.get("decision_cycle_id") == snapshot.cycle_id
-        ]
+        same_cycle_intents: list[dict[str, Any]] = []
+        for record in records:
+            if record.event_type not in {"INTENT_RECORDED", "COMMAND_ACCEPTED"}:
+                continue
+            value = record.payload.get("execution_intent")
+            if not isinstance(value, Mapping):
+                continue
+            intent = PaperExecutionIntentV1.from_dict(value)
+            if intent.decision_cycle_id == snapshot.cycle_id:
+                same_cycle_intents.append(intent.to_dict())
+        behavior_plan_binding = self._review_behavior_plan_binding(
+            snapshot.cycle_id
+        )
         latest_attention = self._latest_attention_request(
             attention_events,
-            decision_cycle_id=snapshot.cycle_id,
+            behavior_plan_binding=behavior_plan_binding,
             data_cursor=decision_context["data_evidence"]["data_cursor"],
+            same_cycle=True,
         )
         document = {
             "schema_id": PAPER_REVIEW_CONTEXT_SCHEMA_ID,
