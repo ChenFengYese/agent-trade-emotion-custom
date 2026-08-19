@@ -87,7 +87,6 @@ _DECISION_INSTRUCTIONS = (
     "Return one readable UTF-8 decision in JSON, Markdown, plain text, or any mixed structure you choose.",
     "The published transport capacity for the decision body is 262144 UTF-8 bytes.",
     "You own hypotheses, their updates, the final non-executable reference action, and any entry, stop, targets, or position-management text.",
-    "Before taking risk, explain the mechanism, conditional future sequence, strongest alternative, horizon-aligned invalidation, complete pressure loss, and net realizable target space; timeframe labels or arithmetic alone do not establish trade quality.",
     "Treat lawful_actions as reference navigation rather than a closed decision vocabulary; use OTHER_INFORMATION_ACTION for a lawful informational action not enumerated there.",
     "The system does not choose, normalize, or execute your market decision.",
     "The system will construct the transport envelope and will not rewrite your decision text.",
@@ -97,7 +96,6 @@ _LOCAL_PAPER_DECISION_INSTRUCTIONS = (
     *_DECISION_INSTRUCTIONS[:-1],
     "This run authorizes only a separately supplied, digest-bound local paper account context and Agent-authored paper execution intent; this market packet alone cannot create a paper command.",
     "Before proposing a paper-executable action, read packet.paper_context.paper_action_space: standalone MARKET may be available, while a protected flat-entry bracket currently requires a bounded LIMIT entry; unsupported combinations remain lawful reference ideas but will be blocked rather than rewritten.",
-    "When packet.paper_context.active_episode_anchor is present, use its exact opening and latest-management Decision/Plan records rather than substituting the newest unrelated Review; obey its published action ceiling if continuity is incomplete.",
     "No private account facts, credentials, external orders, funds, testnet, or live execution are authorized.",
 )
 _REVIEW_INSTRUCTIONS = (

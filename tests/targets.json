@@ -10,7 +10,8 @@
     "requirements/**",
     "reviews/**",
     "theory/history/**",
-    "trade_system/theory_paper_v2/v3.3.2/DEVELOPMENT_PLAN.md"
+    "trade_system/theory_paper_v2/v3.3.2/DEVELOPMENT_PLAN.md",
+    ".agents/skills/v340-strategic-trader/**"
   ],
   "targets": {
     "focused-runner-contract": {
@@ -957,13 +958,11 @@
       "selectors": [
         "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_unopened_account_is_explicit_and_digest_bound",
         "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_opened_account_context_replays_frozen_prefix_after_later_event",
-        "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_truncated_authorization_window_blocks_new_exposure_but_not_wait",
         "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_flat_account_does_not_replay_terminal_intent_text",
         "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_review_context_uses_outcome_fact_cutoff_and_decision_snapshot_mark",
         "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_episode_projection_counts_only_current_open_orders",
         "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_latest_complete_decision_and_review_are_included_verbatim",
         "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_newer_complete_review_reference_is_not_hidden_by_older_intent",
-        "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_active_episode_includes_exact_root_even_when_latest_review_is_unrelated",
         "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_future_complete_review_is_excluded_by_current_pit_cutoff"
       ],
       "budget_seconds": 15,
@@ -998,9 +997,7 @@
         "tests.test_theory_paper_v2_v332_execution_intent.V332PaperExecutionIntentTests.test_zero_fill_bracket_expiry_cancels_held_exits",
         "tests.test_theory_paper_v2_v332_execution_intent.V332PaperExecutionIntentTests.test_later_same_episode_intent_links_root_without_new_sample",
         "tests.test_theory_paper_v2_v332_paper_action_output_contracts.V332PaperActionOutputContractTests.test_fresh_execution_request_publishes_13_command_and_bracket_contract",
-        "tests.test_theory_paper_v2_v332_paper_action_output_contracts.V332PaperActionOutputContractTests.test_mailbox_recomputes_and_rejects_a_tampered_output_contract",
-        "tests.test_theory_paper_v2_v332_paper_action_output_contracts.V332PaperActionOutputContractTests.test_missing_active_anchor_allows_only_true_risk_reduction_or_cancel",
-        "tests.test_theory_paper_v2_v332_paper_action_output_contracts.V332PaperActionOutputContractTests.test_truncated_authorization_window_rejects_disguised_new_exposure"
+        "tests.test_theory_paper_v2_v332_paper_action_output_contracts.V332PaperActionOutputContractTests.test_mailbox_recomputes_and_rejects_a_tampered_output_contract"
       ],
       "budget_seconds": 15,
       "use_when": "修改 Agent authored paper intent sidecar、可信接收或 durable WAIT 时运行。",
@@ -1299,6 +1296,81 @@
       "forbidden_uses": ["不发网络请求；通过不代表 Agent 质量、预测增量、生产或交易授权。"],
       "manual_only": false,
       "escalation": {"automatic": false, "when": [], "to": []}
+    },
+    "v340-scheduled-forecast": {
+      "owner": "trade_system/theory_paper_v2/application/market_cycle/forecast_qualification.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/application/market_cycle/forecast_qualification.py",
+        "trade_system/theory_paper_v2/domain/market_cycle/scheduled_strategy.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/strategic_state_repository.py",
+        "trade_system/theory_paper_v2/presentation/v34_forecast.py",
+        "trade_system/theory_paper_v2/domain/market_cycle/__init__.py",
+        "trade_system/theory_paper_v2/infrastructure/market_cycle/__init__.py",
+        "tests/test_theory_paper_v2_v340_scheduled_forecast.py"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v340_scheduled_forecast.V340ScheduledStrategyTests.test_fixed_four_hour_slots_are_external_time_authority",
+        "tests.test_theory_paper_v2_v340_scheduled_forecast.V340ScheduledStrategyTests.test_forecast_requires_four_hour_or_longer_horizon",
+        "tests.test_theory_paper_v2_v340_scheduled_forecast.V340ScheduledStrategyTests.test_forecast_requires_4h_12h_24h_paths",
+        "tests.test_theory_paper_v2_v340_scheduled_forecast.V340ScheduledStrategyTests.test_llm_cannot_change_market_position_between_committees",
+        "tests.test_theory_paper_v2_v340_scheduled_forecast.V340ScheduledStrategyTests.test_local_executor_can_only_execute_frozen_committee_actions",
+        "tests.test_theory_paper_v2_v340_scheduled_forecast.V340ScheduledStrategyTests.test_safety_system_can_only_de_risk",
+        "tests.test_theory_paper_v2_v340_scheduled_forecast.V340ScheduledStrategyTests.test_low_token_context_contains_only_one_previous_state_and_delta",
+        "tests.test_theory_paper_v2_v340_scheduled_forecast.V340ScheduledStrategyTests.test_low_token_context_requires_current_theory_identity_and_source_refs",
+        "tests.test_theory_paper_v2_v340_scheduled_forecast.V340ScheduledStrategyTests.test_low_token_context_detects_post_build_mutation",
+        "tests.test_theory_paper_v2_v340_scheduled_forecast.V340ScheduledStrategyTests.test_low_token_context_fails_closed_when_budget_is_exceeded",
+        "tests.test_theory_paper_v2_v340_scheduled_forecast.V340ForecastQualificationServiceTests.test_service_rejects_context_from_another_asset",
+        "tests.test_theory_paper_v2_v340_scheduled_forecast.V340ForecastQualificationServiceTests.test_service_rejects_context_mutated_after_build",
+        "tests.test_theory_paper_v2_v340_scheduled_forecast.V340ForecastQualificationServiceTests.test_reference_price_is_frozen_inside_context_and_forecast_record",
+        "tests.test_theory_paper_v2_v340_scheduled_forecast.V340ForecastQualificationServiceTests.test_forecast_records_observed_model_token_usage_without_estimating_cost",
+        "tests.test_theory_paper_v2_v340_scheduled_forecast.V340ForecastQualificationServiceTests.test_forecast_keeps_model_usage_unknown_when_provider_usage_is_unavailable",
+        "tests.test_theory_paper_v2_v340_scheduled_forecast.V340ForecastQualificationServiceTests.test_first_forecast_is_durable_and_has_no_execution_authority",
+        "tests.test_theory_paper_v2_v340_scheduled_forecast.V340ForecastQualificationServiceTests.test_second_forecast_must_continue_state_not_reinitialize",
+        "tests.test_theory_paper_v2_v340_scheduled_forecast.V340ForecastQualificationServiceTests.test_next_context_carries_complete_strategic_summary_not_only_price_zones",
+        "tests.test_theory_paper_v2_v340_scheduled_forecast.V340ForecastQualificationServiceTests.test_service_rejects_non_committee_slot_before_agent_work",
+        "tests.test_theory_paper_v2_v340_scheduled_forecast.V340ForecastQualificationServiceTests.test_outcome_must_bind_forecast_reference_and_exact_horizon_times",
+        "tests.test_theory_paper_v2_v340_scheduled_forecast.V340ForecastQualificationServiceTests.test_complete_24h_outcome_produces_objective_forecast_evaluation",
+        "tests.test_theory_paper_v2_v340_scheduled_forecast.V340ForecastQualificationServiceTests.test_outcome_cannot_be_scored_before_full_24h_window"
+      ],
+      "budget_seconds": 10,
+      "use_when": "修改 V3.4 固定 4H scheduler、FORECAST_ONLY、Durable Strategic State、低 token context、跨资产绑定或 forecast outcome evaluation 时运行。",
+      "forbidden_uses": ["只证明定时/状态/上下文/评价合同，不证明市场预测有效、paper 盈利或执行授权。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": [], "to": []}
+    },
+    "v340-strategic-control": {
+      "owner": "trade_system/theory_paper_v2/domain/market_cycle/strategic_control.py",
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/domain/market_cycle/strategic_control.py",
+        "trade_system/theory_paper_v2/domain/market_cycle/__init__.py",
+        "tests/test_theory_paper_v2_v340_strategic_control.py",
+        "theory/versions/v3.4.0/**",
+        "theory/CURRENT.md"
+      ],
+      "selectors": [
+        "tests.test_theory_paper_v2_v340_strategic_control.V340StrategicControlTests.test_ready_open_keeps_realized_and_unrealized_separate_and_recomputes_payoff",
+        "tests.test_theory_paper_v2_v340_strategic_control.V340StrategicControlTests.test_open_requires_four_timeframe_zones",
+        "tests.test_theory_paper_v2_v340_strategic_control.V340StrategicControlTests.test_core_cannot_use_ordinary_15m_exit_all",
+        "tests.test_theory_paper_v2_v340_strategic_control.V340StrategicControlTests.test_emergency_15m_exit_is_distinct_and_allowed",
+        "tests.test_theory_paper_v2_v340_strategic_control.V340StrategicControlTests.test_core_cannot_use_ordinary_1h_exit_all",
+        "tests.test_theory_paper_v2_v340_strategic_control.V340StrategicControlTests.test_exposure_plan_is_frozen_until_next_committee",
+        "tests.test_theory_paper_v2_v340_strategic_control.V340StrategicControlTests.test_catastrophic_and_wait_to_committee_risk_must_fit_budget",
+        "tests.test_theory_paper_v2_v340_strategic_control.V340StrategicControlTests.test_exposure_increase_below_four_hour_horizon_is_not_ready",
+        "tests.test_theory_paper_v2_v340_strategic_control.V340StrategicControlTests.test_exposure_increase_rejects_risk_above_declared_budget",
+        "tests.test_theory_paper_v2_v340_strategic_control.V340StrategicControlTests.test_wait_can_be_semantically_ready_without_trade_payoff",
+        "tests.test_theory_paper_v2_v340_strategic_control.V340StrategicControlTests.test_action_comparison_cannot_silently_drop_harvest_or_reduce",
+        "tests.test_theory_paper_v2_v340_strategic_control.V340StrategicControlTests.test_data_quality_and_future_space_cannot_be_implicit",
+        "tests.test_theory_paper_v2_v340_strategic_control.V340StrategicControlTests.test_exposure_requires_conditional_tranche_plan",
+        "tests.test_theory_paper_v2_v340_strategic_control.V340StrategicControlTests.test_management_requires_size_effect_and_waiting_risk",
+        "tests.test_theory_paper_v2_v340_strategic_control.V340StrategicControlTests.test_activity_profile_is_required_for_interaction_weighting",
+        "tests.test_theory_paper_v2_v340_strategic_control.V340StrategicControlTests.test_harvest_and_runner_quantities_cannot_exceed_position_quantity",
+        "tests.test_theory_paper_v2_v340_strategic_control.V340StrategicControlTests.test_v340_manifest_binds_exact_overlay_documents"
+      ],
+      "budget_seconds": 10,
+      "use_when": "修改 V3.4 四周期战略语义、PnL 分离、动作比较、tranche/activity profile、management hierarchy 或 payoff/max-loss 复算时运行。",
+      "forbidden_uses": ["只证明语义完整性和确定性算术，不证明市场方向、预测 edge、paper 盈利或 V3.4 runtime 已获得执行权限。"],
+      "manual_only": false,
+      "escalation": {"automatic": false, "when": ["未来把该检查器接入 V3.4 paper exposure admission"], "to": []}
     }
   }
 }

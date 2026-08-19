@@ -2,7 +2,7 @@
 
 更新日期：2026-08-17
 
-当前状态：V3.3.2 冻结正文保持原字节；E-026 已关闭，E-030 已缓解。fresh r3 已按用户截止在账户 v162、空仓、零活动/挂起订单和无有效 intent 时权威关闭，controller 只读，heartbeat 已暂停；BJ 保持 `PLAN_SEALED` 且不补采。E-025 的 L2 cohort 以 3/12、0 胜 3 负、已知净 PnL `-4.613037835850`、profit factor 0 停止，实际表现不合格但统计结论仍为 `MEASUREMENT_INSUFFICIENT`。L3 4H+ 因果路径与净 R/R 候选属于新 revision，尚未授权，未来不得拼接旧样本。
+当前状态：V3.3.2 r3/E-025 已永久只读关闭并保持 3/12、0 胜 3 负；V3.4.0 固定 4H FORECAST_ONLY harness、Durable Strategic State、64 KiB bounded context、跨资产/context integrity 与战略语义检查已实现。当前没有市场实验或 V3.4 paper authority；下一研究只做 Stage-A 严格 PIT forecast qualification，未通过不进入交易阶段。
 
 ## 60 秒启动
 
@@ -21,12 +21,13 @@
 | 工作规则 | `AGENTS.md` | 效率、安全、文档、测试和数据规则 |
 | 当前需求 | `requirements/CURRENT.md` | 当前交付、范围、状态和最新变更 |
 | 并发协作 | `coordination/README.md`、每个 Agent 的独占工作文件 | 仅保存实时范围、路径所有权和待合并结果，不作项目权威 |
-| 当前理论 | `theory/CURRENT.md` | 市场知识、假说、交易/仓位/注意力语义的短入口 |
-| 自主交易工作法 | `.agents/skills/v332-autonomous-trader/SKILL.md` | 新 Trading Agent 的状态驱动主流程；数据、历史和 paper 能力通过 references 按需读取，不是强制清单 |
-| HYPE 持续 Trading Agent | `traders/hype-trader/AGENTS.md`、`traders/hype-trader/state.json` | r3 只读恢复胶囊、L2 失败基线与未授权 L3 4H+ 修订；`policy.json` 仅为 r3 历史配置而非当前授权，历史/假说只追加，正式五工件和 paper 事实仍在独立 runtime |
+| 当前理论 | `theory/CURRENT.md` | V3.4 低频战略增量入口；未修改基础继续引用冻结 V3.3.2 |
+| 低频战略工作法 | `.agents/skills/v340-strategic-trader/SKILL.md` | 4H+ 战略 Agent、四层区间、PnL 分离、动作比较和分阶段验证 |
+| V3.3.2 历史工作法 | `.agents/skills/v332-autonomous-trader/SKILL.md` | 仅用于审查冻结 r3/V3.3.2 行为，不作为下一 cohort 默认路线 |
+| HYPE 持续 Trading Agent | `traders/hype-trader/AGENTS.md`、`traders/hype-trader/state.json` | r3 恢复胶囊、formal obligations、最近样本与 12-episode cohort 索引；历史/假说只追加，正式五工件和 paper 事实仍在独立 runtime |
 | 金融交易知识 skill | `.agents/skills/route-financial-trading/SKILL.md` | 按问题路由到市场分析、执行规划、仓位、研究可信度或安全 skill；默认公开研究，不授予账户、订单或资金权限 |
-| 当前方案 | `design/CURRENT_BLUEPRINT.md` | 顶层 Goal、数据、纸面账户/订单、Outcome/Review、评价、测试和迁移 |
-| COLD 运行入口 | `trade_system/theory_paper_v2/presentation/market_cycle.py` | `market-cycle` 的 create/next/status/deliver、单项评价与权威 close；公开数据、reference-only |
+| 当前方案 | `design/CURRENT_BLUEPRINT.md` | V3.4 固定 4H 架构、旧 V3.3.2 runtime 边界、qualification 与迁移；Post-V3.4 多模型规划见 `design/POST_V34_MULTI_MODEL_AGENT_MANAGEMENT.md`，当前不运行 |
+| V3.4 FORECAST_ONLY 入口 | `trade_system/theory_paper_v2/presentation/v34_forecast.py` | 固定 4H context/seal/outcome/latest；本地、不可执行、无账户/订单权限 |
 | V3.3.2 交易 Goal paper 入口 | `trade_system/theory_paper_v2/presentation/paper_agent.py` | 绑定当前 Goal、开户、准备/提交 intent、机械处理 admitted cycle；除 setup 的 Goal 身份外只接 cycle，不接方向、数量、价格、账户、截止或批准参数；无外部订单 |
 | V3.3.2 系统计划 | `trade_system/theory_paper_v2/v3.3.2/DEVELOPMENT_PLAN.md` | 已实现阶段、数据准入、paper/capability/continuity 门、迁移、回滚与后续实验顺序 |
 | V3.3.2 只读工作台 | `trade_system/theory_paper_v2/presentation/market_workbench.py` | 从 attention/paper 账本及同一主 raw store 重建六类 JSON 视图、MARK 估值与纸面成本归因；无写权限 |
@@ -44,7 +45,7 @@
 | `audits/` | 路径绑定审计证据 | 日期化审计；保持原字节，只按精确引用读取 |
 | `config/` | 配置和冻结身份 | schema、manifest、prompt 和摘要绑定；旧字符串由 archive path map 解释 |
 | `coordination/` | 并发写入隔离 | `README.md` 是固定规则；每个 Agent 的工作文件单写、临时、不提交，合并后删除 |
-| `design/` | 当前实施设计 | 只保留 `CURRENT_BLUEPRINT.md` 作为现行方案 |
+| `design/` | 当前实施与明确批准的未来规划 | `CURRENT_BLUEPRINT.md` 是当前唯一方案；`POST_V34_MULTI_MODEL_AGENT_MANAGEMENT.md` 仅未来多模型设计，V3.4 不导入 |
 | `har1/`、`har1r2/`、`har1r3/`、`har1r4/`、`har1r5/` | 历史 HAR 研究链 | 版本化旧代码/证据；严格重放使用原提交，默认不读 |
 | `ops/` | 运维入口 | 本地运行辅助；不得自行扩大到外部自动化 |
 | `requirements/` | 当前与历史需求 | `CURRENT.md` 唯一有效；`history/` 存历史正文和短索引 |
@@ -52,7 +53,7 @@
 | `tests/` | 影响验证 | `targets.json` 记录 owner、精确方法、预算和升级边界；`README.md` 给出单点用法；慢 E2E 只人工运行 |
 | `theory/` | 当前与历史理论 | `CURRENT.md` 短入口、`versions/` 按版本导航、`legacy/` 压缩摘要；`current/`/`history/` 暂存仍被 runtime/冻结消费者绑定的原字节 |
 | `tools/` | 小型工程工具 | 日常只用 `run_focused_tests.py` 做路径映射和精确测试；`run_theory_tests.py legacy-wide` 是隔离历史诊断，不得自动调用 |
-| `trade_system/` | 当前实现 | `market_cycle/` 是 V3.3 COLD 新路径；旧 V3.2/V3.1 仅作未退出兼容边界 |
+| `trade_system/` | 当前实现 | V3.3.2 runtime 保持历史/工具边界；V3.4 `strategic_control + scheduled_strategy + forecast_qualification + strategic_state_repository` 只提供不可执行 Stage-A/语义复算，无 paper authority |
 | `traders/` | 持续 Trading Agent 的局部记忆 | 每个交易员独占目录；`AGENTS.md` 定义工作法，`state.json` 负责恢复，history/hypotheses 只追加，不复制 raw 或 paper ledger |
 
 ## 当前树
@@ -70,6 +71,7 @@
 │   ├── CURRENT.md
 │   ├── versions/
 │   │   ├── INDEX.md
+│   │   ├── v3.4.0/{MANIFEST.json, README.md, 00..05 modules}
 │   │   ├── v3.3.2/{MANIFEST.json, README.md, 00..05, 08..09 modules}
 │   │   ├── v3.3.1/{MANIFEST.json, README.md, 01..07 modules}
 │   │   ├── v3.3.0/{MANIFEST.json, README.md, 01..07 modules}
@@ -103,7 +105,7 @@
 
 ## Market-cycle 现有实现与 V3.3.2 系统边界
 
-共享 `market_cycle` 保留为 PIT/paper 取证与执行工具，不是 Trading Agent 的认知中心。HYPE 公开数据、隔离本地 paper、持续 Goal 与 heartbeat 的 r3 授权已经终止；旧 run 与 fresh r3 均权威只读关闭且不补写。runtime 只履行事实、账本、权限和到期工件义务，不决定假说、动作或分析节奏；L3 是未来策略候选，不新增系统机制。
+共享 `market_cycle` 仅保留为 V3.3.2 PIT/paper 历史取证与工具边界，不再是 V3.4 的 cognition runtime。旧 HYPE continuous-goal/r3 run 已权威只读关闭且不补写；其既有 paper 授权不延伸到 V3.4。V3.4 当前只使用独立的本地 FORECAST_ONLY service/repository，不接账户或订单。
 
 目标主链保持五工件，但决策 owner 正在切换为 Agent：
 
@@ -145,4 +147,4 @@ capture PIT InputSnapshot
 - 运行结果写结构化 cycle 工件；一次测试、一次失败、一次讨论或一个日期不得单独新建 Markdown。
 - 历史正文不追加“最新状态”；当前文件不复制历史过程。
 
-下一步按 `requirements/CURRENT.md` 保持当前 run 永久只读，不再唤醒、采集或交易。L3 已构成策略 revision 变化；若用户未来重新授权，只能用 fresh run/account 和全新 cohort，先冻结 4H+ 因果路径、净 R/R、波动外失效与评价规则。BJ、BC 与 setup 均保留原状态，不补写。
+下一步按 `requirements/CURRENT.md` 保持 r3 永久只读；V3.4 Stage-A harness 已实现，只运行严格 PIT `FORECAST_ONLY` qualification 来测 4H/12H/24H 能力；未通过前不实现/授权 FROZEN_PLAN、DYNAMIC_MANAGEMENT 或 fresh paper cohort。

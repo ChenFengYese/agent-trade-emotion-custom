@@ -1,20 +1,20 @@
-# V3.3.2 Agent-first 市场实验与纸面交易系统蓝图
+# V3.4 低频战略 Agent 与 V3.3.2 冻结 runtime 蓝图
 
 更新日期：2026-08-17
-状态：V3.3.2 candidate.3 理论保持冻结；HYPE r3 已只读关闭且授权终止；L2 实际表现不合格并退休，L3 仅为未授权设计候选
+状态：V3.3.2 r3/E-025 已关闭且只读；V3.4.0 固定 4H FORECAST_ONLY runtime、Durable Strategic State、低 token context 与战略语义检查已实现；当前无活跃市场实验、无 V3.4 paper authority
 需求入口：[`requirements/CURRENT.md`](../requirements/CURRENT.md)
 legacy 代码基线：`0de6bf87ae3d065205d337ad8996881b159f91f6`；该提交不包含当前
 V3.3.0 未提交冻结包，不能作为新理论恢复点
 
 ## 1. 结论
 
-当前架构目标是在 `trade_system/theory_paper_v2` 现有四层内保持简化纸面交易工作台，不复制第二套平台。每个资产的持续顶层交易 Goal 独占市场认知、竞争假说、动作、点位/止盈止损、仓位、检查节奏、休息和复盘；Codex host 维持 Goal，仓库只负责公开数据、PIT、时间、封存、纸面账户/订单/成交、日志和展示，不实现监控或唤醒系统。当前没有活动 run、paper 权限或持续 Goal；未来 L3 把方向决策约束到 4H 以上，是策略实验修订而不是系统 selector。
+当前目标是在 `trade_system/theory_paper_v2` 现有四层内原地演进为 V3.4 低频战略研究工作台，不复制第二套平台。LLM 不再承担 continuous-goal 在线控制：外部确定性 scheduler 只在 UTC `00/04/08/12/16/20` 六个固定 4H slot 赋予新市场判断权；1D+ 管 regime，4H 是最低 decision horizon，1H/15m/5m/tick 只作为 4H 内部证据，不能自行唤醒 LLM。两次 committee 之间，本地系统可以持续记录事实并机械执行上一 committee 已冻结的 bounded action；safety 只能 emergency de-risk。
 
-用户对 HYPE 公开数据和本地 paper 的独立授权只覆盖已关闭的 r3 时段，不修改 candidate.3 理论正文，也不延续到未来 run。历史 singleton/24 小时 policy、Agent-owned intent/attention、分项能力评价、严格 funding coverage 与 continuity/recovery 证据仍可按需读取或复用为工具，但不构成未来 Trading Goal 的固定执行顺序；任何能力结论仍须来自真实 Agent transport 与运行事实，不能由合同或 fixture 推导。
+V3.3.2 r3/E-025 已永久只读关闭。用户先前的 HYPE paper 授权不自动延伸为 V3.4 paper 权限；当前 V3.4 已实现不可执行的 scheduled `FORECAST_ONLY` harness、Durable Strategic State、低 token context 与纯确定性 semantic/payoff checker。任何 FROZEN_PLAN、DYNAMIC_MANAGEMENT 或 paper cohort 仍必须在分阶段 qualification、fresh identity 和明确授权下启动。
 
-旧 hypothesis-only、严格 proposal schema、确定性动作优先级和 system-authored Review 已退出目标架构。Agent 的 UTF-8 可读原文是权威语义；机器 envelope 与索引只服务身份、检索和审计，不能选择、补造、覆盖或拒绝市场观点。
+Agent 的 UTF-8 可读原文仍是市场判断权威；机器 envelope、索引、计算器和 admission checker 不能选择 LONG/SHORT，也不能补造或覆盖观点。V3.4 新增的边界只是把 `DECISION_SEALED` 与 `STRATEGIC_SEMANTICS_READY` 分开：不完整原文照常保存，但不能因此自动增加 exposure。
 
-资格、Q0–Q8、全仓闭包、历史审计和旧兼容逻辑退出未来热路径。当前维护和验收只针对 V3.3.2，并使用独立 theory/implementation/run 身份。系统架构只由本文拥有，市场知识只由理论包拥有，二者不得再混写。
+资格、Q0–Q8、全仓闭包、历史审计和旧兼容逻辑退出未来热路径。旧 V3.3.2 runtime 只做冻结维护；当前新增验收针对 V3.4 理论/语义和后续分阶段 qualification，并保持独立 theory/implementation/run/cohort 身份。系统架构只由本文拥有，市场知识只由理论包拥有，二者不得再混写。
 
 ## 2. 目标、范围与量化结果
 
@@ -42,8 +42,10 @@ V3.3.0 未提交冻结包，不能作为新理论恢复点
 
 1. `AGENTS.md`：工作纲领；
 2. `requirements/CURRENT.md`：当前需求；
-3. `design/CURRENT_BLUEPRINT.md`：唯一方案；
+3. `design/CURRENT_BLUEPRINT.md`：当前架构唯一方案；
 4. `reviews/ERRORS.md`：唯一错误复盘。
+
+用户明确要求的 Post-V3.4 多模型管理规划单独位于 `design/POST_V34_MULTI_MODEL_AGENT_MANAGEMENT.md`；它不是当前运行入口，V3.4 不得导入。
 
 具体树和默认不读规则见 [`WORKSPACE.md`](../WORKSPACE.md)。根目录 Markdown 分流已完成；历史变化只保留四字段：改了什么、实现了什么、为什么、问题是什么。
 
@@ -104,6 +106,10 @@ trade_system/theory_paper_v2/
 |---|---|---|---|
 | Presentation | `market_cycle.py` | 参数、调用和响应；不拥有业务状态 | fake service |
 | Application | `service.py` | `RunState` 逻辑与转换、一次 advance 的合法下一步 | fake ports |
+| Application | `forecast_qualification.py` | V3.4 固定 4H FORECAST_ONLY context/seal/outcome；不执行交易 | temp strategic-state repository |
+| Domain | `scheduled_strategy.py` | 4H 时钟权限、forecast 语义、低 token context、intra-window authority、客观 forecast evaluation | 纯函数 |
+| Domain | `strategic_control.py` | V3.4 exposure 语义与 Decimal payoff/PnL/risk 复算；不选方向 | 纯函数 |
+| Infrastructure | `strategic_state_repository.py` | 按 asset/4H slot write-once forecast/outcome/evaluation | temp directory |
 | Application | `source.py` | 创建唯一 `InputSnapshot` | fake market port |
 | Application | `analysis.py` | Agent 决策往返并把完整原文封存到唯一 `HypothesisRecord` | fake agent port |
 | Application | `position.py` | 原样绑定 Agent 自选动作与仓位到唯一 `BehaviorPlan`；不选择市场动作 | fixed Agent decision |
@@ -354,14 +360,14 @@ Ticker、1h/4h/1d、OI、funding、order book 和 recent trades 都是可选 mod
 6. `DONE`：Worker 原文与封存正文一致性、`role/path/SHA` 输入引用、hard-stop admission 与只读运行身份已由直接合同和唯一离线核心 E2E 覆盖；测试不代表市场有效或真实数据覆盖。
 7. `BLOCKED_BY_APPROVAL`：旧路线删除需独立备份、逐文件哈希、外部 Python 调用方确认、Git/all-refs 恢复点和用户对精确集合的授权。
 
-### 阶段三：V3.3.2 纸面工作台与结果驱动迭代（离线基础已实现）
+### 阶段三：V3.3.2 纸面工作台与 r3（历史已结束）
 
-1. `DONE`：candidate.3 理论保持冻结，V3.3.2 identity 与独立 worktree 已建立；未启动市场或前向纸面运行。
-2. `DONE/PARTIAL`：双逻辑 Agent、attention ledger、订单接口、HYPE raw-bound 隔离账户、估值/成本投影与工作台已实现；SNDK 只有身份图，未准入时不创建账户。
-3. `DONE`：deterministic fixtures 已验证恢复、去重、账务、MARK 估值与 UNKNOWN 门；公开实时纸面实验仍需单独授权。
-4. `DONE`：V3.3.2 九文档包完整走过 Outcome→Review；paper command 绑定唯一 decision cycle；无评分 E0 operational evaluation 只能从验证过的 runtime/run-binding、COMPLETE 五工件及输入/Outcome raw 语义重放生成，并以可信时钟 create-once 封存。
-5. `READY_PENDING_AUTHORIZATION`：单 HYPE、单 cycle、公共 HTTP、无外部订单的 operational smoke；只验证系统事实链，不评价市场或仓位效果。
-6. `BLOCKED_BY_PREREGISTRATION_AND_PATH_DATA`：正式前瞻评价仍需冻结 outcome/neutral band、Agent lead 标签、样本与缺失规则、静态仓位对照，并取得有序未来路径。
+1. `DONE`：candidate.3 理论保持冻结，V3.3.2 identity、paper runtime 与独立 HYPE r3 cohort 已建立。
+2. `DONE/PARTIAL`：attention、订单接口、HYPE raw-bound 隔离账户、估值/成本投影与工作台完成实际运行；SNDK 仍未进入该 cohort。
+3. `DONE`：恢复、去重、账务、MARK 估值、UNKNOWN 门和五工件链在 r3 前后均有聚焦验证。
+4. `DONE`：r3 实际运行约 25 小时 48 分钟并在用户截止后权威关闭；E-025 只有 3/12 合格成交 episode，0 胜 3 负，保持 `MEASUREMENT_INSUFFICIENT`。
+5. `DONE_WITH_LIMITATION`：r3 证明低换手和执行纪律较旧 run 改善，但暴露高周期语义退化为局部阈值、15m 过度管理、未来空间/加减仓/人群事件分析不足等问题；不能作为 V3.3.2 盈利或无效的最终裁决。
+6. `STOPPED`：E-025 不继续补 9 个样本，旧 run 永久只读；任何基于复盘改变的规则进入 V3.4 新 cohort，禁止混样。
 7. 共享资本、更多资产、testnet/live 均为后续独立决定。
 
 ## 11. 验证门与停止条件
@@ -727,9 +733,11 @@ CORE_4 的单个 cycle 只有同时满足 4/4 admitted、零 PIT 违规、raw �
 - CONTINUITY_IS_PASSIVE_CHECKPOINT_NOT_RUNNER_AND_AUTHORITATIVE_RUN_CLOSE_IMPLEMENTED；
 - HYPE_PUBLIC_DATA_AND_LOCAL_PAPER_AUTHORIZED_NO_TESTNET_LIVE_EXTERNAL_ORDER_OR_FUNDS_AUTHORITY。
 
-用户选择每个已准入资产由一个持续顶层交易 Goal 负责。Goal 自己判断何时继续盯盘、何时休息以及何时再次检查；Codex host 提供持续 Goal/计划任务能力，仓库不复制条件监控、定时器或唤醒服务。确定性系统只做数据、时钟、账本和机械执行，不理解市场。
+以下 continuous-goal 描述仅保留为 **V3.3.2 冻结历史实现事实**，不是 V3.4 当前调度规则。V3.4 已由第 15 节的固定 4H scheduler 取代该模式。
 
-#### 顶层 Goal 资格状态
+历史上，用户选择每个已准入资产由一个持续顶层交易 Goal 负责。Goal 自己判断何时继续盯盘、何时休息以及何时再次检查；Codex host 提供持续 Goal/计划任务能力，仓库不复制条件监控、定时器或唤醒服务。该架构后来由 r3 暴露出 attention/token/time-horizon 问题并被 V3.4 替代。
+
+#### V3.3.2 顶层 Goal 历史资格状态
 
 官方 Codex host 提供持续 Goal 与同一任务的计划运行能力。一个真实顶层交易 Goal 已自主选择两种检查间隔，并完成休息、恢复、重新采集、Decision/Review 与 direct-paper 重放；全过程没有仓库 scheduler 或监督交易调用。该证据只属于其冻结 implementation identity，不形成当前 Goal 必须重跑短资格或进入固定时长批次的前门。
 
@@ -793,7 +801,7 @@ flowchart TB
 
 顶层交易 Goal从 sealed facts 取得固定的 direct-paper request，完成 intent 后直达 paper use case；不创建 `paper-action` Worker、dispatch 或 ACK。系统在写入后以 paper ledger 和 execution receipt 重放事务，Agent自己的 next-check 记录仅供恢复与复盘，写入失败不能成为交易许可门。该边界是协作式角色/API 隔离；同一 OS 用户下的 Python 私有方法和文件权限不被冒充为密码学隔离。
 
-不建设通用 Agent 平台、插件 SDK、仓库内 scheduler、条件监控器或市场事件总线。每个已准入资产由一个持续顶层交易 Goal和一个隔离虚拟子账户负责；当前只有 HYPE 满足开户门。
+V3.3.2 历史架构当时不建设通用 Agent 平台、插件 SDK、仓库内 scheduler、条件监控器或市场事件总线；每个已准入资产由持续顶层交易 Goal 和隔离虚拟子账户负责。该 continuous-goal 模式已经被第 15 节 V3.4 固定 4H committee 架构替代，不是当前运行入口。
 
 ### 14.4 单资产 Agent 与共享信息
 
@@ -988,15 +996,14 @@ Operational evaluation 是 create-once、可由事实 owner 重建校验的只�
 当前状态与边界为：
 
 1. candidate.3 原字节保持冻结，并建立 V3.3.2 implementation/run identity；
-2. 用户曾独立授权 r3 的 HYPE 公开数据与本地 paper；该授权已随 run 截止终止，从未扩展到 testnet/live、私有凭据、外部订单或资金；
+2. 用户后续独立授权 HYPE 公开数据与本地 paper；该范围不改变冻结理论，也不授权 testnet/live、私有凭据、外部订单或资金；
 3. HYPE profile、实验政策、Goal context/checkpoint、HYPE 隔离账户、direct paper、分项评价、ordered Outcome、idealized static diagnostic、funding scheduler、被动 continuity 与只读工作台已通过统一代码门；
 4. 五类语义 singleton 已有独立前向证据；较长 POSITION 自然形成实际成交、亏损持仓、足额保护和 D1 管理并获 5/5 单样本评价；
-5. r3 的长期 Trading Goal 与 heartbeat 均已停止；未来仍不设置固定轮询或 cycle 数，但 L3 只允许 1D/4H 建立方向和战略失效，1H 管位置/分段，15m/微观只服务执行与紧急风险；
+5. 当前由长期 Trading Goal 按市场、订单与仓位状态自主推进；不设置固定分析频率、cycle 数、短资格前门或 24 小时完成门；
 6. 旧 HYPE run 已在空仓、无活动订单、controller quiet、无有效未完成 intent 的状态下权威关闭，cycle/paper 树哈希在 close 前后不变，196 个过窗 cycle 永不补写；
 7. fresh r3 run 使用 `CAPABILITY_PILOT`、1 小时 Outcome、300 秒批准 tolerance、10000 USDT 新账户；最终 59 个 cycle `COMPLETE`，H 为不可变 `ANALYSIS_FAILED`，setup/BC 保持 `INPUT_SEALED`，BJ 因用户截止早于其 Outcome due 而保持 `PLAN_SEALED`。账户 v162 以 cash `9995.38696216415`、零仓位、零活动/挂起订单和无有效 intent 权威关闭，controller 只读；任何未完成 cycle 均不补写；
-8. E-026 已由 Cycle B 请求内 Cycle A 精确 Decision/Review 文本、大小、SHA、引用、PIT 与单项边界实证关闭；E-025 的 L2 样本为三个自然成交、完整关闭/Review 的亏损 episode（3/12），累计已知净损失 `4.613037835850`、模型摩擦占约 `43.26%`。观察表现不合格但未达到 12-episode 裁决门；L3 已改变策略 revision，未来只能 fresh run/new cohort，旧三笔不并入；
-9. L3 启动前必须冻结 4H/12H/24H ordered Outcome、授权覆盖与安全退出缓冲；Agent 等待期间由已授权 host heartbeat 机械取得严格前向保护事实而不触发重分析；恢复上下文除最近 COMPLETE 原文外还需按 state 精确读取 active episode root Decision/Plan 与最新管理 Decision；缺失时只可降低风险。旧 1 小时 Outcome、粗 bar 有利排序或纸面 stop 均不能证明 4H+ 风险闭合；
-10. 只有现实交易意图被现有工具明确阻塞时才在单一 owner 内做最小修复；matched effect 在公平配对臂出现前保持 `NOT_EVALUATED`。
+8. E-026 已由 Cycle B 请求内 Cycle A 精确 Decision/Review 文本、大小、SHA、引用、PIT 与单项边界实证关闭；E-025 在本轮截止时形成三个自然成交、完整关闭/Review 的亏损 episode（3/12），累计已知净损失 `4.613037835850`、模型摩擦占约 `43.26%`，仍为 `MEASUREMENT_INSUFFICIENT`。该 cohort 现已永久冻结，不再补 9 个样本；任何后续理论、主周期、成本或管理规则变化都进入 V3.4 新 cohort；
+9. 只有现实交易意图被现有工具明确阻塞时才在单一 owner 内做最小修复；matched effect 在公平配对臂出现前保持 `NOT_EVALUATED`。
 
 当前离线验收状态：
 
@@ -1024,8 +1031,76 @@ Operational evaluation 是 create-once、可由事实 owner 重建校验的只�
 | Persistent-Goal qualification | 同一 Goal 自选两种检查间隔，并完成 setup/prepare/commit/process/restart，无仓库 wake 或监督交易许可 | `HISTORICAL_EVIDENCE_ONLY` | 回答绑定旧身份是否可实际操作；不是当前 Goal 前门，不回答市场能力 |
 | Pre-outcome semantic pilots | 每个 singleton policy 只评 MARKET_ANALYSIS、HYPOTHESIS_GENERATION、TRADING_DECISION、POSITION_MANAGEMENT 或 GOAL_CADENCE；POSITION 至少两个新 cycle、同账户/Goal/episode并有真实 protected position | `COMPLETED_ACROSS_FROZEN_IDENTITIES` | 只回答各绑定样本是否展示冻结 rubric；不回答预测、泛化、盈利或政策效果 |
 | Ordered-path diagnostic gate | 对可评价 paper decision 封存未来有序路径，并事前冻结 `STATIC_NO_TRANSITION` | `IMPLEMENTED_NOT_COMPARABLE` | 只作理想化静态诊断；无 matched actual fill/cost arm 时不得比较政策效果 |
-| State-driven behavioral evidence | L2 已在用户截止时停止；L3 若获新授权，必须以 4H+ 因果路径、净 R/R 与新 revision 建 fresh cohort | `L2_RETIRED_3_OF_12_MEASUREMENT_INSUFFICIENT / L3_DESIGN_ONLY_NOT_AUTHORIZED` | L2 只证明该观察段 0 胜 3 负且未验证有效性；L3 需独立前瞻检验方向、持仓、纪律、profit factor、净 PnL 与摩擦，不继承旧样本 |
+| State-driven behavioral evidence | r3 已按用户截止关闭；同一旧 revision 不再续样 | `FROZEN_R3 / 3_OF_12 / MEASUREMENT_INSUFFICIENT` | 只保留历史证据，不作为 V3.4 继续验收入口 |
 
 共同停止线：身份/PIT/未来泄漏、raw/五工件/ledger hash 不一致、未授权外部副作用、重复 Goal/command 或 continuity owner head 破坏。Goal 未按自述窗口行动是能力证据，不是系统强制重启理由。网络或可选数据缺失按 policy 写 `UNKNOWN/TYPED_MISSING`；不得临时换来源、补写结果或强迫 Agent 开仓。
 
-当前没有固定实验顺序。Trading Goal 先按真实市场状态工作；需要严格证据时才创建 fresh run，需要 paper exposure 时才调用现有执行工具。真实性硬边界失败则停止对应样本；普通亏损、0-fill、错过或能力不足保留为结果，不得通过改工程或延长运行掩盖。
+以上“无固定实验顺序”只保留为 V3.3.2 历史行为边界。V3.4 已改为固定资格顺序 `FORECAST_ONLY → FROZEN_PLAN → DYNAMIC_MANAGEMENT`；在前两阶段未合格前不得开放 Agent 动态 paper 管理。真实性硬边界失败仍停止对应样本；普通亏损、0-fill、错过或能力不足保留为结果，不得通过改工程或延长运行掩盖。
+
+
+## 15. V3.4 低频战略升级
+
+### 15.1 固定 4H 委员会，而不是 continuous-goal
+
+V3.4 不再把 LLM 作为持续在线控制器，也不允许“高价值事件”自行唤醒新的市场判断。外部确定性 scheduler 是唯一 cognition time authority：
+
+```text
+00:00 / 04:00 / 08:00 / 12:00 / 16:00 / 20:00 UTC
+        ↓
+bounded context = latest StrategicState + current 4H delta + shared summary + refs
+        ↓
+LLM scheduled committee
+        ↓
+FORECAST_ONLY state / future frozen plan
+        ↓
+LLM stops until next fixed slot
+```
+
+`4H` 是最低 market-decision horizon；`1H/15m/5m/tick` 均为 evidence resolution。Activity profile 只告诉 committee 哪些历史时段/事实应提高分析权重，不能创造额外 wake。Agent 请求“30 分钟后再看”没有调度权限。
+
+两个 committee 之间的权限严格分层：LLM 只能保持 `WAIT/HOLD`，不能产生新 thesis 或修改 position；未来 `LOCAL_EXECUTOR` 只能机械执行上一 4H plan 已预授权的 OPEN/ADD/REDUCE/HARVEST/EXIT 条件；`SAFETY_SYSTEM` 仅在 emergency 下 HALT/CANCEL/REDUCE/EXIT，不能增加 exposure。这样保留阶梯动态仓位，但动态的是冻结条件的执行，不是短周期 LLM 重分析。
+
+### 15.2 `DECISION_SEALED`、strategic risk 与 exposure admission
+
+V3.3.2 的原文保真继续成立，但“可保存”与“可增加 exposure”正式分离。
+
+- `DECISION_SEALED`：PIT、身份和原文字节合法即可保存；不评价市场对错。
+- `STRATEGIC_SEMANTICS_READY`：未来 exposure admission 检查 4H+ horizon、四周期 zone、trend phase、因果/替代 thesis、IF→THEN、人群/事件/情绪、data quality/conflicts、future-space、realized/unrealized PnL、WAIT/HOLD/ADD/REDUCE/HARVEST/EXIT、条件化 tranche/runner、含数量影响和等待风险的管理矩阵、PIT activity profile 与 payoff/max-loss。
+- 语义不完整只得到 `SEMANTICS_NOT_READY`；系统不得补全、改成 WAIT、选择 LONG/SHORT 或否定原始 Decision。
+
+`strategic_control.py` 当前用 Decimal 复算 strategic invalidation、catastrophic protection、gap/impact/cost stress、`LossIfWaitToNext4HCommittee`、maximum-loss budget 与成本后 R:R。15m 和 1H 的 ordinary break 均无 `EXIT_CORE/EXIT_ALL` 权限；若一个仓位必须靠 30–60 分钟后的 LLM 再判断才能控制风险，则应通过更小 quantity/更合理 4H invalidation 解决，而不是缩短 cognition horizon。
+
+该 checker 仍未接入 paper runtime，因此当前没有 V3.4 paper authority。
+
+### 15.3 Durable Strategic State 与跨资产低 token context
+
+Durable Strategic State 已由 `strategic_state_repository.py` + `forecast_qualification.py` 落地在当前 FORECAST_ONLY 路径。每资产按固定 4H slot write-once 保存 forecast/outcome/evaluation；下一次 context 默认只带一个 previous-state summary，而不是批量旧 Decision：
+
+```text
+asset identity / committee slot / prior-state ref
+regime + trend phase + directional bias
+causal thesis + strong alternative
+participant / catalyst / sentiment / data conflicts
+15m / 1H / 4H / 1D zones
+4H / 12H / 24H paths
+next discriminating observation
+state change = INITIALIZE/KEEP/STRENGTHEN/WEAKEN/INVALIDATE/REPLACE
+```
+
+`build_low_token_context` 只接收 `shared_context_summary + asset_delta_summary + portfolio_summary + latest state + immutable source refs`，默认 canonical byte ceiling 为 `64 KiB`。packet 绑定 asset、fixed slot、size 与 SHA；seal 前重新校验，跨币种 context 或构建后变更均拒绝。历史 forecast/outcome 保留用于 evaluation/replay，但不是 prompt 默认历史。
+
+### 15.4 分阶段验证
+
+V3.4 不再把 forecast、entry、execution、management、memory 和 attention 混在一轮实验。
+
+1. `FORECAST_ONLY`：**harness 已实现，市场能力未评价**。固定 4H committee 冻结 4H/12H/24H path、区间、假说与 state transition；24H 后客观评价方向、target touch、MFE/MAE；禁止交易。
+2. `FROZEN_PLAN`：只有 Stage A 达到事前门槛后才实现/授权。Agent 制定一次 entry/CORE invalidation/quantity/targets/harvest/runner；LLM 不做盘中重判断，并与简单 4H baseline 对照。
+3. `DYNAMIC_MANAGEMENT`：Stage A/B 通过后才开放。每个 episode 保留 frozen shadow，直接测 WAIT/ADD/REDUCE/HARVEST/EXIT 的增量价值。
+
+4H+ 主样本优先严格 PIT historical replay；实时 run 只验证在线迁移。E-025 的 3 个 r3 episode 不得进入 V3.4 cohort。
+
+### 15.5 Token、多币种与 Post-V3.4 Manager Agent
+
+当前 V3.4 解决 token 的方式不是“换便宜模型继续常驻”，而是先删除无价值调用：每资产每天只有 6 个固定 committee，context 使用 state+delta，完整理论/历史不重复发送，shared market context 可由多资产引用而不是复制。实际 token 以后以 provider usage 计量；当前 64 KiB 只是确定性 context byte ceiling。
+
+用户要求的不同费用/能力模型分工由 `design/POST_V34_MULTI_MODEL_AGENT_MANAGEMENT.md` 独立规划：未来采用 Deterministic Manager → low-cost Context Worker/Reviewer → medium Routine Asset Analyst → conditionally escalated high-cost Senior Strategist，以及有界 `TaskBrief → Draft → optional Challenge → Resolution → Seal` 对接。该设计明确为 `POST_V3.4_DESIGN_ONLY`，当前 V3.4 不 import、不启用 Agent-to-Agent chat、不改变单模型 cohort。

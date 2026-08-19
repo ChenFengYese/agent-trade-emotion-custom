@@ -1,8 +1,8 @@
 {
   "schema_id": "hype-opportunity-trader.resume-state",
   "schema_version": "1.1.0",
-  "updated_at": "2026-08-16T20:39:06Z",
-  "status": "RUN_CLOSED_L2_RETIRED_AFTER_FAILED_OBSERVED_PERFORMANCE_3_OF_12_MEASUREMENT_INSUFFICIENT_L3_DESIGN_ONLY_NOT_AUTHORIZED_CASH_FLAT_ZERO_ACTIVE_OR_HELD_ORDERS_BJ_CENSORED_E026_CLOSED",
+  "updated_at": "2026-08-16T19:45:02.130961Z",
+  "status": "RUN_CLOSED_AT_USER_CUTOFF_COHORT_STOPPED_3_OF_12_CASH_FLAT_ZERO_ACTIVE_OR_HELD_ORDERS_NO_LIVE_INTENT_BJ_CENSORED_BEFORE_OUTCOME_DUE_E026_CLOSED_E025_MEASUREMENT_INSUFFICIENT",
   "logical_agent_id": "HYPE_OPPORTUNITY_TRADER",
   "physical_goal_id": "codex-thread:01a00141-c70b-7350-8a3a-f380a0ce766b",
   "symbol": "HYPE-USDT-SWAP",
@@ -10,10 +10,8 @@
     "experiment_active": false,
     "user_stop_at": "2026-08-16T19:30:00Z",
     "heartbeat_status": "PAUSED",
-    "public_pit_market_data": false,
-    "isolated_local_paper": false,
-    "historical_r3_public_pit_market_data_was_authorized": true,
-    "historical_r3_isolated_local_paper_was_authorized": true,
+    "public_pit_market_data": true,
+    "isolated_local_paper": true,
     "private_account": false,
     "testnet": false,
     "live": false,
@@ -41,7 +39,7 @@
   "operating_revision": {
     "revision_id": "L2_MULTI_TIMEFRAME_LOWER_TURNOVER_WITH_HYSTERESIS",
     "cohort_id": "HYPE_L2_20260815_R1",
-    "status": "FROZEN_L2_RETIRED_AT_3_OF_12_AFTER_FAILED_OBSERVED_PERFORMANCE_NOT_ENOUGH_FOR_E025_STATISTICAL_DECISION",
+    "status": "FROZEN_COHORT_STOPPED_AT_3_OF_12_NOT_ENOUGH_FOR_E025_DECISION",
     "strategic_timeframe": "4H",
     "hypothesis_timeframe": "1H",
     "activation_and_management_timeframe": "15m",
@@ -293,10 +291,6 @@
     ],
     "forced_trade_allowed": false,
     "cross_run_allowed_only_if_revision_unchanged": true,
-    "same_cohort_continuation_allowed": false,
-    "revision_disposition": "L2_RETIRED_AFTER_USER_REVIEW_FUTURE_L3_IS_A_STRATEGY_REVISION_AND_REQUIRES_A_NEW_COHORT",
-    "operational_verdict": "FAILED_OBSERVED_PERFORMANCE_ZERO_WINS_THREE_LOSSES_DIRECTION_ACTIVATION_AND_SUBSTANTIVE_ANALYSIS_NOT_DEMONSTRATED",
-    "statistical_verdict": "MEASUREMENT_INSUFFICIENT_BECAUSE_THE_PREREGISTERED_TWELVE_EPISODE_GATE_WAS_NOT_REACHED",
     "sample_collection_status": "STOPPED_BY_USER_BEFORE_TARGET_NO_ACTIVE_RUN",
     "status": "MEASUREMENT_INSUFFICIENT",
     "required_comparison_metrics": [
@@ -397,15 +391,6 @@
       "episode_005_stop_distance_to_entry_signal_15m_range_ratio": "2.00145",
       "assessment": "ONLY_EPISODE_002_HARD_STOPPED;WIDER_EPISODES_001_AND_005_EXITED_STRUCTURALLY_SO_FREQUENT_TIGHT_STOP_OUT_NOT_OBSERVED_BUT_ALL_THREE_ENTRIES_LOST"
     },
-    "stop_and_target_percentage_observations": {
-      "episode_001_actual_entry_to_declared_stop_pct": "0.445274",
-      "episode_001_actual_entry_to_target_pct": "1.443013",
-      "episode_002_actual_entry_to_declared_stop_pct": "0.219766",
-      "episode_002_actual_entry_to_target_pct": "1.045280",
-      "episode_005_actual_entry_to_declared_stop_pct": "0.536710",
-      "episode_005_actual_entry_to_weighted_target_pct": "0.908572",
-      "assessment": "ALL_FILLED_EPISODES_USED_SUB_ONE_PERCENT_DECLARED_STOP_GEOMETRY_AND_SUB_ONE_POINT_FIVE_PERCENT_TARGET_GEOMETRY_DESPITE_HIGHER_TIMEFRAME_FRAMING;THIS_SUPPORTS_HORIZON_MISMATCH_BUT_DOES_NOT_MAKE_TIGHT_STOP_THE_REALIZED_PRIMARY_EXIT_CAUSE"
-    },
     "validated_capabilities": [
       "PIT_AND_FUTURE_ISOLATION",
       "MULTI_TIMEFRAME_HYPOTHESIS_CONTINUITY",
@@ -430,198 +415,7 @@
       "system_process_defects": "H_REQUEST_BEFORE_PAPER_FAILED_BC_WAS_LEFT_INPUT_SEALED_U_OUTCOME_COLLECTION_FLAG_WAS_OMITTED_AND_ATTENTION_JSON_BECAME_STALE;NONE_CHANGED_THE_THREE_REALIZED_PNL_PATHS",
       "environment_limit": "PUBLIC_DISCRETE_QUOTES_BARS_OI_AND_FUNDING_CANNOT_PROVE_PERSISTENT_LIQUIDITY_PARTICIPANT_INTENT_CATALYST_LIQUIDATIONS_OR_LIVE_EXECUTION"
     },
-    "context_forgetting_assessment": "NO_EVIDENCE_THAT_CONTEXT_FORGETTING_CAUSED_REALIZED_LOSSES;E026_EXACT_CONTINUITY_PASSED_AND_TRADE_DECISIONS_EXTENDED_STABLE_HYPOTHESIS_IDS_AND_THRESHOLDS. BC_AND_STALE_ATTENTION_WERE_REAL_NON_AUTHORITATIVE_MEMORY_HYGIENE_DEFECTS_WITH_NO_OBSERVED_TRADE_OR_PNL_EFFECT.",
-    "user_correction_assessment": {
-      "integrated_at": "2026-08-16T20:27:47Z",
-      "accepted_findings": [
-        "THE_EXPERIMENT_FAILED_TO_DEMONSTRATE_TRADING_EFFECTIVENESS_AND_THE_OBSERVED_ZERO_WIN_THREE_LOSS_RESULT_IS_UNACCEPTABLE",
-        "DIRECTION_AND_ACTIVATION_SELECTION_WERE_THE_PRIMARY_REALIZED_LOSS_SOURCE",
-        "EARLY_DECISION_DENSITY_AND_FREQUENT_REANALYSIS_WERE_POORLY_MATCHED_TO_A_STRATEGIC_THESIS",
-        "PRICE_BAND_HYPOTHESES_DOMINATED_WHILE_CAUSAL_PARTICIPANT_SENTIMENT_NARRATIVE_AND_EVENT_DISCRIMINATION_REMAINED_WEAK_OR_UNKNOWN",
-        "CONTINUOUS_OBSERVATION_TIME_PLANNING_AND_REGIME_ADAPTIVE_CADENCE_WERE_NOT_DEMONSTRATED",
-        "FORMAL_THEORY_ELEMENTS_AND_PROCESS_COMPLETION_DID_NOT_VALIDATE_THEORY_EFFECTIVENESS"
-      ],
-      "contradicted_or_overstated_findings": [
-        "TIGHT_STOP_LOSS_WAS_NOT_THE_PRIMARY_OBSERVED_EXIT_CAUSE_BECAUSE_ONLY_ONE_OF_THREE_EPISODES_HARD_STOPPED_AND_TWO_EXITED_STRUCTURALLY",
-        "ALL_SEVEN_OPENING_DECISIONS_CONTAINED_EXPLICIT_STOP_TARGET_AND_RISK_REWARD_ARITHMETIC_SO_THE_DEFECT_WAS_QUALITY_AND_CALIBRATION_NOT_TOTAL_ABSENCE",
-        "THE_DECISION_TEXTS_USED_4H_1H_15M_AND_CONDITIONAL_PATH_LANGUAGE_SO_THE_DEFECT_WAS_HORIZON_ALIGNMENT_CAUSAL_BREADTH_AND_PREDICTIVE_QUALITY_NOT_TOTAL_ABSENCE",
-        "A_FIXED_FIVE_TO_TEN_PERCENT_STOP_IS_NOT_AUTOMATICALLY_CORRECT_AND_MUST_BE_JUSTIFIED_BY_4H_OR_1D_STRUCTURE_VOLATILITY_AND_INVERSE_SIZE"
-      ],
-      "substantive_theory_compliance": "FORMAL_FLOW_AND_MANY_EXPECTED_SEMANTIC_ELEMENTS_WERE_PRESENT_BUT_ACTION_QUALITY_CAUSAL_MECHANISM_TARGET_CREDIBILITY_HORIZON_ALIGNMENT_AND_MARKET_EFFECTIVENESS_WERE_NOT_DEMONSTRATED",
-      "claim_ceiling": "L2_OBSERVED_PERFORMANCE_FAILED_BUT_GENERAL_AGENT_ONLY_4H_PLUS_CAPABILITY_IS_A_NEW_HYPOTHESIS_NOT_A_PROVEN_UNIVERSAL_FACT"
-    }
-  },
-  "next_strategy_candidate": {
-    "revision": "L3_STRATEGIC_4H_PLUS_CAUSAL_RISK_REWARD",
-    "status": "DESIGN_ONLY_NOT_AUTHORIZED_NO_ACTIVE_RUN_NO_PAPER_NO_COHORT",
-    "supersedes_for_future_samples": "L2_MULTI_TIMEFRAME_LOWER_TURNOVER_WITH_HYSTERESIS",
-    "requires_fresh_run_account_and_cohort": true,
-    "direction_and_horizon": {
-      "strategic_frames": [
-        "1D",
-        "4H"
-      ],
-      "position_and_staging_frame": "1H",
-      "execution_and_emergency_only_frame": "15M_OR_MICRO",
-      "rule": "NO_NEW_DIRECTION_REVERSAL_OR_STRATEGIC_EXIT_FROM_15M_OR_MICRO_ALONE",
-      "prospective_outcome_checkpoints": [
-        "4H",
-        "12H",
-        "24H"
-      ],
-      "one_hour_outcome_sufficient_for_strategic_verdict": false
-    },
-    "trade_admission": {
-      "causal_hypothesis_required": true,
-      "conditional_future_sequence_required": true,
-      "participant_intent_sentiment_narrative_event_dimensions": "CONSIDER_AND_MARK_UNKNOWN_WHEN_NOT_ADMITTED_NEVER_INVENT",
-      "forward_path_window": "NEXT_ONE_TO_THREE_COMPLETED_4H_BARS_AND_NEXT_1D_WINDOW",
-      "first_realizable_target_minimum_net_r_multiple": "2",
-      "target_must_have_independent_path_support": true,
-      "no_trade_when_cost_or_target_space_is_not_clearly_sufficient": true
-    },
-    "risk_geometry": {
-      "separate_structural_invalidation_protective_response_and_stress_exit": true,
-      "noise_reference": "MULTIPLE_4H_WINDOWS_PLUS_1D_4H_STRUCTURE_SPREAD_IMPACT_AND_GAP_STRESS",
-      "fixed_five_to_ten_percent_stop": false,
-      "wider_stop_requires_inverse_size": true,
-      "manual_threshold_drift_allowed": false,
-      "default_max_complete_pressure_loss_pct_equity_per_episode": "0.25",
-      "default_max_total_open_pressure_loss_pct_equity": "0.50",
-      "paper_stop_is_a_guaranteed_maximum_loss": false,
-      "liquidation_gap_partial_fill_and_carry_stress_required": true
-    },
-    "management_discipline": {
-      "15m_soft_warning_default": "OBSERVE_OR_EXECUTION_CHECK_NOT_STRATEGIC_EXIT",
-      "1h_action": "ONLY_PREDECLARED_STAGING_OR_REDUCTION",
-      "full_exit": "PREDECLARED_1D_4H_THESIS_INVALIDATION_TIME_EVENT_OR_EMERGENCY_PROTECTION",
-      "wait_is_an_explicit_position_skill": true
-    },
-    "protection_observation": {
-      "agent_reanalysis_required_for_mechanical_check": false,
-      "future_precondition": "AUTHORIZED_HEARTBEAT_MUST_ADMIT_STRICTLY_FORWARD_15M_OR_FINER_PROTECTION_FACTS_WHILE_AGENT_WAITS",
-      "coarse_bar_or_missing_quote_path": "UNRESOLVED_NEVER_SELECT_FAVORABLE_ORDERING_OR_BACKFILL",
-      "current_capability": "NO_ACTIVE_HEARTBEAT_NO_CONTINUOUS_MARKET_MONITORING"
-    },
-    "memory_continuity": {
-      "active_episode_root_decision_and_plan_required": true,
-      "latest_management_decision_required": true,
-      "latest_complete_review_required": true,
-      "relevant_hypothesis_chain_required": true,
-      "missing_anchor_action_ceiling": "REDUCE_RISK_OR_FLATTEN_ONLY_NO_ADD_REVERSE_OR_NEW_ENTRY",
-      "paper_context_limit": "LATEST_COMPLETE_ONLY_SO_ACTIVE_EPISODE_ANCHOR_MUST_BE_LOADED_BY_EXACT_STATE_REFERENCE"
-    },
-    "evaluation": {
-      "first_diagnostic_gate_episode_count": 12,
-      "twelve_episodes_prove_effectiveness": false,
-      "required_regime_coverage": [
-        "UP_TREND",
-        "DOWN_TREND",
-        "RANGE_OR_TRANSITION",
-        "HIGH_VOLATILITY",
-        "LOW_VOLATILITY",
-        "EVENT_AND_NON_EVENT_WHEN_LEGALLY_OBSERVABLE"
-      ],
-      "required_comparators": [
-        "CASH_NO_TRADE",
-        "SIMPLE_FROZEN_4H_DIRECTIONAL_BASELINE"
-      ],
-      "same_trend_reentries_are_automatically_independent": false,
-      "freeze_before_outcome": [
-        "DATA_UNIVERSE_AND_AVAILABLE_AT_RULES",
-        "FEATURES_WINDOWS_AND_ALL_TRIED_VARIANTS",
-        "DIRECTION_ACTION_AND_EXECUTION_MAPPING",
-        "STOP_TARGET_RISK_AND_MANAGEMENT_PARAMETERS",
-        "COST_AND_CARRY_MODEL",
-        "COMPARATORS",
-        "METRICS_REGIME_COVERAGE_AND_INDEPENDENCE_RULES",
-        "SAMPLE_AND_STOPPING_RULE"
-      ],
-      "evaluation_boundary": "MUST_BE_FROZEN_BEFORE_ANY_NEW_OUTCOME_AND_CANNOT_REUSE_THE_THREE_L2_EPISODES"
-    },
-    "authorization_precondition": "REMAINING_AUTHORITY_MUST_COVER_EXPECTED_HOLD_LATEST_24H_OUTCOME_REVIEW_PROTECTION_AND_SAFE_FLATTENING_BUFFER",
-    "future_risk_register": [
-      {
-        "risk_id": "L3-R01",
-        "risk": "STRATEGIC_4H_THESIS_EVALUATED_BY_OLD_ONE_HOUR_OUTCOME",
-        "mitigation": "FREEZE_4H_12H_24H_ORDERED_PATH_CHECKPOINTS_AND_DO_NOT_USE_ONE_HOUR_AS_STRATEGIC_VERDICT"
-      },
-      {
-        "risk_id": "L3-R02",
-        "risk": "AGENT_WAIT_CREATES_UNOBSERVED_STOP_TARGET_OR_GAP_PATH",
-        "mitigation": "AUTHORIZED_MECHANICAL_FORWARD_PATH_CHECKS_WITHOUT_AGENT_REANALYSIS_OR_MARK_UNRESOLVED"
-      },
-      {
-        "risk_id": "L3-R03",
-        "risk": "COMPLETED_4H_CONFIRMATION_ENTERS_LATE_OR_NEVER_FILLS",
-        "mitigation": "FREEZE_WAIT_EARLY_SMALL_AND_CONFIRMED_ENTRY_ALTERNATIVES_AND_SCORE_MFE_MAE_FILL_AND_OPPORTUNITY_COST"
-      },
-      {
-        "risk_id": "L3-R04",
-        "risk": "AGENT_GAMES_TWO_R_BY_TIGHTENING_STOP_OR_INVENTING_DISTANT_TARGET",
-        "mitigation": "STRUCTURE_AND_VOLATILITY_FIX_GEOMETRY_BEFORE_RR_CALCULATION_WITH_SENSITIVITY_AND_PATH_SUPPORT"
-      },
-      {
-        "risk_id": "L3-R05",
-        "risk": "WIDER_STOP_PLUS_LEVERAGE_OR_GAP_CREATES_TAIL_LOSS_BEYOND_DECLARED_BUDGET",
-        "mitigation": "INVERSE_SIZE_LOW_OPEN_STRESS_LIQUIDATION_BUFFER_GAP_PARTIAL_FILL_AND_CARRY_STRESS"
-      },
-      {
-        "risk_id": "L3-R06",
-        "risk": "SOFT_WARNING_STOP_TARGET_TIME_AND_EVENT_RULES_CONFLICT",
-        "mitigation": "PREDECLARE_ACTION_PRIORITY_AND_USE_CONSERVATIVE_OR_UNRESOLVED_RESULT_WHEN_PATH_ORDER_IS_UNKNOWN"
-      },
-      {
-        "risk_id": "L3-R07",
-        "risk": "CONTEXT_COMPRESSION_LOSES_ACTIVE_EPISODE_ROOT_THESIS",
-        "mitigation": "EXACTLY_LOAD_ROOT_DECISION_PLAN_LATEST_MANAGEMENT_REVIEW_AND_HYPOTHESIS_CHAIN_OR_ONLY_DE_RISK"
-      },
-      {
-        "risk_id": "L3-R08",
-        "risk": "PARTICIPANT_SENTIMENT_OR_NEWS_REQUIREMENT_CAUSES_HALLUCINATED_CAUSAL_STORIES",
-        "mitigation": "PIT_SOURCE_AVAILABLE_AT_TYPED_UNKNOWN_AND_OBSERVABLE_DISCRIMINATOR_REQUIRED_NEVER_INVENT"
-      },
-      {
-        "risk_id": "L3-R09",
-        "risk": "MULTIPLE_PRICE_DERIVATIVES_ARE_COUNTED_AS_INDEPENDENT_CONFIRMATION",
-        "mitigation": "DEPENDENCY_FAMILY_DEDUPLICATION_AND_LOWER_CLAIM_RISK_WHEN_NO_INDEPENDENT_SOURCE_EXISTS"
-      },
-      {
-        "risk_id": "L3-R10",
-        "risk": "TWELVE_CORRELATED_EPISODES_OR_ONE_REGIME_ARE_MISREAD_AS_MODEL_VALIDATION",
-        "mitigation": "REGIME_COVERAGE_INDEPENDENCE_AND_FROZEN_CASH_AND_SIMPLE_4H_COMPARATORS_REQUIRED"
-      },
-      {
-        "risk_id": "L3-R11",
-        "risk": "LOW_FREQUENCY_IS_TREATED_AS_UNIVERSALLY_SUPERIOR_AFTER_ONLY_THREE_L2_LOSSES",
-        "mitigation": "KEEP_AS_FALSIFIABLE_L3_HYPOTHESIS_AND_TRACK_CONFIRMATION_LAG_MISSED_MOVES_CARRY_AND_NO_TRADE"
-      },
-      {
-        "risk_id": "L3-R12",
-        "risk": "AUTHORITY_GOAL_OR_IMPLEMENTATION_ENDS_BEFORE_POSITION_AND_REVIEW_CLOSE",
-        "mitigation": "NO_ENTRY_WITHOUT_FULL_HORIZON_BUFFER_AND_CANCEL_FLATTEN_CLOSE_ON_IDENTITY_OR_AUTHORITY_CHANGE"
-      },
-      {
-        "risk_id": "L3-R13",
-        "risk": "AGENT_REMAINS_IN_A_COMFORT_ZONE_AND_RENAMES_THE_SAME_PRICE_STORY_AFTER_FAILURE",
-        "mitigation": "PRETRADE_STRONGEST_OBJECTION_LEGAL_ALTERNATIVES_AND_DISCONFIRMING_TEST_PLUS_NEW_4H_1D_OR_INDEPENDENT_MECHANISM_AFTER_TWO_FAILED_SETUPS"
-      },
-      {
-        "risk_id": "L3-R14",
-        "risk": "MARKET_COST_CONTRACT_OR_DATA_DISTRIBUTION_DRIFTS_WHILE_OLD_THRESHOLDS_AND_COHORT_CONTINUE",
-        "mitigation": "STOP_NEW_RISK_CHANGE_REVISION_AND_COST_IDENTITY_AND_START_A_NEW_COHORT_BEFORE_FURTHER_COMPARISON"
-      },
-      {
-        "risk_id": "L3-R15",
-        "risk": "HYPE_PAPER_RESULTS_ARE_GENERALIZED_TO_OTHER_ASSETS_PRODUCTS_LIVE_OR_REAL_FUNDS",
-        "mitigation": "LIMIT_CLAIMS_TO_HYPE_PUBLIC_DATA_LOCAL_PAPER_AND_REQUIRE_SEPARATE_IDENTITY_AUTHORITY_AND_PROSPECTIVE_EVIDENCE_FOR_EACH_EXPANSION"
-      },
-      {
-        "risk_id": "L3-R16",
-        "risk": "RULES_SAMPLE_LENGTH_OR_REPORTED_VARIANT_CHANGE_AFTER_OUTCOMES_ARE_SEEN",
-        "mitigation": "FREEZE_FULL_CANDIDATE_ALL_VARIANTS_METRICS_AND_STOPPING_RULE_BEFORE_OUTCOME_AND_START_NEW_COHORT_AFTER_ANY_MATERIAL_CHANGE"
-      }
-    ]
+    "context_forgetting_assessment": "NO_EVIDENCE_THAT_CONTEXT_FORGETTING_CAUSED_REALIZED_LOSSES;E026_EXACT_CONTINUITY_PASSED_AND_TRADE_DECISIONS_EXTENDED_STABLE_HYPOTHESIS_IDS_AND_THRESHOLDS. BC_AND_STALE_ATTENTION_WERE_REAL_NON_AUTHORITATIVE_MEMORY_HYGIENE_DEFECTS_WITH_NO_OBSERVED_TRADE_OR_PNL_EFFECT."
   },
   "context_policy": {
     "paper_context_schema_version": "1.5.0",

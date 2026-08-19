@@ -124,7 +124,6 @@ class PaperDecisionContextProvider:
         attention_repository: FileAttentionRepository,
         attention_service: AttentionService,
         cycle_repository: FileCycleRepository | None = None,
-        authorization_end_at: str | None = None,
     ) -> None:
         if not isinstance(ledger, FilePaperLedger):
             raise PaperDecisionContextError("PAPER_CONTEXT_LEDGER_INVALID")
@@ -162,35 +161,6 @@ class PaperDecisionContextProvider:
         ):
             raise PaperDecisionContextError("PAPER_CONTEXT_CYCLE_REPOSITORY_INVALID")
         self._cycle_repository = cycle_repository
-        if authorization_end_at is not None:
-            _moment(authorization_end_at)
-        self._authorization_end_at = authorization_end_at
-
-    def _authorization_window(self, snapshot: InputSnapshot) -> Mapping[str, Any]:
-        if self._authorization_end_at is None:
-            return {
-                "status": "NOT_CONFIGURED",
-                "authorization_end_at": None,
-                "required_outcome_due_at": snapshot.outcome_due_at,
-                "action_ceiling": "FULL_AGENT_ACTION_SPACE",
-            }
-        complete = _moment(snapshot.outcome_due_at) <= _moment(
-            self._authorization_end_at
-        )
-        return {
-            "status": (
-                "FULL_MANAGEMENT_AND_OUTCOME_WINDOW_AVAILABLE"
-                if complete
-                else "OUTCOME_WINDOW_TRUNCATED_BY_AUTHORIZATION"
-            ),
-            "authorization_end_at": self._authorization_end_at,
-            "required_outcome_due_at": snapshot.outcome_due_at,
-            "action_ceiling": (
-                "FULL_AGENT_ACTION_SPACE"
-                if complete
-                else "NO_NEW_OR_INCREASED_EXPOSURE"
-            ),
-        }
 
     @staticmethod
     def _artifact_ref(state: Any, artifact_type: str) -> ArtifactRef:
@@ -379,182 +349,6 @@ class PaperDecisionContextProvider:
                 },
             },
         )
-
-    def _active_decision_record(
-        self,
-        *,
-        snapshot: InputSnapshot,
-        intent: PaperExecutionIntentV1,
-        roles: Sequence[str],
-    ) -> tuple[str, Mapping[str, Any] | None]:
-        """Recover one exact Decision/Plan that still governs live exposure.
-
-        The latest completed Review is useful learning context, but it is not
-        necessarily the Decision that opened or most recently managed the
-        current episode.  This bounded lookup follows the exact intent binding
-        and never searches by prose or inferred similarity.
-        """
-
-        if self._cycle_repository is None:
-            return "UNAVAILABLE_CYCLE_REPOSITORY", None
-        try:
-            state = self._cycle_repository.load_state(intent.decision_cycle_id)
-            hypothesis = HypothesisRecord.from_dict(
-                self._cycle_repository.load_artifact(
-                    intent.decision_cycle_id, "HypothesisRecord"
-                )
-            )
-            plan = BehaviorPlan.from_dict(
-                self._cycle_repository.load_artifact(
-                    intent.decision_cycle_id, "BehaviorPlan"
-                )
-            )
-            hypothesis_ref = self._artifact_ref(state, "HypothesisRecord")
-            plan_ref = self._artifact_ref(state, "BehaviorPlan")
-        except (MarketCycleRepositoryError, TypeError, ValueError):
-            return "DECISION_OR_PLAN_UNAVAILABLE", None
-        if (
-            hypothesis.cycle_id != intent.decision_cycle_id
-            or plan.cycle_id != intent.decision_cycle_id
-            or intent.decision_sha256 != hypothesis.agent_decision_sha256
-            or plan.agent_decision_sha256 != hypothesis.agent_decision_sha256
-            or canonical_digest(hypothesis.to_dict()) != hypothesis_ref.sha256
-            or canonical_digest(plan.to_dict()) != plan_ref.sha256
-            or _moment(hypothesis.decision_at) >= _moment(snapshot.decision_at)
-            or _moment(hypothesis.sealed_at) > _moment(snapshot.sealed_at)
-            or _moment(plan.sealed_at) > _moment(snapshot.sealed_at)
-        ):
-            raise PaperDecisionContextError(
-                "PAPER_CONTEXT_ACTIVE_DECISION_BINDING_MISMATCH"
-            )
-        review_status = "NOT_DUE_OR_CYCLE_INCOMPLETE"
-        review_body: Mapping[str, Any] | None = None
-        if state.stage == "COMPLETE":
-            try:
-                review = Review.from_dict(
-                    self._cycle_repository.load_artifact(
-                        intent.decision_cycle_id, "Review"
-                    )
-                )
-                review_ref = self._artifact_ref(state, "Review")
-            except (MarketCycleRepositoryError, TypeError, ValueError):
-                return "COMPLETE_REVIEW_UNAVAILABLE", None
-            if (
-                review.cycle_id != intent.decision_cycle_id
-                or review.agent_decision_sha256
-                != hypothesis.agent_decision_sha256
-                or canonical_digest(review.to_dict()) != review_ref.sha256
-            ):
-                raise PaperDecisionContextError(
-                    "PAPER_CONTEXT_ACTIVE_REVIEW_BINDING_MISMATCH"
-                )
-            if _moment(review.reviewed_at) <= _moment(snapshot.sealed_at):
-                review_status = "EXACT_COMPLETE_REVIEW_INCLUDED"
-                review_body = {
-                    "verbatim_text": review.agent_review_text,
-                    "size_bytes": review.agent_review_size_bytes,
-                    "sha256": review.agent_review_sha256,
-                    "artifact_ref": review_ref.to_dict(),
-                    "source_json_pointer": "/agent_review_text",
-                }
-            else:
-                review_status = "COMPLETE_REVIEW_AFTER_PIT_CUTOFF"
-        plan_document = plan.to_dict()
-        return (
-            "EXACT",
-            {
-                "roles": list(roles),
-                "decision_cycle_id": intent.decision_cycle_id,
-                "decision_sha256": intent.decision_sha256,
-                "intent_sha256": intent.intent_sha256,
-                "cycle_stage": state.stage,
-                "agent_decision_body": {
-                    "verbatim_text": hypothesis.agent_decision_text,
-                    "size_bytes": hypothesis.agent_decision_size_bytes,
-                    "sha256": hypothesis.agent_decision_sha256,
-                    "artifact_ref": hypothesis_ref.to_dict(),
-                    "source_json_pointer": "/agent_decision_text",
-                },
-                "behavior_plan": {
-                    "document": plan_document,
-                    "size_bytes": len(canonical_bytes(plan_document)),
-                    "sha256": canonical_digest(plan_document),
-                    "artifact_ref": plan_ref.to_dict(),
-                },
-                "review_status": review_status,
-                "agent_review_body": review_body,
-            },
-        )
-
-    def _active_episode_anchor(
-        self,
-        *,
-        snapshot: InputSnapshot,
-        intents: Sequence[Mapping[str, Any]],
-    ) -> Mapping[str, Any]:
-        exact_intents = tuple(
-            PaperExecutionIntentV1.from_dict(item) for item in intents
-        )
-        base: dict[str, Any] = {
-            "schema_id": "agent-trade-emotion.v332-active-episode-anchor",
-            "projection_version": "1.0.0",
-            "authority": "NON_AUTHORITATIVE_CONTINUITY_CONTEXT",
-            "status": "NO_ACTIVE_EPISODE",
-            "action_ceiling": "FULL_AGENT_ACTION_SPACE",
-            "episode_id": None,
-            "root_intent_sha256": None,
-            "latest_intent_sha256": None,
-            "records": [],
-            "missing_reasons": [],
-        }
-        if not exact_intents:
-            return base
-        episode_id = exact_intents[-1].episode_id
-        tail: list[PaperExecutionIntentV1] = []
-        for intent in reversed(exact_intents):
-            if intent.episode_id != episode_id:
-                break
-            tail.append(intent)
-        tail.reverse()
-        root = tail[0]
-        latest = tail[-1]
-        selected: list[tuple[PaperExecutionIntentV1, list[str]]] = [
-            (root, ["OPENING"])
-        ]
-        if latest.decision_cycle_id == root.decision_cycle_id:
-            selected[0][1].append("LATEST_MANAGEMENT")
-        else:
-            selected.append((latest, ["LATEST_MANAGEMENT"]))
-        records: list[Mapping[str, Any]] = []
-        missing: list[str] = []
-        for intent, roles in selected:
-            status, record = self._active_decision_record(
-                snapshot=snapshot,
-                intent=intent,
-                roles=roles,
-            )
-            if status != "EXACT" or record is None:
-                missing.append(
-                    f"{'+'.join(roles)}:{intent.decision_cycle_id}:{status}"
-                )
-            else:
-                records.append(record)
-        base.update(
-            {
-                "status": "EXACT" if not missing else "INCOMPLETE",
-                "action_ceiling": (
-                    "FULL_AGENT_ACTION_SPACE"
-                    if not missing
-                    else "RISK_REDUCTION_OR_CANCEL_ONLY"
-                ),
-                "episode_id": episode_id,
-                "root_intent_sha256": root.intent_sha256,
-                "latest_intent_sha256": latest.intent_sha256,
-                "records": records,
-                "missing_reasons": missing,
-            }
-        )
-        return base
 
     def _attention_prefix_available_at(
         self, cutoff_at: str
@@ -1184,11 +978,6 @@ class PaperDecisionContextProvider:
             "latest_transition": None,
             "prior_decision_status": "NO_PRIOR_INTENT",
             "latest_prior_decision": None,
-            "authorization_window": self._authorization_window(snapshot),
-            "active_episode_anchor": self._active_episode_anchor(
-                snapshot=snapshot,
-                intents=(),
-            ),
             "episode_exposure_projection": {
                 "status": "NO_PRIOR_INTENT",
                 "derivation": "READ_ONLY_FACT_PROJECTION_NOT_AGENT_DECISION",
@@ -1327,10 +1116,6 @@ class PaperDecisionContextProvider:
                 intents=all_intents,
                 orders_and_fills=orders_and_fills,
             )
-            active_episode_anchor = self._active_episode_anchor(
-                snapshot=snapshot,
-                intents=prior_intents,
-            )
             base.update(
                 {
                     "account": account.to_dict(),
@@ -1345,7 +1130,6 @@ class PaperDecisionContextProvider:
                     ),
                     "prior_decision_status": prior_decision_status,
                     "latest_prior_decision": latest_prior_decision,
-                    "active_episode_anchor": active_episode_anchor,
                     "episode_exposure_projection": (
                         self._episode_exposure_projection(
                             account=account,

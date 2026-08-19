@@ -2148,12 +2148,6 @@ def _build_market_cycle_runtime_locked(
             attention_repository=attention_repository,
             attention_service=AttentionService(attention_repository),
             cycle_repository=repository,
-            authorization_end_at=(
-                datetime.fromisoformat(
-                    experiment_policy.starts_at.replace("Z", "+00:00")
-                )
-                + timedelta(seconds=experiment_policy.duration_seconds)
-            ).isoformat(),
         )
     mailbox = LocalMarketCycleAgentMailbox(
         cycles_root,
