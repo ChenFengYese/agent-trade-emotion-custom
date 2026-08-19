@@ -32,13 +32,22 @@
       ],
       "budget_seconds": 5,
       "use_when": "修改单点 runner、目标清单或其使用说明时运行。",
-      "forbidden_uses": ["不能证明任何业务模块正确，也不能替代 owning target。"],
+      "forbidden_uses": [
+        "不能证明任何业务模块正确，也不能替代 owning target。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "legacy-wide-tool-contract": {
       "owner": "tools/run_theory_tests.py",
-      "trigger_paths": ["tools/run_theory_tests.py", "tests/test_run_theory_tests.py"],
+      "trigger_paths": [
+        "tools/run_theory_tests.py",
+        "tests/test_run_theory_tests.py"
+      ],
       "selectors": [
         "tests.test_run_theory_tests.TheoryTestRunnerTests.test_bounded_runner_runs_the_full_theory_suite_once_and_uses_last_summary",
         "tests.test_run_theory_tests.TheoryTestRunnerTests.test_cache_tamper_is_rejected_without_rerunning",
@@ -56,9 +65,15 @@
       ],
       "budget_seconds": 15,
       "use_when": "只在旧宽测试工具或其本地缓存合同变化时运行；它本身不会启动宽套件。",
-      "forbidden_uses": ["不能据此运行 legacy-wide，不能作为 qualification evidence。"],
+      "forbidden_uses": [
+        "不能据此运行 legacy-wide，不能作为 qualification evidence。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "fixture-cache-contract": {
       "owner": "tests/test_theory_paper_v2_v32_agent_lifecycle.py",
@@ -72,9 +87,20 @@
       ],
       "budget_seconds": 2,
       "use_when": "修改 Agent 测试 fixture 构造、缓存键或克隆边界时先运行。",
-      "forbidden_uses": ["只证明 fixture 隔离，不能证明 lifecycle 或 compiler 业务语义。"],
+      "forbidden_uses": [
+        "只证明 fixture 隔离，不能证明 lifecycle 或 compiler 业务语义。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": ["缓存形状或业务 packet 字段变化"], "to": ["v32-lifecycle-core", "v32-semantic-compiler"]}
+      "escalation": {
+        "automatic": false,
+        "when": [
+          "缓存形状或业务 packet 字段变化"
+        ],
+        "to": [
+          "v32-lifecycle-core",
+          "v32-semantic-compiler"
+        ]
+      }
     },
     "v32-current-authority": {
       "owner": "trade_system/theory_paper_v2/infrastructure/authority/v32_current_research.py",
@@ -89,9 +115,17 @@
       ],
       "budget_seconds": 15,
       "use_when": "修改 current-authority loader、路径或 Git fixture 恢复逻辑时运行。",
-      "forbidden_uses": ["不能作为资格收据，也不能证明全部历史 checkout 可在线重放。"],
+      "forbidden_uses": [
+        "不能作为资格收据，也不能证明全部历史 checkout 可在线重放。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": ["三个代表性合同暴露跨文档影响"], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [
+          "三个代表性合同暴露跨文档影响"
+        ],
+        "to": []
+      }
     },
     "v32-authority-lifecycle-core": {
       "owner": "trade_system/theory_paper_v2/infrastructure/authority/v32_authority_lifecycle.py",
@@ -107,9 +141,17 @@
       ],
       "budget_seconds": 15,
       "use_when": "修改旧 qualification 退役入口、已有 runtime 重放或 Phase-B 恢复时运行。",
-      "forbidden_uses": ["不能恢复已退役的新 qualification 写路线，也不能代替完整历史 checkout。"],
+      "forbidden_uses": [
+        "不能恢复已退役的新 qualification 写路线，也不能代替完整历史 checkout。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": ["修改 secure bundle 或进程级恢复原语"], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [
+          "修改 secure bundle 或进程级恢复原语"
+        ],
+        "to": []
+      }
     },
     "v311-successor-envelope-core": {
       "owner": "trade_system/theory_paper_v2/domain/governance/v311_successor_authority_envelope_v2.py",
@@ -124,9 +166,15 @@
       ],
       "budget_seconds": 5,
       "use_when": "修改 V3.11 successor envelope、双 run 谱系或 target 投影边界时运行。",
-      "forbidden_uses": ["不得恢复依赖当前 checkout 旧根路径的历史实仓 replay；严格历史重放应使用冻结提交。"],
+      "forbidden_uses": [
+        "不得恢复依赖当前 checkout 旧根路径的历史实仓 replay；严格历史重放应使用冻结提交。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v32-lifecycle-core": {
       "owner": "trade_system/theory_paper_v2/domain/v32_agent_lifecycle.py",
@@ -142,9 +190,20 @@
       ],
       "budget_seconds": 20,
       "use_when": "修改 proposal、delivery、selection 或 commit 生命周期合同时运行。",
-      "forbidden_uses": ["不能证明 Agent 分析质量、市场预测或 transport 可用。"],
+      "forbidden_uses": [
+        "不能证明 Agent 分析质量、市场预测或 transport 可用。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": ["变更同时跨越编译或 acceptance 边界"], "to": ["v32-semantic-compiler", "v32-cycle-acceptance-e2e"]}
+      "escalation": {
+        "automatic": false,
+        "when": [
+          "变更同时跨越编译或 acceptance 边界"
+        ],
+        "to": [
+          "v32-semantic-compiler",
+          "v32-cycle-acceptance-e2e"
+        ]
+      }
     },
     "v32-lifecycle-memo": {
       "owner": "trade_system/theory_paper_v2/domain/v32_agent_lifecycle.py",
@@ -160,9 +219,15 @@
       ],
       "budget_seconds": 10,
       "use_when": "仅在 lifecycle memo 的内容键、scope、async/task 隔离或失败缓存语义变化时人工运行。",
-      "forbidden_uses": ["不得因普通 packet 字段变化运行；不能替代 lifecycle core。"],
+      "forbidden_uses": [
+        "不得因普通 packet 字段变化运行；不能替代 lifecycle core。"
+      ],
       "manual_only": true,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v32-semantic-compiler": {
       "owner": "trade_system/theory_paper_v2/application/v32_agent_semantic_compiler.py",
@@ -176,9 +241,19 @@
       ],
       "budget_seconds": 30,
       "use_when": "修改 proposal/selection 编译、消费绑定或最终计划选择时运行。",
-      "forbidden_uses": ["不能证明模型输出质量、收益或完整 Cycle 可接受。"],
+      "forbidden_uses": [
+        "不能证明模型输出质量、收益或完整 Cycle 可接受。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": ["编译输出改变 acceptance 输入"], "to": ["v32-cycle-acceptance-e2e"]}
+      "escalation": {
+        "automatic": false,
+        "when": [
+          "编译输出改变 acceptance 输入"
+        ],
+        "to": [
+          "v32-cycle-acceptance-e2e"
+        ]
+      }
     },
     "v32-semantic-selection-boundaries": {
       "owner": "trade_system/theory_paper_v2/application/v32_agent_semantic_compiler.py",
@@ -193,9 +268,15 @@
       ],
       "budget_seconds": 40,
       "use_when": "仅在 WAIT 推导、selection 所有权或密封引用重建规则变化时人工运行。",
-      "forbidden_uses": ["不得因普通 proposal 字段变化运行；不能证明交易信号有效。"],
+      "forbidden_uses": [
+        "不得因普通 proposal 字段变化运行；不能证明交易信号有效。"
+      ],
       "manual_only": true,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v32-target-wake-core": {
       "owner": "trade_system/theory_paper_v2/presentation/v32_target_wake_composition.py",
@@ -210,9 +291,19 @@
       ],
       "budget_seconds": 30,
       "use_when": "修改 target claim、delivery response-loss 或 wake replay 接线时运行。",
-      "forbidden_uses": ["不能跨 wake 复用 lifecycle memo，也不能证明外部 Agent transport 可用。"],
+      "forbidden_uses": [
+        "不能跨 wake 复用 lifecycle memo，也不能证明外部 Agent transport 可用。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": ["permit 时序或 owning binding 规则变化"], "to": ["v32-target-wake-boundaries"]}
+      "escalation": {
+        "automatic": false,
+        "when": [
+          "permit 时序或 owning binding 规则变化"
+        ],
+        "to": [
+          "v32-target-wake-boundaries"
+        ]
+      }
     },
     "v32-target-wake-boundaries": {
       "owner": "trade_system/theory_paper_v2/presentation/v32_target_wake_composition.py",
@@ -226,9 +317,15 @@
       ],
       "budget_seconds": 20,
       "use_when": "仅在 active permit 时序或 dynamic input 所有权边界变化时人工运行。",
-      "forbidden_uses": ["不得因普通 mailbox 或呈现字段变化运行。"],
+      "forbidden_uses": [
+        "不得因普通 mailbox 或呈现字段变化运行。"
+      ],
       "manual_only": true,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v32-qualification-materializer-core": {
       "owner": "trade_system/theory_paper_v2/infrastructure/authority/v32_qualification_materializer.py",
@@ -243,9 +340,19 @@
       ],
       "budget_seconds": 5,
       "use_when": "修改 material burst、Agent/Probe 停止边界或 materializer 失败分类时运行。",
-      "forbidden_uses": ["不能证明完整双 Agent 生命周期、公开 source replay 或最终 probe。"],
+      "forbidden_uses": [
+        "不能证明完整双 Agent 生命周期、公开 source replay 或最终 probe。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": ["同时跨越 source、双 Agent 和 probe"], "to": ["v32-qualification-materializer-e2e"]}
+      "escalation": {
+        "automatic": false,
+        "when": [
+          "同时跨越 source、双 Agent 和 probe"
+        ],
+        "to": [
+          "v32-qualification-materializer-e2e"
+        ]
+      }
     },
     "v32-qualification-materializer-e2e": {
       "owner": "trade_system/theory_paper_v2/infrastructure/authority/v32_qualification_materializer.py",
@@ -259,9 +366,15 @@
       ],
       "budget_seconds": 240,
       "use_when": "仅在 source replay、proposal、selection、final plan 与 dedicated probe 的跨层合同共同变化时人工运行。",
-      "forbidden_uses": ["不得作为普通 materializer 修改的默认门；局部 PASS 不代表真实外部服务或市场能力。"],
+      "forbidden_uses": [
+        "不得作为普通 materializer 修改的默认门；局部 PASS 不代表真实外部服务或市场能力。"
+      ],
       "manual_only": true,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v32-analysis-material": {
       "owner": "trade_system/theory_paper_v2/infrastructure/v32_analysis_material_adapter.py",
@@ -276,9 +389,19 @@
       ],
       "budget_seconds": 30,
       "use_when": "修改材料 adapter、容量判断或 mailbox reader 时运行。",
-      "forbidden_uses": ["不能证明外部数据实际可得或 Agent transport 可靠。"],
+      "forbidden_uses": [
+        "不能证明外部数据实际可得或 Agent transport 可靠。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": ["adapter 输出改变完整 Cycle 输入"], "to": ["v32-cycle-acceptance-e2e"]}
+      "escalation": {
+        "automatic": false,
+        "when": [
+          "adapter 输出改变完整 Cycle 输入"
+        ],
+        "to": [
+          "v32-cycle-acceptance-e2e"
+        ]
+      }
     },
     "v32-market-graph-delta": {
       "owner": "trade_system/theory_paper_v2/infrastructure/v32_public_market_graph_projection.py",
@@ -291,9 +414,19 @@
       ],
       "budget_seconds": 10,
       "use_when": "修改增量市场图、delta closure 或其 fixture 时运行。",
-      "forbidden_uses": ["不能证明长历史 replay 性能或市场数据完整。"],
+      "forbidden_uses": [
+        "不能证明长历史 replay 性能或市场数据完整。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": ["累计历史或 replay 算法变化"], "to": ["v32-market-graph-replay"]}
+      "escalation": {
+        "automatic": false,
+        "when": [
+          "累计历史或 replay 算法变化"
+        ],
+        "to": [
+          "v32-market-graph-replay"
+        ]
+      }
     },
     "v32-legacy-postcommit-reader": {
       "owner": "trade_system/theory_paper_v2/infrastructure/authority/v32_postcommit_regression.py",
@@ -308,13 +441,25 @@
       ],
       "budget_seconds": 5,
       "use_when": "修改历史 postcommit reader、retired writer 或物理篡改检查时运行。",
-      "forbidden_uses": ["不能启动旧双 suite，也不能生成新 qualification evidence。"],
+      "forbidden_uses": [
+        "不能启动旧双 suite，也不能生成新 qualification evidence。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": ["bounded 子进程实现变化"], "to": ["v32-process-bounds-integration"]}
+      "escalation": {
+        "automatic": false,
+        "when": [
+          "bounded 子进程实现变化"
+        ],
+        "to": [
+          "v32-process-bounds-integration"
+        ]
+      }
     },
     "v32-process-bounds-integration": {
       "owner": "trade_system/theory_paper_v2/infrastructure/authority/v32_postcommit_regression.py",
-      "trigger_paths": ["trade_system/theory_paper_v2/infrastructure/authority/v32_postcommit_regression.py"],
+      "trigger_paths": [
+        "trade_system/theory_paper_v2/infrastructure/authority/v32_postcommit_regression.py"
+      ],
       "selectors": [
         "tests.test_theory_paper_v2_v32_postcommit_regression.V32PostCommitRegressionTests.test_bounded_runner_allows_normal_dual_pipe_eof",
         "tests.test_theory_paper_v2_v32_postcommit_regression.V32PostCommitRegressionTests.test_bounded_runner_interrupt_preserves_captured_prefix",
@@ -324,9 +469,15 @@
       ],
       "budget_seconds": 10,
       "use_when": "仅在真实子进程、超时、输出上限或进程组清理变化时人工运行。",
-      "forbidden_uses": ["不得因普通 reader 或业务修改运行；不能升级为宽 suite。"],
+      "forbidden_uses": [
+        "不得因普通 reader 或业务修改运行；不能升级为宽 suite。"
+      ],
       "manual_only": true,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v32-cycle-acceptance-e2e": {
       "owner": "trade_system/theory_paper_v2/application/v32_cycle_acceptance.py",
@@ -341,9 +492,15 @@
       ],
       "budget_seconds": 20,
       "use_when": "仅在 lifecycle、compiler 与 acceptance 的跨层字节合同同时变化时人工运行一次。",
-      "forbidden_uses": ["不得作为普通修改默认门；通过不代表市场有效或可交易。"],
+      "forbidden_uses": [
+        "不得作为普通修改默认门；通过不代表市场有效或可交易。"
+      ],
       "manual_only": true,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v32-market-graph-replay": {
       "owner": "trade_system/theory_paper_v2/infrastructure/v32_public_market_graph_projection.py",
@@ -356,9 +513,15 @@
       ],
       "budget_seconds": 60,
       "use_when": "仅在累计历史、完整 replay 或性能算法变化时人工运行。",
-      "forbidden_uses": ["不得因普通 graph 字段变化运行；不能证明实时市场性能。"],
+      "forbidden_uses": [
+        "不得因普通 graph 字段变化运行；不能证明实时市场性能。"
+      ],
       "manual_only": true,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "market-cycle-contracts": {
       "owner": "trade_system/theory_paper_v2/domain/market_cycle/contracts.py",
@@ -384,9 +547,20 @@
       ],
       "budget_seconds": 5,
       "use_when": "修改 Agent 决策原文、可选 UNKNOWN projection、五工件复制绑定、有界记忆或非权威多周期计算合同时运行。",
-      "forbidden_uses": ["不能证明公开数据可达、Agent 质量、市场有效或可交易。"],
+      "forbidden_uses": [
+        "不能证明公开数据可达、Agent 质量、市场有效或可交易。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": ["合同同时改变 repository 或完整 cycle 边界"], "to": ["market-cycle-repository", "market-cycle-core-e2e"]}
+      "escalation": {
+        "automatic": false,
+        "when": [
+          "合同同时改变 repository 或完整 cycle 边界"
+        ],
+        "to": [
+          "market-cycle-repository",
+          "market-cycle-core-e2e"
+        ]
+      }
     },
     "market-cycle-evidence": {
       "owner": "trade_system/theory_paper_v2/domain/market_cycle/evidence.py",
@@ -412,9 +586,15 @@
       ],
       "budget_seconds": 5,
       "use_when": "修改 U-SPEED、U-COVERAGE、U-PREDICTION 或 U-POSITION 的纯证据合同时运行。",
-      "forbidden_uses": ["通过只证明结构化 summary 的有界判定，不解除任何实际市场 UNKNOWN。"],
+      "forbidden_uses": [
+        "通过只证明结构化 summary 的有界判定，不解除任何实际市场 UNKNOWN。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "market-cycle-repository": {
       "owner": "trade_system/theory_paper_v2/infrastructure/market_cycle/repository.py",
@@ -469,9 +649,19 @@
       ],
       "budget_seconds": 10,
       "use_when": "修改冻结理论 loader、repository、run manifest/binding/关闭态只读、有界记忆、Daily/Decision/Review durable Worker dispatch、CAS 或恢复逻辑时运行。",
-      "forbidden_uses": ["不能证明网络、市场 outcome 或跨机器文件系统语义。"],
+      "forbidden_uses": [
+        "不能证明网络、市场 outcome 或跨机器文件系统语义。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": ["repository 与完整 cycle 编排共同改变"], "to": ["market-cycle-core-e2e"]}
+      "escalation": {
+        "automatic": false,
+        "when": [
+          "repository 与完整 cycle 编排共同改变"
+        ],
+        "to": [
+          "market-cycle-core-e2e"
+        ]
+      }
     },
     "market-cycle-public-data": {
       "owner": "trade_system/theory_paper_v2/infrastructure/market_data/okx_snapshot.py",
@@ -525,9 +715,20 @@
       ],
       "budget_seconds": 10,
       "use_when": "修改公开 OKX 四项 Baseline、首批可选 REST 数据、raw-first、durable attempt 或 mark outcome 时运行；全部使用注入响应。",
-      "forbidden_uses": ["不能联网，不能证明 OKX 当前可达、连续覆盖或市场有效。"],
+      "forbidden_uses": [
+        "不能联网，不能证明 OKX 当前可达、连续覆盖或市场有效。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": ["数据 DTO 同时改变五工件输入"], "to": ["market-cycle-contracts", "market-cycle-core-e2e"]}
+      "escalation": {
+        "automatic": false,
+        "when": [
+          "数据 DTO 同时改变五工件输入"
+        ],
+        "to": [
+          "market-cycle-contracts",
+          "market-cycle-core-e2e"
+        ]
+      }
     },
     "v332-data-contracts": {
       "owner": "trade_system/theory_paper_v2/domain/market_cycle/data.py",
@@ -549,9 +750,20 @@
       ],
       "budget_seconds": 10,
       "use_when": "修改 V3.3.2 asset profile、PIT/unit/raw binding、typed UNKNOWN 或 sealed replay 合同时运行。",
-      "forbidden_uses": ["不能证明公开网络当前可达、连续覆盖或市场有效。"],
+      "forbidden_uses": [
+        "不能证明公开网络当前可达、连续覆盖或市场有效。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": ["数据投影同时改变 InputSnapshot"], "to": ["v332-hype-data", "market-cycle-contracts"]}
+      "escalation": {
+        "automatic": false,
+        "when": [
+          "数据投影同时改变 InputSnapshot"
+        ],
+        "to": [
+          "v332-hype-data",
+          "market-cycle-contracts"
+        ]
+      }
     },
     "v332-hype-data": {
       "owner": "trade_system/theory_paper_v2/infrastructure/market_data/okx_profiles.py",
@@ -581,9 +793,15 @@
       ],
       "budget_seconds": 15,
       "use_when": "修改 HYPE/OKX 离线准入、确定性 replay 或到既有 InputSnapshot 的投影时运行。",
-      "forbidden_uses": ["只使用注入或已封存 raw；不能证明实时可用或交易质量。"],
+      "forbidden_uses": [
+        "只使用注入或已封存 raw；不能证明实时可用或交易质量。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v332-attention": {
       "owner": "trade_system/theory_paper_v2/application/market_cycle/attention.py",
@@ -605,9 +823,15 @@
       ],
       "budget_seconds": 15,
       "use_when": "修改长期 Goal 身份、自定检查点、恢复、CAS 或跨资产隔离时运行。",
-      "forbidden_uses": ["checkpoint 不负责唤醒、批准或判断市场条件。"],
+      "forbidden_uses": [
+        "checkpoint 不负责唤醒、批准或判断市场条件。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v332-goal-delivery": {
       "owner": "trade_system/theory_paper_v2/infrastructure/market_cycle/goal_identity.py",
@@ -634,9 +858,15 @@
       ],
       "budget_seconds": 10,
       "use_when": "修改 V3.3.2 顶层 Goal 身份、Decision/Review 直达交付或旧 Worker 控制面退出时运行。",
-      "forbidden_uses": ["只证明本地身份与路由合同；不证明宿主定时恢复、交易质量或盈利。"],
+      "forbidden_uses": [
+        "只证明本地身份与路由合同；不证明宿主定时恢复、交易质量或盈利。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v332-paper-ledger": {
       "owner": "trade_system/theory_paper_v2/application/market_cycle/paper.py",
@@ -683,9 +913,15 @@
       ],
       "budget_seconds": 15,
       "use_when": "修改纸面命令、订单、成本、fill、仓位、保证金、append/replay 或对账时运行。",
-      "forbidden_uses": ["纸面 fill 不能冒充真实成交、流动性、收益或交易授权。"],
+      "forbidden_uses": [
+        "纸面 fill 不能冒充真实成交、流动性、收益或交易授权。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v332-position-path": {
       "owner": "trade_system/theory_paper_v2/application/market_cycle/position.py",
@@ -703,9 +939,15 @@
       ],
       "budget_seconds": 5,
       "use_when": "修改顺序闭合路径上的静态不变仓基准、MAE/MFE、首次触达或路径删失语义时运行。",
-      "forbidden_uses": ["理想化静态基准不可冒充同成交同成本的实际策略对照，也不证明收益。"],
+      "forbidden_uses": [
+        "理想化静态基准不可冒充同成交同成本的实际策略对照，也不证明收益。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v332-paper-binding": {
       "owner": "trade_system/theory_paper_v2/infrastructure/market_cycle/paper_authority.py",
@@ -735,9 +977,15 @@
       ],
       "budget_seconds": 15,
       "use_when": "修改当前 Agent/封存决策到 paper command，或 admitted asset slice 到 paper market evidence 的只读绑定时运行。",
-      "forbidden_uses": ["只证明离线事实绑定；不能证明 Agent 判断、真实成交或外部交易权限。"],
+      "forbidden_uses": [
+        "只证明离线事实绑定；不能证明 Agent 判断、真实成交或外部交易权限。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v332-workbench-read-models": {
       "owner": "trade_system/theory_paper_v2/application/market_cycle/read_models.py",
@@ -762,9 +1010,15 @@
       ],
       "budget_seconds": 10,
       "use_when": "修改六个只读工作台视图、projection 重建或 JSON 展示时运行。",
-      "forbidden_uses": ["投影不是事实 owner，不能写注意力、账户、订单或市场决定。"],
+      "forbidden_uses": [
+        "投影不是事实 owner，不能写注意力、账户、订单或市场决定。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v332-paper-valuation": {
       "owner": "trade_system/theory_paper_v2/application/market_cycle/paper_valuation.py",
@@ -788,9 +1042,15 @@
       ],
       "budget_seconds": 10,
       "use_when": "修改未实现盈亏、净值、杠杆、观测点回撤、成本覆盖或清算缓冲只读估值时运行。",
-      "forbidden_uses": ["MARK 点估值和显式风险参数不能冒充连续路径、交易所强平规则、真实成本或收益。"],
+      "forbidden_uses": [
+        "MARK 点估值和显式风险参数不能冒充连续路径、交易所强平规则、真实成本或收益。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v332-operational-evaluation": {
       "owner": "trade_system/theory_paper_v2/infrastructure/market_cycle/operational_evaluation.py",
@@ -827,9 +1087,15 @@
       ],
       "budget_seconds": 15,
       "use_when": "修改 V3.3.2 runtime/run-binding、五工件或输入/Outcome raw 语义重放的 E0 operational facts 时运行。",
-      "forbidden_uses": ["终点位移不能被解释为预测命中；E0 不纳入 paper/attention 效果、盈利或真实执行。"],
+      "forbidden_uses": [
+        "终点位移不能被解释为预测命中；E0 不纳入 paper/attention 效果、盈利或真实执行。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v332-sndk-identity": {
       "owner": "trade_system/theory_paper_v2/domain/market_cycle/instruments.py",
@@ -844,9 +1110,15 @@
       ],
       "budget_seconds": 5,
       "use_when": "修改 SNDK underlying、SNDKx token/spot 与 OKX derivative 的身份关系时运行。",
-      "forbidden_uses": ["不得把经济代理、同名代码或可达端点当成同一产品身份。"],
+      "forbidden_uses": [
+        "不得把经济代理、同名代码或可达端点当成同一产品身份。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v332-offline-e2e": {
       "owner": "tests/test_theory_paper_v2_v332_offline_e2e.py",
@@ -884,9 +1156,15 @@
       ],
       "budget_seconds": 30,
       "use_when": "V3.3.2 数据、双 Agent、隔离账户或工作台跨层合同共同变化后，只运行这一条离线闭环。",
-      "forbidden_uses": ["不联网、不运行真实 Agent、不证明预测、收益、长期调度或真实成交。"],
+      "forbidden_uses": [
+        "不联网、不运行真实 Agent、不证明预测、收益、长期调度或真实成交。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v332-experiment-runtime": {
       "owner": "trade_system/theory_paper_v2/domain/market_cycle/experiment.py",
@@ -911,9 +1189,15 @@
       ],
       "budget_seconds": 15,
       "use_when": "修改 V3.3.2 实验政策、运行身份、初始化或公开采集授权门时运行。",
-      "forbidden_uses": ["只证明合同与本地初始化，不证明前向市场或长期连续性。"],
+      "forbidden_uses": [
+        "只证明合同与本地初始化，不证明前向市场或长期连续性。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v332-worker-materialization": {
       "owner": "trade_system/theory_paper_v2/infrastructure/market_cycle/controller_state.py",
@@ -932,9 +1216,15 @@
       ],
       "budget_seconds": 10,
       "use_when": "修改 Worker task 生产物化、可信时钟或写入边界时运行。",
-      "forbidden_uses": ["不证明真实 Agent 已被派发或完成。"],
+      "forbidden_uses": [
+        "不证明真实 Agent 已被派发或完成。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v332-paper-decision-context": {
       "owner": "trade_system/theory_paper_v2/infrastructure/market_cycle/paper_context.py",
@@ -967,9 +1257,15 @@
       ],
       "budget_seconds": 15,
       "use_when": "修改 Agent 决策包中的纸面账户、仓位、历史意图或前缀重放时运行。",
-      "forbidden_uses": ["上下文存在不证明 Agent 的动态管理有效。"],
+      "forbidden_uses": [
+        "上下文存在不证明 Agent 的动态管理有效。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v332-paper-agent-io": {
       "owner": "trade_system/theory_paper_v2/infrastructure/market_cycle/paper_intent_mailbox.py",
@@ -1001,9 +1297,15 @@
       ],
       "budget_seconds": 15,
       "use_when": "修改 Agent authored paper intent sidecar、可信接收或 durable WAIT 时运行。",
-      "forbidden_uses": ["不评价交易方向、收益或唤醒时机质量。"],
+      "forbidden_uses": [
+        "不评价交易方向、收益或唤醒时机质量。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v332-paper-runtime": {
       "owner": "trade_system/theory_paper_v2/infrastructure/market_cycle/paper_runtime.py",
@@ -1081,9 +1383,15 @@
       ],
       "budget_seconds": 20,
       "use_when": "修改 persistent Goal identity、HYPE local-paper setup/prepare/commit/process、intent 或机械行情处理时运行。",
-      "forbidden_uses": ["无外部订单接口；不证明真实成交或盈利。"],
+      "forbidden_uses": [
+        "无外部订单接口；不证明真实成交或盈利。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v332-capability-evaluation": {
       "owner": "trade_system/theory_paper_v2/application/market_cycle/capability_evaluation.py",
@@ -1116,9 +1424,15 @@
       ],
       "budget_seconds": 20,
       "use_when": "修改 MARKET_ANALYSIS/HYPOTHESIS_GENERATION 的事前任务、原文证据或可信评价封存时运行。",
-      "forbidden_uses": ["不声称预测、泛化、盈利或外部信息技术隔离。"],
+      "forbidden_uses": [
+        "不声称预测、泛化、盈利或外部信息技术隔离。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v332-paper-capability-evaluation": {
       "owner": "trade_system/theory_paper_v2/application/market_cycle/paper_capability_evaluation.py",
@@ -1165,9 +1479,15 @@
       ],
       "budget_seconds": 30,
       "use_when": "修改 TRADING_DECISION/POSITION_MANAGEMENT 或 Goal 自管检查节奏的事实绑定与事前评价时运行。",
-      "forbidden_uses": ["无总分；不证明预测、收益、泛化或真实执行。"],
+      "forbidden_uses": [
+        "无总分；不证明预测、收益、泛化或真实执行。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v332-continuity": {
       "owner": "trade_system/theory_paper_v2/infrastructure/market_cycle/continuity_checkpoint.py",
@@ -1200,9 +1520,15 @@
       ],
       "budget_seconds": 20,
       "use_when": "修改 24h checkpoint、Goal 自定检查时点、owner-head recovery 或 RECOVERY_REPLAY probe 时运行。",
-      "forbidden_uses": ["局部回放不证明 24 小时连续运行已完成。"],
+      "forbidden_uses": [
+        "局部回放不证明 24 小时连续运行已完成。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v332-funding-coverage": {
       "owner": "trade_system/theory_paper_v2/infrastructure/market_cycle/funding_scheduler.py",
@@ -1232,9 +1558,15 @@
       ],
       "budget_seconds": 20,
       "use_when": "修改资金费结算模型、逐点入账、窗口完整覆盖或资金费证据时运行。",
-      "forbidden_uses": ["公开 history 完整覆盖不等于真实账户 funding debit。"],
+      "forbidden_uses": [
+        "公开 history 完整覆盖不等于真实账户 funding debit。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v332-external-data-diagnostic": {
       "owner": "tests/test_theory_paper_v2_v332_external_data_diagnostic.py",
@@ -1252,9 +1584,15 @@
       ],
       "budget_seconds": 10,
       "use_when": "修改 V3.3.2 外置诊断采集原型的完成性审计、WS provider 判断或 claim ceiling 时运行。",
-      "forbidden_uses": ["该模块仍是迁移/诊断边界，不是主 MarketDataPort、连续 L2 或生产采集证明。"],
+      "forbidden_uses": [
+        "该模块仍是迁移/诊断边界，不是主 MarketDataPort、连续 L2 或生产采集证明。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "market-cycle-core-e2e": {
       "owner": "trade_system/theory_paper_v2/application/market_cycle/service.py",
@@ -1293,9 +1631,15 @@
       ],
       "budget_seconds": 10,
       "use_when": "修改 Agent 决策或复盘原文 transport、Worker hard-stop/request-only typed close、Daily/Decision/Review durable dispatch、一次 wake 编排、runtime/CLI 或唯一离线五工件 E2E 时运行。",
-      "forbidden_uses": ["不发网络请求；通过不代表 Agent 质量、预测增量、生产或交易授权。"],
+      "forbidden_uses": [
+        "不发网络请求；通过不代表 Agent 质量、预测增量、生产或交易授权。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v340-scheduled-forecast": {
       "owner": "trade_system/theory_paper_v2/application/market_cycle/forecast_qualification.py",
@@ -1334,9 +1678,15 @@
       ],
       "budget_seconds": 10,
       "use_when": "修改 V3.4 固定 4H scheduler、FORECAST_ONLY、Durable Strategic State、低 token context、跨资产绑定或 forecast outcome evaluation 时运行。",
-      "forbidden_uses": ["只证明定时/状态/上下文/评价合同，不证明市场预测有效、paper 盈利或执行授权。"],
+      "forbidden_uses": [
+        "只证明定时/状态/上下文/评价合同，不证明市场预测有效、paper 盈利或执行授权。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": [], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [],
+        "to": []
+      }
     },
     "v340-strategic-control": {
       "owner": "trade_system/theory_paper_v2/domain/market_cycle/strategic_control.py",
@@ -1368,9 +1718,44 @@
       ],
       "budget_seconds": 10,
       "use_when": "修改 V3.4 四周期战略语义、PnL 分离、动作比较、tranche/activity profile、management hierarchy 或 payoff/max-loss 复算时运行。",
-      "forbidden_uses": ["只证明语义完整性和确定性算术，不证明市场方向、预测 edge、paper 盈利或 V3.4 runtime 已获得执行权限。"],
+      "forbidden_uses": [
+        "只证明语义完整性和确定性算术，不证明市场方向、预测 edge、paper 盈利或 V3.4 runtime 已获得执行权限。"
+      ],
       "manual_only": false,
-      "escalation": {"automatic": false, "when": ["未来把该检查器接入 V3.4 paper exposure admission"], "to": []}
+      "escalation": {
+        "automatic": false,
+        "when": [
+          "未来把该检查器接入 V3.4 paper exposure admission"
+        ],
+        "to": []
+      }
+    },
+    "v4-decision-architecture": {
+      "owner": "tests/v4/test_v4_decision_architecture.py",
+      "trigger_paths": [
+        "trade_system/v4_decision/**",
+        "tests/v4/test_v4_decision_architecture.py"
+      ],
+      "selectors": [
+        "tests.v4.test_v4_decision_architecture.V4DecisionArchitectureTests.test_risk_size_is_derived_from_structural_stop",
+        "tests.v4.test_v4_decision_architecture.V4DecisionArchitectureTests.test_stress_buffer_reduces_notional",
+        "tests.v4.test_v4_decision_architecture.V4DecisionArchitectureTests.test_net_ev_includes_costs",
+        "tests.v4.test_v4_decision_architecture.V4DecisionArchitectureTests.test_directional_plan_requires_new_evidence_and_remains_non_executable",
+        "tests.v4.test_v4_decision_architecture.V4DecisionArchitectureTests.test_executable_flag_is_rejected"
+      ],
+      "budget_seconds": 5,
+      "use_when": "修改 V4 风险、EV 或非可执行交易计划计算时运行。",
+      "forbidden_uses": [
+        "不能证明市场预测有效、交易盈利、paper/testnet/live 权限或实际成交。"
+      ],
+      "manual_only": false,
+      "escalation": {
+        "automatic": false,
+        "when": [
+          "V4 决策合同跨越既有 market-cycle runtime"
+        ],
+        "to": []
+      }
     }
   }
 }

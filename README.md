@@ -48,3 +48,7 @@
 - 内容被替代时，正文按主题进入 history/archive；索引只记“改了什么、实现了什么、为什么、暴露了什么问题”。
 - 新增文档必须有唯一类别、owner 和退出条件；一次测试、一次失败或一次讨论不得单独建长文。
 - 冻结实验、accepted/outcome、原始市场数据和路径/摘要绑定材料保持原字节，不能为表面整洁改写。
+
+## V4.0 analysis → trading stage
+
+The current methodology is V4.0.0. It adds an auditable risk/structure/hypothesis/PR/EV/execution/position-management layer and a non-executable trade-plan package under `trade_system/v4_decision/`. This stage is designed to test whether an Agent can turn PIT market analysis into a bounded, cost-aware trade plan without silently acquiring account or order authority.

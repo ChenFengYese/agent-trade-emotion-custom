@@ -148,3 +148,12 @@ capture PIT InputSnapshot
 - 历史正文不追加“最新状态”；当前文件不复制历史过程。
 
 下一步按 `requirements/CURRENT.md` 保持 r3 永久只读；V3.4 Stage-A harness 已实现，只运行严格 PIT `FORECAST_ONLY` qualification 来测 4H/12H/24H 能力；未通过前不实现/授权 FROZEN_PLAN、DYNAMIC_MANAGEMENT 或 fresh paper cohort。
+
+## V4.0 分析 → 交易计划入口
+
+- `theory/CURRENT.md`：当前 V4.0 决策理论唯一入口。
+- `theory/versions/v4.0.0/`：风险、假说/结构、PR/EV、执行/管理和 Stage 4 benchmark 的正式规范。
+- `trade_system/v4_decision/`：纯计算/校验的非可执行交易决策层；不接账户、凭据或订单。
+- `tests/v4/`：V4 决策层最小 owning tests。
+
+V4.0 的“交易”在当前阶段指分析结果到交易计划/仓位风险表达，不等同于 paper/testnet/live 执行权限。任何外部副作用必须另行授权并经过交易安全边界。

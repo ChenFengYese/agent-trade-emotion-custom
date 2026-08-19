@@ -2,7 +2,7 @@
 
 更新日期：2026-08-17
 
-状态：`V3.4.0 SCHEDULED FORECAST RUNTIME IMPLEMENTED / NO ACTIVE MARKET EXPERIMENT / NO V3.4 PAPER AUTHORITY`
+状态：`V4.0.0 DECISION+TRADE-PLAN BASELINE IMPLEMENTED / NON-EXECUTABLE / NO PAPER-TESTNET-LIVE AUTHORITY`
 
 ## 结论
 
@@ -45,6 +45,12 @@ r3/E-025 已永久只读关闭，3 个合格成交 episode 为 0 胜 3 负、3/1
 
 当前工程阶段完成标准：固定 4H 时间权限、Durable Strategic State、FORECAST_ONLY harness、低 token/跨资产上下文边界、战略语义/算术门和未来多模型管理规划均已实现并有最小合同验证；旧 r3 保持只读。市场有效性仍为 `UNKNOWN`，只能由新的严格 PIT Stage-A 样本回答。
 
+## V4.0 增量
+
+V4.0 将已暴露的 Stage 4 问题正式纳入当前决策规范：风险预算/结构止损/压力损失/尾部风险闭环、事件定义、竞争假说更新、路径调整PR、成本后EV、执行不确定性、Probe/Lead/Main 状态、动态仓位质量、Canonical/Adversarial/Mutation/Repeatability 基准。
+
+同时新增 `trade_system/v4_decision/` 非可执行交易层：将分析结论转化为明确的 LONG/SHORT/WAIT/NO_TRADE/REDUCE/EXIT/REENTER 交易计划，并提供风险仓位计算、压力风险和情景EV计算。该层不拥有账户、凭据、订单或资金权限。
+
 ## 下一步
 
-不再扩建 continuous-goal runtime。下一项研究只运行 V3.4 `FORECAST_ONLY` 严格 PIT replay/前瞻 qualification，先证明 4H/12H/24H 方向与路径能力；未通过前不进入 FROZEN_PLAN 或 DYNAMIC_MANAGEMENT。
+进入分析 → 交易计划阶段：首先使用严格 PIT 公开数据验证 V4.0 分析与交易计划在 Canonical/Adversarial/Mutation/Repeatability 情景中的决策一致性；随后才评估是否有必要开启独立的 paper authority。V3.4 `FORECAST_ONLY` runtime 保持只读，不恢复 continuous-goal。
