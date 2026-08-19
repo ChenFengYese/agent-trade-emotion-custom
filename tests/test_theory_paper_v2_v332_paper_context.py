@@ -669,6 +669,63 @@ class V332PaperDecisionContextTests(unittest.TestCase):
         rebuilt = self.provider.context(self.snapshot, self.snapshot_ref)
         self.assertEqual(context, rebuilt)
 
+    def test_truncated_authorization_window_blocks_new_exposure_but_not_wait(self) -> None:
+        self._open_paper_account()
+        truncated_provider = PaperDecisionContextProvider(
+            ledger=self.ledger,
+            profiles=self.profiles,
+            profile_id=HYPE_OKX_DATA_PROFILE.profile_id,
+            account_id=self.policy["account_id"],
+            paper_account_policy=self.policy,
+            experiment_policy_sha256="a" * 64,
+            attention_repository=self.attention_repository,
+            attention_service=self.attention_service,
+            authorization_end_at=_time(30),
+        )
+
+        context = truncated_provider.context(self.snapshot, self.snapshot_ref)
+
+        window = context["authorization_window"]
+        self.assertEqual(
+            "OUTCOME_WINDOW_TRUNCATED_BY_AUTHORIZATION", window["status"]
+        )
+        self.assertEqual(
+            "NO_NEW_OR_INCREASED_EXPOSURE", window["action_ceiling"]
+        )
+        allowed = set(context["paper_action_space"]["allowed_actions"])
+        self.assertIn("WAIT", allowed)
+        self.assertIn("CLOSE", allowed)
+        self.assertNotIn("OPEN", allowed)
+        self.assertNotIn("ADD", allowed)
+        self.assertNotIn("REENTER", allowed)
+        self.assertEqual(
+            "AVAILABLE_NO_NEW_OR_INCREASED_EXPOSURE",
+            context["paper_action_space"]["execution_status"],
+        )
+        self.assertTrue(
+            truncated_provider.verifies_context(
+                self.snapshot, self.snapshot_ref, context
+            )
+        )
+
+        full_provider = PaperDecisionContextProvider(
+            ledger=self.ledger,
+            profiles=self.profiles,
+            profile_id=HYPE_OKX_DATA_PROFILE.profile_id,
+            account_id=self.policy["account_id"],
+            paper_account_policy=self.policy,
+            experiment_policy_sha256="a" * 64,
+            attention_repository=self.attention_repository,
+            attention_service=self.attention_service,
+            authorization_end_at=_time(4000),
+        )
+        full = full_provider.context(self.snapshot, self.snapshot_ref)
+        self.assertEqual(
+            "FULL_MANAGEMENT_AND_OUTCOME_WINDOW_AVAILABLE",
+            full["authorization_window"]["status"],
+        )
+        self.assertIn("OPEN", full["paper_action_space"]["allowed_actions"])
+
     def test_review_context_uses_outcome_fact_cutoff_and_decision_snapshot_mark(
         self,
     ) -> None:
@@ -1043,7 +1100,7 @@ class V332PaperDecisionContextTests(unittest.TestCase):
             censored["static_no_transition_evaluation"]["status"],
         )
 
-    def test_latest_complete_review_is_available_without_text_injection(self) -> None:
+    def test_latest_complete_decision_and_review_are_included_verbatim(self) -> None:
         self._open_paper_account()
         complete_artifacts, _ = _prior_artifacts(complete=True)
         provider = PaperDecisionContextProvider(
@@ -1070,9 +1127,22 @@ class V332PaperDecisionContextTests(unittest.TestCase):
         prior = context["latest_prior_decision"]
         self.assertEqual("prior-wait-cycle", prior["decision_cycle_id"])
         self.assertIsNone(prior["execution_intent_sha256"])
-        self.assertEqual("ON_DEMAND_AGENT_CHOICE", prior["retrieval_policy"])
-        self.assertNotIn("text", prior["agent_review_body"])
-        self.assertFalse(prior["agent_review_body"]["included_in_context"])
+        self.assertEqual(
+            "NON_AUTHORITATIVE_CONTINUITY_CONTEXT", prior["authority"]
+        )
+        self.assertEqual(
+            "LATEST_COMPLETE_INCLUDED_BOUNDED", prior["retrieval_policy"]
+        )
+        self.assertTrue(prior["agent_decision_body"]["included_in_context"])
+        self.assertTrue(prior["agent_review_body"]["included_in_context"])
+        self.assertEqual(
+            complete_artifacts["HypothesisRecord"]["agent_decision_text"],
+            prior["agent_decision_body"]["verbatim_text"],
+        )
+        self.assertEqual(
+            complete_artifacts["Review"]["agent_review_text"],
+            prior["agent_review_body"]["verbatim_text"],
+        )
         self.assertEqual(
             complete_artifacts["Review"]["agent_review_sha256"],
             prior["agent_review_body"]["sha256"],
@@ -1167,7 +1237,252 @@ class V332PaperDecisionContextTests(unittest.TestCase):
             newer_artifacts["Review"]["agent_review_sha256"],
             prior["agent_review_body"]["sha256"],
         )
-        self.assertNotIn("text", prior["agent_review_body"])
+        self.assertEqual(
+            newer_artifacts["Review"]["agent_review_text"],
+            prior["agent_review_body"]["verbatim_text"],
+        )
+        self.assertNotIn(
+            "OLDER_REVIEW_MUST_NOT_WIN",
+            prior["agent_review_body"]["verbatim_text"],
+        )
+
+    def test_active_episode_includes_exact_root_even_when_latest_review_is_unrelated(
+        self,
+    ) -> None:
+        root_artifacts, root_decision_sha256 = _prior_artifacts(
+            complete=True,
+            cycle_id="active-root-cycle",
+            reviewed_at="2026-08-13T00:10:03+00:00",
+            review_sentinel="ACTIVE_ROOT_REVIEW_SENTINEL",
+        )
+        unrelated_artifacts, _ = _prior_artifacts(
+            complete=True,
+            cycle_id="newer-unrelated-cycle",
+            reviewed_at="2026-08-13T00:11:03+00:00",
+            review_sentinel="NEWER_UNRELATED_REVIEW_SENTINEL",
+        )
+        instrument_evidence = AdmittedAssetSlicePaperMarketEvidence(
+            profiles=self.profiles,
+            bindings=(
+                PaperAssetEvidenceBinding(
+                    symbol=HYPE_OKX_INSTRUMENT_ID,
+                    profile_id=HYPE_OKX_DATA_PROFILE.profile_id,
+                    cycle_ids=(self.cycle_id,),
+                ),
+            ),
+        )
+        spec = instrument_evidence.latest_instrument_spec(
+            HYPE_OKX_INSTRUMENT_ID, "LINEAR_PERP", available_by=_time(18)
+        )
+        self.assertIsNotNone(spec)
+        assert spec is not None
+        service = PaperTradingService(
+            self.ledger,
+            cost_models=(PaperCostModelV1(**self.policy["cost_model"]),),
+            market_evidence=_ReviewMarketEvidence(instrument_evidence),
+            decision_authority=_ReviewDecisionAuthority(),
+            require_execution_intent=True,
+        )
+        service.open_account(
+            account_id=self.policy["account_id"],
+            account_mode="LINEAR_PERP",
+            owner_logical_agent_id=self.policy["logical_agent_id"],
+            owner_agent_generation=1,
+            base_currency="USDT",
+            permitted_symbol=HYPE_OKX_INSTRUMENT_ID,
+            max_leverage=self.policy["max_leverage"],
+            initial_balance=self.policy["initial_balance"],
+            opened_at=_time(18),
+            instrument_spec=spec,
+        )
+        head = self.ledger.load_records(self.policy["account_id"])[-1]
+        entry = PaperCommandV1(
+            command_id="active-root-entry",
+            account_id=self.policy["account_id"],
+            logical_agent_id=self.policy["logical_agent_id"],
+            agent_generation=1,
+            decision_cycle_id="active-root-cycle",
+            decision_sha256=root_decision_sha256,
+            expected_account_version=head.revision,
+            symbol=HYPE_OKX_INSTRUMENT_ID,
+            command_type="LIMIT",
+            side="BUY",
+            quantity="1",
+            limit_price="40",
+            trigger_price=None,
+            target_order_id=None,
+            reduce_only=False,
+            time_in_force="GTC",
+            submitted_at=_time(19),
+            expires_at=_time(1800),
+            cost_model_id=self.policy["cost_model"]["model_id"],
+        )
+        stop = replace(
+            entry,
+            command_id="active-root-stop",
+            command_type="STOP_LOSS",
+            side="SELL",
+            limit_price=None,
+            trigger_price="38",
+            reduce_only=True,
+        )
+        target = replace(
+            stop,
+            command_id="active-root-target",
+            command_type="TAKE_PROFIT",
+            trigger_price="44",
+        )
+        intent = PaperExecutionIntentV1(
+            intent_id=entry.command_id,
+            execution_intent_request_sha256="1" * 64,
+            decision_request_sha256="2" * 64,
+            paper_context_sha256="3" * 64,
+            ledger_head_record_sha256=head.record_sha256,
+            decision_cycle_id="active-root-cycle",
+            decision_sha256=root_decision_sha256,
+            account_id=self.policy["account_id"],
+            logical_agent_id=self.policy["logical_agent_id"],
+            agent_generation=1,
+            expected_account_version=head.revision,
+            symbol=HYPE_OKX_INSTRUMENT_ID,
+            authored_at=_time(19),
+            valid_until=_time(1800),
+            action="OPEN",
+            episode_id="active-root-episode",
+            transition_id="active-root-transition",
+            tranche_id="active-root-tranche",
+            role="CORE",
+            pre_state={"signed_quantity": "0"},
+            target_state={"signed_quantity": "1"},
+            position_delta={"signed_quantity_change": "1"},
+            evidence_delta="Open only this bounded active-root episode.",
+            activation="Keep the exact root thesis available while the order is live.",
+            hard_invalidation="Cancel or reduce risk if the root thesis cannot be recovered.",
+            risk_budget={
+                "maximum_loss": "100",
+                "notional_cap": "2000",
+                "max_observed_drawdown": "500",
+            },
+            command=entry,
+            bracket=PaperBracketV1(
+                bracket_id=entry.command_id,
+                entry=entry,
+                protective_stop=stop,
+                take_profits=(target,),
+            ),
+        )
+        service.submit_intent(intent, received_at=_time(19))
+        provider = PaperDecisionContextProvider(
+            ledger=self.ledger,
+            profiles=self.profiles,
+            profile_id=HYPE_OKX_DATA_PROFILE.profile_id,
+            account_id=self.policy["account_id"],
+            paper_account_policy=self.policy,
+            experiment_policy_sha256="a" * 64,
+            attention_repository=self.attention_repository,
+            attention_service=self.attention_service,
+            cycle_repository=_PriorCyclesRepository(
+                {
+                    "active-root-cycle": ("COMPLETE", root_artifacts),
+                    "newer-unrelated-cycle": (
+                        "COMPLETE",
+                        unrelated_artifacts,
+                    ),
+                }
+            ),
+        )
+
+        context = provider.context(self.snapshot, self.snapshot_ref)
+
+        self.assertEqual(
+            "newer-unrelated-cycle",
+            context["latest_prior_decision"]["decision_cycle_id"],
+        )
+        anchor = context["active_episode_anchor"]
+        self.assertEqual("EXACT", anchor["status"])
+        self.assertEqual("FULL_AGENT_ACTION_SPACE", anchor["action_ceiling"])
+        self.assertEqual("active-root-episode", anchor["episode_id"])
+        self.assertEqual(intent.intent_sha256, anchor["root_intent_sha256"])
+        self.assertEqual(1, len(anchor["records"]))
+        root = anchor["records"][0]
+        self.assertEqual(["OPENING", "LATEST_MANAGEMENT"], root["roles"])
+        self.assertEqual("active-root-cycle", root["decision_cycle_id"])
+        self.assertEqual(
+            root_artifacts["HypothesisRecord"]["agent_decision_text"],
+            root["agent_decision_body"]["verbatim_text"],
+        )
+        self.assertEqual(
+            root_artifacts["BehaviorPlan"], root["behavior_plan"]["document"]
+        )
+        self.assertIn(
+            "ACTIVE_ROOT_REVIEW_SENTINEL",
+            root["agent_review_body"]["verbatim_text"],
+        )
+        self.assertIn("OPEN", context["paper_action_space"]["allowed_actions"])
+        self.assertTrue(
+            provider.verifies_context(self.snapshot, self.snapshot_ref, context)
+        )
+
+        missing = self.provider.context(self.snapshot, self.snapshot_ref)
+        self.assertEqual("INCOMPLETE", missing["active_episode_anchor"]["status"])
+        self.assertEqual(
+            "RISK_REDUCTION_OR_CANCEL_ONLY",
+            missing["active_episode_anchor"]["action_ceiling"],
+        )
+        self.assertEqual(
+            {"REDUCE", "HARVEST", "CLOSE", "PROTECT", "CANCEL"},
+            set(missing["paper_action_space"]["allowed_actions"]),
+        )
+        self.assertNotIn("OPEN", missing["paper_action_space"]["allowed_actions"])
+        self.assertTrue(
+            self.provider.verifies_context(
+                self.snapshot, self.snapshot_ref, missing
+            )
+        )
+
+    def test_future_complete_review_is_excluded_by_current_pit_cutoff(self) -> None:
+        self._open_paper_account()
+        eligible_artifacts, _ = _prior_artifacts(
+            complete=True,
+            cycle_id="eligible-complete-cycle",
+            reviewed_at="2026-08-13T00:10:03+00:00",
+            review_sentinel="ELIGIBLE_REVIEW_MUST_WIN",
+        )
+        future_artifacts, _ = _prior_artifacts(
+            complete=True,
+            cycle_id="future-complete-cycle",
+            reviewed_at="2026-08-13T13:00:00+00:00",
+            review_sentinel="FUTURE_REVIEW_MUST_NOT_APPEAR",
+        )
+        provider = PaperDecisionContextProvider(
+            ledger=self.ledger,
+            profiles=self.profiles,
+            profile_id=HYPE_OKX_DATA_PROFILE.profile_id,
+            account_id=self.policy["account_id"],
+            paper_account_policy=self.policy,
+            experiment_policy_sha256="a" * 64,
+            attention_repository=self.attention_repository,
+            attention_service=self.attention_service,
+            cycle_repository=_PriorCyclesRepository(
+                {
+                    "eligible-complete-cycle": ("COMPLETE", eligible_artifacts),
+                    "future-complete-cycle": ("COMPLETE", future_artifacts),
+                }
+            ),
+        )
+
+        context = provider.context(self.snapshot, self.snapshot_ref)
+
+        prior = context["latest_prior_decision"]
+        self.assertEqual("eligible-complete-cycle", prior["decision_cycle_id"])
+        self.assertIn(
+            "ELIGIBLE_REVIEW_MUST_WIN",
+            prior["agent_review_body"]["verbatim_text"],
+        )
+        self.assertNotIn(
+            "FUTURE_REVIEW_MUST_NOT_APPEAR",
+            prior["agent_review_body"]["verbatim_text"],
+        )
 
     def test_flat_account_does_not_replay_terminal_intent_text(self) -> None:
         pending_artifacts, prior_decision_sha256 = _prior_artifacts(complete=False)
@@ -1365,12 +1680,23 @@ class V332PaperDecisionContextTests(unittest.TestCase):
             {"HypothesisRecord", "BehaviorPlan", "Outcome", "Review"},
             set(prior["artifact_refs"]),
         )
-        self.assertEqual("1.4.0", complete["schema_version"])
-        self.assertEqual("ON_DEMAND_AGENT_CHOICE", prior["retrieval_policy"])
-        self.assertNotIn("text", prior["agent_decision_body"])
-        self.assertNotIn("text", prior["agent_review_body"])
-        self.assertFalse(prior["agent_decision_body"]["included_in_context"])
-        self.assertFalse(prior["agent_review_body"]["included_in_context"])
+        self.assertEqual("1.5.0", complete["schema_version"])
+        self.assertEqual(
+            "NON_AUTHORITATIVE_CONTINUITY_CONTEXT", prior["authority"]
+        )
+        self.assertEqual(
+            "LATEST_COMPLETE_INCLUDED_BOUNDED", prior["retrieval_policy"]
+        )
+        self.assertTrue(prior["agent_decision_body"]["included_in_context"])
+        self.assertTrue(prior["agent_review_body"]["included_in_context"])
+        self.assertEqual(
+            complete_artifacts["HypothesisRecord"]["agent_decision_text"],
+            prior["agent_decision_body"]["verbatim_text"],
+        )
+        self.assertEqual(
+            complete_artifacts["Review"]["agent_review_text"],
+            prior["agent_review_body"]["verbatim_text"],
+        )
         self.assertEqual(
             complete_artifacts["Review"]["agent_review_sha256"],
             prior["agent_review_body"]["sha256"],

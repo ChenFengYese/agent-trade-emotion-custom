@@ -1,8 +1,8 @@
 # 工作区地图
 
-更新日期：2026-08-15
+更新日期：2026-08-17
 
-当前状态：V3.3.2 冻结正文保持原字节；主线已改为一个长期存在、按市场/订单/仓位状态自主工作的 Trading Agent。历史、数据和本地 paper 均为按需工具，不再用固定频率、固定 cycle 数或 24 小时 runtime 完成门组织交易判断。
+当前状态：V3.3.2 冻结正文保持原字节；E-026 已关闭，E-030 已缓解。fresh r3 已按用户截止在账户 v162、空仓、零活动/挂起订单和无有效 intent 时权威关闭，controller 只读，heartbeat 已暂停；BJ 保持 `PLAN_SEALED` 且不补采。E-025 的 L2 cohort 以 3/12、0 胜 3 负、已知净 PnL `-4.613037835850`、profit factor 0 停止，实际表现不合格但统计结论仍为 `MEASUREMENT_INSUFFICIENT`。L3 4H+ 因果路径与净 R/R 候选属于新 revision，尚未授权，未来不得拼接旧样本。
 
 ## 60 秒启动
 
@@ -23,6 +23,7 @@
 | 并发协作 | `coordination/README.md`、每个 Agent 的独占工作文件 | 仅保存实时范围、路径所有权和待合并结果，不作项目权威 |
 | 当前理论 | `theory/CURRENT.md` | 市场知识、假说、交易/仓位/注意力语义的短入口 |
 | 自主交易工作法 | `.agents/skills/v332-autonomous-trader/SKILL.md` | 新 Trading Agent 的状态驱动主流程；数据、历史和 paper 能力通过 references 按需读取，不是强制清单 |
+| HYPE 持续 Trading Agent | `traders/hype-trader/AGENTS.md`、`traders/hype-trader/state.json` | r3 只读恢复胶囊、L2 失败基线与未授权 L3 4H+ 修订；`policy.json` 仅为 r3 历史配置而非当前授权，历史/假说只追加，正式五工件和 paper 事实仍在独立 runtime |
 | 金融交易知识 skill | `.agents/skills/route-financial-trading/SKILL.md` | 按问题路由到市场分析、执行规划、仓位、研究可信度或安全 skill；默认公开研究，不授予账户、订单或资金权限 |
 | 当前方案 | `design/CURRENT_BLUEPRINT.md` | 顶层 Goal、数据、纸面账户/订单、Outcome/Review、评价、测试和迁移 |
 | COLD 运行入口 | `trade_system/theory_paper_v2/presentation/market_cycle.py` | `market-cycle` 的 create/next/status/deliver、单项评价与权威 close；公开数据、reference-only |
@@ -52,6 +53,7 @@
 | `theory/` | 当前与历史理论 | `CURRENT.md` 短入口、`versions/` 按版本导航、`legacy/` 压缩摘要；`current/`/`history/` 暂存仍被 runtime/冻结消费者绑定的原字节 |
 | `tools/` | 小型工程工具 | 日常只用 `run_focused_tests.py` 做路径映射和精确测试；`run_theory_tests.py legacy-wide` 是隔离历史诊断，不得自动调用 |
 | `trade_system/` | 当前实现 | `market_cycle/` 是 V3.3 COLD 新路径；旧 V3.2/V3.1 仅作未退出兼容边界 |
+| `traders/` | 持续 Trading Agent 的局部记忆 | 每个交易员独占目录；`AGENTS.md` 定义工作法，`state.json` 负责恢复，history/hypotheses 只追加，不复制 raw 或 paper ledger |
 
 ## 当前树
 
@@ -89,6 +91,7 @@
 │   ├── reports/
 │   └── user-preserved/
 ├── trade_system/
+├── traders/hype-trader/{AGENTS.md, state.json, history.jsonl, hypotheses.jsonl, policy.json, attention.json}
 ├── tests/
 ├── config/
 ├── artifacts/
@@ -100,7 +103,7 @@
 
 ## Market-cycle 现有实现与 V3.3.2 系统边界
 
-共享 `market_cycle` 保留为可选的 PIT/paper 取证与执行工具，不再是 Trading Agent 的认知中心。用户已授权 HYPE 公开数据和本地 paper；首轮综合 run 暴露了 11 次同型限价全部 0-fill、历史模板回灌与 attention 归因问题。新的主流程由 `$v332-autonomous-trader` 按状态推进；只有 Agent 自主选择需要严格 paper 事实时才调用现有 runtime，不用 runtime 决定假说、动作或注意力。
+共享 `market_cycle` 保留为 PIT/paper 取证与执行工具，不是 Trading Agent 的认知中心。HYPE 公开数据、隔离本地 paper、持续 Goal 与 heartbeat 的 r3 授权已经终止；旧 run 与 fresh r3 均权威只读关闭且不补写。runtime 只履行事实、账本、权限和到期工件义务，不决定假说、动作或分析节奏；L3 是未来策略候选，不新增系统机制。
 
 目标主链保持五工件，但决策 owner 正在切换为 Agent：
 
@@ -115,7 +118,7 @@ capture PIT InputSnapshot
 - 默认新运行根为 `~/.local/state/agent-trade-emotion/market-cycle`；每个 cycle 的 `request.json`、state head/history/intents、五工件、raw attempts/bundles 和 Agent sidecar 共同构成恢复边界。
 - `CycleService` 拥有逻辑 `RunState` 与合法转换；`Repository` 是唯一物理 writer。旧 store 不双写、不迁移进新 run。
 - V3.3.2 HYPE 路由为同一 `FileRawCaptureStore` → 强语义 profile → `MarketDataPort/InputSnapshot`；默认只 replay sealed raw，只有显式 CLI/runtime flag 才调用公共 HTTP collector。输入与 Outcome 共用这条授权门；外置 `v3.3.2/external_data_interface` 只作来源合同迁移/诊断，不是第二主路。
-- Attention repository 只保存顶层 Goal 自述的下一检查点；正式写入从当前 Goal registry 与可信时钟派生 provenance，并受 run 生命周期锁保护，不判断条件、不派发、不唤醒。paper ledger 拥有模拟账户事实；Goal 经 cycle-only paper port 准备/提交 intent 并机械处理 admitted cycle。端口从 registry、冻结 policy/Decision/Plan、trusted clock、PIT 与账本头派生硬门，无监督批准参数，并以 create-once execution receipt 重放事务。已被更新 market event 超越的旧 cycle `process` 会以时间回退零写拒绝；幂等保证是不重复写入，不是回滚账户到历史版本。funding 只有官方 history 前后边界、逐点账本和冻结的 closed-15m MARK proxy 全部成立才完整。
+- Attention repository 只保存顶层 Goal 自述的下一检查点；正式写入从当前 Goal registry 与可信时钟派生 provenance，并受 run 生命周期锁保护，不判断条件、不派发、不唤醒。每次自然唤醒先对账到期五工件，未到期只保留最早 due，不因此重做市场分析。paper ledger 拥有模拟账户事实；Goal 经 cycle-only paper port 准备/提交 intent 并机械处理 admitted cycle。GTC impact 越限保持有效，IOC 同条件到期，任何 fill 不得越 Agent 限价。`paper_context` 1.5.0 只投影最近一个 PIT 合格 COMPLETE Decision/Review 精确原文；formal state 索引不是新事实 owner。
 - outcome 前评价分成市场/假说/交易/仓位/Goal 自管节奏五类语义能力；DATA/SYSTEM/recovery/E0 只使用可重放运行事实。continuity 只记录 Goal checkpoint、后续真实 decision 与 owner heads，不驱动 Agent，也不能权威关闭 run。
 - `infrastructure/market_cycle/operational_evaluation.py` 是 E0 唯一评价计算入口；`operational_evaluation_store.py` 只以可信时钟 create-once 封存其可重建 package。它们验证 runtime/run-binding、读取 COMPLETE 五工件并离线重放 InputSnapshot 与已观察 Outcome 的 raw；`application/domain market_cycle/evaluation.py` 只承载纯 facts 投影，不解析 Agent 原文、不接收 paper/attention 效果，也不成为新事实 owner。
 - `infrastructure/market_cycle/capability_assessor_mailbox.py` 只承载独立 assessor task 的精确 request/findings 边界；general/paper capability stores 必须由事实回执重建 assessor 身份与 findings，不接受调用方代填。
@@ -142,4 +145,4 @@ capture PIT InputSnapshot
 - 运行结果写结构化 cycle 工件；一次测试、一次失败、一次讨论或一个日期不得单独新建 Markdown。
 - 历史正文不追加“最新状态”；当前文件不复制历史过程。
 
-测试效率与 COLD 单点入口已完成；后续按 `requirements/CURRENT.md` 先完成整合和实验门控。测试 PASS 不能替代市场实验，也不得自动扩大到全量、账户或交易动作。
+下一步按 `requirements/CURRENT.md` 保持当前 run 永久只读，不再唤醒、采集或交易。L3 已构成策略 revision 变化；若用户未来重新授权，只能用 fresh run/account 和全新 cohort，先冻结 4H+ 因果路径、净 R/R、波动外失效与评价规则。BJ、BC 与 setup 均保留原状态，不补写。

@@ -346,7 +346,7 @@ def _context(
     actual_quantity = "0" if not symbol_positions else symbol_positions[0]["quantity"]
     base = {
         "schema_id": "agent-trade-emotion.v332-paper-decision-context",
-        "schema_version": "1.4.0",
+        "schema_version": "1.5.0",
         "status": "OBSERVED",
         "cycle_id": snapshot.cycle_id,
         "snapshot_ref": snapshot_ref.to_dict(),
@@ -468,7 +468,8 @@ def _context(
             "decision_sha256": latest.decision_sha256,
             "execution_intent_sha256": latest.intent_sha256,
             "cycle_stage": "COMPLETE",
-            "retrieval_policy": "ON_DEMAND_AGENT_CHOICE",
+            "authority": "NON_AUTHORITATIVE_CONTINUITY_CONTEXT",
+            "retrieval_policy": "LATEST_COMPLETE_INCLUDED_BOUNDED",
             "artifact_refs": {
                 artifact_type: ArtifactRef(
                     artifact_type=artifact_type,
@@ -480,14 +481,16 @@ def _context(
                 for artifact_type, sha256 in artifact_hashes.items()
             },
             "agent_decision_body": {
-                "included_in_context": False,
+                "included_in_context": True,
+                "verbatim_text": prior_hypothesis.agent_decision_text,
                 "size_bytes": prior_hypothesis.agent_decision_size_bytes,
                 "sha256": prior_hypothesis.agent_decision_sha256,
                 "artifact_ref": None,
                 "source_json_pointer": "/agent_decision_text",
             },
             "agent_review_body": {
-                "included_in_context": False,
+                "included_in_context": True,
+                "verbatim_text": review_text,
                 "size_bytes": len(review_raw),
                 "sha256": hashlib.sha256(review_raw).hexdigest(),
                 "artifact_ref": None,

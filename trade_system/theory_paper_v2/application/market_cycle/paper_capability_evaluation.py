@@ -246,7 +246,7 @@ def _verify_request_and_context(
     if (
         context.get("schema_id")
         != "agent-trade-emotion.v332-paper-decision-context"
-        or context.get("schema_version") != "1.4.0"
+        or context.get("schema_version") != "1.5.0"
         or context.get("status") != "OBSERVED"
         or context.get("cycle_id") != evidence.snapshot.cycle_id
         or context.get("snapshot_ref") != evidence.snapshot_ref.to_dict()
@@ -699,6 +699,7 @@ def _context_continuity_binding(
             "decision_sha256",
             "execution_intent_sha256",
             "cycle_stage",
+            "authority",
             "retrieval_policy",
             "artifact_refs",
             "agent_decision_body",
@@ -720,7 +721,10 @@ def _context_continuity_binding(
         if (
             latest.get("execution_intent_sha256") != expected_intent_sha256
             or latest.get("cycle_stage") != "COMPLETE"
-            or latest.get("retrieval_policy") != "ON_DEMAND_AGENT_CHOICE"
+            or latest.get("authority")
+            != "NON_AUTHORITATIVE_CONTINUITY_CONTEXT"
+            or latest.get("retrieval_policy")
+            != "LATEST_COMPLETE_INCLUDED_BOUNDED"
         ):
             raise PaperCapabilityEvaluationError(
                 "completed prior decision does not bind its optional exact intent"
@@ -764,6 +768,7 @@ def _context_continuity_binding(
             body = latest.get(field)
             if not isinstance(body, Mapping) or frozenset(body) != {
                 "included_in_context",
+                "verbatim_text",
                 "size_bytes",
                 "sha256",
                 "artifact_ref",
@@ -779,15 +784,23 @@ def _context_continuity_binding(
                     "completed prior Agent text body ref is invalid"
                 ) from exc
             if (
-                body.get("included_in_context") is not False
+                body.get("included_in_context") is not True
+                or not isinstance(body.get("verbatim_text"), str)
+                or not body.get("verbatim_text")
                 or not isinstance(body.get("size_bytes"), int)
                 or body.get("size_bytes") <= 0
+                or body.get("size_bytes")
+                != len(body.get("verbatim_text").encode("utf-8"))
                 or not isinstance(body.get("sha256"), str)
                 or len(body.get("sha256")) != 64
                 or any(
                     character not in "0123456789abcdef"
                     for character in body.get("sha256")
                 )
+                or body.get("sha256")
+                != hashlib.sha256(
+                    body.get("verbatim_text").encode("utf-8")
+                ).hexdigest()
                 or body_ref != reference
                 or body.get("source_json_pointer") != pointer
                 or (

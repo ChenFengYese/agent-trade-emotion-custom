@@ -37,6 +37,16 @@ Read [references/history-and-hypotheses.md](references/history-and-hypotheses.md
 
 Read [references/paper-execution.md](references/paper-execution.md) before using the repository's local paper tools or when an ideal trading action may exceed their actual capability.
 
+## Demand substantive trade quality
+
+Do not treat the presence of lead/runner-up, stop, target, timeframe labels, or arithmetic as proof that the theory was followed well. Before taking risk, the Agent should be able to explain the mechanism, conditional future sequence, strongest alternative, horizon-aligned invalidation, and the observation that would distinguish them.
+
+Match geometry to the thesis horizon. A strategic trade cannot use ordinary trigger-frame noise as its thesis stop merely to obtain a larger position. Place the structural invalidation outside the selected horizon's normal noise, add a realistic stress-exit allowance, calculate complete pressure loss and net target space after known friction, then reduce quantity or decline the trade if the geometry is not worthwhile. A fixed percentage is evidence to compare, not an automatic stop rule.
+
+Match evaluation and recovery to the same horizon. A one-hour endpoint cannot settle a multi-bar strategic thesis, and the latest completed Review cannot replace the still-active episode's opening Decision. Freeze appropriate ordered checkpoints, retain the exact active thesis anchor, and only de-risk if that anchor or forward protection path cannot be recovered.
+
+The trader's durable state may select a lower-frequency working revision for a particular experiment. Respect that revision without turning it into a universal V3.3.2 rule, and start a new cohort whenever the strategy revision changes.
+
 ## Preserve evidence without serving the system
 
 When a formal prospective claim matters, freeze only the data actually used, the Agent's full original text, and the later Outcome. When local paper is used, preserve actual order/fill/cost/position facts. Never invent a fill from a later candle.

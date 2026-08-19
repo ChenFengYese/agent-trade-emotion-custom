@@ -1,16 +1,16 @@
 # V3.3.2 Agent-first 市场实验与纸面交易系统蓝图
 
-更新日期：2026-08-15
-状态：V3.3.2 candidate.3 理论保持冻结；HYPE 公开数据与本地 paper 已授权；当前主线是状态驱动的长期 Trading Goal，不再以短资格或固定 24 小时批次组织交易
+更新日期：2026-08-17
+状态：V3.3.2 candidate.3 理论保持冻结；HYPE r3 已只读关闭且授权终止；L2 实际表现不合格并退休，L3 仅为未授权设计候选
 需求入口：[`requirements/CURRENT.md`](../requirements/CURRENT.md)
 legacy 代码基线：`0de6bf87ae3d065205d337ad8996881b159f91f6`；该提交不包含当前
 V3.3.0 未提交冻结包，不能作为新理论恢复点
 
 ## 1. 结论
 
-当前目标是在 `trade_system/theory_paper_v2` 现有四层内原地演进为简化纸面交易工作台，不复制第二套平台。每个资产的持续顶层交易 Goal 独占市场认知、竞争假说、动作、点位/止盈止损、仓位、检查节奏、休息和复盘；Codex host 维持 Goal，仓库只负责公开数据、PIT、时间、封存、纸面账户/订单/成交、日志和展示，不实现监控或唤醒系统。
+当前架构目标是在 `trade_system/theory_paper_v2` 现有四层内保持简化纸面交易工作台，不复制第二套平台。每个资产的持续顶层交易 Goal 独占市场认知、竞争假说、动作、点位/止盈止损、仓位、检查节奏、休息和复盘；Codex host 维持 Goal，仓库只负责公开数据、PIT、时间、封存、纸面账户/订单/成交、日志和展示，不实现监控或唤醒系统。当前没有活动 run、paper 权限或持续 Goal；未来 L3 把方向决策约束到 4H 以上，是策略实验修订而不是系统 selector。
 
-用户后续对 HYPE 公开数据和本地 paper 的独立授权，覆盖冻结理论形成时“暂不启动 paper”的早期实施范围，但不修改 candidate.3 理论正文。历史 singleton/24 小时 policy、Agent-owned intent/attention、分项能力评价、严格 funding coverage 与 continuity/recovery 证据仍可按需读取或复用为工具，但不再构成当前 Trading Goal 的固定执行顺序；任何能力结论仍须来自真实 Agent transport 与运行事实，不能由合同或 fixture 推导。
+用户对 HYPE 公开数据和本地 paper 的独立授权只覆盖已关闭的 r3 时段，不修改 candidate.3 理论正文，也不延续到未来 run。历史 singleton/24 小时 policy、Agent-owned intent/attention、分项能力评价、严格 funding coverage 与 continuity/recovery 证据仍可按需读取或复用为工具，但不构成未来 Trading Goal 的固定执行顺序；任何能力结论仍须来自真实 Agent transport 与运行事实，不能由合同或 fixture 推导。
 
 旧 hypothesis-only、严格 proposal schema、确定性动作优先级和 system-authored Review 已退出目标架构。Agent 的 UTF-8 可读原文是权威语义；机器 envelope 与索引只服务身份、检索和审计，不能选择、补造、覆盖或拒绝市场观点。
 
@@ -137,6 +137,10 @@ Repository 对 canonical bytes 计算 `{path,size_bytes,sha256}` 并写入 RunSt
 `cycle_id + artifact_type` 同字节为幂等，不同字节立即冲突。请求先冻结 instrument、profile、
 horizon、动作域和理论身份；最终 `decision_at` 在 InputSnapshot 封存时确定，随后不可改写。
 Agent 决策正文和复盘正文由 transport 绑定 cycle/request/theory、时间、UTF-8 字节数与 SHA-256；Agent 不手写机器业务 schema。缺少 lead/runner/OTHER、动作、点位、止盈止损、仓位或使用自然语言近义词时，原文照常封存并记录 `AGENT_OUTPUT_INCOMPLETE`、`PARTIAL` 或 `UNKNOWN`，继续 Outcome/Review。只有身份/输入不匹配、PIT/未来泄漏、迟到、覆盖/损坏、空白/不可读正文或未授权外部副作用可以失败关闭。
+
+正式学习连续性只增加一个有界只读投影，不增加事实 owner：`paper_context` 1.5.0 在当前 snapshot cutoff 前选择最近一个已 `COMPLETE` 的 cycle，并分别携带 Decision/Review 的 `verbatim_text`、UTF-8 大小、SHA-256 与工件引用；外层标记 `NON_AUTHORITATIVE_CONTINUITY_CONTEXT`。未来 Review、非 COMPLETE cycle、第二条历史或字节/SHA 不一致均不得进入。`traders/*/state.json` 1.1.0 的 `formal_cycle_obligations`、`prior_sample` 与 `sample_evaluation` 也只是恢复索引，CycleRepository 与 paper ledger 仍是正式 owner。
+
+每次自然 Goal 唤醒先用 CycleRepository 对账未完成 cycle：到期就推进 Outcome、交付 Review 并完成；未到期只把最早 due 写入唯一动态注意力。这条证据义务不触发市场重分析。Agent 已完整读取冻结理论后，普通轮次只取 fresh snapshot、透明 4H/1H/15m 计算、当前 paper 状态、最近完整 Decision/Review 与相关假说；不重复注入静态理论全文。
 
 内部端口只有五个：`MarketDataPort`、`AgentPort`、`ClockPort`、`CycleRepository`、`OutcomePort`。端口使用静态 `Protocol`，不建动态 registry 或生命周期 SDK。
 
@@ -915,6 +919,8 @@ Goal 是持续目标容器。休息与恢复由 Codex host 的持续任务/心�
 
 - MARKET 使用下一可观察报价/成交与冻结成本模型；数据不足则 UNRESOLVED，不伪造 fill；
 - LIMIT 需要可证明的穿越/成交条件；仅同一粗粒度 K 线触达时标 TOUCH_ONLY 或 UNRESOLVED_PATH；
+- GTC `LIMIT/LIMIT_REDUCE` 在计入冻结 impact 后会越过 Agent 限价时保持 `OPEN/PARTIALLY_FILLED` 且本次零成交，等待更晚的严格前向行情、显式取消或 `expires_at`；不得因此写成整单 `UNRESOLVED`；
+- IOC 在首次合格前向行情仍无法满足限价保护时以 `IOC_NOT_FILLED` 到期；所有订单均禁止按越过 Agent 限价的价格成交，真实身份、风险或证据歧义仍可进入 `UNRESOLVED`；
 - TP/SL 按已冻结规则机械观察；同一 bar 同时触及且无细路径时使用预注册保守规则或 UNRESOLVED；
 - spread、impact 与 fee 使用订单冻结的模型版本与适用期；有来源的 funding 记录 rate/MARK 的 raw SHA、有效时点和覆盖窗口，borrow 当前按账户模式保持 `NOT_APPLICABLE/UNKNOWN`；
 - fill、partial fill、reject、cancel、expire 和 unresolved 都进入不可变历史；
@@ -982,12 +988,15 @@ Operational evaluation 是 create-once、可由事实 owner 重建校验的只�
 当前状态与边界为：
 
 1. candidate.3 原字节保持冻结，并建立 V3.3.2 implementation/run identity；
-2. 用户后续独立授权 HYPE 公开数据与本地 paper；该范围不改变冻结理论，也不授权 testnet/live、私有凭据、外部订单或资金；
+2. 用户曾独立授权 r3 的 HYPE 公开数据与本地 paper；该授权已随 run 截止终止，从未扩展到 testnet/live、私有凭据、外部订单或资金；
 3. HYPE profile、实验政策、Goal context/checkpoint、HYPE 隔离账户、direct paper、分项评价、ordered Outcome、idealized static diagnostic、funding scheduler、被动 continuity 与只读工作台已通过统一代码门；
 4. 五类语义 singleton 已有独立前向证据；较长 POSITION 自然形成实际成交、亏损持仓、足额保护和 D1 管理并获 5/5 单样本评价；
-5. 当前由长期 Trading Goal 按市场、订单与仓位状态自主推进；不设置固定分析频率、cycle 数、短资格前门或 24 小时完成门；
-6. 只有当 Agent 自然需要可审计 PIT 或本地 paper exposure 时才创建 fresh、隔离的 run；旧 run 不恢复、不拼接，样本不足如实记录；
-7. 只有现实交易意图被现有工具明确阻塞时才在单一 owner 内做最小修复；matched effect 在公平配对臂出现前保持 `NOT_EVALUATED`。
+5. r3 的长期 Trading Goal 与 heartbeat 均已停止；未来仍不设置固定轮询或 cycle 数，但 L3 只允许 1D/4H 建立方向和战略失效，1H 管位置/分段，15m/微观只服务执行与紧急风险；
+6. 旧 HYPE run 已在空仓、无活动订单、controller quiet、无有效未完成 intent 的状态下权威关闭，cycle/paper 树哈希在 close 前后不变，196 个过窗 cycle 永不补写；
+7. fresh r3 run 使用 `CAPABILITY_PILOT`、1 小时 Outcome、300 秒批准 tolerance、10000 USDT 新账户；最终 59 个 cycle `COMPLETE`，H 为不可变 `ANALYSIS_FAILED`，setup/BC 保持 `INPUT_SEALED`，BJ 因用户截止早于其 Outcome due 而保持 `PLAN_SEALED`。账户 v162 以 cash `9995.38696216415`、零仓位、零活动/挂起订单和无有效 intent 权威关闭，controller 只读；任何未完成 cycle 均不补写；
+8. E-026 已由 Cycle B 请求内 Cycle A 精确 Decision/Review 文本、大小、SHA、引用、PIT 与单项边界实证关闭；E-025 的 L2 样本为三个自然成交、完整关闭/Review 的亏损 episode（3/12），累计已知净损失 `4.613037835850`、模型摩擦占约 `43.26%`。观察表现不合格但未达到 12-episode 裁决门；L3 已改变策略 revision，未来只能 fresh run/new cohort，旧三笔不并入；
+9. L3 启动前必须冻结 4H/12H/24H ordered Outcome、授权覆盖与安全退出缓冲；Agent 等待期间由已授权 host heartbeat 机械取得严格前向保护事实而不触发重分析；恢复上下文除最近 COMPLETE 原文外还需按 state 精确读取 active episode root Decision/Plan 与最新管理 Decision；缺失时只可降低风险。旧 1 小时 Outcome、粗 bar 有利排序或纸面 stop 均不能证明 4H+ 风险闭合；
+10. 只有现实交易意图被现有工具明确阻塞时才在单一 owner 内做最小修复；matched effect 在公平配对臂出现前保持 `NOT_EVALUATED`。
 
 当前离线验收状态：
 
@@ -1015,7 +1024,7 @@ Operational evaluation 是 create-once、可由事实 owner 重建校验的只�
 | Persistent-Goal qualification | 同一 Goal 自选两种检查间隔，并完成 setup/prepare/commit/process/restart，无仓库 wake 或监督交易许可 | `HISTORICAL_EVIDENCE_ONLY` | 回答绑定旧身份是否可实际操作；不是当前 Goal 前门，不回答市场能力 |
 | Pre-outcome semantic pilots | 每个 singleton policy 只评 MARKET_ANALYSIS、HYPOTHESIS_GENERATION、TRADING_DECISION、POSITION_MANAGEMENT 或 GOAL_CADENCE；POSITION 至少两个新 cycle、同账户/Goal/episode并有真实 protected position | `COMPLETED_ACROSS_FROZEN_IDENTITIES` | 只回答各绑定样本是否展示冻结 rubric；不回答预测、泛化、盈利或政策效果 |
 | Ordered-path diagnostic gate | 对可评价 paper decision 封存未来有序路径，并事前冻结 `STATIC_NO_TRANSITION` | `IMPLEMENTED_NOT_COMPARABLE` | 只作理想化静态诊断；无 matched actual fill/cost arm 时不得比较政策效果 |
-| State-driven behavioral evidence | 无固定时长或 cycle 数；Agent 按市场、订单与仓位状态推进，只有实际使用时才封存 PIT/paper 事实 | `CURRENT_ROUTE / EXPOSURE_LOOP_NOT_YET_VALIDATED` | 回答真实状态下能否自然完成认知、exposure、管理、退出与复盘；不强制交易或延长样本 |
+| State-driven behavioral evidence | L2 已在用户截止时停止；L3 若获新授权，必须以 4H+ 因果路径、净 R/R 与新 revision 建 fresh cohort | `L2_RETIRED_3_OF_12_MEASUREMENT_INSUFFICIENT / L3_DESIGN_ONLY_NOT_AUTHORIZED` | L2 只证明该观察段 0 胜 3 负且未验证有效性；L3 需独立前瞻检验方向、持仓、纪律、profit factor、净 PnL 与摩擦，不继承旧样本 |
 
 共同停止线：身份/PIT/未来泄漏、raw/五工件/ledger hash 不一致、未授权外部副作用、重复 Goal/command 或 continuity owner head 破坏。Goal 未按自述窗口行动是能力证据，不是系统强制重启理由。网络或可选数据缺失按 policy 写 `UNKNOWN/TYPED_MISSING`；不得临时换来源、补写结果或强迫 Agent 开仓。
 

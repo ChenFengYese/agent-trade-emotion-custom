@@ -662,6 +662,8 @@
         "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_command_time_and_agent_generation_are_monotone",
         "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_command_and_market_require_current_sealed_authority",
         "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_ioc_limit_expires_on_first_eligible_slice_and_limit_cost_is_taker",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_ioc_impact_protection_expires_instead_of_becoming_unresolved",
+        "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_gtc_explicit_expiry_remains_distinct_from_limit_protection",
         "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_modeled_impact_never_executes_beyond_agent_limit",
         "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_system_position_notional_cap_is_enforced_on_actual_fill",
         "tests.test_theory_paper_v2_v332_paper_ledger.V332PaperLedgerTests.test_competing_reduce_orders_terminalize_after_position_is_consumed",
@@ -955,11 +957,14 @@
       "selectors": [
         "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_unopened_account_is_explicit_and_digest_bound",
         "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_opened_account_context_replays_frozen_prefix_after_later_event",
+        "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_truncated_authorization_window_blocks_new_exposure_but_not_wait",
         "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_flat_account_does_not_replay_terminal_intent_text",
         "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_review_context_uses_outcome_fact_cutoff_and_decision_snapshot_mark",
         "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_episode_projection_counts_only_current_open_orders",
-        "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_latest_complete_review_is_available_without_text_injection",
-        "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_newer_complete_review_reference_is_not_hidden_by_older_intent"
+        "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_latest_complete_decision_and_review_are_included_verbatim",
+        "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_newer_complete_review_reference_is_not_hidden_by_older_intent",
+        "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_active_episode_includes_exact_root_even_when_latest_review_is_unrelated",
+        "tests.test_theory_paper_v2_v332_paper_context.V332PaperDecisionContextTests.test_future_complete_review_is_excluded_by_current_pit_cutoff"
       ],
       "budget_seconds": 15,
       "use_when": "修改 Agent 决策包中的纸面账户、仓位、历史意图或前缀重放时运行。",
@@ -993,7 +998,9 @@
         "tests.test_theory_paper_v2_v332_execution_intent.V332PaperExecutionIntentTests.test_zero_fill_bracket_expiry_cancels_held_exits",
         "tests.test_theory_paper_v2_v332_execution_intent.V332PaperExecutionIntentTests.test_later_same_episode_intent_links_root_without_new_sample",
         "tests.test_theory_paper_v2_v332_paper_action_output_contracts.V332PaperActionOutputContractTests.test_fresh_execution_request_publishes_13_command_and_bracket_contract",
-        "tests.test_theory_paper_v2_v332_paper_action_output_contracts.V332PaperActionOutputContractTests.test_mailbox_recomputes_and_rejects_a_tampered_output_contract"
+        "tests.test_theory_paper_v2_v332_paper_action_output_contracts.V332PaperActionOutputContractTests.test_mailbox_recomputes_and_rejects_a_tampered_output_contract",
+        "tests.test_theory_paper_v2_v332_paper_action_output_contracts.V332PaperActionOutputContractTests.test_missing_active_anchor_allows_only_true_risk_reduction_or_cancel",
+        "tests.test_theory_paper_v2_v332_paper_action_output_contracts.V332PaperActionOutputContractTests.test_truncated_authorization_window_rejects_disguised_new_exposure"
       ],
       "budget_seconds": 15,
       "use_when": "修改 Agent authored paper intent sidecar、可信接收或 durable WAIT 时运行。",

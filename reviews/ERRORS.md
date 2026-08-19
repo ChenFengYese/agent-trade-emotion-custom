@@ -1,6 +1,6 @@
 # 错误复盘
 
-更新日期：2026-08-11
+更新日期：2026-08-17
 
 本文件是项目唯一错误整理入口。只记录影响、根因、纠正、预防、状态和必要证据；不复制命令日志和过程叙述。
 
@@ -30,6 +30,12 @@
 | E-022 | 严格语义 schema 与确定性 planner 取代交易 Agent，造成格式事故，并使最终动作、点位和仓位能力不可观察 | 把记录编码器与确定性 baseline 错设为市场决策 authority，而非辅助 Agent 的工具 | Agent 独占最终不可执行参考决策；原文先封存、索引非权威；格式/语义缺口进入质量证据而非系统终态；planner 只作计算或隔离对照 | `CLOSED`（工程）；Agent-first 双原文往返、PIT 记忆、外部 run 身份锚和唯一离线完整 E2E 已通过；市场能力仍未评价 |
 | E-023 | 固定 00/30 唤醒错过任意秒 Outcome，且 task 写入后无 dispatch ACK 导致 Worker 未启动 | 缺少三类 Worker 共用的耐久 earliest-event/dispatch 状态、hard-stop admission 和无 task 的到期关闭 | 唯一非业务 sidecar 记录 wake ACK 与 PREPARED→SPAWN_REQUESTED→DISPATCHED→终态；迟到 Decision/Review 写前关闭，无 PREPARED 的 Decision 按 sealed request 到期；CLOSED 只读身份稳定 | `CLOSED`（工程）；Primary 复算实现 `36c3edd4…`，独立静态 P0/P1=0，changed-path 39/39 PASS；事故 run 不恢复，新 run 必需 |
 | E-024 | 合法 Worker 原文已在期限内交付，但因未重复回显 task 的 `available_at` 而无法完成 cycle | Controller 把系统自有 PIT 元数据也纳入 result 全对象逐字相等硬门 | task 继续独占校验 `available_at`；result 只强绑定同序 `role/path/SHA`，主动回显的 `available_at` 仍须一致；正文、期限和 transport 原样绑定不放宽 | `CLOSED`（工程）；33/33 最小 owning/核心 E2E PASS；事故 run 已关闭，新实现/run 身份必需 |
+| E-025 | L2 虽把频率降到 60 个有效 Decision/7 次 entry 提交，但三个自然成交 episode 仍 0 胜 3 负；方向、激活、目标可信度和持仓纪律没有证明，全 run Decision 中位间隔仍仅 14.12 分钟且早段尤其密集 | 多周期、条件语言和 R/R 算术实际存在，且仅 1 笔硬止损、2 笔结构退出；实质缺口是 15m 仍参与战略判断，假说多为价格区间而缺少机制/主体/情绪/事件的区分性路径，stop/target 与 thesis horizon、4H 噪声和净目标空间没有共同校准 | 停止 L2 续样；未来 L3 只以 1D/4H 决定方向和战略失效，强制交易前因果路径、4H 波动外失效、完整压力损失与默认首目标净 `2R` 门，宽 stop 反向缩量，15m 仅执行/紧急风险；revision 变化必须新 cohort | `OPEN`；L2 以 3/12、净 PnL `-4.613037835850`、摩擦 43.26% 的不合格观察结果退休，但未达到预注册 12-episode 裁决门，统计结论仍为 `MEASUREMENT_INSUFFICIENT`；r3 只读关闭，L3 未授权 |
+| E-026 | 旧 run 的 196 份 Decision 没有继续到基础 Outcome/Review，后轮也只见前序引用而没有最近完整原文，无法形成正式逐 episode 学习链 | `AGENT_OUTPUT_INCOMPLETE` 是非权威 projection，未阻断五工件；真实缺口是旧 cycle 未被后续自然唤醒对账，以及 `paper_context` 未有界携带最近 COMPLETE Decision/Review 精确正文 | `paper_context` 1.5.0 只携带最近一个 PIT 合格 COMPLETE 原文、大小、SHA 和引用；state 1.1.0 保存非权威 formal obligations/prior sample/evaluation 索引；每次自然唤醒先履行到期 cycle，不重复灌静态理论 | `CLOSED`；Cycle A 已 COMPLETE，Cycle B 请求 `8dd22be2…b825` 的 context `6d35afa4…14e2` 对 Decision/Review 精确文本、大小、SHA、工件引用、PIT 和单项边界全部通过；旧 run 仍只读且未补写 |
+| E-027 | Cycle C 将 `700 × 0.1 × 57.30` 错写为 `3724.50`，实际为 `4011`，超过 4000 USDT notional cap | Agent 的合约乘数算术错误，未用同一 Decimal 口径复算计划数量 | 账本硬门在任何 mutation 前以 instrument spec 重算并阻断；下一独立 Cycle D 改为 690 contracts 且重新验证 | `MITIGATED`；错误 intent 未进入 ledger、无订单/仓位/费用副作用；不得把 risk block 说成市场或模型结果 |
+| E-028 | Cycle H 的 Agent request 在同 cycle paper process 前被物化，随后再处理 paper 导致 `MARKET_CYCLE_AGENT_REQUEST_CONFLICT` 并终态 `ANALYSIS_FAILED` | 操作顺序违反“先把同 cycle paper 状态提交，再物化不可变 Agent request”的单向边界 | 后续固定为 process/commit paper → materialize request → Agent delivery；旧 H 不重开、不补写 | `MITIGATED`；H 保持不可变失败，I–O 按正确顺序完成；无账本损坏或外部副作用 |
+| E-029 | r3 的 Cycle H–O 请求使用 60 秒 Outcome tolerance，而批准配置是 300 秒 | 创建后续 cycle 时遗漏 `--tolerance-seconds 300`，CLI 默认 60，run policy 未自动替调用方继承该值 | P 及后续调用显式固定 300；H–O 保持原字节且不得作为新 cohort episode root，episode 001 的 root F 仍为 300 | `MITIGATED`；无未来泄漏、账本或交易事实变化；P 请求已核验为 3600/300，若要改变 CLI 默认值必须停止当前 run 并使用新实现身份 |
+| E-030 | Cycle U 的市场 Outcome 被封存为 `TYPED_MISSING`，无法评价其一小时市场假说；paper 0-fill 事实仍有效 | 首次 `next` 只推进到 `OUTCOME_DUE`，实际 `CAPTURE_OUTCOME` 的第二次调用遗漏 `--allow-public-collection`，授权不会跨 CLI 调用继承 | 不重写 U；后续先无网络推进并核对 `OUTCOME_DUE`，再在实际 capture 调用显式携带公开数据授权；Review 分离市场不可评价与 paper 事实 | `MITIGATED`；U 已 COMPLETE 且不可回填，V/W 均按正确两步顺序得到完整 `OBSERVED` Outcome 并完成 Review |
 
 ## 新错误记录格式
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 import hashlib
 from pathlib import Path
 import re
@@ -48,6 +49,12 @@ _OUTPUT_CONTRACT_SCHEMA_ID = (
 _OUTPUT_CONTRACT_SCHEMA_VERSION = "1.3.0"
 PAPER_ACTION_SPACE_SCHEMA_ID = "agent-trade-emotion.paper-action-space"
 PAPER_ACTION_SPACE_SCHEMA_VERSION = "1.0.0"
+_RISK_REDUCTION_OR_CANCEL_ACTIONS = frozenset(
+    {"REDUCE", "HARVEST", "CLOSE", "PROTECT", "CANCEL"}
+)
+_NO_NEW_EXPOSURE_ACTIONS = _RISK_REDUCTION_OR_CANCEL_ACTIONS | frozenset(
+    {"WATCH", "WAIT", "CONDITIONAL", "HOLD", "OTHER"}
+)
 _CANONICAL_ENCODING = (
     "RFC8259_CANONICAL_COMPACT_UTF8_SORTED_KEYS_PLUS_ONE_NEWLINE"
 )
@@ -156,6 +163,18 @@ def _paper_context_values(
     account = context.get("account")
     policy = context.get("paper_account_policy")
     cost = policy.get("cost_model") if isinstance(policy, Mapping) else None
+    active_anchor = context.get("active_episode_anchor")
+    authorization_window = context.get("authorization_window")
+    continuity_action_ceiling = (
+        active_anchor.get("action_ceiling")
+        if isinstance(active_anchor, Mapping)
+        else None
+    )
+    authorization_action_ceiling = (
+        authorization_window.get("action_ceiling")
+        if isinstance(authorization_window, Mapping)
+        else None
+    )
     current_quantity: str | None = None
     if isinstance(account, Mapping):
         positions = account.get("positions")
@@ -194,6 +213,8 @@ def _paper_context_values(
             if isinstance(policy, Mapping)
             else None
         ),
+        "continuity_action_ceiling": continuity_action_ceiling,
+        "authorization_action_ceiling": authorization_action_ceiling,
     }
 
 
@@ -209,12 +230,37 @@ def _paper_action_space_from_values(
         "policy_notional_cap",
         "policy_max_observed_drawdown",
     )
-    execution_status = (
-        "AVAILABLE_WITHIN_PUBLISHED_CONTRACT"
-        if all(context_values.get(field) is not None for field in required)
-        else "ACCOUNT_OR_POLICY_NOT_READY"
+    continuity_action_ceiling = context_values.get(
+        "continuity_action_ceiling"
     )
-    return {
+    authorization_action_ceiling = context_values.get(
+        "authorization_action_ceiling"
+    )
+    context_ready = all(
+        context_values.get(field) is not None for field in required
+    )
+    if continuity_action_ceiling == "RISK_REDUCTION_OR_CANCEL_ONLY":
+        allowed_actions = sorted(_RISK_REDUCTION_OR_CANCEL_ACTIONS)
+        execution_status = (
+            "AVAILABLE_RISK_REDUCTION_OR_CANCEL_ONLY"
+            if context_ready
+            else "ACCOUNT_OR_POLICY_NOT_READY"
+        )
+    elif authorization_action_ceiling == "NO_NEW_OR_INCREASED_EXPOSURE":
+        allowed_actions = sorted(_NO_NEW_EXPOSURE_ACTIONS)
+        execution_status = (
+            "AVAILABLE_NO_NEW_OR_INCREASED_EXPOSURE"
+            if context_ready
+            else "ACCOUNT_OR_POLICY_NOT_READY"
+        )
+    else:
+        allowed_actions = sorted(PAPER_AGENT_ACTIONS)
+        execution_status = (
+            "AVAILABLE_WITHIN_PUBLISHED_CONTRACT"
+            if context_ready
+            else "ACCOUNT_OR_POLICY_NOT_READY"
+        )
+    action_space = {
         "schema_id": PAPER_ACTION_SPACE_SCHEMA_ID,
         "schema_version": PAPER_ACTION_SPACE_SCHEMA_VERSION,
         "execution_status": execution_status,
@@ -289,6 +335,15 @@ def _paper_action_space_from_values(
             ],
         },
     }
+    if continuity_action_ceiling is not None:
+        action_space["continuity_action_ceiling"] = continuity_action_ceiling
+        action_space["allowed_actions"] = allowed_actions
+    if authorization_action_ceiling is not None:
+        action_space["authorization_action_ceiling"] = (
+            authorization_action_ceiling
+        )
+        action_space["allowed_actions"] = allowed_actions
+    return action_space
 
 
 def paper_action_space_contract(
@@ -387,7 +442,7 @@ def _paper_output_contract(
             },
         },
         "allowed_values": {
-            "action": sorted(PAPER_AGENT_ACTIONS),
+            "action": list(request["allowed_actions"]),
             "role": sorted(PAPER_POSITION_ROLES),
             "command.command_type": sorted(PAPER_COMMAND_TYPES),
             "command.side": sorted(PAPER_SIDES),
@@ -597,6 +652,37 @@ def _paper_output_contract(
     }
 
 
+def _restricted_intent_reduces_or_cancels(
+    intent: PaperExecutionIntentV1,
+) -> bool:
+    """Fail closed when a missing active thesis anchor caps new risk."""
+
+    try:
+        pre = Decimal(str(intent.pre_state["signed_quantity"]))
+        target = Decimal(str(intent.target_state["signed_quantity"]))
+    except (InvalidOperation, KeyError, ValueError):
+        return False
+    if intent.action == "CANCEL":
+        return pre == target
+    if intent.action == "CLOSE":
+        return pre != 0 and target == 0
+    if intent.action not in {"REDUCE", "HARVEST", "PROTECT"} or pre == 0:
+        return False
+    same_direction_or_flat = target == 0 or (pre > 0) == (target > 0)
+    return same_direction_or_flat and abs(target) < abs(pre)
+
+
+def _no_new_exposure_intent_is_safe(intent: PaperExecutionIntentV1) -> bool:
+    try:
+        pre = Decimal(str(intent.pre_state["signed_quantity"]))
+        target = Decimal(str(intent.target_state["signed_quantity"]))
+    except (InvalidOperation, KeyError, ValueError):
+        return False
+    if intent.action in {"WATCH", "WAIT", "CONDITIONAL", "HOLD", "OTHER"}:
+        return target == pre
+    return _restricted_intent_reduces_or_cancels(intent)
+
+
 @dataclass(frozen=True, slots=True)
 class ReceivedPaperExecutionIntent:
     intent: PaperExecutionIntentV1
@@ -734,6 +820,13 @@ class LocalPaperExecutionIntentMailbox:
             raise PaperExecutionIntentMailboxError(
                 "PAPER_INTENT_REQUEST_CONTEXT_INVALID"
             )
+        context_values = _paper_context_values(
+            paper_context, symbol=account.get("permitted_symbol")
+        )
+        action_space = _paper_action_space_from_values(context_values)
+        allowed_actions = action_space.get(
+            "allowed_actions", sorted(PAPER_AGENT_ACTIONS)
+        )
         document = {
             "schema_id": _REQUEST_SCHEMA_ID,
             "schema_version": _REQUEST_SCHEMA_VERSION,
@@ -753,7 +846,7 @@ class LocalPaperExecutionIntentMailbox:
             "decision_sha256": decision_sha256,
             "issued_at": issued_at,
             "valid_until": valid_until,
-            "allowed_actions": sorted(PAPER_AGENT_ACTIONS),
+            "allowed_actions": allowed_actions,
             "output_schema_id": _OUTPUT_SCHEMA_ID,
             "output_schema_version": _FRESH_OUTPUT_SCHEMA_VERSION,
             "output_relative_path": _INTENT_PATH.as_posix(),
@@ -769,9 +862,7 @@ class LocalPaperExecutionIntentMailbox:
         }
         document["output_contract"] = _paper_output_contract(
             request=document,
-            context_values=_paper_context_values(
-                paper_context, symbol=document["symbol"]
-            ),
+            context_values=context_values,
         )
         path = self.intent_request_path(safe_cycle)
         write_once_json(path, document)
@@ -793,6 +884,8 @@ class LocalPaperExecutionIntentMailbox:
         request_fields = frozenset(intent_request)
         fresh_request = request_fields == _REQUEST_FIELDS_FRESH
         legacy_request = request_fields == _REQUEST_FIELDS_LEGACY
+        expected_allowed_actions = sorted(PAPER_AGENT_ACTIONS)
+        context_values: Mapping[str, Any] = {}
         if not fresh_request and not legacy_request:
             raise PaperExecutionIntentMailboxError(
                 "PAPER_INTENT_REQUEST_BINDING_INVALID"
@@ -846,11 +939,15 @@ class LocalPaperExecutionIntentMailbox:
                 raise PaperExecutionIntentMailboxError(
                     "PAPER_INTENT_REQUEST_CONTEXT_INVALID"
                 )
+            context_values = _paper_context_values(
+                context, symbol=intent_request.get("symbol")
+            )
+            expected_allowed_actions = _paper_action_space_from_values(
+                context_values
+            ).get("allowed_actions", sorted(PAPER_AGENT_ACTIONS))
             expected_output_contract = _paper_output_contract(
                 request=intent_request,
-                context_values=_paper_context_values(
-                    context, symbol=intent_request.get("symbol")
-                ),
+                context_values=context_values,
             )
             if intent_request.get("output_contract") != expected_output_contract:
                 raise PaperExecutionIntentMailboxError(
@@ -887,7 +984,7 @@ class LocalPaperExecutionIntentMailbox:
             != _REQUEST_SCHEMA_ID
             or intent_request.get("schema_version") != _REQUEST_SCHEMA_VERSION
             or intent_request.get("allowed_actions")
-            != sorted(PAPER_AGENT_ACTIONS)
+            != expected_allowed_actions
             or intent_request.get("output_schema_id") != _OUTPUT_SCHEMA_ID
             or intent_request.get("output_schema_version")
             != (
@@ -929,6 +1026,29 @@ class LocalPaperExecutionIntentMailbox:
         ):
             raise PaperExecutionIntentMailboxError(
                 "PAPER_INTENT_REQUEST_BINDING_MISMATCH"
+            )
+        if (
+            expected_allowed_actions
+            == sorted(_RISK_REDUCTION_OR_CANCEL_ACTIONS)
+            and (
+                intent.pre_state.get("signed_quantity")
+                != context_values.get("current_signed_quantity")
+                or not _restricted_intent_reduces_or_cancels(intent)
+            )
+        ):
+            raise PaperExecutionIntentMailboxError(
+                "PAPER_INTENT_CONTINUITY_ACTION_CEILING_VIOLATION"
+            )
+        if (
+            expected_allowed_actions == sorted(_NO_NEW_EXPOSURE_ACTIONS)
+            and (
+                intent.pre_state.get("signed_quantity")
+                != context_values.get("current_signed_quantity")
+                or not _no_new_exposure_intent_is_safe(intent)
+            )
+        ):
+            raise PaperExecutionIntentMailboxError(
+                "PAPER_INTENT_AUTHORIZATION_WINDOW_ACTION_CEILING_VIOLATION"
             )
         document_sha256 = hashlib.sha256(raw).hexdigest()
         receipt_path = self.receipt_path(safe_cycle)

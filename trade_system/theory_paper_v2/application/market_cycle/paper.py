@@ -2009,6 +2009,11 @@ class PaperTradingService:
                 available_quantity=liquidity,
                 maker=maker,
             )
+            if event is None:
+                # A GTC limit remains live when the modeled execution price
+                # would violate the Agent's limit.  MARKET_OBSERVED is still
+                # persisted, so a later strictly-forward slice may fill it.
+                continue
             events.append(event)
             if event["event_type"] == "FILL_RECORDED":
                 filled_now = Decimal(event["payload"]["fill"]["quantity"])
@@ -2383,7 +2388,7 @@ class PaperTradingService:
         base_price: Decimal,
         available_quantity: Decimal,
         maker: bool,
-    ) -> tuple[PaperAccountVersionV1, Mapping[str, Any]]:
+    ) -> tuple[PaperAccountVersionV1, Mapping[str, Any] | None]:
         if available_quantity <= 0:
             raise PaperTradingError("PAPER_OBSERVED_LIQUIDITY_NONPOSITIVE")
         model = self._cost_models[order.cost_model_id]
@@ -2413,15 +2418,17 @@ class PaperTradingService:
             if (order.side == "BUY" and execution_price > limit) or (
                 order.side == "SELL" and execution_price < limit
             ):
-                unresolved = replace(
-                    order,
-                    state="UNRESOLVED",
-                    updated_at=market.available_at,
-                    resolution_reason="MODELED_IMPACT_EXCEEDS_LIMIT_PRICE",
-                )
-                return self._with_order(state, unresolved), self._order_fact(
-                    "ORDER_UNRESOLVED", unresolved, market
-                )
+                if order.time_in_force == "IOC":
+                    expired = replace(
+                        order,
+                        state="EXPIRED",
+                        updated_at=market.available_at,
+                        resolution_reason="IOC_NOT_FILLED",
+                    )
+                    return self._with_order(state, expired), self._order_fact(
+                        "ORDER_EXPIRED", expired, market
+                    )
+                return state, None
         fee_rate = Decimal(model.maker_fee_bps if maker else model.taker_fee_bps) / Decimal("10000")
         multiplier = Decimal(state.instrument_spec.contract_multiplier)
         notional = execution_price * quantity * multiplier

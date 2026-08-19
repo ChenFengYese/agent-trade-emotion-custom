@@ -13,6 +13,7 @@ from trade_system.theory_paper_v2.domain.contracts.canonical import (
 from trade_system.theory_paper_v2.domain.market_cycle.paper import (
     BRACKET_ACTIVATION_POLICY,
     BRACKET_EXIT_POLICY,
+    PaperCommandV1,
     PaperExecutionIntentV1,
 )
 from trade_system.theory_paper_v2.infrastructure.market_cycle.paper_intent_mailbox import (
@@ -38,34 +39,46 @@ class V332PaperActionOutputContractTests(unittest.TestCase):
         self.assertEqual(canonical_bytes(document) + b"\n", external_agent_bytes)
 
     @staticmethod
-    def _agent_request(root: Path, cycle_id: str) -> str:
+    def _agent_request(
+        root: Path,
+        cycle_id: str,
+        *,
+        current_quantity: str = "0",
+        active_episode_anchor: dict[str, object] | None = None,
+        authorization_window: dict[str, object] | None = None,
+    ) -> str:
+        paper_context = {
+            "paper_context_sha256": "3" * 64,
+            "ledger_head": {
+                "revision": 1,
+                "record_sha256": "4" * 64,
+            },
+            "paper_account_policy": {
+                "max_decision_loss": "50",
+                "max_position_notional": "500",
+                "max_observed_drawdown": "100",
+                "cost_model": {"model_id": "paper-cost-v1"},
+            },
+            "account": {
+                "account_id": "hype-paper",
+                "owner_logical_agent_id": "HYPE_TRADER",
+                "owner_agent_generation": 1,
+                "permitted_symbol": "HYPE-USDT-SWAP",
+                "positions": [
+                    {
+                        "symbol": "HYPE-USDT-SWAP",
+                        "quantity": current_quantity,
+                    }
+                ],
+            },
+        }
+        if active_episode_anchor is not None:
+            paper_context["active_episode_anchor"] = active_episode_anchor
+        if authorization_window is not None:
+            paper_context["authorization_window"] = authorization_window
         packet = {
             "cycle_id": cycle_id,
-            "paper_context": {
-                "paper_context_sha256": "3" * 64,
-                "ledger_head": {
-                    "revision": 1,
-                    "record_sha256": "4" * 64,
-                },
-                "paper_account_policy": {
-                    "max_decision_loss": "50",
-                    "max_position_notional": "500",
-                    "max_observed_drawdown": "100",
-                    "cost_model": {"model_id": "paper-cost-v1"},
-                },
-                "account": {
-                    "account_id": "hype-paper",
-                    "owner_logical_agent_id": "HYPE_TRADER",
-                    "owner_agent_generation": 1,
-                    "permitted_symbol": "HYPE-USDT-SWAP",
-                    "positions": [
-                        {
-                            "symbol": "HYPE-USDT-SWAP",
-                            "quantity": "0",
-                        }
-                    ],
-                },
-            },
+            "paper_context": paper_context,
         }
         packet_sha256 = hashlib.sha256(canonical_bytes(packet)).hexdigest()
         write_once_json(
@@ -295,6 +308,249 @@ class V332PaperActionOutputContractTests(unittest.TestCase):
             with self.assertRaisesRegex(
                 PaperExecutionIntentMailboxError,
                 "OUTPUT_CONTRACT_INVALID",
+            ):
+                mailbox.receive(cycle_id)
+
+    def test_missing_active_anchor_allows_only_true_risk_reduction_or_cancel(
+        self,
+    ) -> None:
+        restricted_anchor = {
+            "status": "INCOMPLETE",
+            "action_ceiling": "RISK_REDUCTION_OR_CANCEL_ONLY",
+        }
+
+        def issue(root: Path, cycle_id: str):
+            request_sha256 = self._agent_request(
+                root,
+                cycle_id,
+                current_quantity="2",
+                active_episode_anchor=restricted_anchor,
+            )
+            mailbox = LocalPaperExecutionIntentMailbox(
+                root, clock=lambda: "2026-08-13T08:02:00Z"
+            )
+            issued = mailbox.issue_request(
+                cycle_id,
+                logical_agent_id="HYPE_TRADER",
+                agent_generation=1,
+                physical_task_id="codex:/root/hype-paper-agent",
+                decision_sha256="1" * 64,
+                issued_at="2026-08-13T08:00:30Z",
+                valid_until="2026-08-13T08:06:00Z",
+            )
+            return mailbox, issued, request_sha256
+
+        def intent_for(
+            issued: object,
+            request_sha256: str,
+            cycle_id: str,
+            *,
+            quantity: str,
+            target: str,
+        ) -> PaperExecutionIntentV1:
+            command = PaperCommandV1(
+                command_id=f"{cycle_id}-reduce",
+                account_id="hype-paper",
+                logical_agent_id="HYPE_TRADER",
+                agent_generation=1,
+                decision_cycle_id=cycle_id,
+                decision_sha256="1" * 64,
+                expected_account_version=1,
+                symbol="HYPE-USDT-SWAP",
+                command_type="REDUCE",
+                side="SELL",
+                quantity=quantity,
+                limit_price=None,
+                trigger_price=None,
+                target_order_id=None,
+                reduce_only=True,
+                time_in_force="IOC",
+                submitted_at="2026-08-13T08:01:00Z",
+                expires_at="2026-08-13T08:05:00Z",
+                cost_model_id="paper-cost-v1",
+            )
+            return PaperExecutionIntentV1(
+                intent_id=command.command_id,
+                execution_intent_request_sha256=issued.request_sha256,
+                decision_request_sha256=request_sha256,
+                paper_context_sha256="3" * 64,
+                ledger_head_record_sha256="4" * 64,
+                decision_cycle_id=cycle_id,
+                decision_sha256="1" * 64,
+                account_id="hype-paper",
+                logical_agent_id="HYPE_TRADER",
+                agent_generation=1,
+                expected_account_version=1,
+                symbol="HYPE-USDT-SWAP",
+                authored_at="2026-08-13T08:01:00Z",
+                valid_until="2026-08-13T08:05:00Z",
+                action="REDUCE",
+                episode_id="active-episode",
+                transition_id=f"{cycle_id}-transition",
+                tranche_id=None,
+                role="CORE",
+                pre_state={"signed_quantity": "2"},
+                target_state={"signed_quantity": target},
+                position_delta={"signed_quantity_change": f"-{quantity}"},
+                evidence_delta="The active thesis anchor is unavailable.",
+                activation="Reduce exposure without creating a reverse position.",
+                hard_invalidation="Do not add or reverse until continuity is restored.",
+                risk_budget={
+                    "maximum_loss": "50",
+                    "notional_cap": "500",
+                    "max_observed_drawdown": "100",
+                },
+                command=command,
+                bracket=None,
+            )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "cycles"
+            allowed_mailbox, allowed_request, allowed_packet = issue(
+                root, "hype-reduce-allowed"
+            )
+            self.assertNotIn("OPEN", allowed_request.document["allowed_actions"])
+            self.assertEqual(
+                {"REDUCE", "HARVEST", "CLOSE", "PROTECT", "CANCEL"},
+                set(allowed_request.document["allowed_actions"]),
+            )
+            self.assertEqual(
+                allowed_request.document["allowed_actions"],
+                allowed_request.document["output_contract"]["allowed_values"][
+                    "action"
+                ],
+            )
+            allowed_intent = intent_for(
+                allowed_request,
+                allowed_packet,
+                "hype-reduce-allowed",
+                quantity="1",
+                target="1",
+            )
+            write_once_json(
+                allowed_mailbox.intent_path("hype-reduce-allowed"),
+                allowed_intent.to_dict(),
+            )
+            self.assertEqual(
+                allowed_intent,
+                allowed_mailbox.receive("hype-reduce-allowed").intent,
+            )
+
+            crossed_mailbox, crossed_request, crossed_packet = issue(
+                root, "hype-reduce-crossed"
+            )
+            crossed_intent = intent_for(
+                crossed_request,
+                crossed_packet,
+                "hype-reduce-crossed",
+                quantity="3",
+                target="-1",
+            )
+            write_once_json(
+                crossed_mailbox.intent_path("hype-reduce-crossed"),
+                crossed_intent.to_dict(),
+            )
+            with self.assertRaisesRegex(
+                PaperExecutionIntentMailboxError,
+                "CONTINUITY_ACTION_CEILING_VIOLATION",
+            ):
+                crossed_mailbox.receive("hype-reduce-crossed")
+
+    def test_truncated_authorization_window_rejects_disguised_new_exposure(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "cycles"
+            cycle_id = "hype-auth-window-crossed"
+            packet_sha256 = self._agent_request(
+                root,
+                cycle_id,
+                current_quantity="2",
+                authorization_window={
+                    "status": "OUTCOME_WINDOW_TRUNCATED_BY_AUTHORIZATION",
+                    "action_ceiling": "NO_NEW_OR_INCREASED_EXPOSURE",
+                },
+            )
+            mailbox = LocalPaperExecutionIntentMailbox(
+                root, clock=lambda: "2026-08-13T08:02:00Z"
+            )
+            issued = mailbox.issue_request(
+                cycle_id,
+                logical_agent_id="HYPE_TRADER",
+                agent_generation=1,
+                physical_task_id="codex:/root/hype-paper-agent",
+                decision_sha256="1" * 64,
+                issued_at="2026-08-13T08:00:30Z",
+                valid_until="2026-08-13T08:06:00Z",
+            )
+            allowed_actions = set(issued.document["allowed_actions"])
+            self.assertIn("WAIT", allowed_actions)
+            self.assertIn("CLOSE", allowed_actions)
+            self.assertNotIn("OPEN", allowed_actions)
+            self.assertNotIn("ADD", allowed_actions)
+            self.assertNotIn("REENTER", allowed_actions)
+
+            command = PaperCommandV1(
+                command_id=f"{cycle_id}-reduce",
+                account_id="hype-paper",
+                logical_agent_id="HYPE_TRADER",
+                agent_generation=1,
+                decision_cycle_id=cycle_id,
+                decision_sha256="1" * 64,
+                expected_account_version=1,
+                symbol="HYPE-USDT-SWAP",
+                command_type="REDUCE",
+                side="SELL",
+                quantity="3",
+                limit_price=None,
+                trigger_price=None,
+                target_order_id=None,
+                reduce_only=True,
+                time_in_force="IOC",
+                submitted_at="2026-08-13T08:01:00Z",
+                expires_at="2026-08-13T08:05:00Z",
+                cost_model_id="paper-cost-v1",
+            )
+            crossed_intent = PaperExecutionIntentV1(
+                intent_id=command.command_id,
+                execution_intent_request_sha256=issued.request_sha256,
+                decision_request_sha256=packet_sha256,
+                paper_context_sha256="3" * 64,
+                ledger_head_record_sha256="4" * 64,
+                decision_cycle_id=cycle_id,
+                decision_sha256="1" * 64,
+                account_id="hype-paper",
+                logical_agent_id="HYPE_TRADER",
+                agent_generation=1,
+                expected_account_version=1,
+                symbol="HYPE-USDT-SWAP",
+                authored_at="2026-08-13T08:01:00Z",
+                valid_until="2026-08-13T08:05:00Z",
+                action="REDUCE",
+                episode_id="active-episode",
+                transition_id=f"{cycle_id}-transition",
+                tranche_id=None,
+                role="CORE",
+                pre_state={"signed_quantity": "2"},
+                target_state={"signed_quantity": "-1"},
+                position_delta={"signed_quantity_change": "-3"},
+                evidence_delta="Authorization cannot cover a full Outcome window.",
+                activation="Only reduce or preserve current exposure.",
+                hard_invalidation="Do not disguise a reversal as risk reduction.",
+                risk_budget={
+                    "maximum_loss": "50",
+                    "notional_cap": "500",
+                    "max_observed_drawdown": "100",
+                },
+                command=command,
+                bracket=None,
+            )
+            write_once_json(
+                mailbox.intent_path(cycle_id), crossed_intent.to_dict()
+            )
+            with self.assertRaisesRegex(
+                PaperExecutionIntentMailboxError,
+                "AUTHORIZATION_WINDOW_ACTION_CEILING_VIOLATION",
             ):
                 mailbox.receive(cycle_id)
 
